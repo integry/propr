@@ -52,7 +52,7 @@ import {
 } from './plannerExecutionSettings.js';
 export { buildUpdatedExecutionConfig, mergeExecutionContextConfig } from './plannerExecutionSettings.js';
 import { resolveEpicOnComplete } from '@propr/shared';
-import { linkTodosToDraft, pauseDraft, resumeDraft, reconcilePlanIssueRefinement, readPlanPreflight, storedEpicTrackingIssue, listPlanPrerequisites, readPlanWaitingState, setPlanPrerequisites, assertPlanDeletable, PlanPrerequisiteError, PlanDeferredGenerationError } from '@propr/core';
+import { linkTodosToDraft, pauseDraft, resumeDraft, reconcilePlanIssueRefinement, readPlanPreflight, storedEpicTrackingIssue, listPlanPrerequisites, readPlanWaitingState, setPlanPrerequisites, assertPlanDeletable, PlanPrerequisiteError, PlanDeferredGenerationError, assertDraftPublicationEditable, DraftPublicationError } from '@propr/core';
 import { restStartRequester } from './planWaitingStartGate.js';
 import { deferredGenerationFields, parseDeferredGenerationUpdate } from './planDeferredGenerationUpdate.js';
 import { isDemoMode } from '../demoMode.js';
@@ -297,6 +297,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       if (initial_prompt !== undefined) updateData.initial_prompt = initial_prompt;
 
       await db!.transaction(async trx => {
+        if (plan_json !== undefined || context_config !== undefined || status !== undefined) await assertDraftPublicationEditable(trx, req.params.id, req.user!.id);
         await trx('task_drafts').where({ draft_id: req.params.id }).update(updateData);
         // A caller may add only plans it can read: its own.
         if (prerequisiteIds) await setPlanPrerequisites(req.params.id, prerequisiteIds, { database: trx, canRead: candidate => candidate.user_id === req.user!.id });
@@ -311,6 +312,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       res.json(responseData);
     } catch (error) {
       if (sendPrerequisiteError(res, error)) return;
+      if (error instanceof DraftPublicationError) { res.status(error.status).json({ error: error.message, code: error.code }); return; }
       console.error('Update draft error:', error);
       res.status(500).json({ error: 'Failed to update draft' });
     }

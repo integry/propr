@@ -1,12 +1,15 @@
 /**
  * Action handlers for planner routes (generate, refine, finalize, abort)
  */
-import { validatePlanItemGraph } from '@propr/shared';
 import type { Request, Response } from 'express';
 import type { FlatRequest } from '../requestTypes.js';
 import { Knex } from 'knex';
 import {
   executeDraft,
+  claimDraftPublication,
+  failDraftPublication,
+  reviseDraftPublication,
+  DraftPublicationError,
   generateCorrelationId,
   estimateLlmDuration,
   loadSettings,
@@ -332,15 +335,10 @@ export function createRefineHandler(db: Knex, deps: PlannerActionAuthorizationDe
   };
 }
 
-/** The first id or dependsOn error of a stored plan, or null when it has none (ids may still be missing). */
-function invalidPlanDependencies(planJson: unknown): string | null {
-  let plan: unknown = planJson;
-  if (typeof planJson === 'string') {
-    try { plan = JSON.parse(planJson); } catch { return null; }
-  }
-  if (!Array.isArray(plan)) return null;
-  const result = validatePlanItemGraph(plan, { requireIds: false });
-  return result.valid ? null : result.message;
+function sendPublicationError(res: Response, error: unknown): boolean {
+  if (!(error instanceof DraftPublicationError)) return false;
+  res.status(error.status).json({ error: error.message, ...(error.code ? { code: error.code } : {}) });
+  return true;
 }
 
 export function createFinalizeHandler(db: Knex) {
@@ -354,41 +352,16 @@ export function createFinalizeHandler(db: Knex) {
     const correlationId = generateCorrelationId();
     const userId = req.user!.id;
 
-    // Atomically update draft status to 'executing' only if it's in a valid state
-    // This prevents race conditions from duplicate finalize requests
-    const RE_FINALIZABLE_STATUSES = ['review', 'approved', 'executed', 'pr_created', 'merged', 'failed'];
+    let claim;
     try {
-      // Refuse invalid dependencies before claiming, so the draft keeps its status.
-      const stored = await db('task_drafts').where({ draft_id: draftId, user_id: userId }).first('plan_json');
-      const invalid = stored ? invalidPlanDependencies(stored.plan_json) : null;
-      if (invalid) { res.status(400).json({ error: invalid, code: 'PLAN_INVALID' }); return; }
-      const updated = await db('task_drafts')
-        .where({ draft_id: draftId, user_id: userId })
-        .whereIn('status', RE_FINALIZABLE_STATUSES)
-        .update({
-          status: 'executing',
-          updated_at: db.fn.now()
-        });
-
-      if (updated === 0) {
-        // Check why - either draft doesn't exist, unauthorized, or already executing
-        const draft = await db('task_drafts').where({ draft_id: draftId }).first();
-        if (!draft) {
-          res.status(404).json({ error: 'Draft not found' });
-          return;
-        }
-        if (draft.user_id !== userId) {
-          res.status(403).json({ error: 'Unauthorized' });
-          return;
-        }
-        if (draft.status === 'executing') {
-          res.status(409).json({ error: 'Draft is already being executed' });
-          return;
-        }
-        res.status(400).json({ error: `Cannot execute draft with status: ${draft.status}` });
+      const admitted = await claimDraftPublication(db, draftId, userId, { token: correlationId });
+      if (admitted.alreadyExecuted) {
+        res.status(200).json({ success: true, alreadyExecuted: true, issuesCreated: 0, status: admitted.status, message: 'Plan is already published; no new issues were created' });
         return;
       }
+      claim = admitted;
     } catch (error) {
+      if (sendPublicationError(res, error)) return;
       console.error('Failed to update draft status:', error);
       res.status(500).json({ error: 'Failed to start execution' });
       return;
@@ -400,32 +373,27 @@ export function createFinalizeHandler(db: Knex) {
     // Run execution in background
     (async () => {
       try {
-        const result = await executeDraft(draftId, userId, correlationId);
+        const result = await executeDraft(draftId, userId, correlationId, claim);
         if (result.alreadyExecuted) {
           console.log(`[finalize] Draft ${draftId} was already executed`);
         } else {
-          console.log(`[finalize] Draft ${draftId} execution completed, ${result.results?.length || 0} issues created`);
+          console.log(`[finalize] Draft ${draftId} execution finished, ${result.results?.length || 0} known GitHub issues`);
         }
       } catch (error) {
         console.error('[finalize] Draft execution failed', { draftId, error });
-        // Emit failure event via WebSocket
-        const eventPublisher = getEventPublisher();
-        await eventPublisher.publishDraftUpdate({
-          draftId,
-          step: 'execution',
-          status: 'failed',
-          data: {
-            error: error instanceof Error ? error.message : 'Execution failed'
-          }
-        });
-        // Update status to failed on error
+        // Leave the uncertain attempt recorded and only release its own status.
         try {
-          await db('task_drafts').where({ draft_id: draftId }).update({
-            status: 'failed',
-            updated_at: db.fn.now()
-          });
+          await failDraftPublication(db, draftId, userId, claim);
         } catch (updateError) {
-          console.error(`[finalize] Failed to update draft status to failed:`, updateError);
+          console.error('[finalize] Failed to update draft status to failed:', updateError);
+        }
+        try {
+          await getEventPublisher().publishDraftUpdate({
+            draftId, step: 'execution', status: 'failed',
+            data: { error: error instanceof Error ? error.message : 'Execution failed' }
+          });
+        } catch (eventError) {
+          console.error('[finalize] Failed to publish failure event:', eventError);
         }
       }
     })();
@@ -437,8 +405,6 @@ export function createFinalizeHandler(db: Knex) {
  * detaching existing issues but preserving plan data and chat history.
  */
 export function createReviseDraftHandler(db: Knex) {
-  const ALLOWED_STATUSES = ['approved', 'executed', 'pr_created', 'merged', 'failed'];
-
   return async function reviseDraft(req: FlatRequest, res: Response): Promise<void> {
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
@@ -447,37 +413,11 @@ export function createReviseDraftHandler(db: Knex) {
     if (!draftId) { res.status(400).json({ error: 'Draft ID is required' }); return; }
 
     try {
-      // Verify ownership and get current status
-      const ownership = await verifyDraftOwnership(db, draftId, req.user!.id, ['user_id', 'status']);
-      if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
-
-      const currentStatus = ownership.draft!.status as string;
-
-      // Validate that the draft is in an allowed status
-      if (!ALLOWED_STATUSES.includes(currentStatus)) {
-        res.status(400).json({
-          error: `Cannot revise draft with status '${currentStatus}'. Allowed statuses: ${ALLOWED_STATUSES.join(', ')}`
-        });
-        return;
-      }
-
-      // Delete associated plan_issues (detach from GitHub issues)
-      const deletedCount = await db('plan_issues').where({ draft_id: draftId }).delete();
-
-      // Update draft status to 'review' while preserving plan_json and chat_history
-      await db('task_drafts').where({ draft_id: draftId }).update({
-        status: 'review',
-        updated_at: db.fn.now()
-      });
-
-      console.log(`[revise] Draft ${draftId} revised from '${currentStatus}' to 'review', ${deletedCount} issues detached`);
-      res.json({
-        success: true,
-        message: 'Plan revised successfully',
-        previousStatus: currentStatus,
-        issuesDetached: deletedCount
-      });
+      const result = await reviseDraftPublication(db, draftId, req.user!.id);
+      console.log(`[revise] Draft ${draftId} revised from '${result.previousStatus}' to 'review', ${result.issuesDetached} issues detached`);
+      res.json({ success: true, message: 'Plan revised successfully', ...result });
     } catch (error) {
+      if (sendPublicationError(res, error)) return;
       console.error('Revise draft error:', error);
       res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to revise draft' });
     }

@@ -63,6 +63,6 @@ export async function finishPublication(after: DraftRow, marker: DeferredMarker,
 function publicationFailure(thrown: string | null, failures: unknown): string | null {
     if (thrown) return thrown;
     if (!Array.isArray(failures) || !failures.length) return null;
-    return `${failures.length} issue${failures.length === 1 ? '' : 's'} could not be created: `
+    return `${failures.length} issue${failures.length === 1 ? '' : 's'} could not be fully published: `
         + failures.map(entry => `"${String((entry as { title?: unknown }).title ?? '')}" (${String((entry as { error?: unknown }).error ?? 'unknown error')})`).join('; ');
 }

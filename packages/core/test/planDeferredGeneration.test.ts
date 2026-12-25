@@ -265,6 +265,27 @@ test('a publish failure stops the chain with one notification naming the publish
     assert.equal(deferred.readPlanDeferredGeneration((await plan()).context_config).progress?.failedStep, 'publish');
 });
 
+test('a publication that creates GitHub issues but fails local tracking stops the deferred start honestly', async () => {
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+    await database.raw("CREATE TRIGGER fixture_fail_deferred_tracking BEFORE INSERT ON plan_issues WHEN NEW.draft_id = 'bbbbbbbb-2222-4222-8222-222222222222' BEGIN SELECT RAISE(ABORT, 'fixture tracking failure'); END");
+    try { await land(); } finally { await database.raw('DROP TRIGGER fixture_fail_deferred_tracking'); }
+    const row = await plan();
+    assert.equal(row.status, 'failed');
+    assert.equal(createdIssues.length, 2, 'GitHub created the issues');
+    assert.equal(started.length, 0, 'untracked issues cannot start');
+    const config = JSON.parse(row.context_config);
+    assert.deepEqual(config.executionResults.map((issue: { number: number }) => issue.number), [101, 102]);
+    assert.equal(config.executionFailures.length, 2);
+    assert.match(config.executionFailures[0].error, /GitHub issue #101 was created/);
+    const sent = await notifications();
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].body, /GitHub issue #101 was created/);
+    assert.equal(deferred.readPlanDeferredGeneration(row.context_config).progress?.failedStep, 'publish');
+    await deferred.advanceReadyDeferredPlans({ database, log });
+    assert.equal(createdIssues.length, 2, 'nothing is republished after reconciliation is required');
+    assert.equal(started.length, 0);
+});
+
 test('a preflight error after generation: the issues are published, nothing starts, one notification names the preflight errors', async () => {
     await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
     refuseWith = Object.assign(new Error('The plan start preflight found 1 error (MISSING_ACCEPTANCE_CRITERIA); nothing was started. Fix them, or start anyway with acknowledgePreflight: true.'),
