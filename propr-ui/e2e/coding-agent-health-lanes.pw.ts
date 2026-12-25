@@ -61,6 +61,7 @@ for (const width of [1440, 320]) {
             box.left >= 0 && box.right <= innerWidth && node.scrollWidth <= node.clientWidth + 1;
         })).toBe(true);
       }
+      await dot.getByRole('button', { name: 'Expand dot configuration and models' }).click();
       const guide = dot.locator('details > summary').filter({ hasText: 'Dot worker setup' });
       const docs = dot.locator('a[href="https://docs.propr.dev/docs/features/dot-agent#connect-a-trusted-worker-once"]');
       await expect(guide).toBeVisible();

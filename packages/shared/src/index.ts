@@ -621,6 +621,8 @@ export * from './publishedVisualPreviews.js';
 export {
   AGENT_TANK_LEGACY_BACKEND_MESSAGE,
   AGENT_TANK_MODES,
+  AGENT_TANK_ORIGIN_ERROR,
+  AGENT_TANK_ORIGIN_MAX_LENGTH,
   DEFAULT_AGENT_TANK_MODE,
   agentTankModeFromLegacyEnabled,
   agentTankWindowKey,
@@ -629,6 +631,7 @@ export {
   type AgentTankUsageWindow,
   buildAgentTankSettingsRequest,
   isAgentTankMode,
+  isAgentTankOrigin,
   normalizeAgentTankMode,
   supportsAgentTankModes,
   type AgentTankMode,
@@ -786,3 +789,5 @@ export * from './pluginChatWebhookDestinations.js';
 export * from './slackPluginSetup.js';
 
 export * from './providerAccountGroups.js';
+
+export { githubTaskNavigation, githubTaskNavigationBlock } from './githubCommentBadges.js';

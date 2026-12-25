@@ -6,6 +6,7 @@
  * and poll task status.
  */
 
+import { encodeId } from "../utils/identifiers.js";
 import { ApiClient, createApiClient } from "./client.js";
 
 /**
@@ -463,7 +464,7 @@ export async function implementIssue(
     body.max_cost_usd = options.max_cost_usd;
   }
 
-  const endpoint = `/api/planner/drafts/${encodeURIComponent(draftId)}/issues/${encodeURIComponent(String(issueNumber))}/implement`;
+  const endpoint = `/api/planner/drafts/${encodeId(draftId, "Draft ID")}/issues/${encodeURIComponent(String(issueNumber))}/implement`;
 
   const response = await apiClient.post<ImplementIssueResponse>(endpoint, {
     body,
@@ -506,7 +507,7 @@ export async function getTaskStatus(
 ): Promise<TaskStatus> {
   const apiClient = client ?? (await createApiClient());
 
-  const endpoint = `/api/task/${encodeURIComponent(taskId)}/history`;
+  const endpoint = `/api/task/${encodeId(taskId, "Task ID")}/history`;
 
   const response = await apiClient.get<TaskStatusResponse>(endpoint);
 

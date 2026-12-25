@@ -199,3 +199,75 @@ test('current lockfile nested production dependencies are all staged by the app 
     assert.ok(staged.includes(workspace), `packages/${workspace} has nested production dependencies and ships in the app image`);
   }
 });
+
+// Unlike the pruned release image, these images install directly into the
+// final app tree. Root tsc's parallel dist tree must find the same nested
+// (rather than an incompatible hoisted) dependency as workspace code.
+test('in-place Docker builds link nested dependencies into root build after npm install and compilation', async (t) => {
+  const { execFileSync } = await import('node:child_process');
+  const root = makeBuilderTree();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const script = path.join(repoRoot, 'scripts/link-root-build-workspace-dependencies.mjs');
+  // A conflicting hoisted jose stands in for the actual lockfile's older
+  // version. Multer and sharp are only installed inside the workspace.
+  writePackage(path.join(root, 'node_modules/jose'), 'jose', 'index.js', 'module.exports = "old-root";');
+  writePackage(path.join(root, 'packages/api/node_modules/jose'), 'jose', 'index.js', 'module.exports = "api-version";');
+  writePackage(path.join(root, 'packages/api/node_modules/multer'), 'multer');
+  const apiImporter = path.join(root, 'dist/packages/api/routes/plannerRoutes.mjs');
+  fs.mkdirSync(path.dirname(apiImporter), { recursive: true });
+  fs.writeFileSync(apiImporter, `
+    import assert from 'node:assert/strict';
+    import multer from 'multer';
+    import jose from 'jose';
+    import sharp from 'sharp';
+    assert.equal(multer, 'multer');
+    assert.equal(jose, 'api-version');
+    assert.equal(sharp, 'hoisted:api');
+  `);
+  const coreImporter = path.join(root, 'dist/packages/core/src/services/attachmentService.js');
+  const apiRequire = createRequire(apiImporter);
+  const coreRequire = createRequire(coreImporter);
+  assert.throws(() => apiRequire('multer'), { code: 'MODULE_NOT_FOUND' });
+  assert.equal(apiRequire('jose'), 'old-root');
+  assert.throws(() => coreRequire('sharp'), { code: 'MODULE_NOT_FOUND' });
+  assert.throws(() => execFileSync(process.execPath, [apiImporter], { cwd: root, stdio: 'pipe' }), /ERR_MODULE_NOT_FOUND/);
+  execFileSync(process.execPath, [script], { cwd: root });
+  for (const workspace of ['core', 'api']) {
+    const link = path.join(root, 'dist/packages', workspace, 'node_modules');
+    assert.equal(fs.readlinkSync(link), path.join('..', '..', '..', 'packages', workspace, 'node_modules'));
+  }
+  assert.ok(!fs.existsSync(path.join(root, 'dist/packages/shared/node_modules')));
+  assert.ok(!fs.existsSync(path.join(root, 'dist/packages/local-setup')));
+  // Start a fresh process, as the real compiled services do, to avoid Node's
+  // pre-link module resolution cache from the negative control above.
+  execFileSync(process.execPath, ['-e', `
+    const assert = require('node:assert/strict');
+    const {createRequire} = require('node:module');
+    const api = createRequire(${JSON.stringify(apiImporter)});
+    const core = createRequire(${JSON.stringify(coreImporter)});
+    assert.equal(api('multer'), 'multer');
+    assert.equal(api('jose'), 'api-version');
+    assert.equal(api('sharp'), 'hoisted:api');
+    assert.equal(core('sharp'), 'hoisted:core');
+  `], { cwd: root });
+  execFileSync(process.execPath, [apiImporter], { cwd: root });
+  // Re-running the build is harmless; a foreign destination is not removed.
+  execFileSync(process.execPath, [script], { cwd: root });
+  const destination = path.join(root, 'dist/packages/api/node_modules');
+  fs.unlinkSync(destination);
+  fs.mkdirSync(destination);
+  assert.throws(() => execFileSync(process.execPath, [script], { cwd: root, stdio: 'pipe' }), /Unexpected dependency path/);
+  assert.ok(fs.lstatSync(destination).isDirectory());
+});
+
+test('source and standalone API Dockerfiles invoke the linker at the final dependency layout', () => {
+  const source = fs.readFileSync(path.join(repoRoot, 'docker/Dockerfile.node'), 'utf8');
+  assert.match(source, /RUN npm run build \\\n\s*&& node scripts\/link-root-build-workspace-dependencies\.mjs/);
+  const api = fs.readFileSync(path.join(repoRoot, 'packages/api/Dockerfile.prod'), 'utf8');
+  const runtime = api.split(/^FROM /m).at(-1);
+  assert.match(runtime, /^COPY scripts\/link-root-build-workspace-dependencies\.mjs scripts\/check-root-build-workspace-dependencies\.mjs \.\/scripts\/$/m);
+  for (const dockerfile of [source, runtime]) {
+    assert.match(dockerfile, /&& node scripts\/link-root-build-workspace-dependencies\.mjs \\\n\s*&& node scripts\/check-root-build-workspace-dependencies\.mjs/);
+  }
+  assert.match(runtime, /&& npm ci --production \\\n\s*&& node scripts\/link-root-build-workspace-dependencies\.mjs/);
+});

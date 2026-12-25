@@ -5,6 +5,7 @@
  * journal: `GET /api/repository-events` and `GET /api/repository-events/wait`.
  */
 
+import { requireNonBlankId } from "../utils/identifiers.js";
 import {
   REPOSITORY_EVENT_WAIT_MAX_TIMEOUT_SECONDS,
   type RepositoryEventDomain,
@@ -37,7 +38,7 @@ function params(query: RepositoryEventQuery): Record<string, string | number | u
     domains: query.domains?.length ? query.domains.join(",") : undefined,
     types: query.types?.length ? query.types.join(",") : undefined,
     pullRequest: query.pullRequest,
-    planId: query.planId,
+    planId: query.planId === undefined ? undefined : requireNonBlankId(query.planId, "Plan ID"),
     limit: query.limit,
   };
 }

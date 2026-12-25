@@ -13,6 +13,7 @@
 
 import type { Knex } from 'knex';
 import {
+    cappedText,
     isRepositoryEventType,
     REPOSITORY_EVENT_DOMAINS,
     type RepositoryEvent,
@@ -71,7 +72,7 @@ export function capRepositoryEventReason(value: string | null | undefined): stri
     if (typeof value !== 'string' || !value.trim()) return null;
     const trimmed = value.trim();
     return trimmed.length > REPOSITORY_EVENT_REASON_MAX_CHARS
-        ? `${trimmed.slice(0, REPOSITORY_EVENT_REASON_MAX_CHARS - 1)}…` : trimmed;
+        ? `${cappedText(trimmed, REPOSITORY_EVENT_REASON_MAX_CHARS - 1)}…` : trimmed;
 }
 
 const optionalInteger = (value: unknown): number | null =>

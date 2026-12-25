@@ -408,6 +408,9 @@ describe('request receipts in filterUnprocessedComments', () => {
 
     test('the production starting receipt alone leaves the request unprocessed', () => {
         assert.ok(startingBody.includes(`${REQUEST_ID}✓`) && startingBody.includes(startedMarker));
+        assert.match(startingBody, /\[View Task Progress\]\(https:\/\/propr\.example\/tasks\/t1\)/);
+        assert.match(startingBody, /alt="View task"/);
+        assert.ok(startingBody.indexOf('<picture>') < startingBody.indexOf(startedMarker));
         assert.deepEqual(remaining([bot(startingBody)]), [REQUEST_ID]);
         // The publication destination line the processor appends keeps it a starting receipt.
         assert.deepEqual(remaining([bot(`${startingBody}\n\nPublishing to continuation PR #43.`)]), [REQUEST_ID]);

@@ -128,6 +128,17 @@ describe('notification recaps', () => {
         assert.equal(fullNotificationSummary('> Paragraph\n>     <!-- x -->more'), '> Paragraph\n>     more');
     });
 
+    test('consumes indented code on a list opening line before scanning its continuations', () => {
+        const item = '-     <!-- example -->\n      Example continuation\n- Normal <!-- hidden -->item';
+        assert.equal(fullNotificationSummary(item), '-     <!-- example -->\n      Example continuation\n- Normal item');
+        assert.equal(compactNotificationRecap(item), '<!-- example --> · Example continuation · Normal item');
+        assert.equal(fullNotificationSummary('2.     <!-- example -->'), '2.     <!-- example -->');
+        assert.equal(fullNotificationSummary('> - -     <!-- example -->\n>         Example continuation\n> - Normal <!-- hidden -->item'),
+            '> - -     <!-- example -->\n>         Example continuation\n> - Normal item');
+        assert.equal(fullNotificationSummary('-     <!-- example -->\n  Normal <!-- hidden -->text'),
+            '-     <!-- example -->\n  Normal text');
+    });
+
     test('keeps every posted review in full, without its details footer', () => {
         const body = (label: string) => `## 🔍 AI Code Review — ${label}\n\n## Overall Evaluation\n\nLooks right.\n\n---\n### 🤖 Review Details\n\n* **Model:** Opus`;
         assert.equal(buildReviewNotificationSummary([
