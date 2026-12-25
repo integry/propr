@@ -4,6 +4,7 @@ import { after, mock, test } from 'node:test';
 import { type AddressInfo } from 'node:net';
 import knex from 'knex';
 import express from 'express';
+import { rateLimit } from 'express-rate-limit';
 import pino from 'pino';
 import { escapeLikePattern } from '@propr/shared';
 
@@ -50,6 +51,7 @@ for (const branch of ['main', 'release']) {
 
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db } });
 await mock.module('@propr/core', { namedExports: { db } });
+await mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: { getAuthenticatedOctokit: async () => { throw new Error('No external GitHub access in this fixture'); } } });
 await mock.module('../packages/core/src/config/modelLimits.js', { namedExports: {
   MODEL_LIMITS: { default: 100_000 }, TIKTOKEN_TO_CLAUDE_RATIO: 1, getModelHardLimit: () => 100_000,
 } });
@@ -68,6 +70,7 @@ const { identifyStaleFiles } = await import('../packages/core/src/services/relev
 const { getRepositorySummaries, clearRepositorySummaries } = await import('../packages/core/src/services/relevance/summaryMinerQueries.js');
 const { buildSummaryContext } = await import('../packages/core/src/services/relevance/contextBuilder.js');
 const { aggregateDirectories } = await import('../packages/core/src/services/relevance/summaryMinerDirectories.js');
+const { migrateRepositoryReferences } = await import('../packages/core/src/services/repositoryMigrationService.js');
 const { createSummaryBrowserRoutes, SUMMARY_TREE_ROUTE_PATH } = await import('../packages/api/routes/summaryBrowserRoutes.js');
 
 const queries: Array<{ sql: string; bindings: unknown[] }> = [];
@@ -113,6 +116,7 @@ test('current directory aggregation uses escaped recursive and immediate-child p
 test('summary browser actual HTTP tree and status routes preserve immediate children and counts', async t => {
   const routes = createSummaryBrowserRoutes();
   const app = express();
+  app.use(rateLimit({ windowMs: 60_000, limit: 600 }));
   app.get(SUMMARY_TREE_ROUTE_PATH, routes.getDirectoryTree);
   app.get('/api/summaries/:owner/:repo/status', routes.getIndexingStatus);
   const server = app.listen(0, '127.0.0.1');
@@ -139,4 +143,26 @@ test('clearing the fixture branch uses the escaped prefix and preserves branch s
   assert.equal(await db('directory_summaries').where({ branch: 'release' }).first(), undefined);
   assert.equal((await db('file_summaries').where({ branch: 'main' })).length, 2);
   assert.equal((await db('directory_summaries').where({ branch: 'main' })).length, 3);
+});
+
+
+test('repository rename migration binds the escaped summary prefix across existing branches', async () => {
+  // Reuse only the ordinary fixture's metadata; no GitHub request or actual repository.
+  for (const tableName of ['task_drafts', 'plan_issues', 'tasks', 'llm_logs', 'repo_chat_messages', 'repo_todo_categories', 'repo_todos']) {
+    await db.schema.createTable(tableName, table => { table.text('repository'); });
+  }
+  await db('repositories').where({ full_name: repository, branch: 'release' }).delete();
+  await db('file_summaries').insert({ path: file, branch: 'release', summary: 'Ordinary readme summary', commit_hash: 'direct' });
+  const renamed = 'fixture/renamed_repo';
+  const result = await migrateRepositoryReferences(repository, renamed);
+  assert.equal(result.success, true);
+  assert.ok(result.tablesUpdated.includes('file_summaries'));
+  assert.ok(result.tablesUpdated.includes('directory_summaries'));
+  expectPatterns([repoPattern]);
+  assert.deepEqual((await db('file_summaries').select('path', 'branch').orderBy(['branch', 'path'])), [
+    { path: `${renamed}/src_%/notes/details.md`, branch: 'main' },
+    { path: `${renamed}/src_%/readme.md`, branch: 'main' },
+    { path: `${renamed}/src_%/readme.md`, branch: 'release' },
+  ]);
+  assert.ok(await db('directory_summaries').where({ path: `${renamed}/src_%`, branch: 'main' }).first());
 });

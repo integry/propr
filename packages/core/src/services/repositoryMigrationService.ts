@@ -1,3 +1,4 @@
+import { escapeLikePattern } from '@propr/shared';
 import { db } from '../db/connection.js';
 import logger from '../utils/logger.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
@@ -196,7 +197,7 @@ export async function migrateRepositoryReferences(
                     const newPrefix = `${newRepository}/`;
 
                     const result = await trx(table)
-                        .where(column, 'like', `${oldRepository}/%`)
+                        .whereRaw('?? LIKE ? ESCAPE ?', [column, `${escapeLikePattern(oldRepository)}/%`, '\\'])
                         .update({
                             [column]: trx.raw(`replace(${column}, ?, ?)`, [oldPrefix, newPrefix])
                         });
