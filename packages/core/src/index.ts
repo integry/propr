@@ -344,6 +344,7 @@ export type { FileScore as GitFileScore, CommitInfo, SemanticMinerFile, Semantic
 export { scorePaths } from './services/relevance/pathScorer.js';
 export { indexRepo, getFileSummary, getDirectorySummary, getRepositorySummaries, clearRepositorySummaries, updateRepositoryStatus } from './services/relevance/summaryMiner.js';
 export type { FileSummary, DirectorySummary, IndexingOptions } from './services/relevance/summaryMiner.js';
+export { finishRepositoryIndexing } from './services/relevance/summaryMinerQueries.js';
 export { resolveIndexingRevision } from './services/relevance/summaryRevisionTree.js';
 export { scanProcessableGitFiles, shouldProcessFilePath, isProcessableFile } from './services/relevance/summaryFileFilter.js';
 export type { GitFileInfo } from './services/relevance/summaryFileFilter.js';

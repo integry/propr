@@ -1,5 +1,6 @@
 import type { Logger } from 'pino';
-import { IndexingCancelledError, rethrowIndexingCancellation, withIndexingCancellation } from './indexingCancellation.js';
+import { IndexingCancelledError } from './indexingCancellation.js';
+import { rethrowIndexingCancellation, withIndexingCancellation } from './summaryMinerCancellation.js';
 import { SUMMARIZATION_RETRY, SUMMARIZATION_FALLBACK_RETRY } from './summaryMinerRetry.js';
 import { Agent, type AnalyzeOptions } from '../../agents/types.js';
 import { isQuotaExhaustionError, withRetry, type RetryOptions } from '../../utils/retryHandler.js';
@@ -99,7 +100,8 @@ export async function processSingleBatch(options: ProcessSingleBatchOptions): Pr
     fallbackPrimaryAgentAlias = summaries.primaryAgentAlias;
     fallbackAgentAlias = summaries.fallbackAgentAlias;
     routingMetadata = summaries.routingMetadata;
-    await saveBatchSummaries({ fullName, batch, summaries: summaries.results, modelUsed: modelLogged, branch });
+    await options.checkCancelled?.();
+    await saveBatchSummaries({ fullName, batch, summaries: summaries.results, modelUsed: modelLogged, branch, checkCancelled: options.checkCancelled });
     success = true;
     log.debug({ savedCount: summaries.results.length }, 'Saved batch summaries');
   } catch (error) {

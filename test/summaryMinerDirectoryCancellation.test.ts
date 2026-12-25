@@ -13,7 +13,7 @@ mock.module('../packages/core/src/services/relevance/summaryMinerMetrics.js', {
 });
 const { db, closeConnection, runMigrations } = await import('../packages/core/src/db/connection.js');
 const { AgentRegistry } = await import('../packages/core/src/agents/AgentRegistry.js');
-const { saveSummarizationSettings } = await import('../packages/core/src/config/configManager.js');
+const { saveSummarizationSettings, recordPrimarySummarizationQuotaFailure } = await import('../packages/core/src/config/configManager.js');
 const { indexRepo } = await import('../packages/core/src/services/relevance/summaryMiner.js');
 const { requestIndexingCancellation, isIndexingCancelled, getIndexingProgress } = await import('../packages/core/src/services/relevance/indexingCancellation.js');
 const { finishRepositoryIndexing, updateRepositoryStatus, getDirectorySummary } = await import('../packages/core/src/services/relevance/summaryMinerQueries.js');
@@ -173,6 +173,54 @@ test('directory-only indexing also honours stop with all previous file summaries
   await run(root);
   assert.deepEqual(calls, ['directory_aggregation']);
   assert.equal((await db('file_summaries').where({ branch })).length, 2);
+  await assertStopped();
+});
+
+test('stop while agent setup is awaited does not delete previous file summaries', async t => {
+  const { root, commit } = localRepository(t, ['one/a.ts', 'two/b.ts']);
+  const calls = installFakeAgent(t);
+  await run(root);
+  const previousFiles = await db('file_summaries').where({ branch }).orderBy('path');
+  rmSync(join(root, 'two'), { recursive: true }); commit();
+  calls.length = 0;
+  phases.length = 0;
+  t.mock.method(AgentRegistry.getInstance(), 'ensureInitialized', async () => { await stop(); });
+  await run(root);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await db('file_summaries').where({ branch }).orderBy('path'), previousFiles);
+  await assertStopped();
+});
+
+test('stop at post-model quota bookkeeping does not save another file summary', async t => {
+  const { root } = localRepository(t, ['one/a.ts']);
+  await recordPrimarySummarizationQuotaFailure({ primaryAgentAlias: 'fixture' });
+  let modelReturned = false;
+  let stopPromise: Promise<void> | undefined;
+  const calls = installFakeAgent(t, async phase => { if (phase === 'batch_summarization') modelReturned = true; });
+  const hook = (query: { bindings?: unknown[] }) => {
+    if (modelReturned && !stopPromise && query.bindings?.includes('summarization_runtime_state')) stopPromise = stop();
+  };
+  db.on('query', hook);
+  try { await run(root); } finally { db.removeListener('query', hook); }
+  assert.ok(stopPromise, 'fixture must reach quota bookkeeping after the model');
+  await stopPromise;
+  assert.deepEqual(calls, ['batch_summarization']);
+  assert.equal((await db('file_summaries').where({ branch })).length, 0);
+  await assertStopped();
+});
+
+test('stop arriving during error teardown settles idle rather than a failed queue job', async t => {
+  const { root } = localRepository(t, ['one/a.ts']);
+  const calls = installFakeAgent(t);
+  t.mock.method(AgentRegistry.getInstance(), 'ensureInitialized', async () => { throw new Error('ordinary fixture setup failure'); });
+  let requested = false;
+  t.mock.method(Redis.prototype, 'del', async (key: string) => {
+    if (!requested && key.startsWith('indexing:progress:')) { requested = true; await stop(); }
+    return Number(flags.delete(key));
+  });
+  await run(root);
+  assert.equal(requested, true);
+  assert.deepEqual(calls, []);
   await assertStopped();
 });
 

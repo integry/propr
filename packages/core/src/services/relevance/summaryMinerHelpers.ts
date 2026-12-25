@@ -8,7 +8,8 @@ import { readRevisionBlobs, type RevisionTreeFile } from './summaryRevisionTree.
 import { getSummarizationMetricsSummary, getSummarizationCallHistory } from './summaryMinerMetrics.js';
 import type { SummarizationCallMetrics, SummarizationMetricsSummary } from './summaryMinerMetrics.js';
 import { aggregateDirectories } from './summaryMinerDirectories.js';
-import { isIndexingCancelled, IndexingCancelledError, throwIfIndexingCancelled, updateIndexingProgress, publishProgress } from './indexingCancellation.js';
+import { isIndexingCancelled, IndexingCancelledError, updateIndexingProgress, publishProgress } from './indexingCancellation.js';
+import { throwIfIndexingCancelled } from './summaryMinerCancellation.js';
 import { processSingleBatch, type BatchFile } from './summaryMinerBatch.js';
 import { getSummarizationBatchLimitOverride } from './summaryMinerBatchLimits.js';
 import type { SyntheticRoutingSession } from '../syntheticRoutingService.js';

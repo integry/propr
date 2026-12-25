@@ -63,6 +63,13 @@ export async function updateRepositoryStatus(
     .merge(updateData);
 }
 
+/** Update icon metadata without reviving an already-stopped run. */
+export async function updateActiveIndexingIcon(fullName: string, branch: string, iconPath: string | null): Promise<boolean> {
+  const updated = await db('repositories').where({ full_name: fullName, branch, indexing_status: 'indexing' })
+    .update({ icon_path: iconPath, updated_at: db.fn.now() });
+  return updated === 1;
+}
+
 /** Finish only a run whose repository is still indexing. A Stop Indexing
  * request may already have set this branch to idle while the worker awaited
  * its final cancellation check, so a terminal write must be conditional. */
@@ -76,7 +83,7 @@ export async function finishRepositoryIndexing(
   if (status === 'completed') {
     updateData.last_indexed_at = db.fn.now();
     if (commitInfo?.hash) updateData.last_indexed_hash = commitInfo.hash;
-    if (commitInfo?.message) updateData.last_indexed_commit_message = commitInfo.message;
+    if (commitInfo?.message !== undefined) updateData.last_indexed_commit_message = commitInfo.message || null;
     if (commitInfo?.iconPath !== undefined) updateData.icon_path = commitInfo.iconPath;
   }
   const updated = await db('repositories').where({ full_name: fullName, branch, indexing_status: 'indexing' }).update(updateData);

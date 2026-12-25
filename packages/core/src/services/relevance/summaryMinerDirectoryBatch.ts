@@ -1,5 +1,6 @@
 import type { Logger } from 'pino';
-import { IndexingCancelledError, rethrowIndexingCancellation, withIndexingCancellation } from './indexingCancellation.js';
+import { IndexingCancelledError } from './indexingCancellation.js';
+import { rethrowIndexingCancellation, withIndexingCancellation } from './summaryMinerCancellation.js';
 import { SUMMARIZATION_RETRY, SUMMARIZATION_FALLBACK_RETRY } from './summaryMinerRetry.js';
 import { Agent, type AnalyzeOptions } from '../../agents/types.js';
 import { logSummarizationCall, analyzeWithProviderCost, createProviderCostTracker, trackedProviderCost, type ProviderCostTracker } from './summaryMinerMetrics.js';
