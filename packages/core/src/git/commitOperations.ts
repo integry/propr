@@ -45,7 +45,7 @@ function validateScopedPath(file: string): string {
 // Staging and the commit type share one runtime-path policy (`@propr/shared`).
 export { isGeneratedRuntimePath };
 
-/** Git reports a staged rename as a single status entry, with two changed
+/** Git reports a detected rename as a single status entry, with two changed
  * paths. Do not infer a rename from unrelated unstaged additions/deletions. */
 function checkpointPaths(file: FileStatusResult): string[] {
     if (file.index !== 'R' && file.working_dir !== 'R') return [file.path];
@@ -116,23 +116,21 @@ async function stageCommitFiles(git: SimpleGit, options: CommitOptions): Promise
     const selected = selectedCheckpointPaths(before.files, include, exclude);
     await assertRenameSourcesAbsent(git, before.files, selected);
     // The worker owns the index. Clear unrelated entries before staging the
-    // declared scope. Keep both endpoints of a selected indexed rename: if its
-    // destination is ignored, resetting it would turn a tracked path into an
-    // untracked/ignored one and a later add could stage only the deletion.
+    // declared scope. Retain both endpoints of selected Git-reported renames:
+    // resetting an indexed or intent-to-add destination would make it an
+    // untracked/possibly ignored path and could stage only the deletion.
     const selectedPaths = new Set(selected);
-    const indexedRenames = before.files.filter(file => file.index === 'R' && selectedPaths.has(file.path));
-    const retained = indexedRenames.flatMap(checkpointPaths).map(file => `:(exclude,literal)${file}`);
-    await git.raw(['reset', 'HEAD', '--', '.', ...retained]);
-    // Refresh only the already-tracked destinations with -u: even an indexed
-    // file inside an ignored directory can be refused by ordinary git add.
-    // Never force untracked files or re-add the retained source deletion.
-    const destinations = new Set(indexedRenames.map(file => file.path));
-    const alreadyRemoved = new Set(indexedRenames.map(file => file.from));
-    const stage = selected.filter(file => !alreadyRemoved.has(file) && !destinations.has(file));
-    // If an ordinary add fails, the selected rename pairs are still intact
-    // exactly as they were indexed before this checkpoint.
+    const renames = before.files.filter(file => (file.index === 'R' || file.working_dir === 'R') && selectedPaths.has(file.path));
+    const retained = new Set(renames.flatMap(checkpointPaths));
+    await git.raw(['reset', 'HEAD', '--', '.', ...[...retained].map(file => `:(exclude,literal)${file}`)]);
+    // Stage ordinary scope first. If it fails, each retained rename still has
+    // its original index entries. Refresh only those tracked paths with -u:
+    // an indexed rename has already removed its source, whereas a worktree
+    // rename still needs both the source deletion and intent-to-add target.
+    const stage = selected.filter(file => !retained.has(file));
     if (stage.length > 0) await git.raw(['add', '--', ...stage.map(file => `:(literal)${file}`)]);
-    if (destinations.size > 0) await git.raw(['add', '-u', '--', ...[...destinations].map(file => `:(literal)${file}`)]);
+    const trackedUpdates = new Set(renames.flatMap(file => file.index === 'R' ? [file.path] : checkpointPaths(file)));
+    if (trackedUpdates.size > 0) await git.raw(['add', '-u', '--', ...[...trackedUpdates].map(file => `:(literal)${file}`)]);
 }
 
 export interface CommitResult {

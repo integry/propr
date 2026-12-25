@@ -263,3 +263,51 @@ test('an ordinary add failure preserves the original indexed rename even when th
   assert.equal(await readFile(path.join(repository, 'new.ts'), 'utf8'), 'completely different worktree version\n');
   assert.equal(await git.raw(['diff', '--cached', '--name-status']), 'R100\told.ts\tnew.ts\n');
 });
+
+for (const ignoredParent of [false, true]) {
+  const kind = ignoredParent ? 'ignored parent' : 'ordinary destination';
+  const newPath = ignoredParent ? 'archive/new.ts' : 'new.ts';
+
+  test(`intent-to-add worktree rename with ${kind} checkpoints both exact tracked endpoints`, async () => {
+    const { repository, git, content } = await renameFixture(false, 'old.ts', newPath);
+    await git.raw(['add', '-N', '--', newPath]);
+    if (ignoredParent) await writeFile(path.join(repository, '.git/info/exclude'), 'archive/\n');
+    const edited = `${content}// edit\n`;
+    await writeFile(path.join(repository, newPath), edited);
+    const before = (await git.status(['--renames'])).files.find(file => file.path === newPath);
+    assert.deepEqual([before?.index, before?.working_dir, before?.from], [' ', 'R', 'old.ts']);
+    const scope = ignoredParent ? { include: [newPath] } : { include: ['old.ts'] };
+    assert.ok(await commitChanges(repository, 'checkpoint intent-to-add move', null, scope));
+    assert.deepEqual(await headPaths(git), ['README.md', newPath, 'notes.md'].sort());
+    assert.equal(await git.raw(['show', `HEAD:${newPath}`]), edited);
+    assert.equal(await git.raw(['show', 'HEAD:notes.md']), 'before\n');
+    assert.deepEqual((await git.status()).files.map(file => [file.path, file.index, file.working_dir]), [['notes.md', ' ', 'M']]);
+    assert.equal(await git.raw(['diff', '--cached', '--name-only']), '');
+  });
+
+  test(`failed ordinary add preserves original intent-to-add tracked entries with ${kind}`, async () => {
+    const { repository, git, content } = await renameFixture(false, 'old.ts', newPath);
+    await git.raw(['add', '-N', '--', newPath]);
+    await writeFile(path.join(repository, '.git/info/exclude'), `${ignoredParent ? 'archive/\n' : ''}separate.tmp\n`);
+    await writeFile(path.join(repository, 'separate.tmp'), 'ignored independent fixture\n');
+    // Deliberately staged unrelated addition, solely in the test fixture.
+    await git.raw(['add', '--force', '--', 'separate.tmp']);
+    const edited = `${content}// edit\n`;
+    await writeFile(path.join(repository, newPath), edited);
+    const args = ['ls-files', '--stage', '-z', '--', 'old.ts', newPath];
+    const head = await git.revparse(['HEAD']);
+    const originalIndex = await git.raw(args);
+    const assertWorktreeRename = async () => {
+      const file = (await git.status(['--renames'])).files.find(item => item.path === newPath);
+      assert.deepEqual([file?.index, file?.working_dir, file?.from], [' ', 'R', 'old.ts']);
+    };
+    await assertWorktreeRename();
+    await assert.rejects(commitChanges(repository, 'checkpoint mixed selection', null, { include: [newPath, 'separate.tmp'] }), /ignored/);
+    assert.equal(await git.revparse(['HEAD']), head);
+    assert.equal(await git.raw(args), originalIndex);
+    await assertWorktreeRename();
+    assert.equal(await readFile(path.join(repository, newPath), 'utf8'), edited);
+    assert.equal(await readFile(path.join(repository, 'notes.md'), 'utf8'), 'unfinished\n');
+    assert.equal(await git.raw(['diff', '--cached', '--name-only']), '');
+  });
+}
