@@ -4,7 +4,7 @@ import { ImageSourceError, type inspectImageSource } from './repositoryImageSour
 import { scopeFields, trustSchema, signedArtifactReceiptSchema, type TrustConfig, type Payload, type SignedArtifactReceipt, type ArtifactProof, artifactProofSchema } from './repositoryImageArtifactSchemas.js';
 type Candidate = Awaited<ReturnType<typeof inspectImageSource>>;
 
-function canonicalControllerKey(pem: string) {
+export function canonicalControllerKey(pem: string) {
   // A single canonical Ed25519 SPKI PEM, not a permissive OpenSSL PEM search.
   // Never send opaque mixed PEM material to createPublicKey, which also accepts private keys.
   const match = /^-----BEGIN PUBLIC KEY-----\n([A-Za-z0-9+/]{59}=)\n-----END PUBLIC KEY-----\n?$/.exec(pem);
