@@ -82,9 +82,9 @@ function assertRelayTokenScope(data: RelayTokenResponse, options: RelayAuthOptio
 }
 
 interface RelayErrorBody {
-  code?: string;
-  message?: string;
-  details?: Record<string, unknown>;
+  code: string;
+  message?: unknown;
+  details?: unknown;
 }
 
 /** The relay's `{ error: { code, message, details } }` body, if it sent one. */
@@ -115,6 +115,16 @@ export class RelayInstallationSuspendedError extends Error {
 }
 
 const DEFAULT_SUSPENSION_RETRY_MS = 60_000;
+// The relay normally advises a minute. Disregard malformed or unreasonable
+// hints rather than coercing arbitrary JSON or reporting an infinite delay.
+const MAX_SUSPENSION_RETRY_SECONDS = 60 * 60;
+
+function suspensionRetryMs(details: unknown): number {
+  const value = details && typeof details === 'object' && !Array.isArray(details)
+    ? (details as Record<string, unknown>).retry_after_seconds : undefined;
+  return typeof value === 'number' && Number.isFinite(value) && value >= 1 && value <= MAX_SUSPENSION_RETRY_SECONDS
+    ? value * 1000 : DEFAULT_SUSPENSION_RETRY_MS;
+}
 
 /**
  * ProPR Connect suspends a shared-App installation whose events no instance
@@ -123,8 +133,7 @@ const DEFAULT_SUSPENSION_RETRY_MS = 60_000;
  */
 function relaySuspensionError(status: number, error: RelayErrorBody | null): RelayInstallationSuspendedError | null {
   if (error?.code === 'installation_suspended_by_propr') {
-    const seconds = Number(error.details?.retry_after_seconds);
-    const retryAfterMs = Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : DEFAULT_SUSPENSION_RETRY_MS;
+    const retryAfterMs = suspensionRetryMs(error.details);
     return new RelayInstallationSuspendedError(status, error.code,
       'ProPR Connect paused this GitHub App installation because no ProPR instance was consuming its events, '
       + `and is lifting the pause now. Retry in about ${Math.ceil(retryAfterMs / 1000)}s. `
@@ -138,6 +147,27 @@ function relaySuspensionError(status: number, error: RelayErrorBody | null): Rel
       null);
   }
   return null;
+}
+
+/** Classify error responses without consuming a successful mint body. */
+async function relayResponseError(response: Response, endpoint: string): Promise<Error> {
+  const relayError = await readRelayError(response);
+  const suspension = relaySuspensionError(response.status, relayError);
+  if (suspension) return suspension;
+  if (relayError?.code === 'installation_token_request_rejected') {
+    // GitHub refused the mint (permissions, repository access, rate limit);
+    // the relay credential itself was accepted.
+    const message = typeof relayError.message === 'string' ? relayError.message : 'no details';
+    return Object.assign(new Error(
+      `GitHub rejected the installation token request through the relay (HTTP ${response.status}): ${message}`,
+    ), { status: response.status, code: relayError.code });
+  }
+  if (response.status === 401 || response.status === 403) {
+    return new Error(
+      `GitHub token relay rejected the relay credential (HTTP ${response.status}). Check PROPR_GH_RELAY_TOKEN.`,
+    );
+  }
+  return Object.assign(new Error(`GitHub token relay returned HTTP ${response.status} for ${endpoint}.`), { status: response.status });
 }
 
 export function createRelayAuth(strategyOptions: RelayAuthStrategyOptions): RelayAuthInterface {
@@ -167,26 +197,7 @@ export function createRelayAuth(strategyOptions: RelayAuthStrategyOptions): Rela
       throw new Error(`GitHub token relay unreachable at ${relayUrl}: ${(error as Error).message}`);
     }
 
-    if (!response.ok) {
-      const relayError = await readRelayError(response);
-      const suspension = relaySuspensionError(response.status, relayError);
-      if (suspension) throw suspension;
-      if (relayError?.code === 'installation_token_request_rejected') {
-        // GitHub refused the mint (permissions, repository access, rate limit);
-        // the relay credential itself was accepted.
-        throw Object.assign(new Error(
-          `GitHub rejected the installation token request through the relay (HTTP ${response.status}): ${relayError.message ?? 'no details'}`,
-        ), { status: response.status, code: relayError.code });
-      }
-    }
-    if (response.status === 401 || response.status === 403) {
-      throw new Error(
-        `GitHub token relay rejected the relay credential (HTTP ${response.status}). Check PROPR_GH_RELAY_TOKEN.`,
-      );
-    }
-    if (!response.ok) {
-      throw Object.assign(new Error(`GitHub token relay returned HTTP ${response.status} for ${endpoint}.`), { status: response.status });
-    }
+    if (!response.ok) throw await relayResponseError(response, endpoint);
 
     let data: RelayTokenResponse;
     try {
