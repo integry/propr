@@ -31,6 +31,7 @@ export interface PublicPnpmArchiveInspection {
     entries: number;
     files: number;
     paths: number; // includes every implicit parent directory
+    requiresBuild: boolean; // exact pinned pnpm 10.12.1 manifest/member predicate
 }
 interface ArchiveLimits { maxInflatedBytes: number; maxEntries: number; maxPaths: number;
     inspectFile?: (relativePath: string, mode: number, size: number, integrity: string) => void }
@@ -109,12 +110,12 @@ function registerPath(paths: Map<string, { spelling: string; kind: EntryKind }>,
     }
 }
 
-/** Package identity is checked from strict JSON only; scripts/metadata are
- * not returned or executed. Duplicate map keys and ambiguous YAML are refused. */
-function verifyPackageManifest(bytes: Buffer, entry: PublicPnpmSeedPackage): void {
+/** Package identity and the pinned worker's lifecycle-script predicate are
+ * checked from strict JSON. Script text is never returned or executed. */
+function verifyPackageManifest(bytes: Buffer, entry: PublicPnpmSeedPackage): boolean {
     requireArchive(bytes.length > 0 && bytes.length <= MAX_MANIFEST_BYTES);
     const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    JSON.parse(text);
+    const parsed: unknown = JSON.parse(text);
     const document = parseDocument(text, { schema: 'json', uniqueKeys: true, strict: true });
     requireArchive(!document.errors.length && !document.warnings.length);
     let count = 0;
@@ -123,8 +124,16 @@ function verifyPackageManifest(bytes: Buffer, entry: PublicPnpmSeedPackage): voi
         if (isPair(node)) requireArchive(isScalar(node.key) && typeof node.key.value === 'string'
             && !['__proto__', 'constructor', 'prototype', '<<'].includes(node.key.value));
     });
-    const data = document.toJS({ maxAliasCount: 0 }) as { name?: unknown; version?: unknown } | null;
+    const data = parsed as { name?: unknown; version?: unknown; scripts?: unknown } | null;
     requireArchive(!!data && data.name === entry.name && data.version === entry.version);
+    // pnpm10.12.1 worker's pkgRequiresBuild uses truthiness of lifecycle
+    // strings. Non-string script values or a non-object scripts field are
+    // outside this strict supported subset; don't guess normalization.
+    if (data.scripts === undefined || data.scripts === null) return false;
+    requireArchive(typeof data.scripts === 'object' && !Array.isArray(data.scripts) && Object.getPrototypeOf(data.scripts) === Object.prototype);
+    const scripts = data.scripts as Record<string, unknown>;
+    requireArchive(Object.values(scripts).every(script => typeof script === 'string'));
+    return ['preinstall', 'install', 'postinstall'].some(name => Object.hasOwn(scripts, name) && !!scripts[name]);
 }
 
 /** Inspect with an actual zlib maxOutputLength supplied *before* inflate.
@@ -148,7 +157,7 @@ export function inspectPublicPnpmReplayTarball(compressed: Buffer, entry: Public
 
 function inspectUstar(archive: Buffer, entry: PublicPnpmSeedPackage, limits: ArchiveLimits, signal: AbortSignal): PublicPnpmArchiveInspection {
     const paths = new Map<string, { spelling: string; kind: EntryKind }>();
-    let offset = 0, entries = 0, files = 0, fileBytes = 0, foundManifest = false, ended = false;
+    let offset = 0, entries = 0, files = 0, fileBytes = 0, foundManifest = false, ended = false, requiresBuild = false;
     while (offset + TAR_BLOCK <= archive.length) {
         signal.throwIfAborted();
         const header = archive.subarray(offset, offset + TAR_BLOCK);
@@ -166,11 +175,14 @@ function inspectUstar(archive: Buffer, entry: PublicPnpmSeedPackage, limits: Arc
         if (!current.directory) {
             files++;
             fileBytes += current.size;
+            // Only indexed regular members count, not the directory alone.
+            if (current.pathname === 'package/binding.gyp' || current.pathname.startsWith('package/.hooks/')) requiresBuild = true;
             if (limits.inspectFile) limits.inspectFile(current.pathname.slice('package/'.length), current.mode, current.size,
                 `sha512-${createHash('sha512').update(archive.subarray(offset, offset + current.size)).digest('base64')}`);
             if (current.pathname === 'package/package.json') {
                 requireArchive(!foundManifest);
-                verifyPackageManifest(archive.subarray(offset, offset + current.size), entry);
+                const manifestRequiresBuild = verifyPackageManifest(archive.subarray(offset, offset + current.size), entry);
+                requiresBuild = requiresBuild || manifestRequiresBuild;
                 foundManifest = true;
             }
         }
@@ -179,5 +191,5 @@ function inspectUstar(archive: Buffer, entry: PublicPnpmSeedPackage, limits: Arc
     }
     requireArchive(ended && foundManifest && files > 0);
     signal.throwIfAborted();
-    return { inflatedBytes: archive.length, fileBytes, entries, files, paths: paths.size };
+    return { inflatedBytes: archive.length, fileBytes, entries, files, paths: paths.size, requiresBuild };
 }

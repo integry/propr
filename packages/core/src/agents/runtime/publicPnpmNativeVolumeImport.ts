@@ -66,6 +66,13 @@ function makeLaunch(seed: ReceivedNativeSeed, context: { mount: DependencySeedVo
         entrypointArgs: Object.freeze(['-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=/nonexistent', 'LANG=C.UTF-8', NATIVE_SEED_IMPORTER_PATH, `--protocol=${NATIVE_SEED_IMPORT_PROTOCOL}`]),
         mount, maxBytes, expectedArtifact: seed.artifact, timeoutMs: 180_000, requiresPhysicalAdmission: true, noOtherMounts: true, mustRemoveBeforeReturn: true });
 }
+/** Capture the bounded trusted launcher result before the next await. The
+ * stream cleanup may yield to caller code that still holds mutable buffers. */
+function snapshotCompletion(result: NativeImporterCompletion): NativeImporterCompletion {
+    const { image, executableDigest, daemonDigest, containerId, exitCode, removed, stdout } = result;
+    requireNative(Buffer.isBuffer(stdout) && stdout.length > 0 && stdout.length <= 512);
+    return Object.freeze({ image, executableDigest, daemonDigest, containerId, exitCode, removed, stdout: Buffer.from(stdout) });
+}
 function verifyCompletion(result: NativeImporterCompletion, launch: NativeImporterLaunch): DependencySeedArtifact {
     const { image, executableDigest, daemonDigest, containerId, exitCode, removed, stdout } = result;
     requireNative(image === launch.image && executableDigest === launch.executableDigest && daemonDigest === launch.daemonDigest && typeof containerId === 'string' && SHA256.test(containerId)
@@ -97,7 +104,7 @@ export async function prepareReceivedNativeSeedVolume(volumes: RepositoryDepende
         }
         const stream = input();
         let outcome: NativeImporterCompletion;
-        try { outcome = await run(launch, stream, combined); }
+        try { outcome = snapshotCompletion(await run(launch, stream, combined)); }
         finally { await stream.return(undefined); }
         combined.throwIfAborted();
         requireNative(consumed && isReceivedNativeSeed(seed));

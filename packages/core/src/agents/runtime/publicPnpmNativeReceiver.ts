@@ -48,7 +48,7 @@ export async function discardReceivedNativeSeed(seed: ReceivedNativeSeed): Promi
  * never trust the helper receipt for the list of expected files or paths. */
 async function expectedStore(contract: NetworklessPnpmReplayContract, rawDirectory: string, signal: AbortSignal): Promise<NativeStoreFrameVerifier> {
     const { plan, artifact } = contract.prepared;
-    const packages: Array<Array<{ path: string; identity: ReplayFileIdentity }>> = [];
+    const packages: Array<{ files: Array<{ path: string; identity: ReplayFileIdentity }>; requiresBuild: boolean }> = [];
     let inflated = 0, entries = 0, paths = 0;
     const verified = await inspectVerifiedPublicPnpmSeedArtifact(rawDirectory, plan, artifact, {
         signal,
@@ -61,7 +61,7 @@ async function expectedStore(contract: NetworklessPnpmReplayContract, rawDirecto
                 inspectFile(path, mode, size, integrity) { files.push({ path, identity: { bytes: size, integrity, executable: !!(mode & 0o111), archiveMode: mode } }); },
             }, currentSignal);
             inflated += inspected.inflatedBytes; entries += inspected.entries; paths += inspected.paths;
-            packages.push(files);
+            packages.push({ files, requiresBuild: inspected.requiresBuild });
         },
     });
     signal.throwIfAborted();

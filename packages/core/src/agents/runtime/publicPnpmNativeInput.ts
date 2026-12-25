@@ -20,7 +20,7 @@ import { ExactNativeInput, requireNative } from './publicPnpmNativeFraming.js';
 export { requireNative } from './publicPnpmNativeFraming.js';
 
 export interface ReplayFileIdentity { readonly integrity: string; readonly bytes: number; readonly executable: boolean; readonly archiveMode: number }
-export interface NativeReplayPackage { readonly pathname: string; readonly filename: string; readonly bytes: number;
+export interface NativeReplayPackage { readonly pathname: string; readonly filename: string; readonly bytes: number; readonly requiresBuild: boolean;
     readonly files: readonly Readonly<{ path: string; identity: ReplayFileIdentity }>[] }
 export interface NativeReplayInput {
     readonly plan: PublicPnpmSeedPlan;
@@ -89,7 +89,7 @@ export async function readPublicPnpmNativeInput(input: AsyncIterable<Uint8Array>
             signal.throwIfAborted();
             const filename = path.join(directory, `${index}.tgz`);
             await writeFile(filename, tarball, { flag: 'wx', mode: 0o600 });
-            packages.push(Object.freeze({ pathname: new URL(entry.tarball).pathname, filename, bytes: size, files: Object.freeze([...files].map(([path, identity]) => Object.freeze({ path, identity }))) }));
+            packages.push(Object.freeze({ pathname: new URL(entry.tarball).pathname, filename, bytes: size, requiresBuild: inspected.requiresBuild, files: Object.freeze([...files].map(([path, identity]) => Object.freeze({ path, identity }))) }));
         }
         requireNative(consumed === bytes && hash.digest('hex') === digest && await reader.end());
         signal.throwIfAborted();

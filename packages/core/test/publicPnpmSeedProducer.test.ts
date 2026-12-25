@@ -1167,7 +1167,7 @@ async function mockNativeStore(t: { after: (callback: () => Promise<void>) => vo
         contentNames.push(await put(`v10/files/${digest.slice(0, 2)}/${digest.slice(2)}`, val));
         const archive = Buffer.from(pkg.integrity.slice(7), 'base64').toString('hex').slice(0, 64);
         indexNames.push(await put(`v10/index/${archive.slice(0, 2)}/${archive.slice(2)}-${pkg.name.replace('/', '+')}@${pkg.version}.json`,
-            JSON.stringify({ name: pkg.name, version: pkg.version, requiresBuild: true, files: { 'package.json': { checkedAt: 123, integrity: file.integrity, mode: 0o644, size: file.bytes } } })));
+            JSON.stringify({ name: pkg.name, version: pkg.version, requiresBuild: true, files: { 'package.json': { checkedAt: Date.now(), integrity: file.integrity, mode: 0o644, size: file.bytes } } })));
     }
     return { input, store, contentNames, indexNames, fixture };
 }
@@ -1398,4 +1398,73 @@ test('changed receiver file cannot be streamed into a managed import or publish 
     assert.deepEqual(await managed.manager.withSeed(seed.scope, async () => assert.fail('replacement published')), { attached: false });
     assert.deepEqual(await fs.readdir(volume), []);
     await discardReceivedNativeSeed(seed); assert.equal(await fs.readFile(fixed, 'utf8'), 'replacement');
+});
+
+
+test('pinned pnpm requiresBuild is derived from strict manifest lifecycle strings and indexed regular hook/binding members only', async t => {
+    const manifest = (scripts?: unknown) => JSON.stringify({ name: 'a', version: '1.2.3', ...(scripts === undefined ? {} : { scripts }) });
+    const examples: Array<{ manifest: string; extras?: Buffer[]; expected: boolean }> = [
+        { manifest: manifest(), expected: false },
+        { manifest: manifest(null), expected: false },
+        { manifest: manifest({ preinstall: '', install: '', postinstall: '', test: 'ordinary test' }), expected: false },
+        { manifest: manifest({ preinstall: 'harmless fixture' }), expected: true },
+        { manifest: manifest({ install: ' ' }), expected: true },
+        { manifest: manifest({ postinstall: 'harmless fixture' }), expected: true },
+        { manifest: manifest(), extras: [rawTarEntry('package/binding.gyp', '{}')], expected: true },
+        { manifest: manifest(), extras: [rawTarEntry('package/.hooks/run', 'harmless fixture')], expected: true },
+        { manifest: manifest(), extras: [rawTarEntry('package/.hooks/', '', { type: '5' }), rawTarEntry('package/nested/binding.gyp', '{}')], expected: false },
+    ];
+    for (const example of examples) {
+        const f = await replayArchiveFixture(t, rawArchive(rawTarEntry('package/package.json', example.manifest), ...(example.extras ?? [])));
+        assert.ok(await preparePublicPnpmReplay(f.directory, f.plan, f.artifact));
+        const raw = await fs.readFile(path.join(f.directory, PUBLIC_PNPM_SEED_FILENAME));
+        const input = await readPublicPnpmNativeInput(Readable.from([framedNativeInput(raw, f.artifact)]), await scratch(t), new AbortController().signal);
+        assert.equal(input.packages[input.plan.packages.findIndex(pkg => pkg.name === 'a')].requiresBuild, example.expected);
+    }
+    for (const scripts of [[], 'script', true, { postinstall: 42 }, { preinstall: ['command'] }, { test: null }]) {
+        const f = await replayArchiveFixture(t, rawArchive(rawTarEntry('package/package.json', manifest(scripts))));
+        assert.equal(await preparePublicPnpmReplay(f.directory, f.plan, f.artifact), null, 'nonstandard script shape must decline');
+    }
+});
+
+test('independent receiver refuses false/missing requiresBuild and implausible checkedAt even with repaired helper SHA256 receipt', async t => {
+    const f = await receiverFixture(t);
+    for (const mutate of [
+        (index: Record<string, unknown>) => { index.requiresBuild = false; },
+        (index: Record<string, unknown>) => { delete index.requiresBuild; },
+        ...[0, Date.now() - 3_600_000, Date.now() + 3_600_000, Date.now() + 0.5].map(checkedAt => (index: Record<string, unknown>) => {
+            (index.files as Record<string, { checkedAt: number }>)['package.json'].checkedAt = checkedAt;
+        }),
+    ]) {
+        const wire = changeNativeOutput(f.output, (receipt, frames) => {
+            const i = receipt.files.findIndex(file => file.path.startsWith('v10/index/'));
+            const index = JSON.parse(frames[i].toString('utf8')); assert.equal(index.requiresBuild, true);
+            mutate(index); frames[i] = Buffer.from(JSON.stringify(index)); receipt.files[i].bytes = frames[i].length; receipt.files[i].sha256 = hash(frames[i]);
+        });
+        const temp = await scratch(t); assert.equal(await f.receive(temp, wire), null); assert.deepEqual(await fs.readdir(temp), []);
+    }
+});
+
+test('bounded importer result is snapshotted before awaiting stream cleanup; late stdout/exit mutation cannot authorize or revoke it', async t => {
+    const f = await receiverFixture(t), temp = await scratch(t), seed = await f.receive(temp); assert.ok(seed);
+    for (const valid of [true, false]) {
+        const managed = await managerFixture(t), volume = await scratch(t);
+        let mutated = false;
+        const result = await prepareReceivedNativeSeedVolume(managed.manager, seed, { expected: importPin, observed: importInspection,
+            async run(launch, input, signal) {
+                const receipt = await importNativeSeedStream(input, volume, signal);
+                const good = Buffer.from(JSON.stringify(receipt) + '\n');
+                const stdout = Buffer.from(good); if (!valid) stdout[0] ^= 1;
+                const outcome = { image: launch.image, executableDigest: launch.executableDigest, daemonDigest: launch.daemonDigest, containerId: hash('fixture importer'),
+                    exitCode: valid ? 0 : 1, removed: valid, stdout };
+                queueMicrotask(() => queueMicrotask(() => { // after the run result, during awaited cleanup
+                    mutated = true; outcome.exitCode = valid ? 1 : 0; outcome.removed = !valid;
+                    if (valid) stdout[0] ^= 1; else good.copy(stdout);
+                }));
+                return outcome;
+            },
+        });
+        assert.equal(mutated, true); assert.equal(result, valid);
+        assert.equal((await managed.manager.withSeed(seed.scope, async () => true)).attached, valid);
+    }
 });

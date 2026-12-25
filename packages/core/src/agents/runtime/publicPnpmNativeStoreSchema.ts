@@ -26,24 +26,36 @@ function plain(value: unknown, fields?: readonly string[]): Record<string, unkno
     requireNative(!fields || Object.keys(result).every(key => fields.includes(key)));
     return result;
 }
-interface ExpectedIndex { name: string; version: string; files: ReadonlyMap<string, ReplayFileIdentity> }
+interface ExpectedIndex { name: string; version: string; requiresBuild: boolean; files: ReadonlyMap<string, ReplayFileIdentity> }
+interface ExpectedPackageMembers { readonly requiresBuild: boolean; readonly files: readonly Readonly<{ path: string; identity: ReplayFileIdentity }>[] }
 function validIndexMode(mode: unknown, archiveMode: number): boolean {
     return typeof mode === 'number' && Number.isSafeInteger(mode) && mode >= 0 && mode <= 0o177777
         && !(mode & 0o7000) && ((mode & 0o170000) === 0 || (mode & 0o170000) === 0o100000) && (mode & 0o777) === archiveMode;
+}
+// Pinned fresh native store uses Date.now() when writing each CAFS file.
+// Local helper and independent receiver each allow at most 180s. Tolerate
+// one second wall-clock adjustment (same local daemon/host) but refuse
+// stale, fractional or implausibly future timestamps.
+const CHECKED_AT_CLOCK_SKEW_MS = 1_000;
+const CHECKED_AT_MAX_AGE_MS = 2 * 180_000 + CHECKED_AT_CLOCK_SKEW_MS;
+function validCheckedAt(value: unknown, now: number): boolean {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+        && value >= now - CHECKED_AT_MAX_AGE_MS && value <= now + CHECKED_AT_CLOCK_SKEW_MS;
 }
 function validateIndex(data: Buffer, index: ExpectedIndex): void {
     const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data);
     const value = plain(JSON.parse(text), ['name', 'version', 'requiresBuild', 'files']);
     const canonical = JSON.stringify(value);
     requireNative(text === canonical || text === `${canonical}\n`); // no duplicate keys or ambiguous serialization
-    requireNative(value.name === index.name && value.version === index.version && (value.requiresBuild === undefined || typeof value.requiresBuild === 'boolean'));
+    requireNative(value.name === index.name && value.version === index.version && value.requiresBuild === index.requiresBuild);
     const files = plain(value.files);
     requireNative(Object.keys(files).length === index.files.size);
+    const now = Date.now();
     for (const [key, file] of index.files) {
         requireNative(Object.hasOwn(files, key));
         const stored = plain(files[key], ['checkedAt', 'integrity', 'mode', 'size']);
         requireNative(stored.integrity === file.integrity && stored.size === file.bytes && validIndexMode(stored.mode, file.archiveMode)
-            && typeof stored.checkedAt === 'number' && Number.isFinite(stored.checkedAt) && stored.checkedAt >= 0);
+            && validCheckedAt(stored.checkedAt, now));
     }
 }
 
@@ -52,14 +64,15 @@ export class NativeStoreFrameVerifier {
     private readonly indexes = new Map<string, ExpectedIndex>();
     private readonly contents = new Map<string, ReplayFileIdentity>();
     private seen = 0;
-    constructor(plan: PublicPnpmSeedPlan, packageFiles: readonly (readonly Readonly<{ path: string; identity: ReplayFileIdentity }>[])[]) {
-        requireNative(packageFiles.length === plan.packages.length);
+    constructor(plan: PublicPnpmSeedPlan, packageMembers: readonly ExpectedPackageMembers[]) {
+        requireNative(packageMembers.length === plan.packages.length);
         for (const [i, entry] of plan.packages.entries()) {
-            const files = new Map(packageFiles[i].map(file => [file.path, file.identity]));
-            requireNative(files.size === packageFiles[i].length && files.size > 0);
+            const expected = packageMembers[i];
+            const files = new Map(expected.files.map(file => [file.path, file.identity]));
+            requireNative(files.size === expected.files.length && files.size > 0 && typeof expected.requiresBuild === 'boolean');
             const key = indexPath(entry.name, entry.version, entry.integrity);
             requireNative(!this.indexes.has(key));
-            this.indexes.set(key, { name: entry.name, version: entry.version, files });
+            this.indexes.set(key, { name: entry.name, version: entry.version, requiresBuild: expected.requiresBuild, files });
             for (const file of files.values()) {
                 const filename = contentPath(file), existing = this.contents.get(filename);
                 requireNative(!existing || existing.bytes === file.bytes);

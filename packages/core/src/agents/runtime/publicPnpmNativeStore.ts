@@ -47,7 +47,7 @@ async function readFile(root: string, relative: string, max: number): Promise<{ 
  */
 export async function inspectPublicPnpmNativeStore(root: string, input: NativeReplayInput, signal: AbortSignal): Promise<NativeStoreReceipt> {
     requireNative(isVerifiedNativeReplayInput(input));
-    const verifier = new NativeStoreFrameVerifier(input.plan, input.packages.map(pkg => pkg.files));
+    const verifier = new NativeStoreFrameVerifier(input.plan, input.packages);
     const output: NativeStoreFile[] = [];
     let total = 0, directories = 0;
     const recordFile = async (name: string): Promise<void> => {
