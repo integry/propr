@@ -112,7 +112,7 @@ test('actual issue worktree operations select the reserved creator only for an i
     const { octokit } = thread();
     const legacyCount = legacyCreator.mock.callCount();
     reservedCreator.mock.resetCalls(); assertAuthority.mock.resetCalls();
-    const authority = { owner: { generation: 'fixture-generation', runtimeIdentity: 'fixture-runtime', kind: 'attempt' }, verifyAdmission: async () => true };
+    const authority = { owner: { generation: 'fixture-generation', runtimeIdentity: 'fixture-runtime', kind: 'attempt' }, admission: Object.freeze({}) };
     await startRun(octokit, 'staged-fixture', undefined, { worktreeAuthority: authority });
     assert.equal(legacyCreator.mock.callCount(), legacyCount);
     assert.equal(reservedCreator.mock.callCount(), 1);

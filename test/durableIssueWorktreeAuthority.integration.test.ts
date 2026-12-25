@@ -16,7 +16,7 @@ import { up as createDispatch } from '../packages/core/src/db/migrations/2026121
 import { up as guardEffects } from '../packages/core/src/db/migrations/20261211002000_guard_issue_dispatch_effects.js';
 import { up as restartEvidence } from '../packages/core/src/db/migrations/20261211007000_record_issue_dispatch_restart_evidence.js';
 import { up as createAuthority } from '../packages/core/src/db/migrations/20261225000000_create_worktree_attempt_pins.js';
-import { beginWorktreeOwner, reserveWorktreePath, confirmExactWorktreeCoverage } from '../packages/core/src/git/worktreeAttemptAuthority.js';
+import { beginWorktreeOwner, reserveWorktreePath, reserveAdmittedWorktreePath, checkWorktreeOwnerAdmission, confirmExactWorktreeCoverage, transferStoppedWorktreePaths, type WorktreeOwnerFence } from '../packages/core/src/git/worktreeAttemptAuthority.js';
 
 // Real ledger/authority SQLite and local Git. Mock all external queue/provider boundaries.
 const dir = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'propr-dispatch-worktree-')));
@@ -231,7 +231,7 @@ test('staged verified provider failure does not stage a legacy replacement or de
 });
 
 test('unsupported staged child refuses before processor/enrollment; default route remains legacy even with payload spoofing', async () => {
-    for (const [n, extra] of [[206, { replacementBranch: 'fixture' }], [207, { issuePayload: { body: 'fixture-goal' } }], [208, { isRetryFromRateLimit: true }]] as const) {
+    for (const [n, extra] of [[206, { replacementBranch: 'fixture' }], [207, { issuePayload: { body: 'fixture-goal' } }], [208, { isRetryFromRateLimit: true }], [211, { requestedBy: 'plugin:fixture' }]] as const) {
         const job = await child(n, extra);
         const before = await peer('worktree_authority_owners').count('* as n').first();
         processor = async () => assert.fail('unsupported staged processor called');
@@ -249,4 +249,77 @@ test('unsupported staged child refuses before processor/enrollment; default rout
     assert.equal((await processDurableIssueDispatch(job, undefined, ledger)).status, 'claude_success_no_changes');
     assert.equal(await pin(candidate), undefined);
     assert.equal(await fs.pathExists(candidate), true);
+});
+
+
+test('opaque claim proof cannot authorize another generation, ended owner, fake proof, or different root connection', async () => {
+    const enrolled: DurableIssueWorktreeAuthority[] = [];
+    for (const n of [212, 213]) {
+        const job = await child(n);
+        const claim = await ledger.admit(job.data.identity, job.id!, job.id!); assert.ok(claim);
+        assert.equal(await ledger.beginEffects(claim, fixtureProcess), true);
+        const authority = await ledger.enrollWorktreeOwner(claim, fixtureProcess); assert.ok(authority);
+        assert.equal(await ledger.bindTask(claim, taskId(n)), true);
+        enrolled.push(authority);
+        if (n === 213) assert.equal(await ledger.finish(claim, 'failed'), true);
+    }
+    const [live, ended] = enrolled;
+    const candidate = path.join(root, 'owner', 'repo', 'fixture-proof-mismatch');
+    const location = { root, candidate };
+    assert.equal(await reserveAdmittedWorktreePath(database, ended.owner, location, live.admission), false);
+    const mutable = { ...ended.owner };
+    const pendingMismatch = reserveAdmittedWorktreePath(database, mutable, location, live.admission);
+    Object.assign(mutable, live.owner);
+    assert.equal(await pendingMismatch, false, 'caller mutation cannot change the fenced generation while awaiting transaction');
+    assert.equal(await checkWorktreeOwnerAdmission(database, ended.owner, live.admission), false);
+    assert.equal(await reserveAdmittedWorktreePath(database, live.owner, location, ended.admission), false);
+    assert.equal(await reserveAdmittedWorktreePath(database, live.owner, location, {} as never), false);
+    assert.equal(await reserveAdmittedWorktreePath(peer, live.owner, location, live.admission), false);
+    assert.equal(await pin(candidate), undefined);
+    assert.equal(await reserveAdmittedWorktreePath(database, live.owner, location, live.admission), true);
+    assert.equal((await pin(candidate))?.generation, live.owner.generation);
+    assert.equal(await reserveAdmittedWorktreePath(database, ended.owner, location, live.admission), false);
+    assert.equal((await pin(candidate))?.generation, live.owner.generation);
+    // Generic exact producer transfer cannot give an ended durable owner a path.
+    const generic = await beginWorktreeOwner(database, 'attempt', 'generic-stopped-fixture'); assert.ok(generic);
+    const fromCandidate = path.join(root, 'owner', 'repo', 'fixture-transfer-refusal');
+    assert.equal(await reserveWorktreePath(database, generic, root, fromCandidate), true);
+    assert.equal(await confirmExactWorktreeCoverage(database, generic, [{ root, candidate: fromCandidate }]), true);
+    let verified = 0;
+    const stop = async (owner: WorktreeOwnerFence) => { verified++; return { ...owner, receipt: 'fixture-transfer-stop' }; };
+    assert.equal(await transferStoppedWorktreePaths(database, generic, ended.owner, stop), false);
+    assert.equal(await transferStoppedWorktreePaths(database, live.owner, generic, stop), false);
+    assert.equal(verified, 0);
+    assert.equal((await pin(fromCandidate))?.generation, generic.generation);
+    assert.equal((await peer('worktree_authority_owners').where({ generation: generic.generation }).first()).stop_receipt, null);
+});
+
+test('persisted handoff successor cannot enroll even with ordinary-looking child payload', async () => {
+    const predecessor = await child(214);
+    const claim = await ledger.admit(predecessor.data.identity, predecessor.id!, predecessor.id!); assert.ok(claim);
+    assert.equal(await ledger.beginEffects(claim, fixtureProcess), true);
+    const payload = { repoOwner: 'owner', repoName: 'repo', number: 214, isChildJob: true };
+    const handoff = await ledger.handoffExecution(claim, { payload, notBefore: 0, reason: 'fixture-handoff' });
+    assert.equal(handoff.outcome, 'accepted');
+    const successor = { ...predecessor, id: handoff.jobId, data: { ...predecessor.data, jobId: handoff.jobId, payload } } as Job<IssueDispatchEnvelope>;
+    const before = await peer('worktree_authority_owners').count('* as n').first();
+    processor = async () => assert.fail('persisted handoff reached staged processor');
+    await assert.rejects(processDurableIssueDispatch(successor, undefined, ledger, stage), /lost its active claim/);
+    assert.deepEqual(await peer('worktree_authority_owners').count('* as n').first(), before);
+    assert.equal((await row(handoff.jobId)).handoff_from, predecessor.id);
+});
+
+test('subsequent reservation and admission recheck authoritative handoff marker', async () => {
+    const job = await child(215);
+    const claim = await ledger.admit(job.data.identity, job.id!, job.id!); assert.ok(claim);
+    assert.equal(await ledger.beginEffects(claim, fixtureProcess), true);
+    const authority = await ledger.enrollWorktreeOwner(claim, fixtureProcess); assert.ok(authority);
+    assert.equal(await ledger.bindTask(claim, taskId(215)), true);
+    const candidate = path.join(root, 'owner', 'repo', 'fixture-handoff-recheck');
+    // Synthetic ledger marker change, scoped to this disposable fixture database.
+    const parent = await peer('issue_dispatch_jobs').where({ dispatch_id: claim.identity.dispatch_id, kind: 'parent' }).first();
+    await peer('issue_dispatch_jobs').where({ id: job.id }).update({ handoff_from: parent.id });
+    assert.equal(await reserveAdmittedWorktreePath(database, authority.owner, { root, candidate }, authority.admission), false);
+    assert.equal(await checkWorktreeOwnerAdmission(database, authority.owner, authority.admission), false);
+    assert.equal(await pin(candidate), undefined);
 });

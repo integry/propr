@@ -104,7 +104,7 @@ async function runMatrix(job: Job<IssueJobData>, ledger: Ledger, owner: Dispatch
 async function assertOrdinaryStagedIssue(data: IssueJobData): Promise<void> {
     const { parentScopeFromIssueBody } = await import('@propr/core');
     if (!data.isChildJob || data.issuePublication || data.replacementBranch || data.replacesTaskId || data.replacementCause
-        || data.isRetryFromRateLimit || data.pluginCommand || data.pluginCommandIntent || data.agentAdmissionParent
+        || data.isRetryFromRateLimit || data.pluginCommand || data.pluginCommandIntent || data.requestedBy?.startsWith('plugin:') || data.agentAdmissionParent
         || parentScopeFromIssueBody(data.issuePayload?.body, data)) {
         throw new UnrecoverableError('Staged worktree authority supports only ordinary issue executions');
     }

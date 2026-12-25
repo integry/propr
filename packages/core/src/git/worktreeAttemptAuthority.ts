@@ -3,12 +3,13 @@ import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { Knex } from 'knex';
 import { resolveRepositoryWorktreePath } from './repositoryPaths.js';
+import { DURABLE_ISSUE_WORKTREE_OWNER_PREFIX, durableWorktreeRuntimeIdentity, issueDurableWorktreeAdmission, snapshotDurableWorktreeClaim, verifyDurableWorktreeAdmission, verifyDurableWorktreeClaim, type DurableIssueWorktreeAdmission, type DurableIssueWorktreeClaim } from '../queue/issueDispatchWorktreeClaimProof.js';
+
+export type { DurableIssueWorktreeAdmission } from '../queue/issueDispatchWorktreeClaimProof.js';
 
 const OWNERS = 'worktree_authority_owners';
 const PATHS = 'worktree_authority_paths';
 const GATE = 'worktree_authority_gate';
-/** Durable child owners must never use the generic unfenced reservation route. */
-export const DURABLE_ISSUE_WORKTREE_OWNER_PREFIX = 'durable-issue:';
 
 type ProducerKind = 'attempt' | 'goal' | 'handoff';
 type OwnerKind = ProducerKind | 'removal';
@@ -34,8 +35,6 @@ type PathRow = { path_key: string; relative_path: string; generation: string };
 type ReservationPath = Pick<PathRow, 'path_key' | 'relative_path'>;
 /** Trusted DB-only verifier: every potentially relevant activity is registered before use. */
 export type VerifyWorktreeInventory = (tx: Knex.Transaction, relativePath: string) => Promise<boolean>;
-/** Trusted DB-only admission check, serialized with the owner/path write. */
-export type VerifyWorktreeAdmission = (tx: Knex.Transaction) => Promise<boolean>;
 
 function validIdentity(value: string): boolean {
     return typeof value === 'string' && value.trim().length > 0 && value.length <= 512 && /^[ -~]+$/.test(value);
@@ -105,14 +104,23 @@ async function createOwner(tx: Knex.Transaction, kind: OwnerKind, runtimeIdentit
  * it cannot begin while a remover has a reservation. Runtime IDs are never reused.
  * Nested calls use the original returned fence rather than starting a new owner.
  */
-export async function beginWorktreeOwner(db: Knex, kind: ProducerKind, runtimeIdentity: string,
-    verifyAdmission?: VerifyWorktreeAdmission): Promise<WorktreeOwnerFence | null> {
-    if (!['attempt', 'goal', 'handoff'].includes(kind) || !validIdentity(runtimeIdentity) || (runtimeIdentity.startsWith(DURABLE_ISSUE_WORKTREE_OWNER_PREFIX) && !verifyAdmission)) return null;
+export async function beginWorktreeOwner(db: Knex, kind: ProducerKind, runtimeIdentity: string): Promise<WorktreeOwnerFence | null> {
+    if (!['attempt', 'goal', 'handoff'].includes(kind) || !validIdentity(runtimeIdentity) || runtimeIdentity.startsWith(DURABLE_ISSUE_WORKTREE_OWNER_PREFIX)) return null;
     return serialized(db, async tx => {
-        if (verifyAdmission && await verifyAdmission(tx) !== true) return null;
         if (await tx<OwnerRow>(OWNERS).where({ kind: 'removal' }).whereNull('stop_receipt').first()) return null;
         return createOwner(tx, kind, runtimeIdentity, 'unknown');
     });
+}
+
+/** The only enrollment path for staged durable child owners. */
+export async function beginDurableIssueWorktreeOwner(db: Knex, input: DurableIssueWorktreeClaim): Promise<{ owner: WorktreeOwnerFence; admission: DurableIssueWorktreeAdmission } | null> {
+    const claim = snapshotDurableWorktreeClaim(input.owner, input.processIdentity);
+    const owner = await serialized(db, async tx => {
+        if (!await verifyDurableWorktreeClaim(tx, claim, false)
+            || await tx<OwnerRow>(OWNERS).where({ kind: 'removal' }).whereNull('stop_receipt').first()) return null;
+        return createOwner(tx, 'attempt', durableWorktreeRuntimeIdentity(claim), 'unknown');
+    });
+    return owner ? { owner, admission: issueDurableWorktreeAdmission(db, owner, claim) } : null;
 }
 
 /** Commit the pin BEFORE filesystem use. A nested use of the exact same path/fence is idempotent. */
@@ -121,22 +129,27 @@ export async function reserveWorktreePath(db: Knex, owner: WorktreeOwnerFence, r
 }
 
 export async function reserveAdmittedWorktreePath(db: Knex, owner: WorktreeOwnerFence,
-    location: { root: string; candidate: string }, verifyAdmission?: VerifyWorktreeAdmission): Promise<boolean> {
+    location: { root: string; candidate: string }, admission?: DurableIssueWorktreeAdmission): Promise<boolean> {
+    const fence = { ...owner };
+    const { root, candidate } = location;
     return serialized(db, async tx => {
-        if (owner.kind === 'removal' || !await active(tx, owner) || (owner.runtimeIdentity.startsWith(DURABLE_ISSUE_WORKTREE_OWNER_PREFIX) && !verifyAdmission)
-            || (verifyAdmission && await verifyAdmission(tx) !== true)) return false;
-        const target = reservationPath(location.root, location.candidate);
+        if (fence.kind === 'removal' || !await active(tx, fence)) return false;
+        if (fence.runtimeIdentity.startsWith(DURABLE_ISSUE_WORKTREE_OWNER_PREFIX)) {
+            if (!admission || !await verifyDurableWorktreeAdmission(db, tx, fence, admission)) return false;
+        } else if (admission) return false;
+        const target = reservationPath(root, candidate);
         if (!target) return false;
         const existing = await tx<PathRow>(PATHS).where({ path_key: target.path_key }).first();
-        if (existing) return existing.generation === owner.generation && existing.relative_path === target.relative_path;
-        await tx<PathRow>(PATHS).insert({ ...target, generation: owner.generation });
+        if (existing) return existing.generation === fence.generation && existing.relative_path === target.relative_path;
+        await tx<PathRow>(PATHS).insert({ ...target, generation: fence.generation });
         return true;
     });
 }
 
 /** Revalidate the exact active owner and its admission before further host work. */
-export async function checkWorktreeOwnerAdmission(db: Knex, owner: WorktreeOwnerFence, verifyAdmission: VerifyWorktreeAdmission): Promise<boolean> {
-    return serialized(db, async tx => Boolean(await active(tx, owner)) && await verifyAdmission(tx) === true);
+export async function checkWorktreeOwnerAdmission(db: Knex, owner: WorktreeOwnerFence, admission: DurableIssueWorktreeAdmission): Promise<boolean> {
+    const fence = { ...owner };
+    return serialized(db, async tx => Boolean(await active(tx, fence)) && await verifyDurableWorktreeAdmission(db, tx, fence, admission));
 }
 
 /**
@@ -204,10 +217,12 @@ export async function retireWorktreeOwner(db: Knex, owner: WorktreeOwnerFence, v
 }
 
 /** Explicit transfer without an unpinned window; old owner must be exactly covered and stopped. */
-export async function transferStoppedWorktreePaths(db: Knex, from: WorktreeOwnerFence, to: WorktreeOwnerFence,
+export async function transferStoppedWorktreePaths(db: Knex, source: WorktreeOwnerFence, destination: WorktreeOwnerFence,
     verifyStopped: VerifyWorktreeStopped): Promise<boolean> {
     assertRootConnection(db);
-    if (from.kind === 'removal' || to.kind === 'removal' || from.generation === to.generation) return false;
+    const from = { ...source }; const to = { ...destination };
+    if (from.kind === 'removal' || to.kind === 'removal' || from.generation === to.generation
+        || from.runtimeIdentity.startsWith(DURABLE_ISSUE_WORKTREE_OWNER_PREFIX) || to.runtimeIdentity.startsWith(DURABLE_ISSUE_WORKTREE_OWNER_PREFIX)) return false;
     const receipt = await verifiedReceipt(from, verifyStopped);
     if (!receipt) return false;
     return serialized(db, async tx => {

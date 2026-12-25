@@ -4,7 +4,7 @@ import { repositoryStorageLifecycle } from '../storage/lifecycle.js';
 import { registerRepositoryCache } from '../storage/registry.js';
 import { SimpleGit } from 'simple-git';
 import type { Knex } from 'knex';
-import { reserveAdmittedWorktreePath, type WorktreeOwnerFence, type VerifyWorktreeAdmission } from './worktreeAttemptAuthority.js';
+import { reserveAdmittedWorktreePath, type WorktreeOwnerFence, type DurableIssueWorktreeAdmission } from './worktreeAttemptAuthority.js';
 import fs from 'fs-extra';
 import path from 'path';
 import { Octokit } from '@octokit/core';
@@ -337,7 +337,7 @@ interface IssueWorktreePlan {
 
 /** Internal staged caller must carry the fence of its exact admitted attempt. */
 export interface IssueWorktreeAuthority {
-    database: Knex; owner: WorktreeOwnerFence; verifyAdmission?: VerifyWorktreeAdmission;
+    database: Knex; owner: WorktreeOwnerFence; admission?: DurableIssueWorktreeAdmission;
 }
 type ReservedIssueWorktree = { plan: IssueWorktreePlan; authority: IssueWorktreeAuthority };
 
@@ -362,7 +362,7 @@ export async function createWorktreeForIssue(localRepoPath: string, issueInfo: I
 }
 
 async function reserveIssueDestination({ plan, authority }: ReservedIssueWorktree): Promise<void> {
-    if (!await reserveAdmittedWorktreePath(authority.database, authority.owner, { root: getWorktreesRoot(), candidate: plan.worktreePath }, authority.verifyAdmission)) {
+    if (!await reserveAdmittedWorktreePath(authority.database, authority.owner, { root: getWorktreesRoot(), candidate: plan.worktreePath }, authority.admission)) {
         throw new Error('Issue worktree authority reservation refused; checkout was not acquired');
     }
 }

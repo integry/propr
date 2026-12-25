@@ -109,7 +109,7 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
 
     /** Staged: register this exact child after effects admission, before host work. */
     const enrollWorktreeOwner = (owner: DispatchOwnership, processIdentity: DispatchProcessIdentity | null) =>
-        enrollIssueWorktreeClaim(database, owner, processIdentity, (tx, claim) => ownedJob(tx, claim).where({ kind: 'execution' }).whereNotNull('effects_started_at'));
+        enrollIssueWorktreeClaim(database, owner, processIdentity);
 
     /** Admission is a single fenced write, including before a publish ACK. A
      * second delivery, or an expired lease without proof of termination, cannot

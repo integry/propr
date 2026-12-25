@@ -4,13 +4,13 @@ import type { createWorktreeForIssue, DurableIssueWorktreeAuthority, WorktreeInf
 export async function createIssueRunWorktree(localRepoPath: string, issueInfo: Parameters<typeof createWorktreeForIssue>[1],
     options: Parameters<typeof createWorktreeForIssue>[2], authority?: DurableIssueWorktreeAuthority): Promise<WorktreeInfo> {
     if (!authority) return (await import('@propr/core')).createWorktreeForIssue(localRepoPath, issueInfo, options);
-    if (typeof authority.verifyAdmission !== 'function') throw new Error('Missing durable issue worktree admission verifier');
+    if (!authority.admission) throw new Error('Missing durable issue worktree admission proof');
     const { createReservedWorktreeForIssue } = await import('@propr/core');
     return createReservedWorktreeForIssue(localRepoPath, issueInfo, options ?? {}, authority);
 }
 
 export async function assertStagedIssueAuthority(authority?: DurableIssueWorktreeAuthority): Promise<void> {
-    if (authority && typeof authority.verifyAdmission !== 'function') throw new Error('Missing durable issue worktree admission verifier');
+    if (authority && !authority.admission) throw new Error('Missing durable issue worktree admission proof');
     if (authority) await (await import('@propr/core')).assertDurableIssueWorktreeAuthority(authority);
 }
 
