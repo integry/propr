@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { boundedLocalCheckoutRegistration } from './localCheckoutRegistration.js';
 import type { WorkerKernelEvidence } from './localWorkerKernelEvidence.js';
 import type { StagedCheckoutMount } from '../agents/runtime/stagedWorktreeLocalStop.js';
 
@@ -47,11 +48,14 @@ function parseMountInfo(input: string): MountInfo[] | null {
 }
 
 /** Full ID from explicit Docker cgroup components, never HOSTNAME or a name. */
-function dockerCgroupIds(value: string): Set<string> {
+function dockerCgroupIds(value: string): { ids: Set<string>; rootOnly: boolean } {
+    if (!value.endsWith('\n')) throw new Error('Incomplete worker cgroup evidence');
     const ids = new Set<string>();
-    for (const line of value.trimEnd().split('\n')) {
+    let rootOnly = true;
+    for (const line of value.slice(0, -1).split('\n')) {
         const parts = line.split(':');
-        if (parts.length !== 3 || !/^\d+$/.test(parts[0]) || !parts[2].startsWith('/')) throw new Error('Invalid worker cgroup evidence');
+        if (parts.length !== 3 || !/^\d+$/.test(parts[0]) || !canonicalPath(parts[2])) throw new Error('Invalid worker cgroup evidence');
+        if (parts[2] !== '/') rootOnly = false;
         const segments = parts[2].split('/');
         for (const [index, segment] of segments.entries()) {
             const scope = /^docker-([a-f0-9]{64})\.scope$/.exec(segment)?.[1];
@@ -59,7 +63,7 @@ function dockerCgroupIds(value: string): Set<string> {
             if (index && segments[index - 1] === 'docker' && fullId.test(segment)) ids.add(segment);
         }
     }
-    return ids;
+    return { ids, rootOnly };
 }
 
 /** A private cgroup namespace can expose only '/'. Docker's three independent
@@ -78,6 +82,10 @@ function dockerFileMountIdentity(mounts: MountInfo[]): { id: string; binds: Moun
     return { id: first.id, binds: identities.map(entry => entry!.mount) };
 }
 
+function cgroupCorroborates(cgroup: ReturnType<typeof dockerCgroupIds>, workerId: string): boolean {
+    return cgroup.ids.size === 0 ? cgroup.rootOnly : cgroup.ids.size === 1 && cgroup.ids.has(workerId);
+}
+
 function kernelStorage(evidence: WorkerKernelEvidence, storageRoot: string, socket: SocketEvidence): KernelStorage | null {
     try {
         const mounts = parseMountInfo(evidence.mountinfo);
@@ -86,7 +94,7 @@ function kernelStorage(evidence: WorkerKernelEvidence, storageRoot: string, sock
         const files = dockerFileMountIdentity(mounts);
         // Require independent exact kernel file mounts; corroborate cgroup IDs
         // whenever that namespace exposes them.
-        if (!files || cgroup.size > 1 || cgroup.size === 1 && !cgroup.has(files.id)) return null;
+        if (!files || !cgroupCorroborates(cgroup, files.id)) return null;
         const roots = mounts.filter(mount => within(storageRoot, mount.target));
         if (roots.length !== 1 || roots[0].target !== storageRoot || roots[0].root !== storageRoot || !roots[0].writable) return null;
         const mount = roots[0];
@@ -99,7 +107,7 @@ function kernelStorage(evidence: WorkerKernelEvidence, storageRoot: string, sock
             || socket.canonical === '/run/docker.sock' && socketMount.root === '/docker.sock';
         if (!rootMatches || !socketMount.writable || socketMount.device !== socket.device) return null;
         return { workerId: files.id, mount, identity: digest('propr:worker-kernel-storage:v1',
-            [files, [...cgroup].sort(), evidence.mountNamespace, mount, socketMount, socket]) };
+            [files, [...cgroup.ids].sort(), cgroup.rootOnly, evidence.mountNamespace, mount, socketMount, socket]) };
     } catch { return null; }
 }
 
@@ -156,11 +164,10 @@ async function checkoutIdentity(expected: StagedCheckoutMount, storageRoot: stri
     const relative = path.posix.relative(root, expected.source).split('/');
     if (relative.length !== 3 || relative.some(part => !/^[A-Za-z0-9._-]+$/.test(part) || part === '.' || part === '..')) return null;
     const [owner, repo] = relative;
-    const { linkedCheckoutIdentity } = await import('./worktreeReclaim.js');
-    const git = await linkedCheckoutIdentity(expected.source);
     const common = path.posix.join(storageRoot, 'clones', owner, repo, '.git');
-    if (!git || git.commonDir !== common) return null;
-    const paths = [storageRoot, root, expected.source, git.commonDir, git.gitDir, path.join(expected.source, '.git'), path.join(git.gitDir, 'gitdir')];
+    const git = await boundedLocalCheckoutRegistration(expected.source, common);
+    if (!git) return null;
+    const paths = [storageRoot, root, expected.source, git.commonDir, git.gitDir, path.join(expected.source, '.git'), path.join(git.gitDir, 'gitdir'), path.join(git.gitDir, 'commondir')];
     const records: string[][] = [];
     for (const [index, location] of paths.entries()) {
         const stat = await fs.lstat(location, { bigint: true });

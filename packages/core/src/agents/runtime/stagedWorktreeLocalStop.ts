@@ -41,6 +41,15 @@ interface Receipt {
 const current = new AsyncLocalStorage<Scope>();
 const receipts = new WeakMap<StagedLocalWorktreeStop, Receipt>();
 
+function completedLaunch(scope: Scope): (NonNullable<Scope['launch']> & { observation: LocalDockerObservation }) | null {
+    const launch = scope.launch;
+    const evidence = scope.evidence;
+    if (!scope.sealed || scope.uncertain || scope.providerCalls !== 1 || !scope.localBind || !scope.providerHostDrained
+        || scope.activeHostOperations !== 0 || !launch?.observation || !evidence.invoked || evidence.observedRuntimeCalls !== 1
+        || evidence.activeRuntimeCalls !== 0 || launch.taskId !== evidence.taskId || launch.worktree !== evidence.worktree) return null;
+    return launch as NonNullable<Scope['launch']> & { observation: LocalDockerObservation };
+}
+
 /** Covers the actual awaited issue processor, not just its provider wait. Exceptions,
  * deferrals, or any missing/extra launch evidence cannot produce an observation. */
 export async function withStagedLocalWorktreeStop<T>(authority: DurableIssueWorktreeAuthority, evidence: IssueExecutionEvidence, root: string,
@@ -51,13 +60,15 @@ export async function withStagedLocalWorktreeStop<T>(authority: DurableIssueWork
         let result: T;
         try { result = await operation(); }
         finally { scope.sealed = true; }
-        const launch = scope.launch;
-        if (scope.uncertain || scope.providerCalls !== 1 || !scope.localBind || !scope.providerHostDrained || scope.activeHostOperations !== 0 || !launch?.observation || !evidence.invoked || evidence.observedRuntimeCalls !== 1
-            || evidence.activeRuntimeCalls !== 0 || launch.taskId !== evidence.taskId || launch.worktree !== evidence.worktree) return { result };
+        const launch = completedLaunch(scope);
+        if (!launch) return { result };
+        const observation = launch.observation;
         const workerStorage = await launch.recheckWorkerStorage?.();
-        if (scope.uncertain || scope.activeHostOperations !== 0) return { result };
+        // The physical recheck awaits filesystem/daemon I/O. Any legacy
+        // execution metadata that changed during it invalidates the opaque stop.
+        if (completedLaunch(scope) !== launch || launch.observation !== observation) return { result };
         const stop = Object.freeze({}) as StagedLocalWorktreeStop;
-        const runtime = Object.freeze({ ...launch.observation, ...(workerStorage && { workerStorage }) });
+        const runtime = Object.freeze({ ...observation, ...(workerStorage && { workerStorage }) });
         receipts.set(stop, Object.freeze({ authority, taskId: launch.taskId, root: scope.root, worktree: launch.worktree, runtime }));
         return { result, stop };
     });

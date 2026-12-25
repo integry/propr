@@ -50,12 +50,16 @@ class FixtureRedis {
 }
 await mock.module('ioredis', { namedExports: { Redis: FixtureRedis } });
 let fixtureKernel: WorkerKernelEvidence | null = null;
+let fixtureKernelBeforeRead: (() => Promise<void>) | undefined;
 const fixtureSockets = new Set<Server>();
 await mock.module('../packages/core/src/git/localWorkerKernelEvidence.js', { namedExports: {
-    readWorkerKernelEvidence: async () => fixtureKernel,
+    readWorkerKernelEvidence: async () => {
+        const hook = fixtureKernelBeforeRead; fixtureKernelBeforeRead = undefined;
+        await hook?.(); return fixtureKernel;
+    },
 } });
 afterEach(async () => {
-    fixtureKernel = null;
+    fixtureKernel = null; fixtureKernelBeforeRead = undefined;
     await Promise.all([...fixtureSockets].map(server => new Promise<void>(resolve => server.close(() => resolve()))));
     fixtureSockets.clear();
 });
@@ -377,11 +381,55 @@ async function syntheticWorkerKernel(behavior: string, socket: string): Promise<
     if (behavior === 'kernel-nested-bind') roots.push(`7 2 ${device} /fixture/other ${root}/other rw - ext4 /dev/fixture rw`);
     if (behavior === 'kernel-missing-id') roots.splice(4, 1);
     return { cgroup: behavior === 'kernel-conflicting-id' ? `0::/system.slice/docker-${'d'.repeat(64)}.scope\n`
-        : behavior === 'kernel-full-id' ? `0::/system.slice/docker-${fixtureWorkerId}.scope\n` : '0::/\n', mountinfo: roots.join('\n') + '\n', mountNamespace: 'mnt:[12345]' };
+        : behavior === 'kernel-full-id' ? `0::/system.slice/docker-${fixtureWorkerId}.scope\n`
+            : behavior === 'kernel-unknown-path' ? '0::/user.slice/fixture.scope\n'
+                : behavior === 'kernel-truncated-id' ? `0::/docker/${fixtureWorkerId.slice(0, 12)}\n`
+                    : behavior === 'kernel-mixed-paths' ? '1:memory:/\n2:cpu:/fixture.scope\n'
+                        : behavior === 'kernel-incomplete-line' ? '0::/' : behavior === 'kernel-root-whitespace' ? '0::/ \n' : '0::/\n', mountinfo: roots.join('\n') + '\n', mountNamespace: 'mnt:[12345]' };
+}
+
+type RegistrationFailure = 'marker-outside' | 'marker-oversized' | 'marker-symlink' | 'backpointer-oversized'
+    | 'backpointer-wrong' | 'commondir-outside' | 'admin-alias';
+
+/** Only alter a disposable fixture's own metadata and restore it afterwards. */
+async function alterFixtureRegistration(worktree: string, behavior: string): Promise<() => Promise<void>> {
+    if (!['marker-outside', 'marker-oversized', 'marker-symlink', 'backpointer-oversized', 'backpointer-wrong', 'commondir-outside', 'admin-alias'].includes(behavior)) return async () => {};
+    const marker = path.join(worktree, '.git');
+    const gitDir = path.resolve(worktree, (await fs.readFile(marker, 'utf8')).trim().slice('gitdir: '.length));
+    const unrelated = path.join(dir, 'unrelated-fixture-registration');
+    await fs.ensureDir(unrelated);
+    const replace = async (target: string, replacement: () => Promise<unknown>) => {
+        const original = target + '.fixture-original';
+        await fs.rename(target, original);
+        try { await replacement(); } catch (error) { await fs.rename(original, target); throw error; }
+        return async () => { await fs.remove(target); await fs.rename(original, target); };
+    };
+    switch (behavior as RegistrationFailure) {
+        case 'marker-outside': return replace(marker, () => fs.writeFile(marker, `gitdir: ${unrelated}\n`));
+        case 'marker-oversized': return replace(marker, () => fs.writeFile(marker, 'fixture'.repeat(600)));
+        case 'marker-symlink': {
+            const file = path.join(unrelated, 'fixture-marker');
+            await fs.writeFile(file, `gitdir: ${gitDir}\n`);
+            return replace(marker, () => fs.symlink(file, marker));
+        }
+        case 'backpointer-oversized': {
+            const file = path.join(gitDir, 'gitdir');
+            return replace(file, () => fs.writeFile(file, 'fixture'.repeat(600)));
+        }
+        case 'backpointer-wrong': {
+            const file = path.join(gitDir, 'gitdir');
+            return replace(file, () => fs.writeFile(file, unrelated + '/.git\n'));
+        }
+        case 'commondir-outside': {
+            const file = path.join(gitDir, 'commondir');
+            return replace(file, () => fs.writeFile(file, unrelated + '\n'));
+        }
+        case 'admin-alias': return replace(gitDir, () => fs.symlink(unrelated, gitDir));
+    }
 }
 
 async function localRuntimeFixture(lifecycle: IssueExecutionLifecycle, id: string, worktree: string,
-    behavior: 'normal' | 'remaining' | 'daemon-changed' | 'query-error' | 'legacy' | 'remote' | 'wrong-created-id' | 'missing-bind' | 'wrong-bind' | 'multiple-binds' | 'readonly-bind' | 'wrong-destination' | 'context-changed' | 'unexpected-context' | 'worker-id-mismatch' | 'worker-wrong-mount' | 'worker-nested-mount' | 'worker-inspect-error' | 'kernel-nested-bind' | 'kernel-missing-id' | 'kernel-conflicting-id' | 'kernel-replaced' | 'checkout-identity-replaced' | 'worker-missing-socket' | 'kernel-missing-socket' | 'kernel-full-id' | 'worker-source-alias' | 'worker-malformed-mount') {
+    behavior: 'normal' | 'remaining' | 'daemon-changed' | 'query-error' | 'legacy' | 'remote' | 'wrong-created-id' | 'missing-bind' | 'wrong-bind' | 'multiple-binds' | 'readonly-bind' | 'wrong-destination' | 'context-changed' | 'unexpected-context' | 'worker-id-mismatch' | 'worker-wrong-mount' | 'worker-nested-mount' | 'worker-inspect-error' | 'kernel-nested-bind' | 'kernel-missing-id' | 'kernel-conflicting-id' | 'kernel-replaced' | 'checkout-identity-replaced' | 'worker-missing-socket' | 'kernel-missing-socket' | 'kernel-full-id' | 'worker-source-alias' | 'worker-malformed-mount' | 'kernel-unknown-path' | 'kernel-truncated-id' | 'kernel-mixed-paths' | 'kernel-incomplete-line' | 'kernel-root-whitespace' | RegistrationFailure) {
     const socket = path.join(dir, `socket-${id}`, 'docker.sock');
     await fs.ensureDir(path.dirname(socket));
     const state = path.join(dir, `docker-state-${id}`);
@@ -396,6 +444,7 @@ async function localRuntimeFixture(lifecycle: IssueExecutionLifecycle, id: strin
     await new Promise<void>((resolve, reject) => server.once('error', reject).listen(socket, resolve));
     fixtureSockets.add(server);
     fixtureKernel = await syntheticWorkerKernel(behavior, socket);
+    const restoreRegistration = await alterFixtureRegistration(worktree, behavior);
     const previous = { PROPR_AGENT_RUN_LIMIT: process.env.PROPR_AGENT_RUN_LIMIT, PROPR_INSTANCE_ID: process.env.PROPR_INSTANCE_ID };
     Object.assign(process.env, { PROPR_AGENT_RUN_LIMIT: '1', PROPR_INSTANCE_ID: 'fixture-local-stop' });
     // Docker itself is replaced at the subprocess boundary. No daemon, provider,
@@ -515,6 +564,7 @@ else process.exitCode = 1;
         for (const [key, value] of Object.entries(previous)) {
             if (value === undefined) delete process.env[key]; else process.env[key] = value;
         }
+        await restoreRegistration();
         // Keep the synthetic Unix socket alive until after the actual processor
         // returns and the physical-storage post-host-drain recheck completes.
     }
@@ -646,7 +696,9 @@ test('second provider invocation invalidates the narrow single-container observa
 
 for (const [index, behavior] of (['worker-id-mismatch', 'worker-wrong-mount', 'worker-nested-mount', 'worker-inspect-error',
     'kernel-nested-bind', 'kernel-missing-id', 'kernel-conflicting-id', 'kernel-replaced', 'checkout-identity-replaced',
-    'worker-missing-socket', 'kernel-missing-socket', 'worker-source-alias', 'worker-malformed-mount'] as const).entries()) {
+    'worker-missing-socket', 'kernel-missing-socket', 'worker-source-alias', 'worker-malformed-mount',
+    'kernel-unknown-path', 'kernel-truncated-id', 'kernel-mixed-paths', 'kernel-incomplete-line', 'kernel-root-whitespace',
+    'marker-outside', 'marker-oversized', 'marker-symlink', 'backpointer-oversized', 'backpointer-wrong', 'commondir-outside', 'admin-alias'] as const).entries()) {
     test(`physical storage observation refuses ${behavior}; exact local stop remains diagnostic and pin stays`, async () => {
         const n = 270 + index; const job = await child(n);
         let authority: DurableIssueWorktreeAuthority | undefined;
@@ -666,7 +718,7 @@ for (const [index, behavior] of (['worker-id-mismatch', 'worker-wrong-mount', 'w
 }
 
 test('physical storage recheck after host drain refuses changed mount, retaining exact stop evidence and pin', async () => {
-    const n = 290; const job = await child(n);
+    const n = 300; const job = await child(n);
     let authority: DurableIssueWorktreeAuthority | undefined;
     let candidate = '';
     processor = async (scoped, lifecycle) => {
@@ -684,7 +736,7 @@ test('physical storage recheck after host drain refuses changed mount, retaining
 });
 
 test('positive physical mapping does not narrow removal exclusion for another same-repository live owner', async () => {
-    const n = 291; const job = await child(n);
+    const n = 301; const job = await child(n);
     let completed: DurableIssueWorktreeAuthority | undefined;
     let candidate = '';
     processor = async (scoped, lifecycle) => {
@@ -710,7 +762,7 @@ test('positive physical mapping does not narrow removal exclusion for another sa
 
 
 test('matching full Docker cgroup ID corroborates kernel file binds and physical worker mapping', async () => {
-    const n = 293; const job = await child(n);
+    const n = 303; const job = await child(n);
     let authority: DurableIssueWorktreeAuthority | undefined;
     processor = async (scoped, lifecycle) => {
         authority = lifecycle.worktreeAuthority; assert.ok(authority);
@@ -721,4 +773,32 @@ test('matching full Docker cgroup ID corroborates kernel file binds and physical
     };
     assert.equal((await processDurableIssueDispatch(job, undefined, ledger, stage)).status, 'complete_with_pr');
     assert.equal((await peer('worktree_local_storage_observations').where({ generation: authority!.owner.generation }).first()).worker_container_id, fixtureWorkerId);
+});
+
+
+test('terminal execution evidence changed during async physical recheck cannot mint even a local stop observation', async () => {
+    const n = 304; const job = await child(n);
+    let authority: DurableIssueWorktreeAuthority | undefined;
+    let candidate = '';
+    let changed = false;
+    processor = async (scoped, lifecycle) => {
+        authority = lifecycle.worktreeAuthority; assert.ok(authority);
+        await lifecycle.bindTask(taskId(n));
+        candidate = (await makeWorktree(scoped.data, authority)).worktreePath;
+        await localRuntimeFixture(lifecycle, taskId(n), candidate, 'normal');
+        let resume!: () => void;
+        // A benign delayed legacy evidence callback retains the original
+        // execution async context. It changes only evidence, never launches.
+        const late = new Promise<void>(resolve => { resume = resolve; }).then(() => {
+            observeIssueAgentInvocation(taskId(n), path.join(root, 'owner', 'repo', 'fixture-other-checkout'));
+            changed = true;
+        });
+        fixtureKernelBeforeRead = async () => { resume(); await late; };
+        return { status: 'complete_with_pr' };
+    };
+    assert.equal((await processDurableIssueDispatch(job, undefined, ledger, stage)).status, 'complete_with_pr');
+    assert.equal(changed, true, 'the post-host physical recheck ran the delayed callback');
+    assert.equal(await peer('worktree_local_stop_observations').where({ generation: authority!.owner.generation }).first(), undefined);
+    assert.equal(await peer('worktree_local_storage_observations').where({ generation: authority!.owner.generation }).first(), undefined);
+    assert.equal((await pin(candidate)).generation, authority!.owner.generation);
 });

@@ -97,7 +97,7 @@ export async function worktreeGitDir(worktreePath: string): Promise<string | nul
 /** Require the checkout and its private Git directory to identify the same
  * linked-worktree registration. A standalone --separate-git-dir repository
  * also has a regular .git pointer, but has no distinct worktree admin dir. */
-export async function linkedCheckoutIdentity(worktreePath: string): Promise<{ gitDir: string; commonDir: string } | null> {
+async function linkedCheckoutIdentity(worktreePath: string): Promise<{ gitDir: string; commonDir: string } | null> {
     const marker = await worktreeGitDir(worktreePath);
     if (!marker) return null;
     const [topLevel, absoluteGitDir, absoluteCommonDir] = (await git(worktreePath,
