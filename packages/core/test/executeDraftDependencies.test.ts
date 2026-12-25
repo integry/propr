@@ -545,7 +545,7 @@ test('legacy executing state protects an interrupted publication even before dur
 
 
 test('Back to Setup cannot erase a stopped deferred publication or allow another issue creation', async () => {
-  const draftId = '20000000-0000-4000-8000-000000000016';
+  const draftId = '20000000-0000-4000-8000-000000000019';
   await insertDraft(draftId, [task('Remote outcome unknown', { id: 'uncertain' })], 'review');
   const before = attemptedTitles.length;
   const marker = { runId: 'stopped-fixture', step: 'stopped', failedStep: 'publish', publicationStopped: true,
@@ -566,7 +566,7 @@ test('Back to Setup cannot erase a stopped deferred publication or allow another
 });
 
 test('Back to Setup retains the ordinary unpublished reset and ownership/status checks', async () => {
-  const draftId = '20000000-0000-4000-8000-000000000017';
+  const draftId = '20000000-0000-4000-8000-000000000020';
   await insertDraft(draftId, [task('Editable', { id: 'editable' })], 'review');
   await database('task_drafts').where({ draft_id: draftId }).update({ context_config: '{"baseBranch":"main"}', chat_history: '[{"role":"user","content":"Fixture"}]' });
   assert.equal((await invoke(planner.resetDraftToSetup, draftId, 'not-owner')).status, 403);
