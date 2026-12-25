@@ -18,12 +18,14 @@ for (const width of [320, 1280]) {
       // comment surface and a plain-text fallback link (no GitHub comment post).
       const review = githubTaskNavigationBlock(taskUrl, 'View Task Details', 'review');
       const progress = githubTaskNavigationBlock(taskUrl, 'View Task Progress');
-      const rendered = (block: string) => {
+      const rendered = (block: string, badgeFirst = false) => {
         const [text, badge] = block.split('\n\n');
         const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(text)!;
-        return `<p><a href="${link[2]}">${link[1]}</a></p>${badge.replace('<picture>', '<themed-picture><picture>').replace('</picture>', '</picture></themed-picture>')}`;
+        const fallback = `<p><a href="${link[2]}">${link[1]}</a></p>`;
+        const themed = badge.replace('<picture>', '<themed-picture><picture>').replace('</picture>', '</picture></themed-picture>');
+        return badgeFirst ? `${themed}${fallback}` : `${fallback}${themed}`;
       };
-      await page.setContent(`<meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;padding:16px;background:${colorScheme === 'dark' ? '#0d1117' : '#fff'};color:${colorScheme === 'dark' ? '#e6edf3' : '#24292f'};font:14px/1.5 Arial,sans-serif}article{padding:16px;border:1px solid ${colorScheme === 'dark' ? '#30363d' : '#d0d7de'};border-radius:6px;max-width:740px;margin:0 auto}p{margin:0 0 16px}a{color:${colorScheme === 'dark' ? '#58a6ff' : '#0969da'}}img{max-width:100%}</style><article><h2>AI Code Review</h2>${rendered(review)}<hr><h2>Task complete</h2>${rendered(progress)}</article>`);
+      await page.setContent(`<meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;padding:16px;background:${colorScheme === 'dark' ? '#0d1117' : '#fff'};color:${colorScheme === 'dark' ? '#e6edf3' : '#24292f'};font:14px/1.5 Arial,sans-serif}article{padding:16px;border:1px solid ${colorScheme === 'dark' ? '#30363d' : '#d0d7de'};border-radius:6px;max-width:740px;margin:0 auto}p{margin:0 0 16px}a{color:${colorScheme === 'dark' ? '#58a6ff' : '#0969da'}}img{max-width:100%}</style><article><h2>AI Code Review</h2>${rendered(review, true)}<hr><h2>Task complete</h2>${rendered(progress)}</article>`);
       for (const [label, name] of [['View in ProPR', 'view-in-propr'], ['View task', 'view-task']] as const) {
         const link = page.getByRole('link', { name: label, exact: true });
         await expect(link).toHaveAttribute('href', taskUrl);
@@ -35,7 +37,9 @@ for (const width of [320, 1280]) {
         expect(imageBox!.height).toBe(30);
         expect(Math.abs(imageBox!.x + imageBox!.width - paragraphBox!.x - paragraphBox!.width)).toBeLessThanOrEqual(1);
       }
-      await expect(page.getByRole('link', { name: 'View Task Details' })).toHaveAttribute('href', taskUrl);
+      const reviewFallback = page.getByRole('link', { name: 'View Task Details' });
+      await expect(reviewFallback).toHaveAttribute('href', taskUrl);
+      expect((await page.getByRole('link', { name: 'View in ProPR', exact: true }).boundingBox())!.y).toBeLessThan((await reviewFallback.boundingBox())!.y);
       await expect(page.getByRole('link', { name: 'View Task Progress' })).toHaveAttribute('href', taskUrl);
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
       const screenshot = test.info().outputPath('github-comment-badges.png');

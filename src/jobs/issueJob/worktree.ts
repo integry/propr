@@ -3,7 +3,7 @@
  */
 
 import { IssuePublicationRetryRequired } from '../issuePublicationCheckpoint.js';
-import { taskPageUrl } from '../taskPageUrl.js';
+import { issueTaskPageUrl } from '../taskPageUrl.js';
 import { db, materializeSubmissionAttachments, createWorktreeForIssue, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readAgentIntakeSkipBlocker, readIssueUpdates, pollIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, promoteIssueUpdatePublication, releaseIssueUpdateDrain, isAuthorizedIssueUpdateComment, type IssueUpdate } from '@propr/core';
 import { githubTaskNavigation, resolveGithubEventIntakeMode } from '@propr/shared';
 import { recordPushedBranch } from '../../taskReplacement/store.js';
@@ -76,10 +76,10 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   await job.updateProgress(75);
 
   // Construct the task dashboard URL
-  const taskUrl = taskPageUrl(taskId);
+  const taskUrl = issueTaskPageUrl(taskId);
   const navigation = githubTaskNavigation(taskUrl, 'Track Task Execution');
   const attemptLine = issueRef.replacesTaskId
-    ? `- Attempt: ${issueRef.attemptNumber ?? 2} (replaces [${issueRef.replacesTaskId}](${taskPageUrl(issueRef.replacesTaskId)}))\n`
+    ? `- Attempt: ${issueRef.attemptNumber ?? 2} (replaces [${issueRef.replacesTaskId}](${issueTaskPageUrl(issueRef.replacesTaskId)}))\n`
     : '';
 
   // A retry of the same task (a rate-limit requeue) updates its start notice

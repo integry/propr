@@ -13,7 +13,7 @@ const { sanitizeErrorMessage } = await import('../src/jobs/errorSanitizer.js');
 const { describeFailureCause } = await import('../src/jobs/failureCause.js');
 const { stripUpstreamPageTitles } = await import('../src/jobs/upstreamPageTitle.js');
 const { releasedTriggerLabels } = await import('../src/jobs/issueJobCompletionLabels.js');
-const { taskPageUrl } = await import('../src/jobs/taskPageUrl.js');
+const { issueTaskPageUrl, taskPageUrl } = await import('../src/jobs/taskPageUrl.js');
 const { generateCompletionComment, generateCompletionCommentParts } = await import('../packages/core/src/utils/github/logFiles.js');
 const { buildCiFailureFollowupComment } = await import('../packages/core/src/webhook/ciFailureFollowup.js');
 const { getCommentRevisionIdentity } = await import('../packages/core/src/webhook/commentEventHandler.js');
@@ -100,6 +100,8 @@ describe('failed or invalid review comments (PR #3573, PR #3454)', () => {
         assert.match(body, /issuecomment-2\) \(failed\)/);
         assert.ok(body.includes('[View Task Details](https://propr.example/tasks/t-1)'));
         assert.match(body, /alt="View in ProPR"/);
+        assert.ok(body.indexOf('<picture>') < body.indexOf('Posted 1 review'));
+        assert.ok(body.indexOf('[View Task Details]') > body.indexOf('Posted 1 review'));
     });
 
     test('every review failing reads "Posted 0 reviews"', () => {
@@ -230,6 +232,22 @@ describe('PR bodies (66 of 77 bodies carried a debug block)', () => {
     test('without a task URL the logs part is empty', async () => {
         const parts = await generateCompletionCommentParts({ success: true, rawOutput: 'raw' }, { number: 1, repoOwner: 'o', repoName: 'r' });
         assert.strictEqual(parts.logs, '');
+    });
+
+    test('issue start and replacement preserve their frontend origin while using the dotted task query route', (t) => {
+        const original = process.env;
+        process.env = { ...original };
+        t.after(() => { process.env = original; });
+        delete process.env.FRONTEND_URL;
+        delete process.env.WEB_UI_URL;
+        assert.equal(issueTaskPageUrl('issue.1'), 'http://localhost:5173/tasks?task=issue.1');
+        assert.equal(taskPageUrl('issue.1'), 'https://gitfix.dev/tasks?task=issue.1');
+        process.env.WEB_UI_URL = 'https://other.example';
+        assert.equal(issueTaskPageUrl('issue.1'), 'http://localhost:5173/tasks?task=issue.1');
+        process.env.FRONTEND_URL = 'https://self-hosted.example/base/';
+        assert.equal(issueTaskPageUrl('issue.1'), 'https://self-hosted.example/base/tasks?task=issue.1');
+        assert.equal(issueTaskPageUrl('replacement.2/slash'), 'https://self-hosted.example/base/tasks?task=replacement.2%2Fslash');
+        assert.equal(taskPageUrl('issue.1'), 'https://other.example/tasks?task=issue.1');
     });
 
     test('the View task link uses the dashboard route on a single-origin Fly instance', async (t) => {
