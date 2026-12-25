@@ -7,6 +7,8 @@ interface SecretPattern {
     replacement: string;
     /** A forward-scanned key/header prefix; pattern must be sticky when this is set. */
     context?: RegExp;
+    /** The value may start after an optional opening quote. */
+    quotedValue?: boolean;
     /** When set, the replacement callback is used instead of a literal string substitution. */
     dynamicReplacement?: 'bearer';
 }
@@ -29,8 +31,8 @@ const SECRET_PATTERNS: SecretPattern[] = [
 
     // --- AWS ---
     { pattern: /(?:AKIA|ASIA)[0-9A-Z]{16}/g, replacement: '[REDACTED_AWS_ACCESS_KEY]' },
-    { pattern: /[A-Za-z0-9/+=]{40}/y, context: /(?:aws_secret_access_key|aws_secret_key|AWS_SECRET_ACCESS_KEY|AWS_SECRET_KEY|secret_access_key)\s*[=:]\s*['"]?/g, replacement: '[REDACTED_AWS_SECRET_KEY]' },
-    { pattern: /[A-Za-z0-9/+=]{40}/y, context: /["'](?:aws_secret_access_key|aws_secret_key|SecretAccessKey|secretAccessKey)["']\s*[=:]\s*['"]?/g, replacement: '[REDACTED_AWS_SECRET_KEY]' },
+    { pattern: /[A-Za-z0-9/+=]{40}/y, context: /(?:aws_secret_access_key|aws_secret_key|AWS_SECRET_ACCESS_KEY|AWS_SECRET_KEY|secret_access_key)\s*[=:]\s*/g, quotedValue: true, replacement: '[REDACTED_AWS_SECRET_KEY]' },
+    { pattern: /[A-Za-z0-9/+=]{40}/y, context: /["'](?:aws_secret_access_key|aws_secret_key|SecretAccessKey|secretAccessKey)["']\s*[=:]\s*/g, quotedValue: true, replacement: '[REDACTED_AWS_SECRET_KEY]' },
 
     // --- OpenRouter ---
     { pattern: /sk-or-v1-[A-Za-z0-9]{64}/g, replacement: '[REDACTED_OPENROUTER_KEY]' },
@@ -78,7 +80,7 @@ const SECRET_PATTERNS: SecretPattern[] = [
     // Authorization headers — the header name is signal enough to redact a token of any length.
     { pattern: /[A-Za-z0-9._~+/-]+=*/yi, context: /\bAuthorization['"]?\s*[:=]\s*['"]?Bearer\s+/gi, replacement: '[REDACTED_BEARER_TOKEN]' },
     // Per-run MCP bearer token env vars, e.g. PROPR_MCP_BEARER_TOKEN=...
-    { pattern: /[^\s'"]+/y, context: new RegExp(`\\b(?:${TOOL_POLICY_BEARER_ENV_NAMES.join('|')})\\s*[=:]\\s*['"]?`, 'g'), replacement: '[REDACTED_SECRET]' },
+    { pattern: /[^\s'"]+/y, context: new RegExp(`\\b(?:${TOOL_POLICY_BEARER_ENV_NAMES.join('|')})\\s*[=:]\\s*`, 'g'), quotedValue: true, replacement: '[REDACTED_SECRET]' },
     // Bearer tokens — require at least 20 chars to avoid matching prose
     { pattern: /Bearer\s+[A-Za-z0-9._~+/-]{20,}=*/gi, replacement: '', dynamicReplacement: 'bearer' },
     // Credential JSON documents (Claude settings env, Codex/OpenCode auth.json): quoted key names whose values are secrets.
@@ -88,7 +90,7 @@ const SECRET_PATTERNS: SecretPattern[] = [
     { pattern: /(?<="type"\s*:\s*"[^"]*"[^{}]*"(?:key|refresh|access|token)"\s*:\s*")[^"\s]{12,}(?=")/g, replacement: '[REDACTED_SECRET]' },
     { pattern: /(?<="(?:key|refresh|access|token)"\s*:\s*")[^"\s]{12,}(?="[^{}]*"type"\s*:\s*")/g, replacement: '[REDACTED_SECRET]' },
     // Secret/token assignment patterns (catches env vars like SECRET_KEY=..., GITHUB_TOKEN=..., NPM_TOKEN=..., etc.)
-    { pattern: /[A-Za-z0-9/+=_-]{20,}/yim, context: /(?:^|[_A-Z])(?:SECRET|PASSWORD|PASSWD|APIKEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|SECRET_KEY|SECRET_TOKEN|API_TOKEN|AUTH_TOKEN|TOKEN|GITHUB_TOKEN|NPM_TOKEN|SLACK_TOKEN|CI_JOB_TOKEN|CI_TOKEN|DEPLOY_TOKEN|SERVICE_TOKEN|REFRESH_TOKEN|CLIENT_SECRET|APP_SECRET|WEBHOOK_SECRET)\s*[=:]\s*['"]?/gim, replacement: '[REDACTED_SECRET]' },
+    { pattern: /[A-Za-z0-9/+=_-]{20,}/yim, context: /(?:^|[_A-Z])(?:SECRET|PASSWORD|PASSWD|APIKEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|SECRET_KEY|SECRET_TOKEN|API_TOKEN|AUTH_TOKEN|TOKEN|GITHUB_TOKEN|NPM_TOKEN|SLACK_TOKEN|CI_JOB_TOKEN|CI_TOKEN|DEPLOY_TOKEN|SERVICE_TOKEN|REFRESH_TOKEN|CLIENT_SECRET|APP_SECRET|WEBHOOK_SECRET)\s*[=:]\s*/gim, quotedValue: true, replacement: '[REDACTED_SECRET]' },
 ];
 
 /** Locate the contextual prefix first and examine only its following value.
@@ -96,12 +98,15 @@ const SECRET_PATTERNS: SecretPattern[] = [
  * the prefix verbatim, and skip already-replaced value spans without skipping
  * contexts that may end immediately after such a span.
  */
-function redactContextualValue(input: string, context: RegExp, pattern: RegExp, replacement: string): string {
+function redactContextualValue(input: string, context: RegExp, { pattern, replacement, quotedValue }: SecretPattern): string {
     const parts: string[] = [];
     let cursor = 0;
     context.lastIndex = 0;
     while (context.exec(input) !== null) {
-        const start = context.lastIndex;
+        // Leave the opening quote available to the next context match. In
+        // incomplete diagnostics this quote may instead introduce the next key.
+        const openingQuote = input[context.lastIndex];
+        const start = context.lastIndex + (quotedValue && (openingQuote === '"' || openingQuote === "'") ? 1 : 0);
         if (start < cursor) continue;
         pattern.lastIndex = start;
         const match = pattern.exec(input);
@@ -114,9 +119,10 @@ function redactContextualValue(input: string, context: RegExp, pattern: RegExp, 
 
 export function redactSecrets(input: string): string {
     let result = redactVisualPreviewPaths(input);
-    for (const { pattern, replacement, dynamicReplacement, context } of SECRET_PATTERNS) {
+    for (const rule of SECRET_PATTERNS) {
+        const { pattern, replacement, dynamicReplacement, context } = rule;
         if (context) {
-            result = redactContextualValue(result, context, pattern, replacement);
+            result = redactContextualValue(result, context, rule);
         } else if (dynamicReplacement === 'bearer') {
             // Preserve the original casing of "Bearer" / "bearer" / "BEARER"
             result = result.replace(pattern, (match) => {

@@ -742,3 +742,11 @@ test('contextual redaction preserves ordinary text and redacts successive assign
     assert.strictEqual(redactSecrets(raw), expected);
     assert.strictEqual(redactSecrets(raw), expected, 'repeated calls must reset regex state');
 });
+
+test('contextual redaction handles incomplete diagnostic assignments followed by another key', () => {
+    const fakeValue = 'ExampleFakeValueForTestOnlyABCDEFGHIJKLM';
+    for (const quote of ['"', "'"]) {
+        const prefix = `${quote}SecretAccessKey${quote}: ${quote}secretAccessKey${quote}: ${quote}`;
+        assert.strictEqual(redactSecrets(prefix + fakeValue + quote), prefix + '[REDACTED_AWS_SECRET_KEY]' + quote);
+    }
+});
