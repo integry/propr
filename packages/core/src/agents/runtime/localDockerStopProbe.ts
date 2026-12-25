@@ -87,7 +87,7 @@ export async function localDockerStopProbe(launch: StagedLocalDockerLaunch, expe
         const socketBefore = await socketIdentity();
         // Context selection is mutable. All daemon-facing observations use this
         // resolved explicit socket, even if the user's context changes mid-call.
-        const pinnedEnvironment = { ...environment, DOCKER_HOST: endpoint };
+        const pinnedEnvironment: NodeJS.ProcessEnv = { ...environment, DOCKER_HOST: endpoint };
         delete pinnedEnvironment.DOCKER_CONTEXT;
         const pinned = (args: string[]) => call(['--host', endpoint, ...args], pinnedEnvironment);
         const daemonId = await pinned(['info', '--format', '{{.ID}}']);
