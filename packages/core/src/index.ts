@@ -860,7 +860,7 @@ export * from './workflow/repositoryValidationResult.js';
 export * from './workflow/reviewDigest.js';
 export * from './workflow/reviewDigestMarkdown.js';
 export { findAddedDependencies } from './workflow/reviewDependencies.js';
-export { collectReviewDigest } from './workflow/reviewDigestCollect.js';
+export { collectReviewDigest, collectReviewDigestChanges } from './workflow/reviewDigestCollect.js';
 export { withRepositoryWorkflowSlot, releaseRepositoryWorkflowSlot, reconcileRepositoryWorkflowSlot, forgetRepositoryWorkflowWaiter, RepositoryWorkflowCapacityError, RepositoryWorkflowLeaseLostError } from './workflow/workflowConcurrency.js';
 export * from './services/taskCancellation.js';
 export * from './services/taskIntent.js';
