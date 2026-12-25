@@ -180,7 +180,7 @@ test('REST publication keeps a failed prerequisite as unresolved on its dependan
 const finalize = createFinalizeHandler(database);
 const revise = createReviseDraftHandler(database);
 const planner = createPlannerRoutes({ db: database });
-async function invoke(action: typeof finalize | typeof revise | typeof planner.updateDraft | typeof planner.updateExecutionSettings,
+async function invoke(action: typeof finalize | typeof revise | typeof planner.updateDraft | typeof planner.updateExecutionSettings | typeof planner.resetDraftToSetup,
   draftId: string, userId = 'user-1', body: Record<string, unknown> = {}) {
   const result = { status: 200, body: {} as Record<string, unknown> };
   const res = {
@@ -541,4 +541,42 @@ test('legacy executing state protects an interrupted publication even before dur
   assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { name: 'Updated display name' })).status, 200);
   assert.equal((await invoke(finalize, draftId)).status, 409);
   assert.equal(attemptedTitles.length, before);
+});
+
+
+test('Back to Setup cannot erase a stopped deferred publication or allow another issue creation', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000016';
+  await insertDraft(draftId, [task('Remote outcome unknown', { id: 'uncertain' })], 'review');
+  const before = attemptedTitles.length;
+  const marker = { runId: 'stopped-fixture', step: 'stopped', failedStep: 'publish', publicationStopped: true,
+    reason: 'GitHub may have created issues before the response was lost' };
+  await database('task_drafts').where({ draft_id: draftId }).update({ context_config: JSON.stringify({
+    onPrerequisitesLanded: 'generate_and_start', deferredGeneration: marker, maxPlanCostUsd: 20,
+  }) });
+  const stored = await database('task_drafts').where({ draft_id: draftId }).first();
+  assert.deepEqual(await rows(draftId), [], 'only the stopped marker records the uncertain publication');
+  assert.equal((await invoke(planner.resetDraftToSetup, draftId, 'not-owner')).status, 403);
+  const refused = await invoke(planner.resetDraftToSetup, draftId);
+  assert.equal(refused.status, 409);
+  assert.equal(refused.body.code, 'PUBLICATION_BUSY');
+  assert.deepEqual(await database('task_drafts').where({ draft_id: draftId }).first(), stored);
+  assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { status: 'review', plan_json: [task('Replacement', { id: 'replacement' })], context_config: {} })).status, 409);
+  assert.equal((await invoke(finalize, draftId)).status, 409);
+  assert.equal(attemptedTitles.length, before, 'no repeat GitHub issue POST');
+});
+
+test('Back to Setup retains the ordinary unpublished reset and ownership/status checks', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000017';
+  await insertDraft(draftId, [task('Editable', { id: 'editable' })], 'review');
+  await database('task_drafts').where({ draft_id: draftId }).update({ context_config: '{"baseBranch":"main"}', chat_history: '[{"role":"user","content":"Fixture"}]' });
+  assert.equal((await invoke(planner.resetDraftToSetup, draftId, 'not-owner')).status, 403);
+  const reset = await invoke(planner.resetDraftToSetup, draftId);
+  assert.equal(reset.status, 200);
+  assert.equal(reset.body.status, 'draft');
+  const stored = await database('task_drafts').where({ draft_id: draftId }).first();
+  assert.equal(stored.status, 'draft');
+  assert.equal(stored.plan_json, null);
+  assert.equal(stored.chat_history, null);
+  assert.deepEqual(JSON.parse(stored.context_config), { baseBranch: 'main' });
+  assert.equal((await invoke(planner.resetDraftToSetup, draftId)).status, 400);
 });

@@ -42,6 +42,7 @@ import { readPlanSpendForResponse } from './planSpendRead.js';
 import { readPlanPauseAndCeiling } from './planSpendCeilingGate.js';
 import { createGenerateHandler, createRefineHandler, createFinalizeHandler, createReviseDraftHandler } from './plannerActionHandlers.js';
 import { createAbortGenerationHandler, createAbortRefinementHandler } from './plannerAbortHandlers.js';
+import { createResetDraftToSetupHandler } from './plannerResetHandler.js';
 import {
   buildUpdatedExecutionConfig,
   ExecutionSettingsContextConfigError,
@@ -338,25 +339,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
   const previewContext = withAuthCheck(db, createPreviewContextHandler({ verifyOwnership: ownershipVerifier, validateInput: validatePreviewInput, db }));
   const deleteAttachment = withAuthCheck(db, createDeleteAttachmentHandler({ verifyOwnership: ownershipVerifier }));
 
-  async function resetDraftToSetup(req: FlatRequest, res: Response): Promise<void> {
-    const check = checkDbAndAuth(db, req.user?.id);
-    if (!check.valid) { sendCheckError(res, check); return; }
-    const idValidation = validateUUID(req.params.id, 'Draft ID');
-    if (!idValidation.valid) { res.status(400).json({ error: idValidation.error }); return; }
-    try {
-      const ownership = await verifyDraftOwnership(db!, req.params.id, req.user!.id, ['user_id', 'status', 'context_config']);
-      if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
-      if (ownership.draft!.status !== 'review') { res.status(400).json({ error: 'Can only reset drafts that are in review status' }); return; }
-      await db!('task_drafts').where({ draft_id: req.params.id }).update({ status: 'draft', plan_json: null, chat_history: null, updated_at: db!.fn.now() });
-      const updated = await db!('task_drafts').where({ draft_id: req.params.id }).first();
-      const parsedDraft = parseDraftJsonFields(updated) as Record<string, unknown> & { task_title?: string };
-      parsedDraft.task_title = updated.name;
-      res.json(parsedDraft);
-    } catch (error) {
-      console.error('Reset draft to setup error:', error);
-      res.status(500).json({ error: 'Failed to reset draft' });
-    }
-  }
+  const resetDraftToSetup = createResetDraftToSetupHandler(db);
 
   const getAttachmentContent = withAuthCheck(db, createGetAttachmentContentHandler({ verifyOwnership: ownershipVerifier }));
   const listPlanRevisions = withAuthCheck(db, createListPlanRevisionsHandler({ db, verifyOwnership: ownershipVerifier }));
