@@ -6,8 +6,9 @@ import logger from '../utils/logger.js';
 import { resolveRepositoryWorktreePath } from './repositoryPaths.js';
 import { redactAuthenticatedGitUrl } from './repoBranching.js';
 import { isSalvageRetainedWorktree } from './pushSalvage.js';
-import { detachRetainedWorktree, mountUsesWorktree, removeWorktreeIfDisposable, worktreeRemovalDisabled } from './worktreeReclaim.js';
+import { detachRetainedWorktree, mountUsesWorktree, removeWorktreeIfDisposable, worktreeRemovalDisabled, worktreesRoot } from './worktreeReclaim.js';
 import { worktreeMountSources } from './worktreeMounts.js';
+import { withWorktreeRemovalExclusion, verifyRemovalScope, type WorktreeRemovalScope } from './worktreeRemovalExclusion.js';
 
 const WORKTREES_BASE_PATH = process.env.GIT_WORKTREES_BASE_PATH || "/tmp/git-processor/worktrees";
 
@@ -24,6 +25,14 @@ interface CleanupResult {
 }
 
 export async function cleanupWorktree(localRepoPath: string, worktreePath: string, branchName: string, options: CleanupOptions = {}): Promise<void> {
+    const root = worktreesRoot();
+    const outcome = await withWorktreeRemovalExclusion(root, worktreePath, scope => cleanupWithExclusion(worktreePath, branchName, options, { root, scope }));
+    if (!outcome.claimed) logger.info({ worktreePath, branchName }, 'Keeping checkout and branch: worktree removal exclusion unavailable');
+}
+
+async function cleanupWithExclusion(worktreePath: string, branchName: string, options: CleanupOptions,
+    { root, scope }: { root: string; scope: WorktreeRemovalScope }): Promise<void> {
+    if (!await verifyRemovalScope(scope, root, worktreePath)) return;
     const {
         deleteBranch = false,
         success = true,
@@ -58,7 +67,7 @@ export async function cleanupWorktree(localRepoPath: string, worktreePath: strin
         // Preserve staged/untracked work while freeing the PR branch for a retry.
         // Never force this checkout: if detaching fails, keep the only copy anyway.
         try {
-            await detachRetainedWorktree(worktreePath);
+            await detachRetainedWorktree(worktreePath, root, scope);
         } catch (error) {
             logger.warn({ worktreePath, error: (error as Error).message }, 'Failed to detach retained worktree');
         }
@@ -71,7 +80,7 @@ export async function cleanupWorktree(localRepoPath: string, worktreePath: strin
     // Anything else is kept. Branches are never deleted here.
     if (!worktreeRemovalDisabled(retentionStrategy)) {
         try {
-            const outcome = await removeWorktreeIfDisposable(worktreePath, undefined, async () => {
+            const outcome = await removeWorktreeIfDisposable(worktreePath, root, async () => {
                 try {
                     // Docker mounts only for Docker-runtime runs; remote agents work on a copy.
                     if ((await worktreeMountSources()).some(mount => mountUsesWorktree(mount, worktreePath))) return false;
@@ -83,7 +92,7 @@ export async function cleanupWorktree(localRepoPath: string, worktreePath: strin
                     logger.warn({ worktreePath, error: (error as Error).message }, 'Worktree liveness authority unavailable; keeping worktree');
                     return false;
                 }
-            });
+            }, scope);
             if (outcome.removed) {
                 logger.info({ worktreePath, branchName }, 'Removed finished worktree; its work is stored in Git');
                 return;
@@ -92,13 +101,13 @@ export async function cleanupWorktree(localRepoPath: string, worktreePath: strin
             logger[uncertain ? 'warn' : 'info']({ worktreePath, branchName, reason: outcome.reason },
                 uncertain ? 'Worktree cleanup needs inspection; checkout or Git state is unavailable' : 'Keeping worktree due to retention or Git safety checks');
         } catch (error) {
-            logger.warn({ worktreePath, error: (error as Error).message }, 'Worktree removal claim failed; retaining checkout and releasing branch');
+            logger.warn({ worktreePath, error: (error as Error).message }, 'Worktree removal failed; retained checkout may detach only under its exclusion');
         }
     }
 
     try {
         // Release the branch for a subsequent task without discarding the retained checkout.
-        await detachRetainedWorktree(worktreePath);
+        await detachRetainedWorktree(worktreePath, root, scope);
     } catch {
         // Unknown Git state remains intact, including its branch registration.
     }

@@ -1,6 +1,6 @@
-import { test } from 'node:test';
+import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile, mkdir, symlink, lstat, readdir } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile, mkdir, symlink, lstat, readdir, realpath } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,9 +12,32 @@ import {
 } from '../packages/core/src/git/pushSalvage.js';
 import { extractUnblockUrls } from '../packages/core/src/git/pushRejection.js';
 import { rescueRefCreatedAt } from '../packages/core/src/git/rescueRefs.js';
-import { cleanupExpiredWorktrees, cleanupWorktree } from '../packages/core/src/git/worktreeOperations.js';
+import knex from 'knex';
+import { up as createAuthority } from '../packages/core/src/db/migrations/20261225000000_create_worktree_attempt_pins.js';
 import { pushBranch } from '../packages/core/src/git/repoBranching.js';
 import { recordingCredentialHelper, startGitHttpServer } from './gitHttpServer.js';
+
+const fixtureDb = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+await fixtureDb.transaction(createAuthority);
+await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: fixtureDb } });
+const { cleanupExpiredWorktrees, cleanupWorktree } = await import('../packages/core/src/git/worktreeOperations.js');
+test.after(() => fixtureDb.destroy());
+
+async function cleanupSalvageFixture(root: string, candidate: string, branch: string, options: Parameters<typeof cleanupWorktree>[3]) {
+    const previousRoot = process.env.GIT_WORKTREES_BASE_PATH;
+    process.env.GIT_WORKTREES_BASE_PATH = path.join(root, 'worktrees');
+    try {
+        const before = await fixtureDb('worktree_authority_owners').where({ kind: 'removal' }).select('generation');
+        await cleanupWorktree(root, candidate, branch, options);
+        const after = await fixtureDb('worktree_authority_owners').where({ kind: 'removal' }).select('generation', 'stop_receipt');
+        const added = after.filter(row => !before.some(old => old.generation === row.generation));
+        assert.equal(added.length, 1, 'cleanup reached the actual exclusion-acquired salvage/Git checks');
+        assert.ok(added[0].stop_receipt, 'completed local cleanup retires its exclusion');
+    } finally {
+        if (previousRoot === undefined) delete process.env.GIT_WORKTREES_BASE_PATH;
+        else process.env.GIT_WORKTREES_BASE_PATH = previousRoot;
+    }
+}
 
 // Salvage retention records live in worker storage outside every checkout.
 const recordDirectory = await mkdtemp(path.join(os.tmpdir(), 'propr-rescue-records-'));
@@ -190,11 +213,11 @@ test('rung 3: the bundle path is recorded when the rescue ref is refused', async
 });
 
 test('rung 4: when everything else fails the worktree is retained with .retention-info.json', async () => {
-    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'propr-rescue-worktree-'));
+    const tempDir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'propr-rescue-worktree-')));
     const previousStrategy = process.env.WORKTREE_RETENTION_STRATEGY;
     try {
-        const worktreePath = path.join(tempDir, 'worktree');
-        await mkdir(worktreePath);
+        const worktreePath = path.join(tempDir, 'worktrees', 'owner', 'repo', 'worktree');
+        await mkdir(worktreePath, { recursive: true });
         const ladder = fakeLadder({}, () => writeSalvageRetentionMarker(worktreePath, { taskId: 'task/1', branchName: '2736/salvage' }));
         const { run } = await runLadder(ladder, { worktreePath, bundleDirectory: path.join(tempDir, 'bundles') });
         const failure = getPushFailure(await run.catch((e: unknown) => e))!;
@@ -209,7 +232,7 @@ test('rung 4: when everything else fails the worktree is retained with .retentio
 
         // The default always_delete cleanup keeps the salvaged worktree.
         process.env.WORKTREE_RETENTION_STRATEGY = 'always_delete';
-        await cleanupWorktree(tempDir, worktreePath, '2736/salvage', { deleteBranch: true, success: false });
+        await cleanupSalvageFixture(tempDir, worktreePath, '2736/salvage', { deleteBranch: true, success: false });
         assert.ok(existsSync(worktreePath));
     } finally {
         if (previousStrategy === undefined) delete process.env.WORKTREE_RETENTION_STRATEGY;
@@ -427,11 +450,11 @@ test('the salvage retention marker replaces a repository symlink instead of writ
 });
 
 test('PUSH_RESCUE_RETENTION_DAYS=0 retains a salvaged worktree indefinitely', async () => {
-    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'propr-rescue-indefinite-'));
+    const tempDir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'propr-rescue-indefinite-')));
     const previousDays = process.env.PUSH_RESCUE_RETENTION_DAYS;
     try {
-        const worktreePath = path.join(tempDir, 'worktree');
-        await mkdir(worktreePath);
+        const worktreePath = path.join(tempDir, 'worktrees', 'owner', 'repo', 'worktree');
+        await mkdir(worktreePath, { recursive: true });
         process.env.PUSH_RESCUE_RETENTION_DAYS = '0';
         await writeSalvageRetentionMarker(worktreePath, { taskId: 'task/1', branchName: '2736/salvage' });
         const marker = JSON.parse(await readFile(path.join(worktreePath, '.retention-info.json'), 'utf8'));
@@ -439,7 +462,7 @@ test('PUSH_RESCUE_RETENTION_DAYS=0 retains a salvaged worktree indefinitely', as
         assert.equal(marker.scheduledCleanup, null);
         assert.equal(await isSalvageRetainedWorktree(worktreePath), true);
 
-        await cleanupWorktree(tempDir, worktreePath, '2736/salvage', { deleteBranch: true, success: false, retentionStrategy: 'always_delete' });
+        await cleanupSalvageFixture(tempDir, worktreePath, '2736/salvage', { deleteBranch: true, success: false, retentionStrategy: 'always_delete' });
         const result = await cleanupExpiredWorktrees(tempDir);
         assert.equal(result.cleaned, 0);
         assert.ok(existsSync(worktreePath));
@@ -466,14 +489,14 @@ test('a salvaged worktree past its finite retention remains protected', async ()
 });
 
 test('a forged marker never authorizes deletion of an unknown worktree', async () => {
-    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'propr-rescue-forged-'));
+    const tempDir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'propr-rescue-forged-')));
     try {
         const forged = JSON.stringify({ reason: 'push_salvage', scheduledCleanup: null });
-        const jobWorktree = path.join(tempDir, 'job');
-        await mkdir(jobWorktree);
+        const jobWorktree = path.join(tempDir, 'worktrees', 'owner', 'repo', 'job');
+        await mkdir(jobWorktree, { recursive: true });
         await writeFile(path.join(jobWorktree, '.retention-info.json'), forged);
         assert.equal(await isSalvageRetainedWorktree(jobWorktree), false);
-        await cleanupWorktree(tempDir, jobWorktree, 'pr-branch', { success: true, retentionStrategy: 'always_delete' });
+        await cleanupSalvageFixture(tempDir, jobWorktree, 'pr-branch', { success: true, retentionStrategy: 'always_delete' });
         assert.ok(existsSync(jobWorktree));
 
         const sweptWorktree = path.join(tempDir, 'swept');
@@ -489,18 +512,18 @@ test('a forged marker never authorizes deletion of an unknown worktree', async (
 });
 
 test('salvage retention survives a removed marker and an ambiguous path reuse', async () => {
-    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'propr-rescue-record-'));
+    const tempDir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'propr-rescue-record-')));
     const previousDays = process.env.PUSH_RESCUE_RETENTION_DAYS;
     try {
-        const worktreePath = path.join(tempDir, 'worktree');
-        await mkdir(worktreePath);
+        const worktreePath = path.join(tempDir, 'worktrees', 'owner', 'repo', 'worktree');
+        await mkdir(worktreePath, { recursive: true });
         process.env.PUSH_RESCUE_RETENTION_DAYS = '0';
         await writeSalvageRetentionMarker(worktreePath, { taskId: 'task/1', branchName: '2736/salvage' });
 
         // The record is authoritative, the in-worktree file is informational.
         await rm(path.join(worktreePath, '.retention-info.json'));
         assert.equal(await isSalvageRetainedWorktree(worktreePath), true);
-        await cleanupWorktree(tempDir, worktreePath, '2736/salvage', { success: true, retentionStrategy: 'always_delete' });
+        await cleanupSalvageFixture(tempDir, worktreePath, '2736/salvage', { success: true, retentionStrategy: 'always_delete' });
         assert.equal((await cleanupExpiredWorktrees(tempDir)).retained, 1);
         assert.ok(existsSync(worktreePath));
 
@@ -508,10 +531,10 @@ test('salvage retention survives a removed marker and an ambiguous path reuse', 
         // durable salvage record can be discarded or that a reused path is safe.
         await rm(worktreePath, { recursive: true, force: true });
         await cleanupExpiredWorktrees(tempDir);
-        await mkdir(worktreePath);
+        await mkdir(worktreePath, { recursive: true });
         await writeFile(path.join(worktreePath, '.retention-info.json'), JSON.stringify({ reason: 'push_salvage', scheduledCleanup: null }));
         assert.equal(await isSalvageRetainedWorktree(worktreePath), true);
-        await cleanupWorktree(tempDir, worktreePath, 'next-job', { success: true, retentionStrategy: 'always_delete' });
+        await cleanupSalvageFixture(tempDir, worktreePath, 'next-job', { success: true, retentionStrategy: 'always_delete' });
         assert.ok(existsSync(worktreePath));
     } finally {
         if (previousDays === undefined) delete process.env.PUSH_RESCUE_RETENTION_DAYS;

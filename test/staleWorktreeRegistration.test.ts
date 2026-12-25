@@ -4,12 +4,43 @@ import fs from 'fs-extra';
 import os from 'node:os';
 import path from 'node:path';
 import { simpleGit, type SimpleGit } from 'simple-git';
-import { addWorktreeWithoutTracking, cleanupExistingBranch, removeStaleWorktreeRegistration } from '../packages/core/src/git/worktreeCreation.js';
+import { up as createAuthority } from '../packages/core/src/db/migrations/20261225000000_create_worktree_attempt_pins.js';
 
-import { cleanupWorktree, safePruneWorktrees } from '../packages/core/src/git/worktreeOperations.js';
-
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'propr-stale-worktree-'));
-after(() => fs.remove(root));
+// Cleanup now opens the real removal-authority database. Establish a private,
+// canonical storage fixture before importing any worker modules.
+const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'propr-stale-worktree-')));
+const base = path.join(root, 'worktrees');
+const environment = {
+    NODE_ENV: 'test',
+    DATA_DIR: path.join(root, 'data'),
+    DB_FILENAME: path.join(root, 'data', 'fixture.sqlite'),
+    GIT_WORKTREES_BASE_PATH: base,
+    GIT_CLONES_BASE_PATH: path.join(root, 'clones'),
+    GIT_CONFIG_GLOBAL: path.join(root, 'gitconfig'),
+    GIT_CONFIG_NOSYSTEM: '1',
+    PUSH_RESCUE_WORKTREE_RECORD_DIR: path.join(root, 'salvage-records'),
+};
+const previous = Object.fromEntries(Object.keys(environment).map(key => [key, process.env[key]]));
+Object.assign(process.env, environment);
+let closeDatabase: () => Promise<void> = async () => {};
+after(async () => {
+    try { await closeDatabase(); }
+    finally {
+        try { await fs.remove(root); }
+        finally {
+            for (const [key, value] of Object.entries(previous)) {
+                if (value === undefined) delete process.env[key];
+                else process.env[key] = value;
+            }
+        }
+    }
+});
+await fs.ensureDir(base);
+const { db, closeConnection } = await import('../packages/core/src/db/connection.js');
+closeDatabase = closeConnection;
+await db.transaction(createAuthority);
+const { addWorktreeWithoutTracking, cleanupExistingBranch, removeStaleWorktreeRegistration } = await import('../packages/core/src/git/worktreeCreation.js');
+const { cleanupWorktree, safePruneWorktrees } = await import('../packages/core/src/git/worktreeOperations.js');
 
 let repoPath: string;
 let git: SimpleGit;
@@ -19,6 +50,7 @@ beforeEach(async () => {
     run += 1;
     repoPath = path.join(root, `repo-${run}`);
     await fs.ensureDir(repoPath);
+    await fs.ensureDir(path.join(base, 'owner', `repo-${run}`));
     git = simpleGit(repoPath);
     await git.init(['--initial-branch=main']);
     await git.addConfig('user.email', 'test@example.com').addConfig('user.name', 'Test');
@@ -28,7 +60,7 @@ beforeEach(async () => {
     await git.branch(['other']);
 });
 
-const worktree = (name: string) => path.join(root, `wt-${run}-${name}`);
+const worktree = (name: string) => path.join(base, 'owner', `repo-${run}`, name);
 
 describe('stale worktree registration', () => {
     test('protects a checkout with a missing git pointer and permits retry on a new branch', async () => {
@@ -55,7 +87,12 @@ describe('stale worktree registration', () => {
         await fs.move(path.join(previous, '.git'), path.join(root, `saved-pointer-${run}`));
 
         assert.equal(await removeStaleWorktreeRegistration(git, previous), false);
-        await cleanupWorktree(repoPath, previous, 'feature', { deleteBranch: true });
+        await cleanupWorktree(repoPath, previous, 'feature', { deleteBranch: true, retentionStrategy: 'always_delete' });
+        // Do not let missing schema/noncanonical checkout paths make the safety
+        // assertion a vacuous fail-closed pass: acquire and retire a real claim.
+        const removal = await db('worktree_authority_owners').where({ kind: 'removal' }).first();
+        assert.match(removal?.stop_receipt ?? '', /^local-removal-finished:/);
+        assert.equal(await db('worktree_authority_paths').where({ generation: removal.generation }).first(), undefined);
         assert.deepEqual(await safePruneWorktrees(repoPath, 0), { pruned: 0, skipped: 1 });
         await assert.rejects(cleanupExistingBranch(git, 'feature'), /Existing branch retained; use a new task branch/);
         await assert.rejects(addWorktreeWithoutTracking(git, worktree('next'), 'feature', {

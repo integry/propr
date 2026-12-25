@@ -10,6 +10,7 @@ import { isSalvageRetainedWorktree } from './pushSalvage.js';
 import { resolveRepositoryWorktreeRoot, resolveRepositoryWorktreePath } from './repositoryPaths.js';
 import { generatedPayloadStorage } from '../storage/generatedPayloads.js';
 import { repositoryStorageLifecycle } from '../storage/lifecycle.js';
+import { knownRemovalCommandExit, retainRemovalScope, verifyRemovalScope, withWorktreeRemovalExclusion, type WorktreeRemovalScope } from './worktreeRemovalExclusion.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -38,7 +39,7 @@ export type WorktreeDisposability =
 
 const IN_PROGRESS_MARKERS = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'rebase-merge', 'rebase-apply', 'sequencer'];
 
-function worktreesRoot(): string {
+export function worktreesRoot(): string {
     return path.resolve(process.env.GIT_WORKTREES_BASE_PATH || '/tmp/git-processor/worktrees');
 }
 
@@ -93,9 +94,42 @@ export async function worktreeGitDir(worktreePath: string): Promise<string | nul
     }
 }
 
+/** Require the checkout and its private Git directory to identify the same
+ * linked-worktree registration. A standalone --separate-git-dir repository
+ * also has a regular .git pointer, but has no distinct worktree admin dir. */
+async function linkedCheckoutIdentity(worktreePath: string): Promise<{ gitDir: string; commonDir: string } | null> {
+    const marker = await worktreeGitDir(worktreePath);
+    if (!marker) return null;
+    const [topLevel, absoluteGitDir, absoluteCommonDir] = (await git(worktreePath,
+        ['rev-parse', '--path-format=absolute', '--show-toplevel', '--absolute-git-dir', '--git-common-dir']))
+        .trim().split('\n');
+    const checkout = await fs.realpath(worktreePath);
+    if (await fs.realpath(topLevel) !== checkout) return null;
+    const gitDir = await fs.realpath(absoluteGitDir);
+    const commonDir = await fs.realpath(absoluteCommonDir);
+    if (await fs.realpath(marker) !== gitDir || gitDir === commonDir
+        || path.dirname(gitDir) !== path.join(commonDir, 'worktrees')) return null;
+    const backpointer = path.join(gitDir, 'gitdir');
+    if (!(await fs.lstat(backpointer)).isFile()) return null;
+    if (await fs.realpath(path.resolve(gitDir, (await fs.readFile(backpointer, 'utf8')).trim()))
+        !== path.join(checkout, '.git')) return null;
+    const registered = (await git(worktreePath, ['worktree', 'list', '--porcelain', '-z'])).split('\0');
+    return registered.includes(`worktree ${checkout}`) ? { gitDir, commonDir } : null;
+}
+
 /** Also used by cleanup's fallback so configured filters never run on the host. */
-export async function detachRetainedWorktree(worktreePath: string): Promise<void> {
-    await git(worktreePath, ['checkout', '--detach']);
+export async function detachRetainedWorktree(worktreePath: string, root: string, scope: WorktreeRemovalScope): Promise<void> {
+    if (!await verifyRemovalScope(scope, root, worktreePath)) return;
+    try {
+        // A non-worktree directory could let git -C resolve an enclosing repo.
+        // Require an actual linked checkout and its exact registration first.
+        if (!await linkedCheckoutIdentity(worktreePath)) return;
+        if (!await verifyRemovalScope(scope, root, worktreePath)) return;
+        await git(worktreePath, ['checkout', '--detach']);
+    } catch (error) {
+        if (!knownRemovalCommandExit(error)) retainRemovalScope(scope);
+        throw error;
+    }
 }
 
 /** Proves that removing the checkout cannot lose work. Changes nothing. */
@@ -108,12 +142,10 @@ export async function proveWorktreeDisposable(worktreePath: string, root = workt
         return { disposable: false, reason: 'not_a_worktree' };
     }
     if (await isSalvageRetainedWorktree(worktreePath)) return { disposable: false, reason: 'salvage_retained' };
-    const gitDir = await worktreeGitDir(worktreePath);
-    if (!gitDir) return { disposable: false, reason: 'not_a_worktree' };
     try {
-        const [topLevel, commonDir] = (await git(worktreePath, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir']))
-            .trim().split('\n');
-        if (await fs.realpath(topLevel) !== await fs.realpath(worktreePath)) return { disposable: false, reason: 'not_a_worktree' };
+        const identity = await linkedCheckoutIdentity(worktreePath);
+        if (!identity) return { disposable: false, reason: 'not_a_worktree' };
+        const { gitDir, commonDir } = identity;
         if (await exists(path.join(gitDir, 'locked'))) return { disposable: false, reason: 'locked' };
         for (const marker of IN_PROGRESS_MARKERS) {
             if (await exists(path.join(gitDir, marker))) return { disposable: false, reason: 'operation_in_progress' };
@@ -180,16 +212,30 @@ async function removalMayBeInterrupted(worktreePath: string, commonDir: string):
  * Branches are kept. Uses `git worktree remove` without --force, so Git refuses
  * anything that became dirty after the proof, and worktrees with submodules.
  */
-export async function removeWorktreeIfDisposable(
-    worktreePath: string, root = worktreesRoot(),
-    stillUnused?: (afterDetach: boolean) => Promise<boolean>,
-): Promise<{ removed: true } | { removed: false; reason: WorktreeKeepReason }> {
+type RemovalResult = { removed: true } | { removed: false; reason: WorktreeKeepReason };
+function retainUnknownProof(scope: WorktreeRemovalScope, proof: Extract<WorktreeDisposability, { disposable: false }>): void {
+    if (proof.reason === 'unknown_git_state') retainRemovalScope(scope);
+}
+export async function removeWorktreeIfDisposable(worktreePath: string, root = worktreesRoot(),
+    stillUnused?: (afterDetach: boolean) => Promise<boolean>, scope?: WorktreeRemovalScope): Promise<RemovalResult> {
+    if (scope) return removeUnderExclusion(worktreePath, root, stillUnused, scope);
+    const claimed = await withWorktreeRemovalExclusion(root, worktreePath, active => removeUnderExclusion(worktreePath, root, stillUnused, active));
+    return claimed.claimed ? claimed.value : { removed: false, reason: 'in_use' };
+}
+
+async function removeUnderExclusion(worktreePath: string, root: string, stillUnused: ((afterDetach: boolean) => Promise<boolean>) | undefined,
+    scope: WorktreeRemovalScope): Promise<RemovalResult> {
     // Covers proof, deletion and record retirement. Generated-payload cleanup
     // and clone quarantine take the exclusive side of this cross-process gate.
     return repositoryStorageLifecycle.use(async () => {
+        if (!await verifyRemovalScope(scope, root, worktreePath)) return { removed: false, reason: 'in_use' };
         let proof = await proveWorktreeDisposable(worktreePath, root);
-        if (!proof.disposable) return { removed: false, reason: proof.reason };
+        if (!proof.disposable) {
+            retainUnknownProof(scope, proof);
+            return { removed: false, reason: proof.reason };
+        }
         if (stillUnused && !await stillUnused(false)) return { removed: false, reason: 'in_use' };
+        if (!await verifyRemovalScope(scope, root, worktreePath)) return { removed: false, reason: 'in_use' };
         const recordRoot = worktreeRemovalRecordsRoot();
         const recordFile = path.join(recordRoot, `${createHash('sha256').update(path.resolve(worktreePath)).digest('hex')}.json`);
         let removalStarted = false;
@@ -214,8 +260,13 @@ export async function removeWorktreeIfDisposable(
             // hidden-index, operation and ref evidence after those boundaries.
             proof = await proveWorktreeDisposable(worktreePath, root);
             if (!proof.disposable) {
+                retainUnknownProof(scope, proof);
                 await fs.unlink(recordFile);
                 return { removed: false, reason: proof.reason };
+            }
+            if (!await verifyRemovalScope(scope, root, worktreePath)) {
+                await fs.unlink(recordFile);
+                return { removed: false, reason: 'in_use' };
             }
             removalStarted = true;
             await git(proof.commonDir, ['worktree', 'remove', path.resolve(worktreePath)], 15 * 60_000);
@@ -226,6 +277,7 @@ export async function removeWorktreeIfDisposable(
                     diagnosticNeeded = await removalMayBeInterrupted(worktreePath, proof.disposable ? proof.commonDir : root);
                 } catch { /* Unknown/partial state keeps the diagnostic. */ }
             }
+            if (diagnosticNeeded || !knownRemovalCommandExit(error)) retainRemovalScope(scope);
             if (recordWritten && !diagnosticNeeded) await fs.unlink(recordFile).catch(() => undefined);
             logger.warn({ worktreePath, recordFile, error: (error as Error).message },
                 diagnosticNeeded ? 'Worktree removal failed or was interrupted; inspect the remnant and permissions before operator recovery (no forced retry)' : 'Worktree removal refused or already completed; no interrupted-removal evidence');

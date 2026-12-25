@@ -5,6 +5,7 @@ import fs from 'fs-extra';
 import path from 'node:path';
 import os from 'node:os';
 import knex from 'knex';
+import { up as createAuthority } from '../packages/core/src/db/migrations/20261225000000_create_worktree_attempt_pins.js';
 import { simpleGit, type SimpleGit } from 'simple-git';
 
 // Import production entry points only after isolating their fixed storage paths.
@@ -30,6 +31,7 @@ await handoffDb.schema.createTable('tasks', table => { table.string('task_id'); 
 await handoffDb.schema.createTable('task_history', table => {
     table.increments('history_id'); table.string('task_id'); table.string('state'); table.text('metadata');
 });
+await handoffDb.transaction(createAuthority);
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: handoffDb } });
 const { cleanupExistingBranch, addWorktreeWithoutTracking, removeStaleWorktreeRegistration,
     clearMissingWorktreeRegistration, releaseBranchFromSettledWorktree } =
@@ -414,7 +416,10 @@ test('a Fly Machines-only instance reclaims a finished follow-up worktree withou
         // Job-end cleanup of a finished Fly follow-up also removes its worktree.
         worktree = path.join(base, 'owner', repoName, 'job-end');
         await finishedTask('job-end');
-        await cleanupWorktree(repo, worktree, 'job-end', { success: true, retentionStrategy: 'always_delete' });
+        const previousBase = process.env.GIT_WORKTREES_BASE_PATH;
+        process.env.GIT_WORKTREES_BASE_PATH = base;
+        try { await cleanupWorktree(repo, worktree, 'job-end', { success: true, retentionStrategy: 'always_delete' }); }
+        finally { process.env.GIT_WORKTREES_BASE_PATH = previousBase; }
         assert.equal(await fs.pathExists(worktree), false);
 
         // The startup diagnostic stays silent too: no live run needs Docker.
@@ -535,7 +540,8 @@ exec "$PROPR_TEST_REAL_GIT" "$@"
     assert.equal(await fs.pathExists(path.join(worktree, 'tracked')), false);
     assert.ok((await interruptedWorktreeRemovals()).some(record => record.worktreePath === worktree));
     assert.equal(await repositoryStorageLifecycle.busy(), false, 'claim released only after failure');
-    assert.deepEqual(await removeWorktreeIfDisposable(worktree), { removed: false, reason: 'uncommitted_changes' });
+    assert.deepEqual(await proveWorktreeDisposable(worktree), { disposable: false, reason: 'uncommitted_changes' });
+    assert.deepEqual(await removeWorktreeIfDisposable(worktree), { removed: false, reason: 'in_use' }, 'interrupted exclusion is retained until reconciliation');
     assert.equal(await registered(), true, 'a diagnostic cannot authorize forced removal of deleted files');
 });
 
@@ -854,7 +860,7 @@ for (const late of [false, true]) {
         const original = handoffDb.client.query.bind(handoffDb.client);
         handoffDb.client.query = async (...args: Parameters<typeof original>) => {
             const query = args[1] as { sql?: string };
-            if (query.sql?.startsWith('select') && ++reads === (late ? 2 : 1)) {
+            if (query.sql?.startsWith('select') && query.sql.includes('`pr_followup_handoffs`') && ++reads === (late ? 2 : 1)) {
                 await handoffDb('pr_followup_handoffs').connection(args[0]).insert({ worktree_path: worktree, phase: 'committed', status: 'active' });
             }
             return original(...args);

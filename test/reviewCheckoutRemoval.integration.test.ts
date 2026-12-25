@@ -12,8 +12,9 @@ import path from 'node:path';
 import os from 'node:os';
 import knex from 'knex';
 import { simpleGit, type SimpleGit } from 'simple-git';
+import { up as createAuthority } from '../packages/core/src/db/migrations/20261225000000_create_worktree_attempt_pins.js';
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'propr-review-checkout-removal-'));
+const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'propr-review-checkout-removal-')));
 process.env.GIT_CLONES_BASE_PATH = path.join(root, 'clones');
 process.env.GIT_WORKTREES_BASE_PATH = path.join(root, 'worktrees');
 process.env.GIT_CONFIG_GLOBAL = path.join(root, 'gitconfig');
@@ -25,6 +26,7 @@ await fs.ensureDir(bin);
 await fs.writeFile(path.join(bin, 'docker'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
 const handoffDb = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+await handoffDb.transaction(createAuthority);
 await handoffDb.schema.createTable('pr_followup_handoffs', table => {
     table.string('worktree_path'); table.string('status'); table.string('phase');
     table.string('agent_runtime'); table.string('container_id');
@@ -94,11 +96,12 @@ function acquire(headSha: string) {
 
 test('the ambient strategy keeps an ordinary finished checkout', async () => {
     // Control: without the disposable override, always_keep retains it.
-    const worktreePath = path.join(root, 'worktrees', 'owner', 'control');
+    const worktreePath = path.join(root, 'worktrees', 'owner', path.basename(repo), 'control');
     await fs.ensureDir(path.dirname(worktreePath));
     await git.raw(['worktree', 'add', worktreePath, 'feature']);
     await cleanupWorktree(repo, worktreePath, 'feature', { success: true });
     assert.equal(await fs.pathExists(worktreePath), true);
+    assert.equal((await simpleGit(worktreePath).raw(['branch', '--show-current'])).trim(), '');
     await git.raw(['worktree', 'remove', '--force', worktreePath]);
 });
 
