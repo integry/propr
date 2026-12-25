@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { after, before, test, mock } from 'node:test';
+import { after, afterEach, before, test, mock } from 'node:test';
 import fs from 'fs-extra';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { createServer } from 'node:net';
+import { createServer, type Server } from 'node:net';
 import knex from 'knex';
 import { simpleGit } from 'simple-git';
 import type { Job } from 'bullmq';
@@ -18,14 +18,18 @@ import { up as guardEffects } from '../packages/core/src/db/migrations/202612110
 import { up as providerRetries } from '../packages/core/src/db/migrations/20261211004000_record_issue_dispatch_provider_retries.js';
 import { up as restartEvidence } from '../packages/core/src/db/migrations/20261211007000_record_issue_dispatch_restart_evidence.js';
 import { withStagedLocalWorktreeStop, withStagedLocalHostOperation, noteStagedProviderInvocation, assertStagedLocalStartOpen } from '../packages/core/src/agents/runtime/stagedWorktreeLocalStop.js';
+import { linuxMountDevice } from '../packages/core/src/git/localWorkerStorageProof.js';
+import type { WorkerKernelEvidence } from '../packages/core/src/git/localWorkerKernelEvidence.js';
+import { up as createLocalStorage } from '../packages/core/src/db/migrations/20261225002000_create_worktree_local_storage_observations.js';
 import { up as createLocalStop } from '../packages/core/src/db/migrations/20261225001000_create_worktree_local_stop_observations.js';
 import { up as createAuthority } from '../packages/core/src/db/migrations/20261225000000_create_worktree_attempt_pins.js';
-import { beginWorktreeOwner, reserveWorktreePath, reserveAdmittedWorktreePath, checkWorktreeOwnerAdmission, confirmExactWorktreeCoverage, transferStoppedWorktreePaths, retireWorktreeOwner, type WorktreeOwnerFence } from '../packages/core/src/git/worktreeAttemptAuthority.js';
+import { beginWorktreeOwner, reserveWorktreePath, reserveAdmittedWorktreePath, checkWorktreeOwnerAdmission, confirmExactWorktreeCoverage, transferStoppedWorktreePaths, retireWorktreeOwner, tryClaimLegacyWorktreeRemovalExclusion, type WorktreeOwnerFence } from '../packages/core/src/git/worktreeAttemptAuthority.js';
 
 // Real ledger/authority SQLite and local Git. Mock all external queue/provider boundaries.
 const dir = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'propr-dispatch-worktree-')));
-const root = path.join(dir, 'worktrees');
-const clones = path.join(dir, 'clones');
+const storageRoot = path.join(dir, 'git-processor');
+const root = path.join(storageRoot, 'worktrees');
+const clones = path.join(storageRoot, 'clones');
 const clone = path.join(clones, 'owner', 'repo');
 const remote = path.join(dir, 'remote.git');
 process.env.GIT_CLONES_BASE_PATH = clones;
@@ -45,6 +49,20 @@ class FixtureRedis {
     disconnect() {}
 }
 await mock.module('ioredis', { namedExports: { Redis: FixtureRedis } });
+let fixtureKernel: WorkerKernelEvidence | null = null;
+let fixtureKernelBeforeRead: (() => Promise<void>) | undefined;
+const fixtureSockets = new Set<Server>();
+await mock.module('../packages/core/src/git/localWorkerKernelEvidence.js', { namedExports: {
+    readWorkerKernelEvidence: async () => {
+        const hook = fixtureKernelBeforeRead; fixtureKernelBeforeRead = undefined;
+        await hook?.(); return fixtureKernel;
+    },
+} });
+afterEach(async () => {
+    fixtureKernel = null; fixtureKernelBeforeRead = undefined;
+    await Promise.all([...fixtureSockets].map(server => new Promise<void>(resolve => server.close(() => resolve()))));
+    fixtureSockets.clear();
+});
 const { createReservedWorktreeForIssue, createWorktreeForIssue } = await import('../packages/core/src/git/repoManager.js');
 const file = path.join(dir, 'fixture.sqlite');
 const database = knex({ client: 'better-sqlite3', connection: { filename: file }, useNullAsDefault: true });
@@ -92,7 +110,7 @@ const makeWorktree = (data: IssueJobData, authority?: DurableIssueWorktreeAuthor
 before(async () => {
     await fs.ensureDir(root); await fs.ensureDir(path.dirname(clone));
     await database.raw('PRAGMA journal_mode = WAL');
-    for (const migration of [createDispatch, guardEffects, providerRetries, restartEvidence, createAuthority, createLocalStop]) await database.transaction(migration);
+    for (const migration of [createDispatch, guardEffects, providerRetries, restartEvidence, createAuthority, createLocalStop, createLocalStorage]) await database.transaction(migration);
     await simpleGit().raw(['init', '--bare', '--initial-branch=main', remote]);
     const seed = path.join(dir, 'seed'); await fs.ensureDir(seed);
     const git = simpleGit(seed); await git.init(['--initial-branch=main']);
@@ -348,10 +366,81 @@ test('subsequent reservation and admission recheck authoritative handoff marker'
 
 
 const fixtureContainerId = 'a'.repeat(64);
+const fixtureWorkerId = 'c'.repeat(64);
+
+async function syntheticWorkerKernel(behavior: string, socket: string): Promise<WorkerKernelEvidence> {
+    const device = linuxMountDevice((await fs.stat(storageRoot, { bigint: true })).dev);
+    const socketDevice = linuxMountDevice((await fs.stat(socket, { bigint: true })).dev);
+    const roots = [
+        `1 0 ${device} / / rw - ext4 /dev/fixture rw`,
+        `2 1 ${device} ${storageRoot} ${storageRoot} rw - ext4 /dev/fixture rw`,
+        ...['hostname', 'hosts', 'resolv.conf'].map((name, index) =>
+            `${3 + index} 1 ${device} /fixture/docker/containers/${fixtureWorkerId}/${name} /etc/${name} rw - ext4 /dev/fixture rw`),
+    ];
+    if (behavior !== 'kernel-missing-socket') roots.push(`6 1 ${socketDevice} ${socket} ${socket} rw - ext4 /dev/fixture rw`);
+    if (behavior === 'kernel-nested-bind') roots.push(`7 2 ${device} /fixture/other ${root}/other rw - ext4 /dev/fixture rw`);
+    if (behavior === 'kernel-missing-id') roots.splice(4, 1);
+    return { cgroup: behavior === 'kernel-conflicting-id' ? `0::/system.slice/docker-${'d'.repeat(64)}.scope\n`
+        : behavior === 'kernel-full-id' ? `0::/system.slice/docker-${fixtureWorkerId}.scope\n`
+            : behavior === 'kernel-unknown-path' ? '0::/user.slice/fixture.scope\n'
+                : behavior === 'kernel-truncated-id' ? `0::/docker/${fixtureWorkerId.slice(0, 12)}\n`
+                    : behavior === 'kernel-mixed-paths' ? '1:memory:/\n2:cpu:/fixture.scope\n'
+                        : behavior === 'kernel-incomplete-line' ? '0::/' : behavior === 'kernel-root-whitespace' ? '0::/ \n' : '0::/\n', mountinfo: roots.join('\n') + '\n', mountNamespace: 'mnt:[12345]' };
+}
+
+type RegistrationFailure = 'marker-outside' | 'marker-oversized' | 'marker-symlink' | 'backpointer-oversized'
+    | 'backpointer-wrong' | 'commondir-outside' | 'admin-alias' | 'marker-raw-alias' | 'backpointer-raw-alias' | 'commondir-raw-alias';
+
+/** Only alter a disposable fixture's own metadata and restore it afterwards. */
+async function alterFixtureRegistration(worktree: string, behavior: string): Promise<() => Promise<void>> {
+    if (!['marker-outside', 'marker-oversized', 'marker-symlink', 'backpointer-oversized', 'backpointer-wrong', 'commondir-outside', 'admin-alias', 'marker-raw-alias', 'backpointer-raw-alias', 'commondir-raw-alias'].includes(behavior)) return async () => {};
+    const marker = path.join(worktree, '.git');
+    const gitDir = path.resolve(worktree, (await fs.readFile(marker, 'utf8')).trim().slice('gitdir: '.length));
+    const unrelated = path.join(dir, 'unrelated-fixture-registration');
+    await fs.ensureDir(unrelated);
+    const replace = async (target: string, replacement: () => Promise<unknown>) => {
+        const original = target + '.fixture-original';
+        await fs.rename(target, original);
+        try { await replacement(); } catch (error) { await fs.rename(original, target); throw error; }
+        return async () => { await fs.remove(target); await fs.rename(original, target); };
+    };
+    switch (behavior as RegistrationFailure) {
+        case 'marker-outside': return replace(marker, () => fs.writeFile(marker, `gitdir: ${unrelated}\n`));
+        case 'marker-oversized': return replace(marker, () => fs.writeFile(marker, 'fixture'.repeat(600)));
+        case 'marker-symlink': {
+            const file = path.join(unrelated, 'fixture-marker');
+            await fs.writeFile(file, `gitdir: ${gitDir}\n`);
+            return replace(marker, () => fs.symlink(file, marker));
+        }
+        case 'backpointer-oversized': {
+            const file = path.join(gitDir, 'gitdir');
+            return replace(file, () => fs.writeFile(file, 'fixture'.repeat(600)));
+        }
+        case 'backpointer-wrong': {
+            const file = path.join(gitDir, 'gitdir');
+            return replace(file, () => fs.writeFile(file, unrelated + '/.git\n'));
+        }
+        case 'commondir-outside': {
+            const file = path.join(gitDir, 'commondir');
+            return replace(file, () => fs.writeFile(file, unrelated + '\n'));
+        }
+        case 'admin-alias': return replace(gitDir, () => fs.symlink(unrelated, gitDir));
+        case 'marker-raw-alias': return replace(marker, () => fs.writeFile(marker, `gitdir: ${gitDir}/missing-directory/..\n`));
+        case 'backpointer-raw-alias': {
+            const file = path.join(gitDir, 'gitdir');
+            return replace(file, () => fs.writeFile(file, `${worktree}/missing-directory/../.git\n`));
+        }
+        case 'commondir-raw-alias': {
+            const file = path.join(gitDir, 'commondir');
+            return replace(file, () => fs.writeFile(file, `${path.dirname(path.dirname(gitDir))}/missing-directory/..\n`));
+        }
+    }
+}
 
 async function localRuntimeFixture(lifecycle: IssueExecutionLifecycle, id: string, worktree: string,
-    behavior: 'normal' | 'remaining' | 'daemon-changed' | 'query-error' | 'legacy' | 'remote' | 'wrong-created-id' | 'missing-bind' | 'wrong-bind' | 'multiple-binds' | 'readonly-bind' | 'wrong-destination' | 'context-changed' | 'unexpected-context') {
-    const socket = path.join(dir, `socket-${id}`);
+    behavior: 'normal' | 'remaining' | 'daemon-changed' | 'query-error' | 'legacy' | 'remote' | 'wrong-created-id' | 'missing-bind' | 'wrong-bind' | 'multiple-binds' | 'readonly-bind' | 'wrong-destination' | 'context-changed' | 'unexpected-context' | 'worker-id-mismatch' | 'worker-wrong-mount' | 'worker-nested-mount' | 'worker-inspect-error' | 'kernel-nested-bind' | 'kernel-missing-id' | 'kernel-conflicting-id' | 'kernel-replaced' | 'checkout-identity-replaced' | 'worker-missing-socket' | 'kernel-missing-socket' | 'kernel-full-id' | 'worker-source-alias' | 'worker-malformed-mount' | 'kernel-unknown-path' | 'kernel-truncated-id' | 'kernel-mixed-paths' | 'kernel-incomplete-line' | 'kernel-root-whitespace' | RegistrationFailure) {
+    const socket = path.join(dir, `socket-${id}`, 'docker.sock');
+    await fs.ensureDir(path.dirname(socket));
     const state = path.join(dir, `docker-state-${id}`);
     const daemon = path.join(dir, `docker-daemon-${id}`);
     const context = path.join(dir, `docker-context-${id}`);
@@ -362,6 +451,9 @@ async function localRuntimeFixture(lifecycle: IssueExecutionLifecycle, id: strin
     await fs.writeFile(context, behavior === 'unexpected-context' ? 'other-context' : 'default');
     const server = createServer();
     await new Promise<void>((resolve, reject) => server.once('error', reject).listen(socket, resolve));
+    fixtureSockets.add(server);
+    fixtureKernel = await syntheticWorkerKernel(behavior, socket);
+    const restoreRegistration = await alterFixtureRegistration(worktree, behavior);
     const previous = { PROPR_AGENT_RUN_LIMIT: process.env.PROPR_AGENT_RUN_LIMIT, PROPR_INSTANCE_ID: process.env.PROPR_INSTANCE_ID };
     Object.assign(process.env, { PROPR_AGENT_RUN_LIMIT: '1', PROPR_INSTANCE_ID: 'fixture-local-stop' });
     // Docker itself is replaced at the subprocess boundary. No daemon, provider,
@@ -370,6 +462,9 @@ async function localRuntimeFixture(lifecycle: IssueExecutionLifecycle, id: strin
 const fs = require('node:fs');
 let a = process.argv.slice(2);
 const id = ${JSON.stringify(fixtureContainerId)};
+const workerId = ${JSON.stringify(fixtureWorkerId)};
+const workerStorage = ${JSON.stringify(storageRoot)};
+const workerSocket = ${JSON.stringify(socket)};
 const state = ${JSON.stringify(state)};
 const daemon = ${JSON.stringify(daemon)};
 const context = ${JSON.stringify(context)};
@@ -402,6 +497,15 @@ else if (a[0] === 'create' && !pinned) {
   fs.writeFileSync(mountsFile, JSON.stringify(mounts));
   fs.writeFileSync(state, 'created'); console.log(id);
 }
+else if (a[0] === 'inspect' && pinned && a.at(-1) === workerId) {
+  if (mode === 'worker-inspect-error') process.exit(1);
+  const mounts = [{ Type: 'bind', Source: mode === 'worker-wrong-mount' ? workerStorage + '-other' : workerStorage, Destination: workerStorage, RW: true, Propagation: 'rprivate' }];
+  if (mode !== 'worker-missing-socket') mounts.push({ Type: 'bind', Source: workerSocket, Destination: workerSocket, RW: true, Propagation: 'rprivate' });
+  if (mode === 'worker-malformed-mount') mounts.push({ Destination: '/fixture/unknown' });
+  if (mode === 'worker-source-alias') mounts.push({ Type: 'bind', Source: workerStorage, Destination: '/fixture/other-storage', RW: true, Propagation: 'rprivate' });
+  if (mode === 'worker-nested-mount') mounts.push({ Type: 'bind', Source: '/fixture/other', Destination: workerStorage + '/worktrees/other', RW: true, Propagation: 'rprivate' });
+  console.log([mode === 'worker-id-mismatch' ? 'd'.repeat(64) : workerId, 'true', JSON.stringify('worker'), JSON.stringify(''), JSON.stringify(mounts)].join('\\n'));
+}
 else if (a[0] === 'inspect' && pinned && a.at(-1) === id && fs.existsSync(state)) {
   if (!a[a.indexOf('--format') + 1].includes('.Mounts')) process.exit(4);
   console.log((mode === 'wrong-created-id' ? 'b'.repeat(64) : id) + ' ' + fs.readFileSync(state, 'utf8') + '\\n' + fs.readFileSync(mountsFile, 'utf8'));
@@ -423,6 +527,13 @@ else process.exitCode = 1;
             if (behavior !== 'remaining') await fs.remove(state);
             if (behavior === 'daemon-changed') await fs.writeFile(daemon, 'different-fixture-daemon');
             if (behavior === 'context-changed') await fs.writeFile(context, 'other-context');
+            if (behavior === 'kernel-replaced' && fixtureKernel) fixtureKernel = { ...fixtureKernel, mountinfo: fixtureKernel.mountinfo.replace('2 1 ', '7 1 ') };
+            if (behavior === 'checkout-identity-replaced') {
+                const marker = path.join(worktree, '.git');
+                const tmp = path.join(worktree, '.fixture-marker');
+                await fs.writeFile(tmp, await fs.readFile(marker));
+                await fs.rename(tmp, marker);
+            }
         },
         abandon() {},
     };
@@ -462,7 +573,9 @@ else process.exitCode = 1;
         for (const [key, value] of Object.entries(previous)) {
             if (value === undefined) delete process.env[key]; else process.env[key] = value;
         }
-        await new Promise<void>(resolve => server.close(() => resolve()));
+        await restoreRegistration();
+        // Keep the synthetic Unix socket alive until after the actual processor
+        // returns and the physical-storage post-host-drain recheck completes.
     }
 }
 
@@ -495,6 +608,10 @@ test('actual staged processor records exact local Docker observation only after 
     assert.equal(observation.daemon_id, 'fixture-daemon');
     assert.equal(observation.container_id, fixtureContainerId);
     assert.equal(observation.container_path, '/home/node/workspace');
+    const storage = await peer('worktree_local_storage_observations').where({ generation: authority!.owner.generation }).first();
+    assert.equal(storage.worker_container_id, fixtureWorkerId);
+    assert.match(storage.kernel_mount_identity, /^[a-f0-9]{64}$/);
+    assert.match(storage.checkout_identity, /^[a-f0-9]{64}$/);
     assert.equal(observation.job_id, job.id);
     assert.equal(observation.task_id, taskId(240));
     assert.equal(observation.relative_path, path.relative(root, candidate).split(path.sep).join('/'));
@@ -582,5 +699,116 @@ test('second provider invocation invalidates the narrow single-container observa
     };
     assert.equal((await processDurableIssueDispatch(job, undefined, ledger, stage)).status, 'complete_with_pr');
     assert.equal(await peer('worktree_local_stop_observations').where({ generation: authority!.owner.generation }).first(), undefined);
+    assert.equal((await pin(candidate)).generation, authority!.owner.generation);
+});
+
+
+for (const [index, behavior] of (['worker-id-mismatch', 'worker-wrong-mount', 'worker-nested-mount', 'worker-inspect-error',
+    'kernel-nested-bind', 'kernel-missing-id', 'kernel-conflicting-id', 'kernel-replaced', 'checkout-identity-replaced',
+    'worker-missing-socket', 'kernel-missing-socket', 'worker-source-alias', 'worker-malformed-mount',
+    'kernel-unknown-path', 'kernel-truncated-id', 'kernel-mixed-paths', 'kernel-incomplete-line', 'kernel-root-whitespace',
+    'marker-outside', 'marker-oversized', 'marker-symlink', 'backpointer-oversized', 'backpointer-wrong', 'commondir-outside', 'admin-alias',
+    'marker-raw-alias', 'backpointer-raw-alias', 'commondir-raw-alias'] as const).entries()) {
+    test(`physical storage observation refuses ${behavior}; exact local stop remains diagnostic and pin stays`, async () => {
+        const n = 270 + index; const job = await child(n);
+        let authority: DurableIssueWorktreeAuthority | undefined;
+        let candidate = '';
+        processor = async (scoped, lifecycle) => {
+            authority = lifecycle.worktreeAuthority; assert.ok(authority);
+            await lifecycle.bindTask(taskId(n));
+            candidate = (await makeWorktree(scoped.data, authority)).worktreePath;
+            await localRuntimeFixture(lifecycle, taskId(n), candidate, behavior);
+            return { status: 'complete_with_pr' };
+        };
+        assert.equal((await processDurableIssueDispatch(job, undefined, ledger, stage)).status, 'complete_with_pr');
+        assert.ok(await peer('worktree_local_stop_observations').where({ generation: authority!.owner.generation }).first());
+        assert.equal(await peer('worktree_local_storage_observations').where({ generation: authority!.owner.generation }).first(), undefined);
+        assert.equal((await pin(candidate)).generation, authority!.owner.generation);
+    });
+}
+
+test('physical storage recheck after host drain refuses changed mount, retaining exact stop evidence and pin', async () => {
+    const n = 300; const job = await child(n);
+    let authority: DurableIssueWorktreeAuthority | undefined;
+    let candidate = '';
+    processor = async (scoped, lifecycle) => {
+        authority = lifecycle.worktreeAuthority; assert.ok(authority);
+        await lifecycle.bindTask(taskId(n));
+        candidate = (await makeWorktree(scoped.data, authority)).worktreePath;
+        await localRuntimeFixture(lifecycle, taskId(n), candidate, 'normal');
+        fixtureKernel = { ...fixtureKernel!, mountinfo: fixtureKernel!.mountinfo.replace('2 1 ', '7 1 ') };
+        return { status: 'complete_with_pr' };
+    };
+    assert.equal((await processDurableIssueDispatch(job, undefined, ledger, stage)).status, 'complete_with_pr');
+    assert.ok(await peer('worktree_local_stop_observations').where({ generation: authority!.owner.generation }).first());
+    assert.equal(await peer('worktree_local_storage_observations').where({ generation: authority!.owner.generation }).first(), undefined);
+    assert.equal((await pin(candidate)).generation, authority!.owner.generation);
+});
+
+test('positive physical mapping does not narrow removal exclusion for another same-repository live owner', async () => {
+    const n = 301; const job = await child(n);
+    let completed: DurableIssueWorktreeAuthority | undefined;
+    let candidate = '';
+    processor = async (scoped, lifecycle) => {
+        completed = lifecycle.worktreeAuthority; assert.ok(completed);
+        await lifecycle.bindTask(taskId(n));
+        candidate = (await makeWorktree(scoped.data, completed)).worktreePath;
+        await localRuntimeFixture(lifecycle, taskId(n), candidate, 'normal');
+        return { status: 'complete_with_pr' };
+    };
+    assert.equal((await processDurableIssueDispatch(job, undefined, ledger, stage)).status, 'complete_with_pr');
+    assert.ok(await peer('worktree_local_storage_observations').where({ generation: completed!.owner.generation }).first());
+    const liveJob = await child(n + 1);
+    const liveOwner = await ledger.admit(liveJob.data.identity, liveJob.id!, liveJob.id!); assert.ok(liveOwner);
+    assert.equal(await ledger.beginEffects(liveOwner, fixtureProcess), true);
+    const live = await ledger.enrollWorktreeOwner(liveOwner, fixtureProcess); assert.ok(live);
+    await ledger.bindTask(liveOwner, taskId(n + 1));
+    const other = (await makeWorktree({ repoOwner: 'owner', repoName: 'repo', number: n + 1 } as IssueJobData, live)).worktreePath;
+    assert.equal(await tryClaimLegacyWorktreeRemovalExclusion(peer, 'fixture-no-release', { root, candidate }), null);
+    assert.equal((await pin(candidate)).generation, completed!.owner.generation);
+    assert.equal((await pin(other)).generation, live.owner.generation);
+    assert.equal(await fs.readFile(path.join(candidate, 'tracked.txt'), 'utf8'), 'fixture');
+});
+
+
+test('matching full Docker cgroup ID corroborates kernel file binds and physical worker mapping', async () => {
+    const n = 303; const job = await child(n);
+    let authority: DurableIssueWorktreeAuthority | undefined;
+    processor = async (scoped, lifecycle) => {
+        authority = lifecycle.worktreeAuthority; assert.ok(authority);
+        await lifecycle.bindTask(taskId(n));
+        const candidate = (await makeWorktree(scoped.data, authority)).worktreePath;
+        await localRuntimeFixture(lifecycle, taskId(n), candidate, 'kernel-full-id');
+        return { status: 'complete_with_pr' };
+    };
+    assert.equal((await processDurableIssueDispatch(job, undefined, ledger, stage)).status, 'complete_with_pr');
+    assert.equal((await peer('worktree_local_storage_observations').where({ generation: authority!.owner.generation }).first()).worker_container_id, fixtureWorkerId);
+});
+
+
+test('terminal execution evidence changed during async physical recheck cannot mint even a local stop observation', async () => {
+    const n = 304; const job = await child(n);
+    let authority: DurableIssueWorktreeAuthority | undefined;
+    let candidate = '';
+    let changed = false;
+    processor = async (scoped, lifecycle) => {
+        authority = lifecycle.worktreeAuthority; assert.ok(authority);
+        await lifecycle.bindTask(taskId(n));
+        candidate = (await makeWorktree(scoped.data, authority)).worktreePath;
+        await localRuntimeFixture(lifecycle, taskId(n), candidate, 'normal');
+        let resume!: () => void;
+        // A benign delayed legacy evidence callback retains the original
+        // execution async context. It changes only evidence, never launches.
+        const late = new Promise<void>(resolve => { resume = resolve; }).then(() => {
+            observeIssueAgentInvocation(taskId(n), path.join(root, 'owner', 'repo', 'fixture-other-checkout'));
+            changed = true;
+        });
+        fixtureKernelBeforeRead = async () => { resume(); await late; };
+        return { status: 'complete_with_pr' };
+    };
+    assert.equal((await processDurableIssueDispatch(job, undefined, ledger, stage)).status, 'complete_with_pr');
+    assert.equal(changed, true, 'the post-host physical recheck ran the delayed callback');
+    assert.equal(await peer('worktree_local_stop_observations').where({ generation: authority!.owner.generation }).first(), undefined);
+    assert.equal(await peer('worktree_local_storage_observations').where({ generation: authority!.owner.generation }).first(), undefined);
     assert.equal((await pin(candidate)).generation, authority!.owner.generation);
 });
