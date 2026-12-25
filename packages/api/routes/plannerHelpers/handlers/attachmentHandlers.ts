@@ -4,7 +4,7 @@
 
 import type { Response } from 'express';
 import type { FlatRequest as Request } from '../../../requestTypes.js';
-import { AttachmentService, parseExistingContextConfig, type TaskDraftConfig } from '@propr/core';
+import { AttachmentContentValidationError, AttachmentService, parseExistingContextConfig, type TaskDraftConfig } from '@propr/core';
 import type { MulterFile } from '@propr/core';
 import type { OwnershipResult } from '../types.js';
 import { validateUUID } from '../../validation.js';
@@ -91,10 +91,12 @@ export function createUploadAttachmentHandler(deps: UploadAttachmentDeps) {
       });
       res.json(attachment);
     } catch (error) {
+      if (error instanceof AttachmentContentValidationError) {
+        res.status(400).json({ error: error.message });
+        return;
+      }
       console.error('Upload attachment error:', error);
-      const message = error instanceof Error ? error.message : 'Processing failed';
-      const status = message.includes('not supported') || message.includes('Unsupported') ? 400 : 500;
-      res.status(status).json({ error: message });
+      res.status(500).json({ error: 'Failed to process attachment' });
     } finally {
       // AttachmentService also cleans its input. This idempotent boundary cleanup
       // covers requests rejected before the service is called and unexpected
