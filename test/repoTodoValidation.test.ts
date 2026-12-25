@@ -114,7 +114,9 @@ test('valid category case matching, nullable moves, integer reorder, independent
   assert.equal((await request('PUT', `/${first.todoId}`, { content: '', isCompleted: true })).status, 200);
   assert.equal((await own(first.todoId))?.isCompleted, true);
   assert.equal((await own(first.todoId))?.content, '');
-  assert.equal((await request('DELETE', `/categories/${ownCategory.categoryId}`)).status, 200);
+  assert.deepEqual(await request('DELETE', `/categories/${ownCategory.categoryId}`), { status: 200, body: { success: true } });
+  assert.deepEqual(await request('DELETE', `/categories/${ownCategory.categoryId}`), { status: 200, body: { success: false } });
+  assert.deepEqual(await request('DELETE', `/categories/${unrelatedCategory.categoryId}`), { status: 200, body: { success: false } });
   assert.equal((await own(second.todoId))?.categoryId, null);
   assert.equal((await own(created.body.todoId))?.categoryId, null);
   await expect400('POST', '', { repository, content: 'Ordinary stale category selection', categoryId: ownCategory.categoryId }, 'categoryId');

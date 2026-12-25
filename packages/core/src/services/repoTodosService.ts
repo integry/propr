@@ -87,9 +87,9 @@ export async function updateCategory(categoryId: string, userId: string, updates
 /** Delete a category and move its todos to uncategorized. */
 export async function deleteCategory(categoryId: string, userId: string): Promise<boolean> {
   try {
-    const deleted = await db.transaction(async trx => {
+    const deleted = await db.transaction(async (trx): Promise<number> => {
       await trx<RepoTodoRecord>('repo_todos').where('category_id', categoryId).andWhere('user_id', userId).update({ category_id: null, updated_at: db.fn.now() });
-      return trx<RepoTodoCategoryRecord>('repo_todo_categories').where('category_id', categoryId).andWhere('user_id', userId).del();
+      return await trx<RepoTodoCategoryRecord>('repo_todo_categories').where('category_id', categoryId).andWhere('user_id', userId).del();
     });
     logger.debug({ categoryId, deleted }, 'Category deleted');
     return deleted > 0;
