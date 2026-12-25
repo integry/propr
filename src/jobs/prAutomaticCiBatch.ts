@@ -1,6 +1,7 @@
 import { queueRedisConnection, supportsCooldownSpool } from '../automaticCiSpoolRedis.js';
 import { automaticCiOriginals } from './prCommentAutomaticCiOriginals.js';
 import { DelayedError, type Job } from 'bullmq';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type {
     AutomaticCiCooldownJob, AutomaticCiCooldownSpool, AutomaticCiSpoolComment, AutomaticCiSpoolLease,
     AutomaticCiSpoolScope, CommentJobData, JobResult, UnprocessedComment,
@@ -127,6 +128,29 @@ export async function finishAutomaticCiQueueAttempt(
         jobId: handle.lease.jobId, lockToken: job.token, queueQualifiedName: job.queueQualifiedName,
     }, { peerJobId: fallback ? handle.descriptor.primaryJobId : handle.descriptor.fallbackJobId, disposition,
         excluded: excluded ?? [], expectedHeadSha: handle.descriptor.expectedHeadSha, originals });
+}
+
+/** A thrown move may already have been accepted by BullMQ. Only a fresh,
+ * positively active delivery with the original lock permits another move.
+ * Read the native queue Redis lock, not the independent PR processing lease. */
+export async function provesActiveAutomaticCiDelivery(
+    job: Pick<Job<CommentJobData>, 'id' | 'token' | 'queueQualifiedName' | 'getState'>,
+    expected: { jobId: string; token: string; queueQualifiedName: string }, signal: AbortSignal,
+): Promise<boolean> {
+    const matches = () => !signal.aborted && Boolean(expected.token && expected.queueQualifiedName)
+        && job.id === expected.jobId && job.token === expected.token && job.queueQualifiedName === expected.queueQualifiedName;
+    if (!matches()) return false;
+    const prove = async () => {
+        const { getIssueQueueRedis } = await import('@propr/core');
+        const redis = await getIssueQueueRedis();
+        return await job.getState() === 'active'
+            && await redis.get(`${expected.queueQualifiedName}:${expected.jobId}:lock`) === expected.token;
+    };
+    const timer = new AbortController();
+    try {
+        return await Promise.race([prove(), sleep(1_000, false, { signal: timer.signal, ref: false })]) && matches();
+    } catch { return false; }
+    finally { timer.abort(); }
 }
 
 type PrimaryQueueRecord = Pick<Job<CommentJobData>, 'id' | 'data' | 'getState' | 'attemptsMade' | 'opts'>;

@@ -74,6 +74,7 @@ await mock.module('ioredis', { namedExports: { Redis: FakeRedis } });
 /** A BullMQ job as the processor and the retry scheduler see it. */
 class QueueJob {
     attemptsMade = 0;
+    queueQualifiedName = 'bull:test-issues';
     token: string | undefined = 'worker-lock';
     opts = { attempts: 1 };
     constructor(public id: string, public name: string, public data: Record<string, unknown>, public state = 'waiting', public delay = 0) {}
@@ -921,6 +922,120 @@ describe('automatic CI retry collector ownership', () => {
         assert.equal(github.writes.length, 0);
         assert.equal(queued.size, 0);
     });
+
+    test('a definitively rejected closed diagnostic move retries once under the original active queue lock', async t => {
+        const { job, settle, markClosed } = await sealedFixture(t, 'primary');
+        markClosed();
+        beforeLeaseFencedCas = () => { throw new Error('fixture: terminal CAS temporarily unavailable'); };
+        const token = job.token!;
+        const key = `${job.queueQualifiedName}:${job.id}:lock`;
+        redisValues.set(key, token);
+        const originalMove = job.moveToDelayed.bind(job);
+        let moves = 0;
+        const move = t.mock.method(job, 'moveToDelayed', async (when: number, lock: string) => {
+            assert.equal(lock, token);
+            assert.equal(redisValues.get(key), token);
+            assert.equal(job.state, 'active');
+            if (++moves === 1) throw new Error('fixture: delay rejected before acceptance');
+            await originalMove(when, lock);
+            redisValues.delete(key);
+        });
+        const { DelayedError } = await import('bullmq');
+        await assert.rejects(run(job), DelayedError);
+        assert.equal(move.mock.callCount(), 2);
+        assert.equal(job.state, 'delayed');
+        assert.equal(job.attemptsMade, 0);
+        assert.notEqual((await stateManager.getTaskState(job.id))?.state, TaskStates.FAILED);
+        assert.equal(settle.mock.callCount(), 0);
+        assert.equal(agentRuns.length, 0);
+        assert.equal(github.writes.length, 0);
+        assert.equal(queued.size, 0);
+        beforeLeaseFencedCas = undefined;
+        assert.deepEqual(await run(job), { status: 'failed', reason: 'automatic_ci_retry_expired', pullRequestNumber: 42 });
+        const terminal = await stateManager.getTaskState(job.id);
+        assert.equal(terminal?.state, TaskStates.FAILED);
+        assert.equal(terminal?.history.filter(entry => entry.state === TaskStates.FAILED).length, 1);
+        assert.equal(settle.mock.callCount(), 1);
+        assert.equal(move.mock.callCount(), 2);
+        assert.equal(agentRuns.length, 0);
+        assert.equal(github.writes.length, 0);
+        assert.equal(queued.size, 0);
+    });
+
+    test('a closed diagnostic move accepted before its lost acknowledgement is not repeated', async t => {
+        const { job, settle, markClosed } = await sealedFixture(t, 'primary');
+        markClosed();
+        beforeLeaseFencedCas = () => { throw new Error('fixture: terminal CAS temporarily unavailable'); };
+        const key = `${job.queueQualifiedName}:${job.id}:lock`;
+        redisValues.set(key, job.token!);
+        const originalMove = job.moveToDelayed.bind(job);
+        const move = t.mock.method(job, 'moveToDelayed', async (when: number, lock: string) => {
+            await originalMove(when, lock);
+            redisValues.delete(key);
+            throw new Error('fixture: accepted delay acknowledgement lost');
+        });
+        // Do not simulate completion after the move already removed the
+        // delivery lock. The real queue's completion CAS cannot own it.
+        await assertRelinquished(await processPullRequestCommentJob(job as never), job);
+        assert.equal(job.state, 'delayed');
+        assert.equal(redisValues.has(key), false);
+        assert.equal(move.mock.callCount(), 1);
+        assert.equal(settle.mock.callCount(), 0);
+        assert.equal(agentRuns.length, 0);
+        assert.equal(github.writes.length, 0);
+        assert.equal(queued.size, 0);
+        beforeLeaseFencedCas = undefined;
+        assert.deepEqual(await run(job), { status: 'failed', reason: 'automatic_ci_retry_expired', pullRequestNumber: 42 });
+        assert.equal((await stateManager.getTaskState(job.id))?.state, TaskStates.FAILED);
+        assert.equal(move.mock.callCount(), 1);
+        assert.equal(settle.mock.callCount(), 1);
+        assert.equal(agentRuns.length, 0);
+    });
+
+    for (const proof of ['missing-lock', 'changed-lock', 'unreadable-lock', 'inactive-state', 'unknown-state', 'changed-job-token', 'lost-pr-lease', 'expired-marker', 'terminal-task', 'second-rejected'] as const) {
+        test(`a closed diagnostic move with ${proof} cannot extend or transfer the delivery`, async t => {
+            const { job, settle, markClosed } = await sealedFixture(t, 'primary');
+            markClosed();
+            beforeLeaseFencedCas = () => { throw new Error('fixture: terminal CAS temporarily unavailable'); };
+            const token = job.token!;
+            const key = `${job.queueQualifiedName}:${job.id}:lock`;
+            redisValues.set(key, token);
+            const readQueueLock = queueRedis.get.bind(queueRedis);
+            let moves = 0;
+            const move = t.mock.method(job, 'moveToDelayed', async (_when: number, lock: string) => {
+                assert.equal(lock, token);
+                if (++moves === 1) {
+                    switch (proof) {
+                        case 'missing-lock': redisValues.delete(key); break;
+                        case 'changed-lock': redisValues.set(key, 'fixture-other-delivery'); break;
+                        case 'changed-job-token': job.token = 'fixture-other-delivery'; break;
+                        case 'unreadable-lock': t.mock.method(queueRedis, 'get', async (name: string) => {
+                            if (name === key) throw new Error('fixture: queue lock unavailable');
+                            return readQueueLock(name);
+                        }); break;
+                        case 'inactive-state': job.state = 'delayed'; break;
+                        case 'unknown-state': t.mock.method(job, 'getState', async () => 'unknown'); break;
+                        case 'lost-pr-lease': t.mock.method(queueRedis, 'get', async (name: string) => {
+                            if (name === key) redisValues.delete('lock:pr:acme:web:42');
+                            return readQueueLock(name);
+                        }); break;
+                        case 'expired-marker': markClosed(Date.now() + 30_000); break;
+                        case 'terminal-task': await stateManager.markTaskCancelled(job.id, 'system', { reason: 'Fixture Stop', terminalReason: 'cancelled_by_user' }); break;
+                        case 'second-rejected': break;
+                    }
+                }
+                throw new Error('fixture: delay acknowledgement unavailable');
+            });
+            await assertRelinquished(await run(job), job);
+            assert.equal(move.mock.callCount(), proof === 'second-rejected' ? 2 : 1);
+            assert.equal((await stateManager.getTaskState(job.id))?.state === TaskStates.CANCELLED, proof === 'terminal-task');
+            assert.notEqual((await stateManager.getTaskState(job.id))?.state, TaskStates.FAILED);
+            assert.equal(settle.mock.callCount(), 0);
+            assert.equal(agentRuns.length, 0);
+            assert.equal(github.writes.length, 0);
+            assert.equal(queued.size, 0);
+        });
+    }
 
     test('a Stop during closed diagnostic retry proof cannot be scheduled over', async t => {
         const { job, settle, markClosed } = await sealedFixture(t, 'primary');

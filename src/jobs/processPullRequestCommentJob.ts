@@ -73,7 +73,7 @@ import { resumeAutomaticPRCommentRetry } from './prCommentAutomaticRetry.js';
 import { readPullRequestClosure } from './closedPullRequestHandoffs.js';
 import type { HandoffOctokit } from './followupHandoffResumeTypes.js';
 import { automaticCiDiscussionCohort, automaticCiPromptCopy, separateAutomaticCiDiscussion } from './prAutomaticCiPrompt.js';
-import { activateAutomaticCiBatch, assertAutomaticCiRoute, AutomaticCiRouteChanged, automaticCiBatchHandle, delayAutomaticCiJob, inspectAutomaticCiPrimary, isAutomaticCiDeferralError, retainAutomaticCiQuotaDelay, verifyFreshMissingCollector } from './prAutomaticCiBatch.js';
+import { activateAutomaticCiBatch, assertAutomaticCiRoute, AutomaticCiRouteChanged, automaticCiBatchHandle, delayAutomaticCiJob, inspectAutomaticCiPrimary, isAutomaticCiDeferralError, provesActiveAutomaticCiDelivery, retainAutomaticCiQuotaDelay, verifyFreshMissingCollector } from './prAutomaticCiBatch.js';
 
 const redisClient = new Redis({
     host: process.env.REDIS_HOST || '127.0.0.1',
@@ -977,27 +977,50 @@ async function processLockedPRCommentJob(
                 if (current && [TaskStates.FAILED, TaskStates.CANCELLED, TaskStates.COMPLETED].some(terminal => terminal === current.state)) {
                     return relinquishExpiredBatch(error);
                 }
-                await assertExpiryOwnership();
-                const closed = await spool.readHandoff(handle.scope, handle.lease);
-                const when = Date.now() + 60_000;
                 const token = job.token;
-                // This is a diagnostic-only retry of an irreversible refusal,
-                // not an extension of the collector or an agent retry. Use
-                // the ledger's durable absolute expiry as well as the
-                // original job horizon, and never manufacture a successor.
-                if (closed.status !== 'closed' || !Number.isSafeInteger(closed.expiresAt) || !token) {
-                    return relinquishExpiredBatch(new FollowupHandoffOwnershipLostError('automatic_ci_expiry_retry_unverified', error));
-                }
-                if (when >= closed.expiresAt || !await verifyFreshMissingCollector(job.timestamp, when)) {
-                    correlatedLogger.warn({ taskId }, 'Automatic CI terminal diagnostic remains unconfirmed at the collector deadline; review the retained task or handoff');
-                    return relinquishExpiredBatch(new FollowupHandoffOwnershipLostError('automatic_ci_expiry_diagnostic_deadline', error));
-                }
-                // A Stop or another terminal result may have landed during
-                // marker/deadline verification. It needs no diagnostic wake.
-                const latest = await stateManager.getTaskState(taskId).catch(() => undefined);
-                if (latest && [TaskStates.FAILED, TaskStates.CANCELLED, TaskStates.COMPLETED].some(terminal => terminal === latest.state)) return relinquishExpiredBatch(error);
-                await assertExpiryOwnership();
-                await job.moveToDelayed(when, token);
+                const queueQualifiedName = job.queueQualifiedName;
+                if (!token) return relinquishExpiredBatch(new FollowupHandoffOwnershipLostError('automatic_ci_expiry_retry_unverified', error));
+                const moveClosedDelivery = async (retry: boolean): Promise<number | undefined> => {
+                    // A first move that threw may already have removed the
+                    // BullMQ lock and delayed the delivery. Only the exact
+                    // still-active token authorizes one new attempt; the
+                    // PR lease alone does not establish that fact.
+                    if (retry && !await provesActiveAutomaticCiDelivery(job, { jobId: handle.lease.jobId, token, queueQualifiedName }, executionSignal)) {
+                        throw new FollowupHandoffOwnershipLostError('automatic_ci_expiry_move_unverified', error);
+                    }
+                    await assertExpiryOwnership();
+                    const closed = await spool.readHandoff(handle.scope, handle.lease);
+                    const when = Date.now() + 60_000;
+                    // This is a diagnostic-only retry of an irreversible refusal,
+                    // not an extension of the collector or an agent retry. Use
+                    // the ledger's durable absolute expiry as well as the
+                    // original job horizon, and never manufacture a successor.
+                    if (closed.status !== 'closed' || !Number.isSafeInteger(closed.expiresAt)) {
+                        throw new FollowupHandoffOwnershipLostError('automatic_ci_expiry_retry_unverified', error);
+                    }
+                    if (when >= closed.expiresAt || !await verifyFreshMissingCollector(job.timestamp, when)) {
+                        correlatedLogger.warn({ taskId }, 'Automatic CI terminal diagnostic remains unconfirmed at the collector deadline; review the retained task or handoff');
+                        throw new FollowupHandoffOwnershipLostError('automatic_ci_expiry_diagnostic_deadline', error);
+                    }
+                    // A Stop or another terminal result may have landed during
+                    // marker/deadline verification. It needs no diagnostic wake.
+                    // An additional move also requires a positively current task.
+                    const latest = retry ? await stateManager.getTaskState(taskId) : await stateManager.getTaskState(taskId).catch(() => undefined);
+                    if ((retry && !latest) || (latest && [TaskStates.FAILED, TaskStates.CANCELLED, TaskStates.COMPLETED].some(terminal => terminal === latest.state))) return;
+                    await assertExpiryOwnership();
+                    if (retry && (job.id !== handle.lease.jobId || job.token !== token || job.queueQualifiedName !== queueQualifiedName || Date.now() >= when)) {
+                        throw new FollowupHandoffOwnershipLostError('automatic_ci_expiry_move_unverified', error);
+                    }
+                    try { await job.moveToDelayed(when, token); }
+                    catch (moveError) {
+                        if (!retry) return moveClosedDelivery(true);
+                        correlatedLogger.warn({ taskId }, 'Automatic CI terminal diagnostic delay remains unconfirmed; review the retained task or handoff');
+                        throw new FollowupHandoffOwnershipLostError('automatic_ci_expiry_move_unconfirmed', moveError);
+                    }
+                    return when;
+                };
+                const when = await moveClosedDelivery(false);
+                if (when === undefined) return relinquishExpiredBatch(error);
                 delayedInPlace = true;
                 // Retain any unpublished material for handoff recovery; this
                 // diagnostic retry has no authority to release that branch.
