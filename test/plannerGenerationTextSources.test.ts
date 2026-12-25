@@ -43,7 +43,7 @@ mock.method(AgentRegistry, 'getInstance', () => ({
 test('normal plan generation sends the uploaded Markdown to the file-writing agent and saves the same source in context', async () => {
   await db('task_drafts').insert({ draft_id: id, user_id: 'operator', repository: 'acme/cars', initial_prompt: 'Plan the attached requirements.',
     context_config: JSON.stringify({ generationModel: 'codex:gpt-5.3-codex', granularity: 'single' }),
-    generation_trace: JSON.stringify({ steps: [], runId: id }), status: 'generating' });
+    generation_trace: JSON.stringify({ steps: [] }), status: 'draft' });
   const temp = path.join(root, 'upload');
   await writeFile(temp, `# Requirements\n\n${requirement}\nLiteral ]]> marker.`);
   const attachment = await AttachmentService.processUpload({
