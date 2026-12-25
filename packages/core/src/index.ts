@@ -752,6 +752,8 @@ export { effectiveAgentBaseImage } from './agents/managedAgentPin.js';
 export {
     getMessagesForRepository,
     saveMessage,
+    saveMessagesForRepository,
+    ChatMessageConflictError,
     deleteMessage,
     clearMessagesForRepository
 } from './services/repoChatMessages.js';
