@@ -17,6 +17,7 @@ let dependencyFailure: Error | undefined;
 // Issue creation for this title fails, as an external GitHub failure would.
 let failingTitle: string | undefined;
 let failingStatus = 422;
+let lostResponseTitle: string | undefined;
 const attemptedTitles: string[] = [];
 const lookedUpIssueNumbers: number[] = [];
 let holdCreate: (() => Promise<void>) | undefined;
@@ -28,6 +29,7 @@ const octokit = {
       await holdCreate?.();
       if (args.title === failingTitle) throw Object.assign(new Error('Issue creation rejected in fixture'), { status: failingStatus });
       nextIssue += 1;
+      if (args.title === lostResponseTitle) throw Object.assign(new Error('Fixture lost issue creation response'), { status: 503 });
       return { data: { id: nextIssue * 1000, number: nextIssue, html_url: `https://github.com/acme/repo/issues/${nextIssue}`, title: args.title } };
     }
     if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') {
@@ -285,23 +287,45 @@ test('REST partial publication retries only the definitely rejected task and pre
   assert.ok(!blockedBy.slice(linksBefore).includes(`${now[2].issue_number}<-${old[0].issue_number}`));
 });
 
-test('REST refuses an uncertain issue creation outcome, including an ambiguous 503 without POST retries', async () => {
+test('REST lost issue response preserves uncertain evidence against delayed ordinary PUT and refuses a bare retry', async () => {
   const draftId = '20000000-0000-4000-8000-000000000008';
-  await insertDraft(draftId, [task('Uncertain', { id: 'uncertain' })], 'review');
+  const originalPlan = [task('Uncertain', { id: 'uncertain' })];
+  await insertDraft(draftId, originalPlan, 'review');
   const before = attemptedTitles.length;
-  failingTitle = 'Uncertain';
-  failingStatus = 503;
-  try { await publishThroughRest(draftId); } finally { failingTitle = undefined; failingStatus = 422; }
+  const remoteBefore = nextIssue;
+  lostResponseTitle = 'Uncertain';
+  let stored;
+  try { stored = await publishThroughRest(draftId); } finally { lostResponseTitle = undefined; }
   assert.deepEqual(attemptedTitles.slice(before), ['Uncertain']);
+  assert.equal(nextIssue, remoteBefore + 1, 'fake GitHub created the issue before losing its response');
+  assert.deepEqual(await rows(draftId), [], 'there is no local tracking row for the unknown outcome');
+  const config = JSON.parse(stored.context_config);
+  assert.deepEqual(config.executionResults, []);
+  assert.equal(config.executionFailures[0].creationRejected, false);
+  for (const edit of [
+    { status: 'review', plan_json: originalPlan, context_config: {} },
+    { status: 'review' },
+    { plan_json: originalPlan },
+    { context_config: {} },
+    { context_config: { ...config, executionFailures: [{ ...config.executionFailures[0], creationRejected: true }] } },
+  ]) {
+    const stale = await invoke(planner.updateDraft, draftId, 'user-1', edit);
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.code, 'PUBLICATION_BUSY');
+    assert.deepEqual(await database('task_drafts').where({ draft_id: draftId }).first(), stored);
+  }
   const result = await invoke(finalize, draftId);
   assert.equal(result.status, 409);
   assert.equal(result.body.code, 'PUBLICATION_UNCERTAIN');
   assert.match(String(result.body.error), /Check the existing GitHub issues and plan links before revising/);
   assert.equal(attemptedTitles.length, before + 1);
+  assert.equal(nextIssue, remoteBefore + 1, 'no second remote creation occurred');
   // Only an explicit revise is a request to begin a different publication later.
   assert.equal((await invoke(revise, draftId)).status, 200);
   assert.equal((await database('task_drafts').where({ draft_id: draftId }).first()).status, 'review');
   assert.equal(attemptedTitles.length, before + 1, 'revision itself creates no issue');
+  await publishThroughRest(draftId);
+  assert.equal(nextIssue, remoteBefore + 2, 'deliberate new publication after revision can create another issue');
 });
 
 test('REST refuses legacy partial evidence rather than guessing which issue may already exist', async () => {
@@ -430,5 +454,76 @@ test('a failed status alone cannot retire an unverified REST or MCP publication 
     assert.equal(stored.status, 'failed');
     assert.deepEqual(JSON.parse(stored.context_config), context);
   }
+  assert.equal(attemptedTitles.length, before);
+});
+
+test('ordinary PUT preserves published links and separately permits metadata and execution-settings updates', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000014';
+  await insertDraft(draftId, [task('Published', { id: 'published' })], 'review');
+  const published = await publishThroughRest(draftId);
+  const linked = await rows(draftId);
+  const changed = await invoke(planner.updateDraft, draftId, 'user-1', {
+    status: 'review', plan_json: [task('Replacement', { id: 'replacement' })], context_config: {},
+  });
+  assert.equal(changed.status, 409);
+  assert.deepEqual(await database('task_drafts').where({ draft_id: draftId }).first(), published);
+  assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { name: 'New display title', initial_prompt: 'New prompt' })).status, 200);
+  assert.equal((await invoke(planner.updateExecutionSettings, draftId, 'user-1', { autoMerge: true })).status, 200);
+  const after = await database('task_drafts').where({ draft_id: draftId }).first();
+  assert.equal(after.status, 'executed');
+  assert.equal(after.plan_json, published.plan_json);
+  assert.equal(after.name, 'New display title');
+  assert.equal(JSON.parse(after.context_config).autoMerge, true);
+  assert.deepEqual(JSON.parse(after.context_config).executionResults, JSON.parse(published.context_config).executionResults);
+  assert.deepEqual(await rows(draftId), linked);
+});
+
+test('idle draft changes retain enum compatibility but cannot inject publication receipts or issue references', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000015';
+  await insertDraft(draftId, [task('Fresh', { id: 'fresh' })], 'draft');
+  const before = attemptedTitles.length;
+  for (const key of ['executionResults', 'executionFailures', 'executedAt', 'restPublicationAttempt',
+    'restPublicationStopped', 'publication', 'dependencyLinks', 'dependencyLinksReadback']) {
+    const stored = await database('task_drafts').where({ draft_id: draftId }).first();
+    const result = await invoke(planner.updateDraft, draftId, 'user-1', { context_config: { [key]: null } });
+    assert.equal(result.status, 400);
+    assert.equal(result.body.code, 'PUBLICATION_FIELDS_READ_ONLY');
+    assert.deepEqual(await database('task_drafts').where({ draft_id: draftId }).first(), stored);
+  }
+  for (const reference of [{ issue_number: 1 }, { issue_url: 'https://github.com/acme/repo/issues/1' }]) {
+    const result = await invoke(planner.updateDraft, draftId, 'user-1', { plan_json: [task('Fresh', { id: 'fresh', ...reference })] });
+    assert.equal(result.status, 400);
+    assert.equal(result.body.code, 'PUBLICATION_FIELDS_READ_ONLY');
+  }
+  const marker = { runId: 'fixture', step: 'publishing' };
+  assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { context_config: { deferredGeneration: marker } })).status, 400);
+  // Publication-looking labels alone are not receipts; preserve the existing valid status contract.
+  for (const status of ['draft', 'generating', 'refining', 'review', 'approved', 'executed', 'executing', 'pr_created', 'merged', 'failed']) {
+    assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { status })).status, 200, status);
+  }
+  assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { status: 'review', context_config: { mode: 'import' } })).status, 200);
+  await database('task_drafts').where({ draft_id: draftId }).update({ status: 'executing', context_config: JSON.stringify({ deferredGeneration: marker }) });
+  assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { status: 'review', context_config: {} })).status, 409);
+  assert.equal(attemptedTitles.length, before);
+});
+
+test('legacy issue rows or plan issue references fence ordinary edits even without a context receipt', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000016';
+  await insertDraft(draftId, [task('Legacy', { id: 'legacy' })], 'review');
+  await database('plan_issues').insert({ draft_id: draftId, repository: 'acme/repo', issue_number: 17 });
+  const result = await invoke(planner.updateDraft, draftId, 'user-1', { plan_json: [task('Replacement', { id: 'replacement' })] });
+  assert.equal(result.status, 409);
+  await database('plan_issues').where({ draft_id: draftId }).delete();
+  await database('task_drafts').where({ draft_id: draftId }).update({ plan_json: JSON.stringify([task('Legacy', { id: 'legacy', issue_number: 17 })]) });
+  assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { context_config: {} })).status, 409);
+});
+
+test('an isolated legacy publication receipt with no local rows still prevents another bare publication', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000017';
+  await insertDraft(draftId, [task('Receipt', { id: 'receipt' })], 'review');
+  await database('task_drafts').where({ draft_id: draftId }).update({ context_config: JSON.stringify({ dependencyLinks: { links: [] } }) });
+  const before = attemptedTitles.length;
+  assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { context_config: {} })).status, 409);
+  assert.equal((await invoke(finalize, draftId)).status, 409);
   assert.equal(attemptedTitles.length, before);
 });

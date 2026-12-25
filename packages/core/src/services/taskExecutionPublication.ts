@@ -6,6 +6,7 @@ import type { PublishFailure } from './taskExecutionPublishTask.js';
 import type { PlanDependencyLinksResult } from './planDependencyLinks.js';
 import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
 import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
+import { markerOf } from './taskPlanning/planDeferredGenerationSetting.js';
 
 export interface TaskDraft {
   draft_id: string;
@@ -126,12 +127,11 @@ function assertRejectedItems(plan: PlanTask[], reused: Map<number, CreatedIssue>
 }
 
 function freshPublication(draft: TaskDraft, context: TaskExecutionContextConfig): boolean {
-  return FRESH_STATUSES.includes(draft.status)
-    && context.executionResults === undefined && context.executionFailures === undefined && context.executedAt === undefined;
+  return FRESH_STATUSES.includes(draft.status) && !hasPublicationContextFields(contextRecord(context));
 }
 
 function hasRestPublicationMarker(context: TaskExecutionContextConfig): boolean {
-  return Boolean(context.restPublicationAttempt || context.restPublicationStopped);
+  return Object.hasOwn(context, 'restPublicationAttempt') || Object.hasOwn(context, 'restPublicationStopped');
 }
 
 export async function inspectPublication(
@@ -140,7 +140,7 @@ export async function inspectPublication(
   plan: PlanTask[],
   context: TaskExecutionContextConfig,
 ): Promise<PublicationInspection> {
-  if (context.publication || hasRestPublicationMarker(context)) uncertainPublication();
+  if (context.publication != null || hasRestPublicationMarker(context)) uncertainPublication();
   const rows = await database('plan_issues').where({ draft_id: draft.draft_id })
     .select('repository', 'issue_number', 'plan_item_id') as LinkedRow[];
   const links = matchRows(rows, plan, draft.repository);
@@ -159,6 +159,7 @@ function withoutPublicationResults(context: TaskExecutionContextConfig): TaskExe
   delete next.executedAt;
   delete next.restPublicationAttempt;
   delete next.restPublicationStopped;
+  delete next.publication;
   delete next.dependencyLinks;
   delete next[DEPENDENCY_LINKS_READBACK_KEY];
   return next;
@@ -244,14 +245,68 @@ export async function failDraftPublication(database: Knex, draftId: string, user
   });
 }
 
-/** Ordinary draft edits must not discard an active or unresolved publication claim. */
-export async function assertDraftPublicationEditable(database: Knex, draftId: string, userId: string): Promise<void> {
+const PUBLICATION_CONTEXT_FIELDS = [
+  'executionResults', 'executionFailures', 'executedAt', 'restPublicationAttempt', 'restPublicationStopped',
+  'publication', 'dependencyLinks', DEPENDENCY_LINKS_READBACK_KEY,
+] as const;
+
+function contextRecord(raw: unknown): Record<string, unknown> {
+  const value = typeof raw === 'string' ? JSON.parse(raw) as unknown : raw;
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+/** Even empty results or a false receipt are evidence: absence of successful issues does not prove no POST occurred. */
+function hasPublicationContextFields(context: Record<string, unknown>): boolean {
+  return PUBLICATION_CONTEXT_FIELDS.some(key => Object.hasOwn(context, key));
+}
+
+function hasIssueReferences(plan: unknown): boolean {
+  return Array.isArray(plan) && plan.some(task => task && typeof task === 'object' &&
+    (Object.hasOwn(task, 'issue_number') || Object.hasOwn(task, 'issue_url')));
+}
+
+function hasDeferredPublicationMarker(context: Record<string, unknown>): boolean {
+  const marker = markerOf(context);
+  return Boolean(marker && (['publishing', 'published', 'start_requested'].includes(marker.step)
+    || (marker.step === 'stopped' && ['publish', 'start'].includes(marker.failedStep ?? ''))
+    || (marker.step === 'done' && marker.publishingAt)));
+}
+
+function storedPublicationEvidence(draft: TaskDraft): boolean {
+  try {
+    const context = contextRecord(draft.context_config);
+    if (hasPublicationContextFields(context)) return true;
+    // A real deferred publication is marked before its first POST. A stopped deferred
+    // publication remains evidence until the operator explicitly revises the failed plan.
+    if (hasDeferredPublicationMarker(context) && draft.status !== 'review') return true;
+    if (markerOf(context)?.step === 'publishing') return true;
+  } catch {
+    // Invalid legacy context on an otherwise idle draft can be repaired.
+    if (['executing', 'executed', 'pr_created', 'merged'].includes(draft.status)) return true;
+  }
+  try {
+    const plan = typeof draft.plan_json === 'string' ? JSON.parse(draft.plan_json) as unknown : draft.plan_json;
+    return hasIssueReferences(plan);
+  } catch {
+    return ['executing', 'executed', 'pr_created', 'merged'].includes(draft.status);
+  }
+}
+
+/** Generic PUT cannot inject or erase publication-owned state, even after an uncertain zero-result attempt. */
+export async function assertDraftPublicationEditable(
+  database: Knex, draftId: string, userId: string, edits: { planJson?: unknown; contextConfig?: unknown },
+): Promise<void> {
   const draft = await ownedDraft(database, draftId, userId);
-  let outstanding = draft.status === 'executing';
-  try { outstanding ||= hasRestPublicationMarker(parseContextConfig(draft.context_config)); }
-  catch { /* An unreadable context can be repaired on an idle draft, not while executing. */ }
-  if (outstanding) throw new DraftPublicationError(409,
-    'The plan has an active or unresolved publication. Inspect its issues before changing its tasks, status, or stored context.', 'PUBLICATION_BUSY');
+  const linked = await database('plan_issues').where({ draft_id: draftId }).first('id');
+  // A status label alone is not a publication receipt: evidence-free draft state edits
+  // retain their existing contract, but any actual claim, receipt or link forbids them.
+  if (storedPublicationEvidence(draft) || linked) throw new DraftPublicationError(409,
+    'The plan has a publication or unresolved attempt. Inspect its issues and deliberately revise before changing its tasks, status, or stored context.', 'PUBLICATION_BUSY');
+  let submittedContext: Record<string, unknown> = {};
+  try { submittedContext = contextRecord(edits.contextConfig); } catch { /* The old generic input contract stores invalid context as-is. */ }
+  if (hasPublicationContextFields(submittedContext) || hasDeferredPublicationMarker(submittedContext) || hasIssueReferences(edits.planJson)) {
+    throw new DraftPublicationError(400, 'Publication receipts and GitHub issue references are server-owned fields.', 'PUBLICATION_FIELDS_READ_ONLY');
+  }
 }
 
 /** Revising is the explicit request to detach and later publish a new set of issues, never a retry. */
@@ -263,7 +318,7 @@ export async function reviseDraftPublication(database: Knex, draftId: string, us
     const context = parseContextConfig(draft.context_config);
     const stopped = draft.status === 'failed' && typeof context.restPublicationAttempt === 'string' &&
       context.restPublicationAttempt.length > 0 && context.restPublicationStopped === context.restPublicationAttempt;
-    if (context.publication || (hasRestPublicationMarker(context) && !stopped)) uncertainPublication();
+    if (context.publication != null || (hasRestPublicationMarker(context) && !stopped)) uncertainPublication();
     const raw = typeof draft.plan_json === 'string' ? JSON.parse(draft.plan_json) : draft.plan_json;
     const planJson = Array.isArray(raw) ? JSON.stringify(withoutIssueReferences(raw)) : draft.plan_json;
     const issuesDetached = await trx('plan_issues').where({ draft_id: draftId }).delete();
