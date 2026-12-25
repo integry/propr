@@ -18,6 +18,7 @@
 
 import { detectGithubAuthMode } from "@propr/local-setup";
 import { Command } from "commander";
+import { parseIdentifier } from "../utils/identifierArguments.js";
 import { join } from "node:path";
 import {
   DEFAULT_PROPR_UI_ORIGIN,
@@ -692,7 +693,7 @@ export function createTunnelCommand(): Command {
     .option("--force", "With 'on', start the tunnel even if the core stack is not running")
     .option("--token <token>", "Connector token from ProPR Connect (setup only)")
     .option("--url <url>", "Public proxy URL from ProPR Connect, e.g. https://t-<id>.propr.dev (setup only)")
-    .option("--instance-id <id>", "Instance id from ProPR Connect; derives https://t-<id>.propr.dev (setup only)")
+    .option("--instance-id <id>", "Instance id from ProPR Connect; derives https://t-<id>.propr.dev (setup only)", parseIdentifier)
     .option("--start", "After setup, start or restart the stack with hosted tunnel settings")
     .addHelpText("after", `
 Setup writes the tunnel settings to your stack .env for you:

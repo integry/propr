@@ -58,7 +58,7 @@ async function fixture(t: TestContext) {
   await database.schema.createTable('instance_members', c => { c.string('github_user_id').primary(); c.string('role'); });
   await database.schema.createTable('agent_definitions', c => { c.string('id').primary(); c.string('name'); c.text('extensions'); });
   await database.schema.createTable('tasks', c => c.string('task_id').primary());
-  await database.schema.createTable('task_history', c => { c.string('task_id'); c.string('state'); c.string('timestamp'); c.text('reason'); c.text('metadata'); });
+  await database.schema.createTable('task_history', c => { c.increments('history_id'); c.string('task_id'); c.string('state'); c.string('timestamp'); c.text('reason'); c.text('metadata'); });
   await database('instance_members').insert([{ github_user_id: '1', role: 'admin' }]);
   for (const migration of [identityMigration, grantMigration, libraryMigration, oauthMigration, pluginMigration, pluginStateMigration, journalMigration, deliveriesMigration, webhookKeysMigration, commandSettingsMigration]) await migration(database);
   const environment = { SYSTEM_TASK_SECRET: 'synthetic-plugin-custody', PROPR_EGRESS_SOCKET_DIR: path.join(root, 'egress'), PATH: process.env.PATH };

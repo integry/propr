@@ -39,6 +39,21 @@ export const isPullRequestReviewCommentCreatedEvent = (payload: PullRequestRevie
 export const isPullRequestReviewCommentDeletedEvent = (payload: PullRequestReviewCommentEvent): payload is PullRequestReviewCommentDeletedEvent => payload.action === 'deleted';
 export const isPullRequestReviewCommentEditedEvent = (payload: PullRequestReviewCommentEvent): payload is PullRequestReviewCommentEditedEvent => payload.action === 'edited';
 
+/** GitHub's webhook schemas allow a null comment author, even though the
+ * installed webhook TypeScript definitions still require a User. Never use
+ * the delivery sender in place of the comment's own identifiable author. */
+export function hasCommentAuthor(comment: { user?: { login?: unknown } | null } | null | undefined): boolean {
+    const login = comment?.user?.login;
+    return typeof login === 'string' && login.trim().length > 0;
+}
+
+export function isUnattributableCommentEvent(eventType: string, payload: unknown): boolean {
+    const event = eventType === 'issue_comment' && isIssueCommentEvent(payload) ? payload
+        : eventType === 'pull_request_review_comment' && isPullRequestReviewCommentEvent(payload) ? payload : null;
+    // Deletion by comment ID withdraws previous work; it does not authorize a new request.
+    return !!event && (event.action === 'created' || event.action === 'edited') && !hasCommentAuthor(event.comment);
+}
+
 export function isPullRequestEvent(payload: unknown): payload is PullRequestEvent {
     return typeof payload === 'object' && payload !== null && 'pull_request' in payload && 'action' in payload && !('comment' in payload);
 }

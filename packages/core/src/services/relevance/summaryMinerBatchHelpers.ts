@@ -80,7 +80,7 @@ export function parseBatchResponse(response: string, expectedPaths?: string[]): 
 
     for (const summary of entries as SummaryResult[]) {
       if (typeof summary?.path !== 'string' || typeof summary.summary !== 'string'
-        || summary.path.trim().length === 0 || summary.summary.trim().length === 0) continue;
+        || summary.path.length === 0 || (!expectedPaths && summary.path.trim().length === 0) || summary.summary.trim().length === 0) continue;
       const expectedPath = expectedPaths
         ? resolveExpectedSummaryPath(summary.path, expectedPaths)
         : summary.path.trim();

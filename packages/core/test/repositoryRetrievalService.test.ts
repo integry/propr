@@ -313,6 +313,64 @@ test('literal search greps case-insensitively by default and returns counts and 
   assert.equal(result.pagination.totalMatches, 5);
 });
 
+test('literal search requests UTF-8 case matching and discloses skipped binary-classified files', async () => {
+  const localRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'literal-search-locale-'));
+  const localGit = (...args: string[]) => execFileSync('git', args, { cwd: localRepo, encoding: 'utf8' }).trim();
+  const originalLocale = { LANG: process.env.LANG, LC_ALL: process.env.LC_ALL };
+  try {
+    localGit('init', '-q', '-b', 'main');
+    localGit('config', 'user.email', 'fixture@example.com');
+    localGit('config', 'user.name', 'Fixture');
+    localGit('config', 'commit.gpgsign', 'false');
+    fs.writeFileSync(path.join(localRepo, '.gitattributes'), '*.lock -diff\n');
+    fs.mkdirSync(path.join(localRepo, 'docs'));
+    fs.writeFileSync(path.join(localRepo, 'docs/accent.txt'), 'Introduction\nRÉSUMÉ example\nRÉSUMÉ again\n');
+    fs.writeFileSync(path.join(localRepo, 'docs/second.txt'), 'résumé lowercase\n');
+    fs.writeFileSync(path.join(localRepo, 'docs/fixture.lock'), 'RÉSUMÉ excluded by attributes\n');
+    fs.writeFileSync(path.join(localRepo, 'docs/fixture.bin'), Buffer.concat([Buffer.from([0]), Buffer.from('RÉSUMÉ binary fixture\n')]));
+    localGit('add', '-A');
+    localGit('commit', '-q', '-m', 'Ordinary search fixture');
+    const commit = localGit('rev-parse', 'HEAD');
+    // The search reads this pinned committed revision, not the checkout.
+    fs.writeFileSync(path.join(localRepo, 'docs/accent.txt'), 'Uncommitted replacement\n');
+
+    process.env.LANG = 'C';
+    process.env.LC_ALL = 'C';
+    const options = { repository: 'fixture/repo', repoPath: localRepo, ref: commit,
+      query: 'résumé', mode: 'literal' as const, path: 'docs/', limit: 1 };
+    const first = await searchRepositoryFiles(options);
+    assert.deepEqual(first.matches, [{
+      path: 'docs/accent.txt', matchCount: 2,
+      lineMatches: [{ lineNumber: 2, text: 'RÉSUMÉ example' }, { lineNumber: 3, text: 'RÉSUMÉ again' }],
+    }]);
+    assert.deepEqual(first.pagination, { offset: 0, limit: 1, totalMatches: 2, nextOffset: 1 });
+    assert.equal(first.commit, commit);
+    assert.equal(first.scanTruncated, false);
+    assert.match(first.literalSearchCaveat ?? '', /binary.*text files marked -diff.*skipped/);
+    const second = await searchRepositoryFiles({ ...options, offset: 1 });
+    assert.deepEqual(second.matches.map(match => [match.path, match.matchCount]), [['docs/second.txt', 1]]);
+    assert.equal(second.pagination.nextOffset, null);
+
+    const exact = await searchRepositoryFiles({ ...options, caseSensitive: true });
+    assert.deepEqual(exact.matches.map(match => match.path), ['docs/second.txt']);
+    for (const excluded of ['docs/fixture.lock', 'docs/fixture.bin']) {
+      const result = await searchRepositoryFiles({ ...options, path: excluded });
+      assert.deepEqual(result.matches, []);
+      assert.equal(result.pagination.totalMatches, 0);
+      assert.equal(result.scanTruncated, false);
+      assert.match(result.literalSearchCaveat ?? '', /empty result does not rule out matches in skipped files/);
+    }
+    assert.equal(process.env.LANG, 'C');
+    assert.equal(process.env.LC_ALL, 'C');
+  } finally {
+    for (const [key, value] of Object.entries(originalLocale)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(localRepo, { recursive: true, force: true });
+  }
+});
+
 test('literal search ignores a configured grep.column', async () => {
   const query = { ...base, query: 'validateToken', mode: 'literal' as const };
   const expected = await searchRepositoryFiles(query);

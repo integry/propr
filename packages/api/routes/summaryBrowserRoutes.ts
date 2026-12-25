@@ -1,3 +1,4 @@
+import { escapeLikePattern } from '@propr/shared';
 import type { Request, Response } from 'express';
 import { db } from '@propr/core';
 import type { FlatRequest } from '../requestTypes.js';
@@ -73,15 +74,15 @@ async function getDirectoryTree(req: Request<SummaryPathParams>, res: Response):
     // Query file summaries that are direct children of the current path (filtered by branch)
     const fileQuery = db('file_summaries')
       .select('path', 'summary')
-      .where('path', 'LIKE', `${fullBasePath}/%`)
-      .whereRaw(`path NOT LIKE ?`, [`${fullBasePath}/%/%`])
+      .whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(fullBasePath)}/%`, '\\'])
+      .whereRaw('?? NOT LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(fullBasePath)}/%/%`, '\\'])
       .andWhere({ branch });
 
     // Query directory summaries that are direct children of the current path (filtered by branch)
     const dirQuery = db('directory_summaries')
       .select('path', 'summary')
-      .where('path', 'LIKE', `${fullBasePath}/%`)
-      .whereRaw(`path NOT LIKE ?`, [`${fullBasePath}/%/%`])
+      .whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(fullBasePath)}/%`, '\\'])
+      .whereRaw('?? NOT LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(fullBasePath)}/%/%`, '\\'])
       .andWhere({ branch });
 
     const [files, directories] = await Promise.all([fileQuery, dirQuery]);
@@ -239,12 +240,12 @@ async function getIndexingStatus(req: FlatRequest, res: Response): Promise<void>
     // Count files and directories (filtered by branch)
     const [fileStats, dirStats] = await Promise.all([
       db('file_summaries')
-        .where('path', 'LIKE', `${repoPrefix}%`)
+        .whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(repoPrefix)}%`, '\\'])
         .andWhere({ branch })
         .count('* as count')
         .first(),
       db('directory_summaries')
-        .where('path', 'LIKE', `${repoPrefix}%`)
+        .whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(repoPrefix)}%`, '\\'])
         .andWhere({ branch })
         .count('* as count')
         .first()

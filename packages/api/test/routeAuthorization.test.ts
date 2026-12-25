@@ -32,6 +32,9 @@ function createAuthorizationTestApp(operatorRateLimiter: RequestHandler = create
     const role = req.header('x-test-role');
     const admin = role === 'admin';
     const demo = role === 'demo';
+    req.authenticationMethod = 'session';
+    req.user = { id: '13' } as Express.User;
+    req.isAuthenticated = (() => true) as typeof req.isAuthenticated;
     req.authorization = {
       role: admin ? 'admin' : 'member',
       permissions: admin
@@ -104,6 +107,9 @@ const managementRequests = [
   ['POST', '/api/config/visual-preview-auth'],
   ['PUT', '/api/config/visual-preview-auth/token'],
   ['DELETE', '/api/config/visual-preview-auth'],
+  ['GET', '/api/agent-runtime/repository-image-sources/m1'],
+  ['GET', '/api/agent-runtime/repository-image-sources/m1/decision'],
+  ['POST', '/api/agent-runtime/repository-image-sources/m1/decision'],
   ['GET', '/api/agent-runtime/packages'],
   ['POST', '/api/agent-runtime/packages/verify'],
   ['GET', '/api/agents/codex/images'],

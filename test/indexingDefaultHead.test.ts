@@ -45,6 +45,7 @@ const release = await git(writer, 'rev-parse', 'HEAD');
 await git(writer, 'push', `file://${remote}`, 'release');
 await fs.mkdir(path.dirname(shared), { recursive: true });
 await git(root, 'clone', '--depth=1', '--branch=release', `file://${remote}`, shared);
+const initialRefspec = await git(shared, 'config', '--get-all', 'remote.origin.fetch');
 const { fetchLatestChanges } = await import('../packages/core/src/git/fetchOperations.js');
 const { resolveIndexingRevision } = await import('../packages/core/src/services/relevance/summaryRevisionTree.js');
 const fetch = (branch?: string) => fetchLatestChanges({ owner, repoName, branch, authToken: 'unused-fixture-token' });
@@ -56,6 +57,7 @@ test('HEAD preparation tracks the advertised default even when the shared clone 
   assert.equal((await resolveIndexingRevision(shared, 'HEAD')).hash, main);
   assert.equal((await resolveIndexingRevision(shared, 'release')).hash, release);
   assert.equal(await git(shared, 'symbolic-ref', '--short', 'HEAD'), 'release');
+  assert.equal(await git(shared, 'config', '--get-all', 'remote.origin.fetch'), initialRefspec);
 });
 
 test('changed advertised default branch is refreshed and an unadvertised default fails closed', async () => {
@@ -74,4 +76,26 @@ test('explicit branch preparation fails for a missing head and does not change t
   assert.equal((await resolveIndexingRevision(shared, 'main')).hash, main);
   assert.equal((await fetch('missing')).success, false);
   assert.equal(await git(shared, 'symbolic-ref', 'refs/remotes/origin/HEAD'), 'refs/remotes/origin/release');
+});
+
+// Regression for the clone recovery/indexing interaction: a branch discovered
+// as default outside the initial refspec must refresh while advertised, then
+// cease to be an obligation after the default changes and the old branch dies.
+test('transient default tracking refreshes moved commits and does not poison ordinary fetch after branch deletion', async () => {
+  await git(remote, 'symbolic-ref', 'HEAD', 'refs/heads/main');
+  await git(writer, 'checkout', 'main');
+  await fs.writeFile(path.join(writer, 'notes'), 'updated main fixture');
+  await git(writer, 'commit', '-am', 'Move transient default');
+  const moved = await git(writer, 'rev-parse', 'HEAD');
+  await git(writer, 'push', `file://${remote}`, 'main');
+  assert.equal((await fetch()).success, true);
+  assert.equal((await resolveIndexingRevision(shared, 'HEAD')).hash, moved);
+  assert.equal(await git(shared, 'config', '--get-all', 'remote.origin.fetch'), initialRefspec);
+
+  await git(remote, 'symbolic-ref', 'HEAD', 'refs/heads/release');
+  await git(writer, 'push', `file://${remote}`, '--delete', 'main');
+  assert.equal((await fetch()).success, true);
+  assert.equal((await resolveIndexingRevision(shared, 'HEAD')).hash, release);
+  assert.equal((await fetch('main')).success, false, 'deleted branches cannot be indexed using stale transient refs');
+  assert.equal(await git(shared, 'config', '--get-all', 'remote.origin.fetch'), initialRefspec);
 });

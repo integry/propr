@@ -6,12 +6,14 @@ import { generateClaudePrompt, IssueRef, IssueDetails } from './prompts/promptGe
 import type { ExecutionResult } from './docker/dockerExecutor.js';
 import { renderDockerRunArgs } from '../agents/runtime/dockerRunArgs.js';
 import { buildClaudeServiceRunSpec } from './claudeServiceRunSpec.js';
-import { parseResetTimeFromMessage, calculateNextRoundHourPlus2Minutes } from '../utils/scheduling.js';
+import { parseResetTimeDetails, calculateNextRoundHourPlus2Minutes } from '../utils/scheduling.js';
 
 export class UsageLimitError extends Error {
     resetTimestamp: number;
     retryable: boolean;
     rawErrorMessage?: string;
+    /** A tiny delay avoids a tight retry loop if the provider still reports its elapsed minute. */
+    minimumRetryDelayMs?: number;
     /**
      * The stream parsed up to the usage-limit event: the turns, token usage and
      * cost the run consumed before it was stopped, so they can still be recorded.
@@ -287,9 +289,12 @@ function handleRateLimitError(jsonLine: JsonLineMessage): void {
         const textItem = jsonLine.message.content.find(item => item.type === 'text' && item.text);
         if (textItem) messageText = textItem.text || '';
     }
-    const resetTimestamp = parseResetTimeFromMessage(messageText) || calculateNextRoundHourPlus2Minutes();
+    const parsedReset = parseResetTimeDetails(messageText);
+    const resetTimestamp = parsedReset?.timestamp || calculateNextRoundHourPlus2Minutes();
     logger.warn({ messageText, resetTimestamp }, 'Claude rate limit reached (new format). Throwing specific error for requeue.');
-    throw new UsageLimitError(`Claude usage limit reached. Limit resets at timestamp ${resetTimestamp}.`, resetTimestamp, messageText || 'Rate limit reached');
+    const error = new UsageLimitError(`Claude usage limit reached. Limit resets at timestamp ${resetTimestamp}.`, resetTimestamp, messageText || 'Rate limit reached');
+    if (parsedReset?.recentlyElapsedTimeOnly) error.minimumRetryDelayMs = 15_000;
+    throw error;
 }
 
 function processConversationMessage(jsonLine: JsonLineMessage, claudeOutput: ClaudeOutput, messageTimestamps: Map<string, string>): void {

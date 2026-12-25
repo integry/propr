@@ -7,7 +7,6 @@ import path from 'path';
 import logger from '../utils/logger.js';
 import { setupAuthenticatedRemote } from './repoBranching.js';
 import { createHooklessGit } from './hooklessGit.js';
-import { serializeSharedConfigWrite, withGitLockRetry } from './configLock.js';
 import { resolveRepositoryClonePath } from './repositoryPaths.js';
 
 const CLONES_BASE_PATH = process.env.GIT_CLONES_BASE_PATH || "/tmp/git-processor/clones";
@@ -50,22 +49,14 @@ async function resetCurrentBranchToRemote(git: SimpleGit, owner: string, repoNam
 async function fetchTrackingBranch(git: SimpleGit, branch: string, authToken: string): Promise<void> {
     const source = `refs/heads/${branch}`;
     await git.raw(['check-ref-format', source]);
+    // A one-off requested or advertised branch must not become a permanent
+    // fetch obligation: a later deletion would break ordinary fetches.
     const refspec = `+${source}:refs/remotes/origin/${branch}`;
     const tracking = `refs/remotes/origin/${branch}`;
     const existing = (await git.raw(['show-ref', '--verify', '--hash', tracking]).catch(() => '')).trim();
     const shallow = !existing && (await git.raw(['rev-parse', '--is-shallow-repository'])).trim() === 'true';
     const depth = shallow && GIT_SHALLOW_CLONE_DEPTH ? [`--depth=${GIT_SHALLOW_CLONE_DEPTH}`] : [];
     await fetchWithObjectRecovery(git, () => git.fetch(['origin', '--prune', ...depth, refspec]), branch, authToken);
-    // Fetching a ref not listed in a single-branch clone's configuration may
-    // otherwise leave later fetches unable to refresh that tracked branch.
-    const hasMapping = async () => (await git.getConfig('remote.origin.fetch')).values.some(value =>
-        [refspec.slice(1), 'refs/heads/*:refs/remotes/origin/*'].includes(value.replace(/^\+/, '')));
-    if (await hasMapping()) return;
-    await serializeSharedConfigWrite(git, () => withGitLockRetry('updating remote tracking branch', async () => {
-        if (!await hasMapping()) {
-            await git.addConfig('remote.origin.fetch', refspec, true);
-        }
-    }));
 }
 
 /** Refresh origin/HEAD only from the remote's advertised symbolic HEAD. */

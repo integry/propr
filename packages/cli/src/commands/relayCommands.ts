@@ -9,6 +9,7 @@
  */
 
 import { Command } from "commander";
+import { identifierArgument, parseIdentifier } from "../utils/identifierArguments.js";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { validateRelayUrl, DEFAULT_PROPR_GH_RELAY_URL } from "@propr/shared";
@@ -135,7 +136,7 @@ Examples:
     .description("Mint a relay token and save it to the stack .env")
     .option("--root <dir>", "Stack root directory")
     .option("--url <url>", "Relay base URL incl. version prefix (e.g. https://relay/v1)")
-    .option("--installation <id>", "GitHub App installation id")
+    .option("--installation <id>", "GitHub App installation id", parseIdentifier)
     .option("--label <label>", "Label for the relay token (default: hostname)")
     .action(async (options: { root?: string; url?: string; installation?: string; label?: string }) => {
       try {
@@ -176,7 +177,7 @@ Examples:
     .description("List relay tokens for the installation")
     .option("--root <dir>", "Stack root directory")
     .option("--url <url>", "Relay base URL")
-    .option("--installation <id>", "GitHub App installation id")
+    .option("--installation <id>", "GitHub App installation id", parseIdentifier)
     .option("-j, --json", "Output raw JSON")
     .action(async (options: { root?: string; url?: string; installation?: string; json?: boolean }) => {
       try {
@@ -204,11 +205,12 @@ Examples:
     });
 
   relay
-    .command("revoke <token-id>")
+    .command("revoke")
+    .addArgument(identifierArgument("<token-id>"))
     .description("Revoke a relay token by id")
     .option("--root <dir>", "Stack root directory")
     .option("--url <url>", "Relay base URL")
-    .option("--installation <id>", "GitHub App installation id")
+    .option("--installation <id>", "GitHub App installation id", parseIdentifier)
     .action(async (tokenId: string, options: { root?: string; url?: string; installation?: string }) => {
       try {
         const ctx = await resolveContext(options);

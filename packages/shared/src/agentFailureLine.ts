@@ -1,3 +1,5 @@
+import { cappedText } from './text.js';
+
 // One bounded line naming why an agent run failed, never its raw container output.
 export const AGENT_FAILURE_LINE_MAX_CHARS = 500;
 
@@ -29,5 +31,5 @@ export function agentFailureLine(output: string): string {
     const searchErrorLine = candidates.length < lines.length || STACK_LOCATION.test(candidates[0] ?? '');
     const errorLine = searchErrorLine ? candidates.find(candidate => ERROR_LINE.test(candidate)) : undefined;
     const line = errorLine ?? candidates[0] ?? lines.at(-1) ?? '';
-    return line.length > AGENT_FAILURE_LINE_MAX_CHARS ? `${line.slice(0, AGENT_FAILURE_LINE_MAX_CHARS)}…` : line;
+    return line.length > AGENT_FAILURE_LINE_MAX_CHARS ? `${cappedText(line, AGENT_FAILURE_LINE_MAX_CHARS)}…` : line;
 }

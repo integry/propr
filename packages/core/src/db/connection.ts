@@ -8,6 +8,7 @@ import { applyDatabaseMigrations, assertDatabaseNotNewerThanCode, DatabaseNewerT
 import { DatabaseSnapshotError, snapshotDatabaseBeforeMigrations } from './databaseSnapshot.js';
 import { installSqliteRetry } from './sqliteRetry.js';
 import { assertRelativeDatabaseOnDataMount } from './dataMountGuard.js';
+import { registerSqliteTextSearch, type SqliteTextSearchConnection } from './sqliteTextSearch.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,7 +25,7 @@ function getSqliteBusyTimeoutMs(): number {
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_SQLITE_BUSY_TIMEOUT_MS;
 }
 
-export function configureSqliteConnection(conn: BetterSqliteConnection): void {
+export function configureSqliteConnection(conn: BetterSqliteConnection & SqliteTextSearchConnection): void {
     conn.pragma(`busy_timeout = ${getSqliteBusyTimeoutMs()}`);
     conn.pragma('journal_mode = WAL');
     conn.pragma('synchronous = NORMAL');
@@ -37,10 +38,11 @@ export function configureSqliteConnection(conn: BetterSqliteConnection): void {
     if (conn.pragma('recursive_triggers', { simple: true }) !== 1) {
         throw new Error('SQLite recursive_triggers pragma must be enabled');
     }
+    registerSqliteTextSearch(conn);
 }
 
 export function configurePooledSqliteConnection(
-    conn: BetterSqliteConnection,
+    conn: BetterSqliteConnection & SqliteTextSearchConnection,
     done: (err: Error | null, connection?: BetterSqliteConnection) => void
 ): void {
     try {
