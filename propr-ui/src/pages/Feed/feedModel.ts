@@ -1,4 +1,5 @@
 import type { Notification, NotificationKind } from '@propr/shared';
+import { formatDayHeading } from '../../utils/dateFormat';
 import { compareNewestFirst, notificationRepository } from '../inboxUtils';
 
 export interface FeedGroup {
@@ -109,7 +110,7 @@ export function feedDayLabel(timestamp: string, now = new Date()): string {
   const yesterday = new Date(now);
   yesterday.setDate(yesterday.getDate() - 1);
   if (dayKey(date) === dayKey(yesterday)) return 'Yesterday';
-  return new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short', ...(date.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }) }).format(date);
+  return formatDayHeading(date, date.getFullYear() !== now.getFullYear());
 }
 
 export interface FeedDay { key: string; label: string; groups: FeedGroup[] }

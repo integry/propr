@@ -41,6 +41,11 @@ export function formatShortDate(value: DateInput, options: { timeZone?: string }
   return date ? dateFormatter({ month: 'short', day: 'numeric', ...options }).format(date) : '';
 }
 
+/** Calendar section heading in the viewer's locale, e.g. `Tue, Nov 2`. */
+export function formatDayHeading(date: Date, includeYear: boolean): string {
+  return dateFormatter({ weekday: 'short', day: 'numeric', month: 'short', ...(includeYear ? { year: 'numeric' } : {}) }).format(date);
+}
+
 /** A precise reset deadline, e.g. `Dec 16 at 16:00 UTC`. Keep nonzero seconds. */
 export function formatResetDeadline(value: DateInput): string {
   const date = parseDate(value);

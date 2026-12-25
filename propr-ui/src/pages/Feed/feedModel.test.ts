@@ -53,6 +53,15 @@ describe('Feed subjects and current decisions', () => {
     expect(currentTaskAttention(request, group)).toBe(UNVERIFIED);
   });
 
+  it('uses the local calendar for older headings and only includes the year across years', () => {
+    const now = new Date(2026, 0, 5, 0, 5);
+    const sameYear = new Date(2026, 0, 2, 23, 55);
+    const priorYear = new Date(2025, 11, 31, 23, 55);
+    const options = { weekday: 'short', day: 'numeric', month: 'short' } as const;
+    expect(feedDayLabel(sameYear.toISOString(), now)).toBe(new Intl.DateTimeFormat(undefined, options).format(sameYear));
+    expect(feedDayLabel(priorYear.toISOString(), now)).toBe(new Intl.DateTimeFormat(undefined, { ...options, year: 'numeric' }).format(priorYear));
+  });
+
   it('does not infer attention from unavailable subjects and uses local day labels', () => {
     const [feed] = groupFeedEvents([event('retry', latest, 'old')]);
     expect(currentTaskAttention(attentionRequest(feed)!, null)).toBe(UNVERIFIED);
