@@ -1,7 +1,7 @@
 /**
  * Stage 1b: deterministic raw-tarball artifact primitive, NOT a pnpm store.
  * No tar extraction, package-manager execution, proxy/socket, registry client
- * or runtime launch. A future separately isolated fetch transport supplies
+ * or runtime launch. A separate trusted registry ingress supplies
  * bounded streams for the exact public package plan. Nothing wires this into
  * the persistent volume manager or provider runtime yet.
  */
@@ -22,8 +22,9 @@ const MAX_CHUNKS = 8192;
 const READ_CHUNK_BYTES = 64 * 1024;
 const DEADLINE_MS = 180_000;
 const SHA256 = /^[a-f0-9]{64}$/;
+const createdArtifacts = new WeakMap<DependencySeedArtifact, { filename: string; created: Stats }>();
 
-/** Trusted future transport: exact validated public URL, no ambient config,
+/** Trusted transport: exact validated public URL, no ambient config,
  * redirects, auth, proxy, app network or unbounded buffering; must obey signal
  * and close/revoke its stream. The primitive itself performs no networking. */
 export interface PublicPnpmTarballSource {
@@ -174,6 +175,19 @@ async function removeOwnFile(filename: string, created: Stats): Promise<void> {
 }
 
 /**
+ * Roll back only a receipt actually issued by this process, and only its
+ * original regular inode. A caller cannot supply a path or forge deletion
+ * authority from a copied digest/size. Used when a higher-level producer
+ * loses cancellation/ownership immediately after the writer returns.
+ */
+export async function discardCreatedPublicPnpmSeedArtifact(artifact: DependencySeedArtifact): Promise<void> {
+    const proof = createdArtifacts.get(artifact);
+    if (!proof) return;
+    createdArtifacts.delete(artifact);
+    await removeOwnFile(proof.filename, proof.created);
+}
+
+/**
  * Create a new fixed artifact, bounded before every physical write. Layout:
  * magic, uint32 manifest length, exact canonical plan bytes, then one uint32
  * length and raw verified gzip stream per package in plan order. No partial
@@ -209,12 +223,13 @@ export async function createPublicPnpmSeedArtifact(directory: string, plan: Publ
         signal.throwIfAborted();
         const named = await fs.lstat(filename);
         requireArtifact(safeFile(named, limit) && named.dev === final.dev && named.ino === final.ino && named.size === final.size);
-        const attestation = { digest: writer.digest.digest('hex'), bytes: writer.bytes };
+        const attestation = Object.freeze({ digest: writer.digest.digest('hex'), bytes: writer.bytes });
         // Prove actual on-disk bytes, not just intended writes. The verifier
         // uses the same fixed deadline and never extracts archive contents.
         const verified = await verifyPublicPnpmSeedArtifact(root, plan, attestation, { maxBytes: limit, signal });
         signal.throwIfAborted();
         requireArtifact(verified);
+        createdArtifacts.set(attestation, { filename, created });
         return attestation;
     } catch {
         await handle?.close().catch(() => undefined);
