@@ -6,7 +6,10 @@ import express from 'express';
 import knex from 'knex';
 import { closeConnection } from '@propr/core';
 import { up, down } from '../../core/src/db/migrations/20261225000000_repository_image_source_decisions.js';
-import { inspectImageSource, type ImageMonitor } from '../services/repositoryImageSource.js';
+import { inspectImageSource, ImageSourceError, type ImageMonitor } from '../services/repositoryImageSource.js';
+import { proveImageSourceAccess } from '../services/repositoryImageSourceAccess.js';
+import type { Request } from 'express';
+import type { Octokit } from '@octokit/core';
 import { createRepositoryImageSourceRoutes } from '../routes/repositoryImageSourceRoutes.js';
 import { repositoryImageSourceRouteEntries } from '../repositoryImageSourceRouteRegistry.js';
 import { registerRouteEntries } from '../routeRegistry.js';
@@ -14,7 +17,8 @@ import { registerRouteEntries } from '../routeRegistry.js';
 after(closeConnection);
 const monitor = { id: 'm1', name: 'lab/demo', baseBranch: 'release/v1', enabled: true };
 const commit = 'c'.repeat(40), tree = 'd'.repeat(40), dir = 'e'.repeat(40);
-type Client = NonNullable<Parameters<typeof inspectImageSource>[1]>;
+type Client = NonNullable<Parameters<typeof inspectImageSource>[2]>;
+const userIdentity = { repositoryId: '12', repositoryNodeId: 'node-repo' };
 type Fixture = Partial<{
   authId: number | null; installId: number; repoId: number; defaultBranch: string; branch: string; changedHead: boolean;
   commit: string; rootMode: string; mode: string; absent: boolean; truncated: boolean; size: number;
@@ -60,19 +64,19 @@ function github(o: Fixture = {}) {
 }
 
 test('inspection uses exact heads and immutable trees, never returns private file bytes', async () => {
-  const a = await inspectImageSource(monitor, github().client);
+  const a = await inspectImageSource(monitor, userIdentity, github().client);
   assert.equal(a.commit, commit); assert.equal(a.tree, tree);
   assert.equal(a.sourceDigest, createHash('sha256').update('# fixture only\n').digest('hex'));
   assert.equal(a.reviewUrl, 'https://github.com/lab/demo/blob/' + commit + '/.propr/Dockerfile');
   assert.ok(!JSON.stringify(a).includes('# fixture'));
-  const b = await inspectImageSource(monitor, github({ commit: 'a'.repeat(40) }).client);
+  const b = await inspectImageSource(monitor, userIdentity, github({ commit: 'a'.repeat(40) }).client);
   assert.equal(a.sourceKey, b.sourceKey);
   for (const [m, f] of [
     [{ ...monitor, id: 'm2' }, {}],
     [monitor, { installId: 32, authId: 32 }], [monitor, { repoId: 13 }],
     [monitor, { content: Buffer.from('# fixture only\r\n') }],
     [{ ...monitor, baseBranch: undefined }, { branch: 'main' }],
-  ] as [ImageMonitor, Fixture][]) assert.notEqual((await inspectImageSource(m, github(f).client)).sourceKey, a.sourceKey);
+  ] as [ImageMonitor, Fixture][]) assert.notEqual((await inspectImageSource(m, { ...userIdentity, repositoryId: String(f.repoId ?? 12) }, github(f).client)).sourceKey, a.sourceKey);
 });
 for (const [reason, fixture] of Object.entries({
   relayMissingIdentity: { authId: null }, wrongInstallation: { installId: 44 }, tag: { refType: 'tag' },
@@ -84,7 +88,7 @@ for (const [reason, fixture] of Object.entries({
 })) {
   test('inspection refuses ' + reason, async () => {
     const { client, calls } = github(fixture);
-    await assert.rejects(inspectImageSource(monitor, client));
+    await assert.rejects(inspectImageSource(monitor, userIdentity, client));
     if (['relayMissingIdentity', 'tag', 'fileSymlink', 'submodule', 'huge'].includes(reason)) {
       assert.ok(!calls.some(call => call.includes('/git/blobs/')));
     }
@@ -100,10 +104,10 @@ async function setup() {
     key: 'repos_to_monitor', value: JSON.stringify(items),
   }).onConflict('key').merge();
   await setMonitors([monitor]); await up(database);
-  let onInspect = async () => {}; let allowed = true; let f: Fixture = {}; let count = 0;
+  let onInspect = async () => {}; let allowed = true; let f: Fixture = {}; let count = 0; let userRepoId = '12'; let userNode = 'node-repo';
   const routes = createRepositoryImageSourceRoutes({ database, frontendUrl: 'https://ui.test.invalid',
-    verifyRepo: async () => { if (!allowed) throw Error(); return monitor.name; },
-    inspect: async m => { count++; const r = await inspectImageSource(m, github(f).client); await onInspect(); return r; },
+    proveAccess: async () => { if (!allowed) throw new ImageSourceError(403, "User repo grant revoked"); return { repositoryId: userRepoId, repositoryNodeId: userNode }; },
+    inspect: async (m, identity) => { count++; const r = await inspectImageSource(m, identity, github(f).client); await onInspect(); return r; },
   });
   const app = express(); app.use(express.json());
   app.use((req, _res, next) => {
@@ -123,8 +127,8 @@ async function setup() {
     return { status: r.status, data: await r.json() };
   };
   return { req, database, setMonitors, inspections: () => count, fixture: (v: Fixture) => { f = v; },
-    during: (fn: typeof onInspect) => { onInspect = fn; }, repoAccess: (v: boolean) => { allowed = v; },
-    close: async () => { await new Promise<void>((ok, fail) => server.close(e => e ? fail(e) : ok())); await down(database); await database.destroy(); } };
+    during: (fn: typeof onInspect) => { onInspect = fn; }, repoAccess: (v: boolean) => { allowed = v; }, userIdentity: (id: string, node = "node-repo") => { userRepoId = id; userNode = node; },
+    close: async () => { await new Promise<void>((ok, fail) => server.close(e => e ? fail(e) : ok())); await database.destroy(); } };
 }
 
 test('only a durable runtime administrator session with repository access may inspect or approve', async () => {
@@ -181,4 +185,77 @@ test('demotion and retarget during the GitHub read prevent any decision being st
     assert.equal((await h.req('/decision', approve)).status, 403);
     assert.deepEqual(await h.database('repository_image_source_decisions'), []);
   } finally { await h.close(); }
+});
+
+test('installation-token discovery stops before reading any Git object of a replacement repository', async () => {
+  const { client, calls } = github({ repoId: 99 });
+  await assert.rejects(inspectImageSource(monitor, userIdentity, client), { status: 403 });
+  assert.ok(calls.every(r => !r.includes('/git/') && r !== 'graphql'));
+});
+
+test('the immutable user OAuth identity must match before and after discovery', async () => {
+  const h = await setup();
+  try {
+    const source = (await h.req()).data.source;
+    const approve = { action: 'approve', expectedGeneration: 0, sourceKey: source.sourceKey };
+    h.fixture({ repoId: 99 });
+    assert.equal((await h.req()).status, 403);
+    assert.equal((await h.req('/decision', approve)).status, 403);
+    h.fixture({});
+    for (const change of [
+      () => h.repoAccess(false),
+      () => h.userIdentity('99'),
+      () => h.userIdentity('12', 'replacement-node'),
+    ]) {
+      h.during(async () => change());
+      for (const body of [undefined, approve]) {
+        h.repoAccess(true); h.userIdentity('12');
+        const result = await h.req(body ? '/decision' : '', body);
+        assert.equal(result.status, 403);
+        assert.equal(result.data.source, undefined);
+      }
+    }
+    assert.deepEqual(await h.database('repository_image_source_decisions'), []);
+  } finally { await h.close(); }
+});
+
+test('empty migrations can roll back; a populated generation ledger cannot be erased by down/up', async () => {
+  const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  try {
+    await up(database); await down(database);
+    assert.equal(await database.schema.hasTable('repository_image_source_decisions'), false);
+    await up(database);
+    const rows = [{ monitored_id: 'm', generation: 1, action: 'approve', actor_id: '13', provenance: '{}' },
+      { monitored_id: 'm', generation: 2, action: 'revoke', actor_id: '13', provenance: null }];
+    await database('repository_image_source_decisions').insert(rows);
+    await assert.rejects(down(database), /Cannot roll back/);
+    const stored = await database('repository_image_source_decisions').select('monitored_id', 'generation', 'action', 'actor_id', 'provenance').orderBy('generation');
+    assert.deepEqual(stored, rows);
+  } finally { await database.destroy(); }
+});
+
+test('user identity proof uses a fresh OAuth-token request and refuses redirected or missing identities', async () => {
+  const request = { user: { accessToken: 'synthetic-only' }, authenticationMethod: 'session' } as Request;
+  let metadata = { id: 12, node_id: 'node-repo', full_name: 'lab/demo' };
+  let reads = 0;
+  let revoked = false;
+  const client = (token: string) => {
+    assert.equal(token, 'synthetic-only');
+    return { async request(endpoint: string, args: { owner: string; repo: string }) {
+      reads++;
+      assert.equal(endpoint, 'GET /repos/{owner}/{repo}');
+      assert.equal(args.owner, 'lab'); assert.equal(args.repo, 'demo');
+      if (revoked) throw new Error('Revoked synthetic user grant');
+      return { data: metadata };
+    } } as unknown as Octokit;
+  };
+  assert.deepEqual(await proveImageSourceAccess(request, monitor.name, client), { repositoryId: '12', repositoryNodeId: 'node-repo' });
+  assert.deepEqual(await proveImageSourceAccess(request, monitor.name, client), { repositoryId: '12', repositoryNodeId: 'node-repo' });
+  assert.equal(reads, 2);
+  metadata = { ...metadata, full_name: 'new-owner/demo' };
+  await assert.rejects(proveImageSourceAccess(request, monitor.name, client), { status: 403 });
+  metadata = { ...metadata, full_name: 'lab/demo', node_id: '' };
+  await assert.rejects(proveImageSourceAccess(request, monitor.name, client), { status: 403 });
+  revoked = true;
+  await assert.rejects(proveImageSourceAccess(request, monitor.name, client), { status: 403 });
 });

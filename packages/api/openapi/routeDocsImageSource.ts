@@ -14,7 +14,7 @@ const state = z.object({
 const status = component('RepositoryImageSourceDecision', state);
 const source = component('RepositoryImageSourceInspection', state.extend({
   matchesLastSourceApproval: z.boolean(),
-  source: z.object({ repositoryId: z.string(), installationId: z.string(), baseBranch: z.string(),
+  source: z.object({ repositoryId: z.string(), repositoryNodeId: z.string(), installationId: z.string(), baseBranch: z.string(),
     monitoredRepositoryId: z.string(), repository: z.string(), path: z.literal('.propr/Dockerfile'),
     commit: z.string(), tree: z.string(), blob: z.string(), sourceDigest: digest, sourceKey: digest, reviewUrl: z.string() }),
 }));

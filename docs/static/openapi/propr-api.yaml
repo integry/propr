@@ -22943,6 +22943,8 @@ components:
           properties:
             repositoryId:
               type: string
+            repositoryNodeId:
+              type: string
             installationId:
               type: string
             baseBranch:
@@ -22970,6 +22972,7 @@ components:
               type: string
           required:
             - repositoryId
+            - repositoryNodeId
             - installationId
             - baseBranch
             - monitoredRepositoryId

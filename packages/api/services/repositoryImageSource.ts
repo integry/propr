@@ -16,6 +16,14 @@ function integerId(id: unknown): string {
   if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1) return invalid();
   return String(id);
 }
+export interface ImageRepositoryIdentity { repositoryId: string; repositoryNodeId: string }
+export function readImageRepositoryIdentity(data: { id: number; node_id: string; full_name: string }, name: string): ImageRepositoryIdentity {
+  if (data.full_name.toLowerCase() !== name.toLowerCase() || typeof data.node_id !== 'string' || !data.node_id) return invalid();
+  return { repositoryId: integerId(data.id), repositoryNodeId: data.node_id };
+}
+export function sameImageRepository(a: ImageRepositoryIdentity, b: ImageRepositoryIdentity): boolean {
+  return a.repositoryId === b.repositoryId && a.repositoryNodeId === b.repositoryNodeId;
+}
 function exactEntry(tree: { sha: string; truncated: boolean; tree: GitEntry[] }, sha: string, name: string) {
   if (tree.sha !== sha || tree.truncated !== false) return invalid();
   const matches = tree.tree.filter(e => e.path === name);
@@ -43,7 +51,8 @@ export function enabledImageMonitor(rows: readonly ImageMonitor[], id: string): 
 }
 
 /** No contents endpoint, symlink dereference, default/tag fallback, archive, checkout, or running repository code. */
-export async function inspectImageSource(monitor: ImageMonitor, client?: Octokit) {
+export async function inspectImageSource(monitor: ImageMonitor, userIdentity: ImageRepositoryIdentity, client?: Octokit) {
+  if (!userIdentity?.repositoryId || !userIdentity.repositoryNodeId) throw new ImageSourceError(403, 'Exact repository read access could not be verified.');
   const api = client ?? await getAuthenticatedOctokit();
   enabledImageMonitor([monitor], monitor.id);
   const [owner, repo] = monitor.name.split('/');
@@ -58,11 +67,12 @@ export async function inspectImageSource(monitor: ImageMonitor, client?: Octokit
     const [metadata, installed] = await Promise.all([
       api.request('GET /repos/{owner}/{repo}', args), api.request('GET /repos/{owner}/{repo}/installation', args),
     ]);
-    if (installed.data.id !== auth.installationId || installed.data.suspended_at ||
-        metadata.data.full_name.toLowerCase() !== monitor.name.toLowerCase() || !metadata.data.node_id) return invalid();
+    const metadataIdentity = readImageRepositoryIdentity(metadata.data, monitor.name);
+    if (!sameImageRepository(metadataIdentity, userIdentity)) throw new ImageSourceError(403, 'Exact repository read access could not be verified.');
+    if (installed.data.id !== auth.installationId || installed.data.suspended_at) return invalid();
     const baseBranch = monitor.baseBranch ?? metadata.data.default_branch;
     if (!baseBranch || baseBranch !== baseBranch.trim() || baseBranch.length > 255 || baseBranch.startsWith('refs/')) return invalid();
-    return { repositoryNodeId: metadata.data.node_id, repositoryId: integerId(metadata.data.id), installationId: integerId(installed.data.id), baseBranch };
+    return { ...metadataIdentity, installationId: integerId(installed.data.id), baseBranch };
   }
   const scope = await identity();
   async function head() {
@@ -97,9 +107,9 @@ export async function inspectImageSource(monitor: ImageMonitor, client?: Octokit
   // An unrelated commit on the same branch may preserve exactly the same recipe.
   // No build context, effective base, runner, builder policy or output is approved by this key.
   const sourceKey = createHash('sha256').update(JSON.stringify([
-    'propr/image-source-only/v1', monitor.id, scope.repositoryId, scope.installationId, scope.baseBranch, path, sourceDigest,
+    'propr/image-source-only/v1', monitor.id, scope.repositoryId, scope.repositoryNodeId, scope.installationId, scope.baseBranch, path, sourceDigest,
   ])).digest('hex');
-  return { repositoryId: scope.repositoryId, installationId: scope.installationId, baseBranch: scope.baseBranch, monitoredRepositoryId: monitor.id, repository: monitor.name, path, commit,
+  return { repositoryId: scope.repositoryId, repositoryNodeId: scope.repositoryNodeId, installationId: scope.installationId, baseBranch: scope.baseBranch, monitoredRepositoryId: monitor.id, repository: monitor.name, path, commit,
     tree: record.tree.sha, blob: file.sha, sourceDigest, sourceKey,
     reviewUrl: `https://github.com/${monitor.name}/blob/${commit}/${path}` };
 }

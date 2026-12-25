@@ -47,8 +47,8 @@ test('Git object walk inspects only the recipe on the exact branch, not the simu
         const bytes = execFileSync('git', ['cat-file', 'blob', p.file_sha], { cwd, env });
         return { data: { sha: p.file_sha, encoding: 'base64', size: bytes.length, content: bytes.toString('base64') } };
       },
-    } as unknown as NonNullable<Parameters<typeof inspectImageSource>[1]>;
-    const source = await inspectImageSource({ id: 'm', name: 'fixture/repo', enabled: true }, client);
+    } as unknown as NonNullable<Parameters<typeof inspectImageSource>[2]>;
+    const source = await inspectImageSource({ id: 'm', name: 'fixture/repo', enabled: true }, { repositoryId: '15', repositoryNodeId: 'repository-node-15' }, client);
     assert.deepEqual([source.commit, source.tree, source.blob], [base.commit, base.root, base.file]);
     assert.notEqual(source.blob, pr.file);
     assert.equal(source.sourceDigest, createHash('sha256').update(recipe).digest('hex'));

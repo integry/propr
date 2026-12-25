@@ -3062,6 +3062,7 @@ export interface RepositoryImageSourceInspection {
   matchesLastSourceApproval: boolean;
   source: {
     repositoryId: string;
+    repositoryNodeId: string;
     installationId: string;
     baseBranch: string;
     monitoredRepositoryId: string;

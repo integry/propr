@@ -11,5 +11,8 @@ export async function up(knex) {
   });
 }
 export async function down(knex) {
+  if (await knex('repository_image_source_decisions').first('monitored_id')) {
+    throw new Error('Cannot roll back repository image source decision history. Preserve the current database and use the supported snapshot rollback procedure.');
+  }
   await knex.schema.dropTableIfExists('repository_image_source_decisions');
 }

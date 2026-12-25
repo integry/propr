@@ -4,8 +4,8 @@ import type { Knex } from 'knex';
 import { db, getConfigWithClient } from '@propr/core';
 import { sourceDecisionInput } from '../openapi/routeDocsImageSource.js';
 import { resolveDurableInstanceAuthorization } from '../authorization.js';
-import { createRepositoryScopeResolver } from '../repositoryScope.js';
-import { enabledImageMonitor, ImageSourceError, inspectImageSource, type ImageMonitor } from '../services/repositoryImageSource.js';
+import { proveImageSourceAccess } from '../services/repositoryImageSourceAccess.js';
+import { enabledImageMonitor, ImageSourceError, inspectImageSource, sameImageRepository, type ImageMonitor } from '../services/repositoryImageSource.js';
 
 const ledger = 'repository_image_source_decisions';
 type Candidate = Awaited<ReturnType<typeof inspectImageSource>>;
@@ -42,7 +42,7 @@ function fail(res: Response, error: unknown) {
   return res.status(503).json({ error: 'Repository image source verification is unavailable.' });
 }
 export function createRepositoryImageSourceRoutes({
-  frontendUrl = process.env.FRONTEND_URL, database = db, inspect = inspectImageSource, verifyRepo = createRepositoryScopeResolver({ accessCacheTtlMs: 0 }),
+  frontendUrl = process.env.FRONTEND_URL, database = db, inspect = inspectImageSource, proveAccess = proveImageSourceAccess,
 } = {}) {
   function origin(req: Request) {
     if ((req.method === 'POST' || req.get('origin') !== undefined) && !isTrustedApprovalOrigin(req.get('origin'), frontendUrl)) {
@@ -51,9 +51,19 @@ export function createRepositoryImageSourceRoutes({
   }
   async function discover(req: Request, id: string) {
     const monitor = await monitored(database, id);
-    try { await verifyRepo(req, monitor.name, { allowAll: false, enabledOnly: true }); }
-    catch { throw new ImageSourceError(403, 'Repository read access could not be verified.'); }
-    const source = await inspect(monitor);
+    const userIdentity = await proveAccess(req, monitor.name);
+    let source: Candidate;
+    try {
+      source = await inspect(monitor, userIdentity);
+    } catch (error) {
+      // Even absence/error details must not disclose a repo after user authorization changed.
+      if (!sameImageRepository(userIdentity, await proveAccess(req, monitor.name))) throw new ImageSourceError(403, 'Exact repository read access could not be verified.');
+      throw error;
+    }
+    const currentAccess = await proveAccess(req, monitor.name);
+    if (!sameImageRepository(source, userIdentity) || !sameImageRepository(source, currentAccess)) {
+      throw new ImageSourceError(403, 'Exact repository read access could not be verified.');
+    }
     return { monitor, source };
   }
   // Re-read local authority and exact config inside the same transaction that records the decision;
