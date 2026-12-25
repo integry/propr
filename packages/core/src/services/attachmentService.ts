@@ -1,4 +1,3 @@
-import sharp from 'sharp';
 import fs from 'fs-extra';
 import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
@@ -6,6 +5,8 @@ import { db } from '../db/connection.js';
 import type { Logger } from 'pino';
 import { decodeUploadedText } from './attachmentText.js';
 import { fetchRemoteImage } from './remoteImageFetch.js';
+import { AttachmentContentValidationError } from './attachmentContentValidation.js';
+import { writeOptimizedImage, type ImageOptimizationInput } from './attachmentImage.js';
 
 type ImageOptimizationLogger = {
   debug?: (obj: unknown, msg?: string) => void;
@@ -19,7 +20,6 @@ const UUID_PATH_SEGMENT_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 const MAX_IMAGE_DIMENSION = 1024;
 const IMAGE_QUALITY = 80; // WebP quality (0-100)
 const DEFAULT_MAX_OPTIMIZED_IMAGE_BYTES = 512 * 1024;
-const MAX_IMAGE_INPUT_PIXELS = 4096 * 4096;
 const IMAGE_OPTIMIZATION_STEPS = [
   { dimension: MAX_IMAGE_DIMENSION, quality: IMAGE_QUALITY },
   { dimension: 768, quality: 75 },
@@ -54,7 +54,7 @@ function getMaxOptimizedImageBytes(maxBytes?: number): number {
 }
 
 async function optimizeImageForContext(
-  input: string | Buffer,
+  input: ImageOptimizationInput,
   finalPath: string,
   logger?: ImageOptimizationLogger,
   maxBytesOverride?: number
@@ -63,15 +63,7 @@ async function optimizeImageForContext(
   let lastResult: { size: number; dimension: number; quality: number; withinLimit: boolean } | null = null;
 
   for (const step of IMAGE_OPTIMIZATION_STEPS) {
-    await sharp(input, { limitInputPixels: MAX_IMAGE_INPUT_PIXELS })
-      .resize({
-        width: step.dimension,
-        height: step.dimension,
-        fit: 'inside',
-        withoutEnlargement: true
-      })
-      .webp({ quality: step.quality })
-      .toFile(finalPath);
+    await writeOptimizedImage(input, finalPath, step);
 
     const stats = await fs.stat(finalPath);
     lastResult = {
@@ -306,16 +298,16 @@ export class AttachmentService {
       const fileId = uuidv4();
       const ext = path.extname(originalName).toLowerCase();
       if (isBinaryType(file.mimetype, ext)) {
-        throw new Error('Binary files are not supported. Please upload images or text files only.');
+        throw new AttachmentContentValidationError('Binary files are not supported. Please upload images or text files only.');
       }
 
       const isImage = isImageType(file.mimetype, ext);
       const isText = isTextType(file.mimetype, ext);
       if (options.planImport && (isImage || !isText || ext === '.pdf')) {
-        throw new Error('Unsupported file type. Upload a text file to import a plan.');
+        throw new AttachmentContentValidationError('Unsupported file type. Upload a text file to import a plan.');
       }
       if (!isImage && !isText) {
-        throw new Error(`Unsupported file type: ${file.mimetype}. Please upload images or text files.`);
+        throw new AttachmentContentValidationError(`Unsupported file type: ${file.mimetype}. Please upload images or text files.`);
       }
 
       await fs.ensureDir(draftDir);
@@ -324,7 +316,7 @@ export class AttachmentService {
       let fileSize = 0;
 
       if (isImage) {
-        const optimization = await optimizeImageForContext(tempPath, finalPath);
+        const optimization = await optimizeImageForContext({ uploadedImage: await fs.readFile(tempPath) }, finalPath);
         fileSize = optimization.size;
         tokenEstimate = calculateImageTokenEstimate(fileSize);
       } else {

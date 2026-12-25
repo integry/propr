@@ -315,6 +315,7 @@ export { executeDraft, ensureEpicPR, generateEpicBranchName, isEpicBranch, EPIC_
 export type { IssueLink, ExecutionResult, EpicPRResult, EnsureEpicPROptions } from './services/taskExecutionService.js';
 export { validateAttachmentBaseUrlConfig } from './services/taskExecutionHelpers.js';
 export { AttachmentService } from './services/attachmentService.js';
+export { AttachmentContentValidationError } from './services/attachmentContentValidation.js';
 export type { Attachment, MulterFile } from './services/attachmentService.js';
 export * from './services/visualPreviewService.js';
 export * from './services/publishedVisualPreviewService.js';
