@@ -94,17 +94,36 @@ export async function worktreeGitDir(worktreePath: string): Promise<string | nul
     }
 }
 
+/** Require the checkout and its private Git directory to identify the same
+ * linked-worktree registration. A standalone --separate-git-dir repository
+ * also has a regular .git pointer, but has no distinct worktree admin dir. */
+async function linkedCheckoutIdentity(worktreePath: string): Promise<{ gitDir: string; commonDir: string } | null> {
+    const marker = await worktreeGitDir(worktreePath);
+    if (!marker) return null;
+    const [topLevel, absoluteGitDir, absoluteCommonDir] = (await git(worktreePath,
+        ['rev-parse', '--path-format=absolute', '--show-toplevel', '--absolute-git-dir', '--git-common-dir']))
+        .trim().split('\n');
+    const checkout = await fs.realpath(worktreePath);
+    if (await fs.realpath(topLevel) !== checkout) return null;
+    const gitDir = await fs.realpath(absoluteGitDir);
+    const commonDir = await fs.realpath(absoluteCommonDir);
+    if (await fs.realpath(marker) !== gitDir || gitDir === commonDir
+        || path.dirname(gitDir) !== path.join(commonDir, 'worktrees')) return null;
+    const backpointer = path.join(gitDir, 'gitdir');
+    if (!(await fs.lstat(backpointer)).isFile()) return null;
+    if (await fs.realpath(path.resolve(gitDir, (await fs.readFile(backpointer, 'utf8')).trim()))
+        !== path.join(checkout, '.git')) return null;
+    const registered = (await git(worktreePath, ['worktree', 'list', '--porcelain', '-z'])).split('\0');
+    return registered.includes(`worktree ${checkout}`) ? { gitDir, commonDir } : null;
+}
+
 /** Also used by cleanup's fallback so configured filters never run on the host. */
 export async function detachRetainedWorktree(worktreePath: string, root: string, scope: WorktreeRemovalScope): Promise<void> {
     if (!await verifyRemovalScope(scope, root, worktreePath)) return;
     try {
         // A non-worktree directory could let git -C resolve an enclosing repo.
         // Require an actual linked checkout and its exact registration first.
-        if (!await worktreeGitDir(worktreePath)) return;
-        const topLevel = (await git(worktreePath, ['rev-parse', '--path-format=absolute', '--show-toplevel'])).trim();
-        if (await fs.realpath(topLevel) !== await fs.realpath(worktreePath)) return;
-        const registered = (await git(worktreePath, ['worktree', 'list', '--porcelain', '-z'])).split('\0');
-        if (!registered.includes(`worktree ${path.resolve(worktreePath)}`)) return;
+        if (!await linkedCheckoutIdentity(worktreePath)) return;
         if (!await verifyRemovalScope(scope, root, worktreePath)) return;
         await git(worktreePath, ['checkout', '--detach']);
     } catch (error) {
@@ -123,12 +142,10 @@ export async function proveWorktreeDisposable(worktreePath: string, root = workt
         return { disposable: false, reason: 'not_a_worktree' };
     }
     if (await isSalvageRetainedWorktree(worktreePath)) return { disposable: false, reason: 'salvage_retained' };
-    const gitDir = await worktreeGitDir(worktreePath);
-    if (!gitDir) return { disposable: false, reason: 'not_a_worktree' };
     try {
-        const [topLevel, commonDir] = (await git(worktreePath, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir']))
-            .trim().split('\n');
-        if (await fs.realpath(topLevel) !== await fs.realpath(worktreePath)) return { disposable: false, reason: 'not_a_worktree' };
+        const identity = await linkedCheckoutIdentity(worktreePath);
+        if (!identity) return { disposable: false, reason: 'not_a_worktree' };
+        const { gitDir, commonDir } = identity;
         if (await exists(path.join(gitDir, 'locked'))) return { disposable: false, reason: 'locked' };
         for (const marker of IN_PROGRESS_MARKERS) {
             if (await exists(path.join(gitDir, marker))) return { disposable: false, reason: 'operation_in_progress' };

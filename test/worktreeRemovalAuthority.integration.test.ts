@@ -250,3 +250,24 @@ test('fallback detach refuses an ordinary directory inside an enclosing Git repo
     assert.equal(await fs.readFile(path.join(candidate, 'ordinary.txt'), 'utf8'), 'fixture directory');
     assert.equal(await activeRemoval(), undefined);
 });
+
+
+test('standalone separate-git-dir repository retains its branch and files through both cleanup routes', async () => {
+    const candidate = at('standalone');
+    const admin = path.join(dir, `standalone-admin-${serial}`);
+    await fs.ensureDir(candidate);
+    const standalone = simpleGit(candidate);
+    await standalone.init(['--initial-branch=main', '--separate-git-dir=' + admin]);
+    await standalone.addConfig('user.name', 'Fixture'); await standalone.addConfig('user.email', 'fixture@example.com');
+    await fs.writeFile(path.join(candidate, 'tracked.txt'), 'fixture standalone');
+    await standalone.add('.').commit('fixture');
+    const head = (await standalone.revparse(['HEAD'])).trim();
+    await cleanupWorktree(candidate, candidate, 'main', { success: false, retentionStrategy: 'keep_on_failure' });
+    assert.equal((await standalone.raw(['branch', '--show-current'])).trim(), 'main');
+    assert.deepEqual(await removeWorktreeIfDisposable(candidate), { removed: false, reason: 'not_a_worktree' });
+    await cleanupWorktree(candidate, candidate, 'main', { success: true });
+    assert.equal((await standalone.raw(['branch', '--show-current'])).trim(), 'main');
+    assert.equal((await standalone.revparse(['refs/heads/main'])).trim(), head);
+    assert.equal(await fs.readFile(path.join(candidate, 'tracked.txt'), 'utf8'), 'fixture standalone');
+    assert.equal(await activeRemoval(), undefined);
+});
