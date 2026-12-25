@@ -132,20 +132,18 @@ export function planIssueLimitToSave(value: string): { plan_unattended_max_issue
   return Number.isSafeInteger(limit) && limit <= MAX_PLAN_UNATTENDED_MAX_ISSUES ? { plan_unattended_max_issues: limit } : {};
 }
 
-/** The spend cap, agent watchdog and agent network overrides as sent on save. */
-export function runLimitSettingsToSave(settings: Settings) {
-  return {
-    ...costCapToSave(settings.default_max_cost_usd),
-    ...planCostCeilingToSave(settings.default_max_plan_cost_usd),
-    ...planIssueLimitToSave(settings.plan_unattended_max_issues),
-    agent_stall_timeout_ms: settings.agent_stall_timeout_ms,
-    agent_tool_stall_timeout_ms: settings.agent_tool_stall_timeout_ms,
-    agent_degenerate_output_limit: settings.agent_degenerate_output_limit,
-    agent_network_mode: settings.agent_network_mode,
-    agent_network_mode_enforced: settings.agent_network_mode_enforced,
-    agent_network_allow: settings.agent_network_allow,
-    agent_network_ignore_repository_allow: settings.agent_network_ignore_repository_allow
-  };
+/** Convert one edited form field to its wire representation. */
+export function settingDraftToSave(name: string, value: string | number | boolean): Record<string, unknown> {
+  if (name === 'worker_concurrency') {
+    if (!value) return {};
+    const concurrency = parseInt(String(value));
+    if (isNaN(concurrency)) throw new Error('Worker concurrency must be a number');
+    return { worker_concurrency: concurrency };
+  }
+  if (name === 'default_max_cost_usd') return costCapToSave(String(value));
+  if (name === 'default_max_plan_cost_usd') return planCostCeilingToSave(String(value));
+  if (name === 'plan_unattended_max_issues') return planIssueLimitToSave(String(value));
+  return { [name]: value };
 }
 
 /** Shared defaults for the initial form and for settings omitted by older servers. */

@@ -7,6 +7,7 @@ import { toProprOpenCodeModelId } from '../agents/impl/openCodeModelIds.js';
 export interface PrReviewModelValidationResult {
     valid: boolean;
     error?: string;
+    unavailableModel?: true;
 }
 
 export async function validatePrReviewModelValue(model: string): Promise<PrReviewModelValidationResult> {
@@ -15,7 +16,7 @@ export async function validatePrReviewModelValue(model: string): Promise<PrRevie
     }
     if (model === '') return { valid: true };
 
-    if (!/^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$/.test(model)) {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$/.test(model) || model.endsWith(':')) {
         return { valid: false, error: 'pr_review_model contains invalid characters' };
     }
 
@@ -36,7 +37,7 @@ export async function validatePrReviewModelValue(model: string): Promise<PrRevie
         const candidates = agent.config.type === 'opencode' ? [resolved, toProprOpenCodeModelId(resolved)] : [resolved];
         const modelSupported = candidates.some(candidate => antigravitySupportedModel(agent.config, candidate));
         if (!modelSupported) {
-            return { valid: false, error: `pr_review_model "${model}": model "${modelPart}" is not supported by agent "${agentAlias}"` };
+            return { valid: false, unavailableModel: true, error: `pr_review_model "${model}": model "${modelPart}" is not supported by agent "${agentAlias}"` };
         }
     } else {
         const resolved = resolveModelAlias(model);
@@ -48,9 +49,9 @@ export async function validatePrReviewModelValue(model: string): Promise<PrRevie
         });
         if (!canRun) {
             if (!catalogModel(resolved)) {
-                return { valid: false, error: `pr_review_model "${model}" does not resolve to a known configured model` };
+                return { valid: false, unavailableModel: true, error: `pr_review_model "${model}" does not resolve to a known configured model` };
             }
-            return { valid: false, error: `pr_review_model "${model}": no enabled agent supports this model` };
+            return { valid: false, unavailableModel: true, error: `pr_review_model "${model}": no enabled agent supports this model` };
         }
     }
 

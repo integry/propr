@@ -21,7 +21,7 @@ interface WorkflowSettings {
 interface WorkflowSettingsSectionProps {
   settings: WorkflowSettings;
   onSettingChange: (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => void;
-  onBlur?: () => void;
+  onBlur?: React.FocusEventHandler<HTMLInputElement | HTMLSelectElement>;
   className?: string;
 }
 

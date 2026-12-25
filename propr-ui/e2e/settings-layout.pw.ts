@@ -346,12 +346,7 @@ test('ultrafix escalation controls retain ordered models and support direct hand
   await section.getByLabel('Max reasoning levels per model').blur();
   const response = await saved;
   expect(response.ok()).toBe(true);
-  expect(response.request().postDataJSON().settings).toMatchObject({
-    ultrafix_escalation_enabled: true,
-    ultrafix_escalation_models: ['codex:gpt-6-astra', 'claude:claude-opus-5-5'],
-    ultrafix_escalation_patience: 4,
-    ultrafix_escalation_max_reasoning_levels: 0,
-  });
+  expect(response.request().postDataJSON().settings).toEqual({ ultrafix_escalation_max_reasoning_levels: 0 });
   await expect(page.getByRole('status').filter({ hasText: 'All changes saved' })).toBeVisible();
   await page.reload();
   await expect(section.getByLabel('Automatic escalation')).toBeChecked();
@@ -409,9 +404,7 @@ test('agent watchdog thresholds save as overrides of the environment defaults', 
   const saved = page.waitForRequest(request => request.url().endsWith('/api/config/settings') && request.method() === 'POST');
   await stall.fill('15');
   await stall.blur();
-  expect((await saved).postDataJSON().settings).toMatchObject({
-    agent_stall_timeout_ms: 900_000, agent_tool_stall_timeout_ms: null, agent_degenerate_output_limit: null,
-  });
+  expect((await saved).postDataJSON().settings).toEqual({ agent_stall_timeout_ms: 900_000 });
   if (process.env.PROPR_CAPTURE_PREVIEWS) {
     const directory = path.resolve('../.propr/previews');
     await mkdir(directory, { recursive: true });

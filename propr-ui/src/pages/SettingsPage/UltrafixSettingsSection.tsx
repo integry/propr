@@ -25,7 +25,7 @@ interface UltrafixSettingsSectionProps {
   modelAgents: ModelSelectionAgent[];
   onEscalationModelsChange: (models: string[]) => void;
   onReviewPanelModelsChange: (models: string[]) => void;
-  onBlur?: () => void;
+  onBlur?: React.FocusEventHandler<HTMLInputElement | HTMLSelectElement>;
   className?: string;
 }
 

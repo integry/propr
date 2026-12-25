@@ -13,11 +13,13 @@ import {
 import { DEFAULT_MAX_PROVIDER_REPLACEMENTS, type InstanceCatalogAgent } from '@propr/shared';
 import { getAgentTankSettings } from '../../api/revertApi';
 import { Settings, type AgentNetworkSettingName, type AgentNetworkValues, type AgentWatchdogSettingName } from './types';
-import { parseLoadedData, reviewSettings, runLimitSettingsToSave } from './parseLoadedData';
+import { parseLoadedData, reviewSettings, settingDraftToSave } from './parseLoadedData';
 import { useAgentTankSettings } from './useAgentTankSettings';
 import { useListManagement } from './useListManagement';
-import { isCommittedConfigWriteError } from '../../api/apiClient';
+import { getAuthenticatedApiReadScopeGeneration, isCommittedConfigWriteError } from '../../api/apiClient';
 import { buildReindexAllSkipMessage } from './reindexAllSkipMessage';
+import { SettingsEditJournal } from './settingsEditJournal';
+import { useQueuedSettingsPatch, type FailedSettings } from './useQueuedSettingsPatch';
 
 // Debounce delay for prompt changes (in milliseconds)
 const PROMPT_DEBOUNCE_DELAY = 800;
@@ -36,6 +38,8 @@ export function useSettingsState() {
     throw new Error('Configuration reload is not ready');
   });
   const configurationReloadRequiredRef = useRef(false);
+  const [editJournal] = useState(() => new SettingsEditJournal());
+  const [failedSettings] = useState<FailedSettings>(() => new Map());
 
   const [settings, setSettings] = useState<Settings>({
     worker_concurrency: '',
@@ -89,7 +93,7 @@ export function useSettingsState() {
   const beginSave = useCallback((): boolean => {
     if (configurationReloadRequiredRef.current) {
       setSaveStatus('error');
-      setGlobalError('Reload the current configuration before saving again.');
+      setGlobalError('Pending edits were not applied. Reload the current configuration before saving again.');
       return false;
     }
     if (saveTimeoutRef.current) {
@@ -101,14 +105,25 @@ export function useSettingsState() {
   }, []);
 
   const completeSave = useCallback((warnings: string[] = []) => {
+    // A successful patch no longer retries unrelated failed edits. Do not claim
+    // all changes are saved while one of those edits remains unresolved.
+    const scope = getAuthenticatedApiReadScopeGeneration();
+    const failed = [...failedSettings.values()].find(entry => entry.scope === scope);
+    if (failed) {
+      setSaveStatus('error');
+      setGlobalError(failed.message);
+      return;
+    }
     if (warnings.length > 0) {
       setSaveStatus('warning');
       setGlobalError(warnings.join(' '));
       return;
     }
+    const pending = editJournal.pendingState(scope);
+    if (pending) { setSaveStatus(pending === 'queued' ? 'saving' : 'idle'); return; }
     setSaveStatus('saved');
     saveTimeoutRef.current = setTimeout(() => setSaveStatus('idle'), 3000);
-  }, []);
+  }, [editJournal, failedSettings]);
 
   const failSave = useCallback((err: unknown, fallbackMessage: string) => {
     setSaveStatus('error');
@@ -117,64 +132,22 @@ export function useSettingsState() {
 
   const reconcileSaveFailure = useCallback(async (err: unknown): Promise<unknown> => {
     if (!isCommittedConfigWriteError(err)) return err;
+    const scope = getAuthenticatedApiReadScopeGeneration();
     try {
       // Keep this save pending until every configuration field has been
       // replaced with the authoritative persisted state.
       await reloadConfigurationRef.current();
       return err;
     } catch (refreshError) {
-      configurationReloadRequiredRef.current = true;
+      if (scope === getAuthenticatedApiReadScopeGeneration()) configurationReloadRequiredRef.current = true;
       const refreshMessage = refreshError instanceof Error ? refreshError.message : String(refreshError);
       return new Error(`${err.message} Automatic refresh failed (${refreshMessage}). Reload this page before editing configuration again.`);
     }
   }, []);
 
-  const saveSettingsOnly = useCallback(async (settingsToSave: Settings) => {
-    if (!beginSave()) return;
-    try {
-      const concurrency = parseInt(settingsToSave.worker_concurrency);
-      if (settingsToSave.worker_concurrency && isNaN(concurrency)) {
-        throw new Error('Worker concurrency must be a number');
-      }
-      const result = await updateSettings({
-        worker_concurrency: settingsToSave.worker_concurrency ? concurrency : undefined,
-        max_provider_replacements: settingsToSave.max_provider_replacements,
-        analysis_model_fast: settingsToSave.analysis_model_fast,
-        planner_context_model: settingsToSave.planner_context_model,
-        planner_generation_model: settingsToSave.planner_generation_model,
-        default_agent_alias: settingsToSave.default_agent_alias,
-        clean_branch_update_mode: settingsToSave.clean_branch_update_mode,
-        auto_resolve_merge_conflicts: settingsToSave.auto_resolve_merge_conflicts,
-        followup_requires_assignment: settingsToSave.followup_requires_assignment,
-        review_status_check_enabled: settingsToSave.review_status_check_enabled, plan_dependency_links_readback: settingsToSave.plan_dependency_links_readback, epic_tracking_issue_enabled: settingsToSave.epic_tracking_issue_enabled,
-        usage_tips_enabled: settingsToSave.usage_tips_enabled ?? true,
-        model_reasoning_level: settingsToSave.model_reasoning_level,
-        pr_review_model: settingsToSave.pr_review_model,
-        pr_review_use_panel: settingsToSave.pr_review_use_panel,
-        pr_review_prompt: settingsToSave.pr_review_prompt,
-        pr_review_context_enabled: settingsToSave.pr_review_context_enabled,
-        pr_review_context_model: settingsToSave.pr_review_context_model,
-        pr_review_max_context_tokens: settingsToSave.pr_review_max_context_tokens,
-        pr_review_context_budget_percent: settingsToSave.pr_review_context_budget_percent,
-        epic_review_sub_pr_coverage: settingsToSave.epic_review_sub_pr_coverage,
-        pr_review_repository_access: settingsToSave.pr_review_repository_access,
-        ultrafix_escalation_enabled: settingsToSave.ultrafix_escalation_enabled,
-        ultrafix_escalation_models: settingsToSave.ultrafix_escalation_models.filter(Boolean),
-        ultrafix_escalation_patience: settingsToSave.ultrafix_escalation_patience,
-        ultrafix_escalation_max_reasoning_levels: settingsToSave.ultrafix_escalation_max_reasoning_levels,
-        ultrafix_review_panel_size: settingsToSave.ultrafix_review_panel_size,
-        ultrafix_review_models: settingsToSave.ultrafix_review_models.filter(Boolean),
-        ultrafix_review_exclude_author: settingsToSave.ultrafix_review_exclude_author,
-        ultrafix_rating_goal: settingsToSave.ultrafix_rating_goal, ultrafix_max_cycles: settingsToSave.ultrafix_max_cycles, ultrafix_pause_seconds: settingsToSave.ultrafix_pause_seconds,
-        ultrafix_stall_limit: settingsToSave.ultrafix_stall_limit,
-        ultrafix_validation: settingsToSave.ultrafix_validation,
-        ...runLimitSettingsToSave(settingsToSave)
-      });
-      completeSave(result.warnings);
-    } catch (err) {
-      failSave(await reconcileSaveFailure(err), 'Failed to save settings');
-    }
-  }, [beginSave, completeSave, failSave, reconcileSaveFailure]);
+  // Send only the edited control, in order, and retain later local intent if a
+  // committed-write error requires reloading the authoritative configuration.
+  const saveSettingsOnly = useQueuedSettingsPatch({ journal: editJournal, failures: failedSettings, beginSave, completeSave, failSave, reconcileSaveFailure });
 
   const saveWhitelistOnly = useCallback(async (whitelistToSave: string[]) => {
     if (!beginSave()) return;
@@ -184,15 +157,6 @@ export function useSettingsState() {
     } catch (err) {
       failSave(await reconcileSaveFailure(err), 'Failed to save whitelist');
     }
-  }, [beginSave, completeSave, failSave, reconcileSaveFailure]);
-
-  // The experimental dashboard summary is opt-in, so only its own toggle
-  // writes it; other settings saves never persist an implicit value.
-  const handleDashboardSummaryChange = useCallback(async (enabled: boolean) => {
-    setSettings(previous => ({ ...previous, dashboard_summary_enabled: enabled }));
-    if (!beginSave()) return;
-    try { completeSave((await updateSettings({ dashboard_summary_enabled: enabled })).warnings); }
-    catch (err) { failSave(await reconcileSaveFailure(err), 'Failed to save dashboard AI summaries'); }
   }, [beginSave, completeSave, failSave, reconcileSaveFailure]);
 
   const savePrLabelOnly = useCallback(async (prLabelToSave: string) => {
@@ -250,7 +214,12 @@ export function useSettingsState() {
 
   const { setWhitelist, setKeywords, setIgnoreKeywords, setPrimaryLabels } = lists;
   const loadData = useCallback(async (requireCompleteConfiguration = false): Promise<void> => {
-    setLoading(true);
+    const scope = getAuthenticatedApiReadScopeGeneration();
+    const boundary = editJournal.refreshBoundary(scope);
+    const scopeIsCurrent = () => scope === getAuthenticatedApiReadScopeGeneration();
+    // During a committed-error refresh leave live controls mounted and preserve
+    // their pending edits, including a focused input that has not blurred yet.
+    if (!requireCompleteConfiguration) setLoading(true);
     try {
       const agentTankSettingsRequest = requireCompleteConfiguration
         ? getAgentTankSettings()
@@ -264,9 +233,11 @@ export function useSettingsState() {
         ]),
         getInstanceCatalog().catch(() => ({ agents: [], repositories: [] }))
       ]);
+      if (!scopeIsCurrent()) throw new Error('Configuration scope changed during refresh.');
       const parsed = parseLoadedData(results);
       configurationReloadRequiredRef.current = false;
-      setSettings(parsed.settings);
+      failedSettings.clear();
+      setSettings(editJournal.restore(parsed.settings, scope, boundary));
       setWhitelist(parsed.whitelist);
       setKeywords(parsed.keywords);
       setIgnoreKeywords(parsed.ignoreKeywords);
@@ -277,12 +248,12 @@ export function useSettingsState() {
       setSummarizationSettings(parsed.summarizationSettings);
       adoptAgentTankSettings(parsed.agentTankSettings);
     } catch (err) {
-      setGlobalError((err as Error).message || 'Failed to load settings');
+      if (scopeIsCurrent()) setGlobalError((err as Error).message || 'Failed to load settings');
       throw err;
     } finally {
-      setLoading(false);
+      if (scopeIsCurrent()) setLoading(false);
     }
-  }, [adoptAgentTankSettings, setIgnoreKeywords, setKeywords, setPrimaryLabels, setWhitelist]);
+  }, [adoptAgentTankSettings, editJournal, failedSettings, setIgnoreKeywords, setKeywords, setPrimaryLabels, setWhitelist]);
   reloadConfigurationRef.current = () => loadData(true);
 
   // Load all configuration once, and reuse the same authoritative refresh
@@ -298,46 +269,60 @@ export function useSettingsState() {
     };
   }, []);
 
-  const triggerSettingsSave = useCallback(() => {
-    saveSettingsOnly(settings);
-  }, [settings, saveSettingsOnly]);
+  // Inputs with an explicit blur-to-save contract record only edits. Merely
+  // focusing and leaving a control must not write an old value back to the server.
+  const setSettingDraft = useCallback((name: string, value: string | number | boolean) => {
+    editJournal.register(name, value, getAuthenticatedApiReadScopeGeneration(), 'draft');
+    setSettings(previous => ({ ...previous, [name]: value }));
+    setSaveStatus(previous => previous === 'saved' ? 'idle' : previous);
+  }, [editJournal]);
+
+  const triggerSettingsSave = useCallback((event: React.FocusEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
+    const draft = editJournal.takeDraft(event.currentTarget.name, getAuthenticatedApiReadScopeGeneration());
+    if (!draft) return;
+    try {
+      void saveSettingsOnly(settingDraftToSave(draft.name, draft.value), draft);
+    } catch (error) {
+      editJournal.finish(draft, 'failed');
+      failSave(error, 'Failed to save settings');
+    }
+  }, [editJournal, failSave, saveSettingsOnly]);
+
+  const editSetting = useCallback((name: keyof Settings, value: Settings[keyof Settings]) => {
+    const edit = editJournal.register(name, value, getAuthenticatedApiReadScopeGeneration(), 'queued');
+    setSettings(previous => ({ ...previous, [name]: value }));
+    return saveSettingsOnly({ [name]: value }, edit);
+  }, [editJournal, saveSettingsOnly]);
+
+  // The opt-in dashboard summary writes only its own toggle.
+  const handleDashboardSummaryChange = useCallback((enabled: boolean) => editSetting('dashboard_summary_enabled', enabled), [editSetting]);
 
   const handleModelSelectionChange = useCallback((e: React.ChangeEvent<HTMLSelectElement | HTMLInputElement>) => {
     const value = e.target instanceof HTMLInputElement && e.target.type === 'checkbox' ? e.target.checked : e.target.value;
-    const newSettings = { ...settings, [e.target.name]: value };
-    setSettings(newSettings);
-    saveSettingsOnly(newSettings);
-  }, [settings, saveSettingsOnly]);
+    editSetting(e.target.name as keyof Settings, value);
+  }, [editSetting]);
 
-  const handleEscalationModelsChange = useCallback((models: string[]) => { const next = { ...settings, ultrafix_escalation_models: models }; setSettings(next); saveSettingsOnly(next); }, [settings, saveSettingsOnly]);
-  const handleReviewPanelModelsChange = useCallback((models: string[]) => { const next = { ...settings, ultrafix_review_models: models }; setSettings(next); saveSettingsOnly(next); }, [settings, saveSettingsOnly]);
+  const handleEscalationModelsChange = useCallback((models: string[]) => { void editSetting('ultrafix_escalation_models', models.filter(Boolean)); }, [editSetting]);
+  const handleReviewPanelModelsChange = useCallback((models: string[]) => { void editSetting('ultrafix_review_models', models.filter(Boolean)); }, [editSetting]);
 
   // Saves one agent run override (watchdog or network) immediately.
   const handleAgentRunSettingChange = useCallback((name: AgentWatchdogSettingName | AgentNetworkSettingName, value: number | null | AgentNetworkValues[AgentNetworkSettingName]) => {
-    const newSettings = { ...settings, [name]: value };
-    setSettings(newSettings);
-    saveSettingsOnly(newSettings);
-  }, [settings, saveSettingsOnly]);
+    editSetting(name, value);
+  }, [editSetting]);
 
   const handleReviewContextEnabledChange = useCallback((enabled: boolean) => {
-    const newSettings = { ...settings, pr_review_context_enabled: enabled };
-    setSettings(newSettings);
-    saveSettingsOnly(newSettings);
-  }, [settings, saveSettingsOnly]);
+    editSetting('pr_review_context_enabled', enabled);
+  }, [editSetting]);
 
   const handleReviewContextBudgetPercentCommit = useCallback((percent: number) => {
-    const newSettings = { ...settings, pr_review_context_budget_percent: percent };
-    setSettings(newSettings);
-    saveSettingsOnly(newSettings);
-  }, [settings, saveSettingsOnly]);
+    editSetting('pr_review_context_budget_percent', percent);
+  }, [editSetting]);
 
   // Removing a legacy absolute cap is always an explicit action; moving the
   // slider never clears it.
   const handleRemoveLegacyReviewCap = useCallback(() => {
-    const newSettings = { ...settings, pr_review_max_context_tokens: 0 };
-    setSettings(newSettings);
-    saveSettingsOnly(newSettings);
-  }, [settings, saveSettingsOnly]);
+    editSetting('pr_review_max_context_tokens', 0);
+  }, [editSetting]);
 
   const handleSummarizationChange = useCallback((newSettings: SummarizationSettings, isPromptChange = false) => {
     setSummarizationSettings(newSettings);
@@ -393,10 +378,8 @@ export function useSettingsState() {
   }, [summarizationSettings, handleSummarizationChange]);
 
   const handleDefaultAgentChange = useCallback((agentAlias: string) => {
-    const newSettings = { ...settings, default_agent_alias: agentAlias };
-    setSettings(newSettings);
-    saveSettingsOnly(newSettings);
-  }, [settings, saveSettingsOnly]);
+    editSetting('default_agent_alias', agentAlias);
+  }, [editSetting]);
 
   const handleReindexAll = useCallback(async (ignoreCooldown = false) => {
     setIsReindexing(true);
@@ -426,7 +409,7 @@ export function useSettingsState() {
     loading, saveStatus, globalError, settings, prLabel, agents, catalogAgents,
     summarizationSettings, isReindexing, agentTankSettings,
     agentTankAvailable, agentTankUnavailableReason, agentTankCheckingStatus,
-    setSettings, setPrLabel,
+    setSettings, setSettingDraft, setPrLabel,
     triggerSettingsSave, handleModelSelectionChange, handleEscalationModelsChange, handleReviewPanelModelsChange, handleAgentRunSettingChange, handleReviewContextEnabledChange,
     handleReviewContextBudgetPercentCommit, handleRemoveLegacyReviewCap,
     handleSummarizationChange, handleSummarizationModelChange,

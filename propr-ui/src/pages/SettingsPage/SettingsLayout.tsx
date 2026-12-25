@@ -83,7 +83,7 @@ interface SettingsCheckboxFieldProps {
   checked: boolean;
   disabled?: boolean;
   onChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
-  onBlur?: () => void;
+  onBlur?: React.FocusEventHandler<HTMLInputElement>;
   /** Extra content rendered under the helper text, inside the label column. */
   children?: React.ReactNode;
   className?: string;

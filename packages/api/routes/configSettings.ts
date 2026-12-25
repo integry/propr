@@ -1,5 +1,6 @@
+import { validateModelSetting, type ReadStoredModelSetting } from './configModelSetting.js';
 import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, MAX_RUN_COST_CAP_USD, MIN_GOAL_QUESTION_MAX_WAIT_MS, TOKEN_OUTLIER_SETTING_NAMES, ULTRAFIX_REVIEW_PANEL_SIZE_MAX, ULTRAFIX_REVIEW_PANEL_SIZE_MIN, describeTokenOutlierSettingRange, parseTokenOutlierSetting, isUltrafixValidationMode, ultrafixReviewPanelSizeError, ultrafixValidationModeError, DEFAULT_ULTRAFIX_VALIDATION_MODE, type TokenOutlierSettingName, type UltrafixValidationMode } from '@propr/shared';
-import { AGENT_RUN_USAGE_PAUSE_PERCENT_MAX, AGENT_RUN_USAGE_PAUSE_PERCENT_MIN, MAX_PLAN_UNATTENDED_MAX_ISSUES, validateAgentNetworkSetting, validateModelReasoningLevel, validatePrReviewModelValue } from '@propr/core';
+import { AGENT_RUN_USAGE_PAUSE_PERCENT_MAX, AGENT_RUN_USAGE_PAUSE_PERCENT_MIN, MAX_PLAN_UNATTENDED_MAX_ISSUES, validateAgentNetworkSetting, validateModelReasoningLevel } from '@propr/core';
 
 interface SettingFields extends Partial<Record<TokenOutlierSettingName, unknown>> {
   usage_tips_enabled?: unknown;
@@ -106,17 +107,6 @@ export function validateCostCapUsd(raw: unknown): number | null {
   return Number.isFinite(value) && value >= 0 && value <= MAX_RUN_COST_CAP_USD ? value : null;
 }
 
-async function validatePrReviewModel(raw: unknown): Promise<{ error?: string; value?: string }> {
-  if (typeof raw !== 'string') return { error: 'pr_review_model must be a string' };
-  const val = raw.trim();
-  if (val === '' && raw.length > 0) {
-    return { error: 'pr_review_model must not be whitespace-only; use an empty string to clear' };
-  }
-  const result = await validatePrReviewModelValue(val);
-  if (!result.valid) return { error: result.error };
-  return { value: val };
-}
-
 interface SettingSavesResult {
   error?: string;
   saves: LabeledSaveDescriptor[];
@@ -140,7 +130,20 @@ function isCleanBranchUpdateMode(value: unknown) {
   return value === 'off' || value === 'failing_or_active' || value === 'all_open';
 }
 
-export async function extractSettingSaves(fields: SettingFields): Promise<SettingSavesResult> {
+async function extractModelSettingSaves(fields: SettingFields, result: SettingSavesResult, readStored?: ReadStoredModelSetting): Promise<SettingSavesResult> {
+  const { saves, normalized } = result;
+  for (const name of ['pr_review_model', 'ultrafix_escalation_models', 'ultrafix_review_models'] as const) {
+    if (fields[name] === undefined) continue;
+    const checked = await validateModelSetting(name, fields[name], readStored);
+    if ('error' in checked) return { error: checked.error, saves: [], normalized };
+    if ('unchanged' in checked) continue;
+    normalized[name] = checked.value;
+    saves.push({ name });
+  }
+  return result;
+}
+
+export async function extractSettingSaves(fields: SettingFields, readStored?: ReadStoredModelSetting): Promise<SettingSavesResult> {
   const result = extractUsageTipSettingSaves(fields);
   if (result.error) return result;
   const { saves, normalized } = result;
@@ -176,12 +179,8 @@ export async function extractSettingSaves(fields: SettingFields): Promise<Settin
     saves.push({ name: 'model_reasoning_level' });
   }
 
-  if (fields.pr_review_model !== undefined) {
-    const result = await validatePrReviewModel(fields.pr_review_model);
-    if (result.error) return { error: result.error, saves: [], normalized };
-    normalized.pr_review_model = result.value!;
-    saves.push({ name: 'pr_review_model' });
-  }
+  const modelSettings = await extractModelSettingSaves(fields, result, readStored);
+  if (modelSettings.error) return modelSettings;
 
   if (fields.ultrafix_rating_goal !== undefined) {
     const v = validateStrictInt(fields.ultrafix_rating_goal, 1, 10);
@@ -262,7 +261,7 @@ function extractRunLimitSettingSaves(fields: SettingFields, result: SettingSaves
   return result;
 }
 
-async function extractTrailingSettingSaves(fields: SettingFields, result: SettingSavesResult): Promise<SettingSavesResult> {
+function extractTrailingSettingSaves(fields: SettingFields, result: SettingSavesResult): SettingSavesResult {
   const watchdog = extractAgentWatchdogSettingSaves(fields, result);
   if (watchdog.error) return watchdog;
   const network = extractAgentNetworkSettingSaves(fields, result);
@@ -317,7 +316,7 @@ function extractAgentWatchdogSettingSaves(fields: SettingFields, result: Setting
   return result;
 }
 
-async function extractEscalationSettingSaves(fields: SettingFields, result: SettingSavesResult): Promise<SettingSavesResult> {
+function extractEscalationSettingSaves(fields: SettingFields, result: SettingSavesResult): SettingSavesResult {
   const { saves, normalized } = result;
   if (fields.ultrafix_escalation_enabled !== undefined) {
     if (typeof fields.ultrafix_escalation_enabled !== 'boolean') return { error: 'ultrafix_escalation_enabled must be a boolean', saves: [], normalized };
@@ -336,20 +335,10 @@ async function extractEscalationSettingSaves(fields: SettingFields, result: Sett
     normalized.ultrafix_validation = fields.ultrafix_validation;
     saves.push({ name: 'ultrafix_validation' });
   }
-  if (fields.ultrafix_escalation_models !== undefined) {
-    const models = fields.ultrafix_escalation_models;
-    if (!Array.isArray(models) || models.some(m => typeof m !== 'string' || !m.trim())) return { error: 'ultrafix_escalation_models must be an ordered array of nonempty model names', saves: [], normalized };
-    for (const model of models) {
-      const result = await validatePrReviewModel(model);
-      if (result.error) return { error: result.error.replaceAll('pr_review_model', 'ultrafix_escalation_models'), saves: [], normalized };
-    }
-    normalized.ultrafix_escalation_models = [...new Set(models.map(m => m.trim()))];
-    saves.push({ name: 'ultrafix_escalation_models' });
-  }
   return extractReviewPanelSettingSaves(fields, { saves, normalized });
 }
 
-async function extractReviewPanelSettingSaves(fields: SettingFields, result: SettingSavesResult): Promise<SettingSavesResult> {
+function extractReviewPanelSettingSaves(fields: SettingFields, result: SettingSavesResult): SettingSavesResult {
   const { saves, normalized } = result;
   if (fields.pr_review_use_panel !== undefined) {
     if (typeof fields.pr_review_use_panel !== 'boolean') return { error: 'pr_review_use_panel must be a boolean', saves: [], normalized };
@@ -366,16 +355,6 @@ async function extractReviewPanelSettingSaves(fields: SettingFields, result: Set
     if (typeof fields.ultrafix_review_exclude_author !== 'boolean') return { error: 'ultrafix_review_exclude_author must be a boolean', saves: [], normalized };
     normalized.ultrafix_review_exclude_author = fields.ultrafix_review_exclude_author;
     saves.push({ name: 'ultrafix_review_exclude_author' });
-  }
-  if (fields.ultrafix_review_models !== undefined) {
-    const models = fields.ultrafix_review_models;
-    if (!Array.isArray(models) || models.some(m => typeof m !== 'string' || !m.trim())) return { error: 'ultrafix_review_models must be an ordered array of nonempty model names', saves: [], normalized };
-    for (const model of models) {
-      const validated = await validatePrReviewModel(model);
-      if (validated.error) return { error: validated.error.replaceAll('pr_review_model', 'ultrafix_review_models'), saves: [], normalized };
-    }
-    normalized.ultrafix_review_models = [...new Set(models.map(m => m.trim()))];
-    saves.push({ name: 'ultrafix_review_models' });
   }
   return { saves, normalized };
 }

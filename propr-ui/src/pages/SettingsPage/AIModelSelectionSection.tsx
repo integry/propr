@@ -47,7 +47,7 @@ interface AIModelSelectionSectionProps {
   catalogAgents?: InstanceCatalogAgent[];
   onSettingChange: (e: React.ChangeEvent<HTMLSelectElement | HTMLInputElement>) => void;
   onReviewPromptChange: (e: React.ChangeEvent<HTMLTextAreaElement>) => void;
-  onReviewPromptBlur: () => void;
+  onReviewPromptBlur: React.FocusEventHandler<HTMLTextAreaElement>;
   onReviewContextEnabledChange: (enabled: boolean) => void;
   onReviewContextBudgetPercentChange: (percent: number) => void;
   onReviewContextBudgetPercentCommit: (percent: number) => void;
