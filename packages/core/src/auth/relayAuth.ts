@@ -81,6 +81,65 @@ function assertRelayTokenScope(data: RelayTokenResponse, options: RelayAuthOptio
     }
 }
 
+interface RelayErrorBody {
+  code?: string;
+  message?: string;
+  details?: Record<string, unknown>;
+}
+
+/** The relay's `{ error: { code, message, details } }` body, if it sent one. */
+async function readRelayError(response: Response): Promise<RelayErrorBody | null> {
+  try {
+    const body = await response.json() as { error?: RelayErrorBody } | null;
+    const error = body?.error;
+    return error && typeof error === 'object' && typeof error.code === 'string' ? error : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The installation is suspended on GitHub; carries the relay's error code. */
+export class RelayInstallationSuspendedError extends Error {
+  readonly status: number;
+  readonly code: 'installation_suspended_by_propr' | 'installation_suspended';
+  /** Set when ProPR is lifting the suspension: when to try again. */
+  readonly retryAfterMs: number | null;
+
+  constructor(status: number, code: RelayInstallationSuspendedError['code'], message: string, retryAfterMs: number | null) {
+    super(message);
+    this.name = 'RelayInstallationSuspendedError';
+    this.status = status;
+    this.code = code;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+const DEFAULT_SUSPENSION_RETRY_MS = 60_000;
+
+/**
+ * ProPR Connect suspends a shared-App installation whose events no instance
+ * consumes. GitHub then refuses every token for it, which older code reported
+ * as a bad relay token. Name the real cause instead.
+ */
+function relaySuspensionError(status: number, error: RelayErrorBody | null): RelayInstallationSuspendedError | null {
+  if (error?.code === 'installation_suspended_by_propr') {
+    const seconds = Number(error.details?.retry_after_seconds);
+    const retryAfterMs = Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : DEFAULT_SUSPENSION_RETRY_MS;
+    return new RelayInstallationSuspendedError(status, error.code,
+      'ProPR Connect paused this GitHub App installation because no ProPR instance was consuming its events, '
+      + `and is lifting the pause now. Retry in about ${Math.ceil(retryAfterMs / 1000)}s. `
+      + 'GitHub does not redeliver events from while it was paused.',
+      retryAfterMs);
+  }
+  if (error?.code === 'installation_suspended') {
+    return new RelayInstallationSuspendedError(status, error.code,
+      'This GitHub App installation is suspended on GitHub, and ProPR Connect will not lift it automatically. '
+      + "Review the installation in GitHub's settings (Settings → Applications → Installed GitHub Apps) or contact ProPR support.",
+      null);
+  }
+  return null;
+}
+
 export function createRelayAuth(strategyOptions: RelayAuthStrategyOptions): RelayAuthInterface {
   const { relayUrl, relayToken, installationId } = strategyOptions;
   const endpoint = `${relayUrl.replace(/\/+$/, '')}/installation-token`;
@@ -108,6 +167,18 @@ export function createRelayAuth(strategyOptions: RelayAuthStrategyOptions): Rela
       throw new Error(`GitHub token relay unreachable at ${relayUrl}: ${(error as Error).message}`);
     }
 
+    if (!response.ok) {
+      const relayError = await readRelayError(response);
+      const suspension = relaySuspensionError(response.status, relayError);
+      if (suspension) throw suspension;
+      if (relayError?.code === 'installation_token_request_rejected') {
+        // GitHub refused the mint (permissions, repository access, rate limit);
+        // the relay credential itself was accepted.
+        throw Object.assign(new Error(
+          `GitHub rejected the installation token request through the relay (HTTP ${response.status}): ${relayError.message ?? 'no details'}`,
+        ), { status: response.status, code: relayError.code });
+      }
+    }
     if (response.status === 401 || response.status === 403) {
       throw new Error(
         `GitHub token relay rejected the relay credential (HTTP ${response.status}). Check PROPR_GH_RELAY_TOKEN.`,

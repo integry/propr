@@ -145,6 +145,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A suspended GitHub App installation is no longer reported as a bad relay
+  token.** With relay auth (`PROPR_GH_RELAY_TOKEN`), every refused token
+  request said "Check PROPR_GH_RELAY_TOKEN". ProPR Connect pauses a shared-App
+  installation whose events no instance consumes, which can happen after you
+  switch from Connect to polling. The error now says Connect is lifting the
+  pause and when to retry. Your next token request lifts it, so a polling
+  instance recovers by itself. A suspension Connect will not lift points to the
+  installation's GitHub settings, and GitHub permission refusals are reported
+  as GitHub's.
+
 - **Antigravity no longer defaults to the discontinued Gemini 3.8 Flash.**
   agy rejects `gemini-3.8-flash-*`, so every Antigravity run without an
   explicit model failed. Gemini 3.8 Flash is gone from the catalog and new
