@@ -9,6 +9,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Official plugins.** Administrators can install, configure and enable 12
+  built-in plugins from the **Plugins** page: Slack, Discord, Microsoft Teams,
+  outbound webhooks, Linear, Jira Cloud, Sentry, Notion, Cloudflare and Vercel
+  preview deployments, and Hetzner Cloud and Fly Machines runner providers.
+  The plugins support notifications, signed events, ticket hand-off and sync,
+  linked Notion context, preview deployments and on-demand runner provisioning.
+  Connections, repository mappings and permissions are configured per plugin;
+  see the [official plugin catalog](docs/docs/plugins/catalog.md).
+- **Start and follow up on work from Slack, Discord, Linear and Jira.** Slack
+  app mentions and Discord thread commands can start work, and linked threads
+  can request status or add instructions without a task ID. Linear and Jira
+  tickets use the trigger label to start work and signed ticket comments to
+  request status or follow up on linked work. Independent repository-scoped
+  actor grants control each action; notification-only webhooks cannot receive
+  commands, and ordinary chat does not authorize work. New tracker installs
+  require listed actors for label-triggered intake; existing installs retain
+  their previous project-editor policy until explicitly changed. See the
+  [Slack](docs/docs/plugins/slack.md), [Discord](docs/docs/plugins/discord.md),
+  [Linear](docs/docs/plugins/linear.md) and [Jira](docs/docs/plugins/jira.md)
+  setup guides.
+- **Dot agent (experimental).** Connect Dots as external coding agents through
+  the separate, scoped MCP worker endpoint while ProPR retains Git and task
+  orchestration. Name each separately authorized connection, optionally pin
+  repositories to one or more Dots, or let eligible Dots take round-robin turns.
+  An optional authenticated SMTP email wake nudges a compatible Dot to check
+  the queue, without sending task details. Polling remains the fallback. See
+  [Dot agent setup](docs/docs/features/dot-agent.md).
+- **`/preview` on pull requests.** Request capture-only visual evidence for the
+  accepted PR head without committing, pushing or deploying. Bare `/preview`
+  uses the repository's configured formats; `/preview image` and `/preview video`
+  select PNG or MP4 with optional guidance. Standalone capture requires visual
+  previews enabled, a provisioned local Docker capture image and a repository
+  recipe. See [visual previews](docs/docs/features/visual-previews.md#capture-an-existing-pr-without-changing-it).
+- **Model catalog updates without a ProPR upgrade.** **Coding agents** reports
+  whether the official model feed has a newer revision and when it last changed.
+  Administrators can apply the update explicitly, then select new models per
+  agent. Existing selections, credentials and images do not change; models that
+  need a newer CLI still require an appropriate image or runner CLI update. See
+  [updating the model list](docs/docs/features/agents-and-models.md#update-the-model-list).
+
 - **Automatic provider account selection**: opt in per physical coding-agent provider to rotate new tasks across eligible accounts with the selected model. Verified applicable subscription quota informs rotation for Codex, Claude, Antigravity and Grok; missing quota, OpenCode, Vibe and Pi use round robin. Existing account pins and cross-agent synthetic pools are unchanged.
 
 - **Claude Opus 5.6 and Claude Sonnet 5.6**: added to the Claude model catalog
@@ -194,6 +234,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Required for every 0.9.4 → 0.9.5 upgrade: BullMQ 5 to 6.** This is a
+  coordinated stop/start, **not a rolling upgrade**, even when agent-run
+  admission is disabled. Fence new intake and scheduled work, drain active
+  jobs (including remote agent runs), and stop every API, daemon, worker,
+  indexing worker, all-in-one instance and external producer or consumer that
+  touches the queues. With all writers stopped, take and verify restorable,
+  consistent **Redis and SQLite snapshots** before any queue or database
+  migration. Check each Redis endpoint/database and custom queue, preserve
+  intentionally paused work and inspect any external repeat schedules as
+  described in the [BullMQ queue upgrade guide](docs/docs/operations/bullmq-upgrade.md).
+  Start only matching v6 binaries, verify queue health and a controlled task,
+  then restore intake. Never mix v5 and v6, flush Redis, or point v5 at Redis
+  data written by v6. To roll back after v6 writes, quiesce all processes,
+  restore both matched pre-upgrade snapshots and old binaries together, and
+  reconcile any later work before reopening intake.
 - **Coordinated drain for the admission protocol change.** Agent-run
   admission moves from `nested-v1` (0.9.4) to `runners-v2`, one ledger with
   per-runner limits for every runner. Old and new processes refuse each
@@ -207,15 +262,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   3. Stop **every** API, worker and indexing worker process. Confirm no
      execution survives on any runner: Docker containers labelled
      `propr.agent-admission.instance`, Sprites sessions, Fly Machines.
-  4. Delete only the instance's admission configuration key,
+  4. After the matched Redis and SQLite snapshots above are verified, delete
+     only the instance's admission configuration key,
      `propr:agent-admission:{sha256(PROPR_INSTANCE_ID)}:config`, in the
      instance's Redis database.
   5. Deploy the new version to every process with the same limits and
-     generation, start them, and resume intake.
+     generation. Complete the BullMQ pre-start checks, start matching binaries,
+     verify queue health and capacity, and only then reopen intake.
 
-  A rollback is the same procedure in reverse, and also deletes the
-  `…:runners` key. Instances without admission need no drain. The full
-  procedure is in
+  For rollback, first drain the admission ledger and resolve all surviving
+  runner resources with the existing version. The BullMQ rollback requirements
+  above take precedence over an in-place admission key reset: do not put old
+  binaries on v6-written Redis data.
+  Instances without admission skip this additional admission-ledger procedure,
+  but must still complete the coordinated BullMQ upgrade. The full
+  admission procedure is in
   [Agent-run capacity: rolling restarts with mixed versions](docs/docs/operations/agent-run-capacity.md#rolling-restarts-with-mixed-versions).
 - **Runner protocol v2.** Runners that joined a pre-release build of this
   version must be upgraded together with the instance. Disable them, upgrade
