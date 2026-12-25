@@ -32,6 +32,8 @@ export type TaskExecutionContextConfig = Partial<TaskDraftConfig> & {
   dependencyLinks?: PlanDependencyLinksResult;
   dependencyLinksReadback?: unknown;
   restPublicationAttempt?: string;
+  /** Written only after the admitted REST callback stopped. */
+  restPublicationStopped?: string;
   publication?: unknown;
 };
 
@@ -105,7 +107,10 @@ function exactResults(links: LinkedItem[], plan: PlanTask[], context: TaskExecut
     if (!row.plan_item_id || row.plan_item_id !== task.id || receipts.length !== 1) uncertainPublication();
     const result = receipts[0];
     if (typeof result.url !== 'string' || result.url !== task.issue_url || typeof result.title !== 'string') uncertainPublication();
-    reused.set(index, result);
+    // The local row establishes the issue number in this repository. A prior REST id
+    // stored in editable context_config is not authority for a GitHub dependency write;
+    // let the dependency linker resolve it through the repository's issue endpoint.
+    reused.set(index, { number: result.number, url: result.url, title: result.title });
   }
   return reused;
 }
@@ -125,13 +130,17 @@ function freshPublication(draft: TaskDraft, context: TaskExecutionContextConfig)
     && context.executionResults === undefined && context.executionFailures === undefined && context.executedAt === undefined;
 }
 
+function hasRestPublicationMarker(context: TaskExecutionContextConfig): boolean {
+  return Boolean(context.restPublicationAttempt || context.restPublicationStopped);
+}
+
 export async function inspectPublication(
   database: Knex,
   draft: TaskDraft,
   plan: PlanTask[],
   context: TaskExecutionContextConfig,
 ): Promise<PublicationInspection> {
-  if (context.publication || context.restPublicationAttempt) uncertainPublication();
+  if (context.publication || hasRestPublicationMarker(context)) uncertainPublication();
   const rows = await database('plan_issues').where({ draft_id: draft.draft_id })
     .select('repository', 'issue_number', 'plan_item_id') as LinkedRow[];
   const links = matchRows(rows, plan, draft.repository);
@@ -148,6 +157,8 @@ function withoutPublicationResults(context: TaskExecutionContextConfig): TaskExe
   delete next.executionResults;
   delete next.executionFailures;
   delete next.executedAt;
+  delete next.restPublicationAttempt;
+  delete next.restPublicationStopped;
   delete next.dependencyLinks;
   delete next[DEPENDENCY_LINKS_READBACK_KEY];
   return next;
@@ -212,7 +223,9 @@ export async function claimDraftPublication(
 /** A start's exact plan and owner cannot be replaced while its asynchronous publication is in flight. */
 export async function assertDraftPublicationClaim(database: Knex, draftId: string, userId: string, claim: DraftPublicationClaim): Promise<TaskDraft> {
   const draft = await ownedDraft(database, draftId, userId);
-  if (draft.status !== 'executing' || draft.repository !== claim.repository || draft.plan_json !== claim.planJson || parseContextConfig(draft.context_config).restPublicationAttempt !== claim.token) {
+  const context = parseContextConfig(draft.context_config);
+  if (draft.status !== 'executing' || draft.repository !== claim.repository || draft.plan_json !== claim.planJson ||
+      context.restPublicationAttempt !== claim.token || context.restPublicationStopped) {
     throw new DraftPublicationError(409, 'The publication no longer owns this plan. Inspect its issues before publishing again.', 'PUBLICATION_CLAIM_LOST');
   }
   return draft;
@@ -222,8 +235,12 @@ export async function assertDraftPublicationClaim(database: Knex, draftId: strin
 export async function failDraftPublication(database: Knex, draftId: string, userId: string, claim: DraftPublicationClaim): Promise<void> {
   await database.transaction(async trx => {
     const draft = await trx<TaskDraft>('task_drafts').where({ draft_id: draftId, user_id: userId, status: 'executing' }).first();
-    if (!draft || parseContextConfig(draft.context_config).restPublicationAttempt !== claim.token) return;
-    await trx('task_drafts').where({ draft_id: draftId }).update({ status: 'failed', updated_at: trx.fn.now() });
+    if (!draft) return;
+    const context = parseContextConfig(draft.context_config);
+    if (context.restPublicationAttempt !== claim.token) return;
+    await trx('task_drafts').where({ draft_id: draftId }).update({
+      status: 'failed', context_config: JSON.stringify({ ...context, restPublicationStopped: claim.token }), updated_at: trx.fn.now(),
+    });
   });
 }
 
@@ -231,7 +248,7 @@ export async function failDraftPublication(database: Knex, draftId: string, user
 export async function assertDraftPublicationEditable(database: Knex, draftId: string, userId: string): Promise<void> {
   const draft = await ownedDraft(database, draftId, userId);
   let outstanding = draft.status === 'executing';
-  try { outstanding ||= Boolean(parseContextConfig(draft.context_config).restPublicationAttempt); }
+  try { outstanding ||= hasRestPublicationMarker(parseContextConfig(draft.context_config)); }
   catch { /* An unreadable context can be repaired on an idle draft, not while executing. */ }
   if (outstanding) throw new DraftPublicationError(409,
     'The plan has an active or unresolved publication. Inspect its issues before changing its tasks, status, or stored context.', 'PUBLICATION_BUSY');
@@ -244,7 +261,9 @@ export async function reviseDraftPublication(database: Knex, draftId: string, us
     if (!RE_FINALIZABLE_STATUSES.includes(draft.status)) throw new DraftPublicationError(400,
       `Cannot revise draft with status '${draft.status}'. Allowed statuses: ${RE_FINALIZABLE_STATUSES.join(', ')}`);
     const context = parseContextConfig(draft.context_config);
-    if (context.restPublicationAttempt || context.publication) uncertainPublication();
+    const stopped = draft.status === 'failed' && typeof context.restPublicationAttempt === 'string' &&
+      context.restPublicationAttempt.length > 0 && context.restPublicationStopped === context.restPublicationAttempt;
+    if (context.publication || (hasRestPublicationMarker(context) && !stopped)) uncertainPublication();
     const raw = typeof draft.plan_json === 'string' ? JSON.parse(draft.plan_json) : draft.plan_json;
     const planJson = Array.isArray(raw) ? JSON.stringify(withoutIssueReferences(raw)) : draft.plan_json;
     const issuesDetached = await trx('plan_issues').where({ draft_id: draftId }).delete();

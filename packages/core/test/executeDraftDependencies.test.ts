@@ -18,6 +18,7 @@ let dependencyFailure: Error | undefined;
 let failingTitle: string | undefined;
 let failingStatus = 422;
 const attemptedTitles: string[] = [];
+const lookedUpIssueNumbers: number[] = [];
 let holdCreate: (() => Promise<void>) | undefined;
 const octokit = {
   request: async (route: string, args: Record<string, unknown>) => {
@@ -28,6 +29,11 @@ const octokit = {
       if (args.title === failingTitle) throw Object.assign(new Error('Issue creation rejected in fixture'), { status: failingStatus });
       nextIssue += 1;
       return { data: { id: nextIssue * 1000, number: nextIssue, html_url: `https://github.com/acme/repo/issues/${nextIssue}`, title: args.title } };
+    }
+    if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') {
+      const number = Number(args.issue_number);
+      lookedUpIssueNumbers.push(number);
+      return { data: { number, id: number * 1000, repository_url: 'https://api.github.com/repos/acme/repo' } };
     }
     if (route.includes('/dependencies/blocked_by') && dependencyFailure) throw dependencyFailure;
     if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by') return { data: [] };
@@ -41,7 +47,11 @@ const octokit = {
 const completions = new Map<string, () => void>();
 type TerminalEvent = { draftId: string; step: string; status: string; data?: Record<string, unknown> };
 const terminalEvents = new Map<string, TerminalEvent>();
+let failProgressForDraft: string | undefined;
 const publisher = { publishDraftUpdate: async (event: TerminalEvent) => {
+  if (event.draftId === failProgressForDraft && event.status === 'in_progress' && event.data?.lastCreatedIssue) {
+    throw new Error('fixture progress delivery stopped publication');
+  }
   if (event.step === 'execution' && ['completed', 'failed'].includes(event.status)) {
     terminalEvents.set(event.draftId, event);
     completions.get(event.draftId)?.();
@@ -196,7 +206,7 @@ async function publishThroughRest(draftId: string) {
 
 const threeTasks = () => [
   task('REST first', { id: 'first', dependsOn: ['second'] }),
-  task('REST second', { id: 'second' }),
+  task('REST second', { id: 'second', dependsOn: ['third'] }),
   task('REST third', { id: 'third' }),
 ];
 
@@ -248,6 +258,13 @@ test('REST partial publication retries only the definitely rejected task and pre
   assert.deepEqual(old.map(row => row.plan_item_id), ['first', 'third']);
   assert.deepEqual(JSON.parse(old[0].depends_on_issues), [{ unresolved: 'second' }]);
   await database('plan_issues').where({ id: old[0].id }).update({ status: 'merged', pr_number: 77, followup_count: 2 });
+  const partial = await database('task_drafts').where({ draft_id: draftId }).first();
+  const priorConfig = JSON.parse(partial.context_config);
+  // A stale REST id for the already linked third issue cannot select a different blocker.
+  priorConfig.executionResults.find((issue: { number: number }) => issue.number === old[1].issue_number).id = old[0].issue_number * 1000;
+  await database('task_drafts').where({ draft_id: draftId }).update({ context_config: JSON.stringify(priorConfig) });
+  const lookupBefore = lookedUpIssueNumbers.length;
+  const linksBefore = blockedBy.length;
   const result = await publishThroughRest(draftId);
   assert.deepEqual(attemptedTitles.slice(before), ['REST first', 'REST second', 'REST third', 'REST second']);
   const now = await database('plan_issues').where({ draft_id: draftId }).orderBy('id');
@@ -263,6 +280,9 @@ test('REST partial publication retries only the definitely rejected task and pre
   assert.deepEqual(plan.map((item: { issue_number: number }) => item.issue_number), [old[0].issue_number, now[2].issue_number, old[1].issue_number]);
   assert.deepEqual(config.executionResults.map((item: { number: number }) => item.number), plan.map((item: { issue_number: number }) => item.issue_number));
   assert.deepEqual(JSON.parse(now[0].depends_on_issues), [now[2].issue_number]);
+  assert.deepEqual(lookedUpIssueNumbers.slice(lookupBefore), [old[1].issue_number]);
+  assert.ok(blockedBy.slice(linksBefore).includes(`${now[2].issue_number}<-${old[1].issue_number}`));
+  assert.ok(!blockedBy.slice(linksBefore).includes(`${now[2].issue_number}<-${old[0].issue_number}`));
 });
 
 test('REST refuses an uncertain issue creation outcome, including an ambiguous 503 without POST retries', async () => {
@@ -276,7 +296,12 @@ test('REST refuses an uncertain issue creation outcome, including an ambiguous 5
   const result = await invoke(finalize, draftId);
   assert.equal(result.status, 409);
   assert.equal(result.body.code, 'PUBLICATION_UNCERTAIN');
+  assert.match(String(result.body.error), /Check the existing GitHub issues and plan links before revising/);
   assert.equal(attemptedTitles.length, before + 1);
+  // Only an explicit revise is a request to begin a different publication later.
+  assert.equal((await invoke(revise, draftId)).status, 200);
+  assert.equal((await database('task_drafts').where({ draft_id: draftId }).first()).status, 'review');
+  assert.equal(attemptedTitles.length, before + 1, 'revision itself creates no issue');
 });
 
 test('REST refuses legacy partial evidence rather than guessing which issue may already exist', async () => {
@@ -353,4 +378,57 @@ test('REST refuses a previously created issue whose tracking insert failed, with
   assert.equal(retried.status, 409);
   assert.equal(retried.body.code, 'PUBLICATION_UNCERTAIN');
   assert.equal(attemptedTitles.length, before + 1);
+});
+
+test('a stopped failed REST publication refuses a bare retry but deliberate revise fences the stopped attempt', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000012';
+  await insertDraft(draftId, threeTasks(), 'review');
+  const before = attemptedTitles.length;
+  failProgressForDraft = draftId;
+  let failed;
+  try { failed = await publishThroughRest(draftId); }
+  finally { failProgressForDraft = undefined; }
+  assert.equal(failed.status, 'failed');
+  const context = JSON.parse(failed.context_config);
+  assert.ok(context.restPublicationAttempt);
+  assert.equal(context.restPublicationStopped, context.restPublicationAttempt);
+  assert.match(String(terminalEvents.get(draftId)?.data?.error), /fixture progress delivery stopped publication/);
+  assert.equal(attemptedTitles.length, before + 1);
+  assert.equal((await rows(draftId)).length, 1, 'the remote issue remains linked for inspection');
+  const staleClaim = { alreadyExecuted: false as const, token: context.restPublicationAttempt,
+    previousStatus: 'review', planJson: failed.plan_json, repository: 'acme/repo' };
+  const retry = await invoke(finalize, draftId);
+  assert.equal(retry.status, 409);
+  assert.equal(retry.body.code, 'PUBLICATION_UNCERTAIN');
+  const revised = await invoke(revise, draftId);
+  assert.equal(revised.status, 200);
+  assert.equal(revised.body.issuesDetached, 1);
+  assert.deepEqual(await rows(draftId), []);
+  const review = await database('task_drafts').where({ draft_id: draftId }).first();
+  assert.equal(review.status, 'review');
+  assert.equal('restPublicationAttempt' in JSON.parse(review.context_config), false);
+  assert.equal('restPublicationStopped' in JSON.parse(review.context_config), false);
+  await assert.rejects(executeDraft(draftId, 'user-1', undefined, staleClaim), /no longer owns this plan/);
+  assert.equal(attemptedTitles.length, before + 1, 'the old publication cannot create another issue');
+  assert.equal((await database('task_drafts').where({ draft_id: draftId }).first()).status, 'review');
+});
+
+test('a failed status alone cannot retire an unverified REST or MCP publication marker', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000013';
+  await insertDraft(draftId, [task('Unverified', { id: 'unverified' })], 'failed');
+  const before = attemptedTitles.length;
+  for (const context of [
+    { restPublicationAttempt: 'active-only' },
+    { restPublicationStopped: 'orphaned-proof' },
+    { restPublicationAttempt: 'active', restPublicationStopped: 'different' },
+    { publication: { state: 'partial' } },
+  ]) {
+    await database('task_drafts').where({ draft_id: draftId }).update({ context_config: JSON.stringify(context) });
+    assert.equal((await invoke(finalize, draftId)).status, 409);
+    assert.equal((await invoke(revise, draftId)).status, 409);
+    const stored = await database('task_drafts').where({ draft_id: draftId }).first();
+    assert.equal(stored.status, 'failed');
+    assert.deepEqual(JSON.parse(stored.context_config), context);
+  }
+  assert.equal(attemptedTitles.length, before);
 });
