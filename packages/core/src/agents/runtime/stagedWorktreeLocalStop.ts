@@ -3,6 +3,7 @@ import type { DurableIssueWorktreeAuthority } from '../../queue/issueDispatchWor
 import type { DockerCommandOptions } from '../../claude/docker/dockerExecutor.js';
 import { startsContainer } from './agentRunLaunch.js';
 import type { IssueExecutionEvidence } from './issueExecutionEvidence.js';
+import type { LocalWorkerStorageObservation } from '../../git/localWorkerStorageProof.js';
 import { readLocalDockerStopProof, type LocalDockerStopProof } from './localDockerStopProbe.js';
 
 declare const launchBrand: unique symbol;
@@ -10,12 +11,13 @@ export interface StagedLocalDockerLaunch { readonly [launchBrand]: true }
 declare const receiptBrand: unique symbol;
 /** Positive observation only; never authorizes path retirement or exact coverage. */
 export interface StagedLocalWorktreeStop { readonly [receiptBrand]: true }
-export interface StagedCheckoutMount { readonly source: string; readonly destination: string }
+export interface StagedCheckoutMount { readonly source: string; readonly destination: string; readonly worktreesRoot: string }
 export interface LocalDockerObservation {
     readonly daemonId: string;
     readonly containerId: string;
     readonly socketIdentity: string;
     readonly checkoutMount: StagedCheckoutMount;
+    readonly workerStorage?: LocalWorkerStorageObservation;
 }
 interface Scope {
     authority: DurableIssueWorktreeAuthority;
@@ -27,7 +29,7 @@ interface Scope {
     localBind: boolean;
     providerHostDrained: boolean;
     activeHostOperations: number;
-    launch?: { token: StagedLocalDockerLaunch; taskId: string; worktree: string; mount: StagedCheckoutMount; observation?: LocalDockerObservation };
+    launch?: { token: StagedLocalDockerLaunch; taskId: string; worktree: string; mount: StagedCheckoutMount; observation?: LocalDockerObservation; recheckWorkerStorage?: () => Promise<LocalWorkerStorageObservation | null> };
 }
 interface Receipt {
     authority: DurableIssueWorktreeAuthority;
@@ -52,8 +54,11 @@ export async function withStagedLocalWorktreeStop<T>(authority: DurableIssueWork
         const launch = scope.launch;
         if (scope.uncertain || scope.providerCalls !== 1 || !scope.localBind || !scope.providerHostDrained || scope.activeHostOperations !== 0 || !launch?.observation || !evidence.invoked || evidence.observedRuntimeCalls !== 1
             || evidence.activeRuntimeCalls !== 0 || launch.taskId !== evidence.taskId || launch.worktree !== evidence.worktree) return { result };
+        const workerStorage = await launch.recheckWorkerStorage?.();
+        if (scope.uncertain || scope.activeHostOperations !== 0) return { result };
         const stop = Object.freeze({}) as StagedLocalWorktreeStop;
-        receipts.set(stop, Object.freeze({ authority, taskId: launch.taskId, root: scope.root, worktree: launch.worktree, runtime: launch.observation }));
+        const runtime = Object.freeze({ ...launch.observation, ...(workerStorage && { workerStorage }) });
+        receipts.set(stop, Object.freeze({ authority, taskId: launch.taskId, root: scope.root, worktree: launch.worktree, runtime }));
         return { result, stop };
     });
 }
@@ -132,7 +137,7 @@ export function beginStagedLocalDockerLaunch(input: { taskId?: string; worktree?
         return undefined;
     }
     const token = Object.freeze({}) as StagedLocalDockerLaunch;
-    scope.launch = { token, taskId: input.taskId, worktree: input.worktree, mount: Object.freeze({ source: input.worktree, destination: input.destination }) };
+    scope.launch = { token, taskId: input.taskId, worktree: input.worktree, mount: Object.freeze({ source: input.worktree, destination: input.destination, worktreesRoot: scope.root }) };
     return token;
 }
 
@@ -155,7 +160,11 @@ export function observeStagedLocalDockerStop(token: StagedLocalDockerLaunch, pro
     if (!scope || scope.sealed || scope.uncertain || scope.launch?.token !== token || scope.launch.observation) return;
     const observed = readLocalDockerStopProof(proof);
     if (observed?.launch === token && observed.observation.checkoutMount.source === scope.launch.mount.source
-        && observed.observation.checkoutMount.destination === scope.launch.mount.destination) scope.launch.observation = observed.observation;
+        && observed.observation.checkoutMount.destination === scope.launch.mount.destination
+        && observed.observation.checkoutMount.worktreesRoot === scope.launch.mount.worktreesRoot) {
+        scope.launch.observation = observed.observation;
+        scope.launch.recheckWorkerStorage = observed.recheckWorkerStorage;
+    }
 }
 
 /** Issued record, tied to the exact original admission and root connection. */
