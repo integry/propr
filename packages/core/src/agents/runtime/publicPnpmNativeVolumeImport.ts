@@ -32,8 +32,6 @@ export interface NativeImporterLaunch {
     readonly noOtherMounts: true;
     readonly mustRemoveBeforeReturn: true;
 }
-const verifiedImporterLaunches = new WeakSet<NativeImporterLaunch>();
-export function isVerifiedNativeImporterLaunch(launch: NativeImporterLaunch): boolean { return verifiedImporterLaunches.has(launch); }
 export interface NativeImporterCompletion {
     readonly image: string;
     readonly executableDigest: string;
@@ -61,14 +59,12 @@ function makeLaunch(seed: ReceivedNativeSeed, context: { mount: DependencySeedVo
     // Root inside a capless/read-only isolated importer only because a fresh
     // Docker local volume with volume-nocopy is root-owned. The importer merely
     // writes/reads one fixed opaque file; no package manager or repo code runs.
-    const launch = Object.freeze({ image: `sha256:${pin.imageDigest}`, executableDigest: pin.executableDigest, daemonDigest,
+    return Object.freeze({ image: `sha256:${pin.imageDigest}`, executableDigest: pin.executableDigest, daemonDigest,
         createOptions: Object.freeze(['--pull=never', '--interactive', '--network', 'none', '--read-only', '--user', '0:0', '--cap-drop', 'ALL',
             '--security-opt', 'no-new-privileges', '--pids-limit', '32', '--memory', '256m', '--memory-swap', '256m', '--cpus', '1',
             '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=8m,mode=1777', '--entrypoint', '/usr/bin/env']),
         entrypointArgs: Object.freeze(['-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=/nonexistent', 'LANG=C.UTF-8', NATIVE_SEED_IMPORTER_PATH, `--protocol=${NATIVE_SEED_IMPORT_PROTOCOL}`]),
-        mount, maxBytes, expectedArtifact: seed.artifact, timeoutMs: 180_000, requiresPhysicalAdmission: true, noOtherMounts: true, mustRemoveBeforeReturn: true } as const);
-    verifiedImporterLaunches.add(launch);
-    return launch;
+        mount, maxBytes, expectedArtifact: seed.artifact, timeoutMs: 180_000, requiresPhysicalAdmission: true, noOtherMounts: true, mustRemoveBeforeReturn: true });
 }
 /** Capture the bounded trusted launcher result before the next await. The
  * stream cleanup may yield to caller code that still holds mutable buffers. */

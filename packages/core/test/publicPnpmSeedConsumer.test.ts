@@ -6,7 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-const restore = createRequire(import.meta.url)('../../../scripts/propr-pnpm-seed-consumer.cjs').restoreNativePnpmSeed as (options: {
+const consumer = createRequire(import.meta.url)('../../../scripts/propr-pnpm-seed-consumer.cjs');
+const readonlyMount = consumer.hasReadonlySeedMount as (mountInfo: string) => boolean;
+const restore = consumer.restoreNativePnpmSeed as (options: {
     seedRoot: string; cacheRoot: string; digest: string; bytes: number; seedOwner: number;
 }) => Promise<string>;
 const hash = (data: Buffer, algorithm = 'sha256') => createHash(algorithm).update(data).digest('hex');
@@ -66,4 +68,17 @@ test('native seed consumer declines wrong digest, writable input, symlink, hardl
         const store = path.join(options.cacheRoot, 'pnpm-store'); await fs.mkdir(store); await fs.writeFile(path.join(store, 'untouched'), 'existing');
         await assert.rejects(restore(options)); assert.equal(await fs.readFile(path.join(store, 'untouched'), 'utf8'), 'existing');
     });
+});
+
+
+test('native consumer mountinfo check accepts only one unambiguous read-only mount at the fixed path', () => {
+    const root = '/opt/propr/dependency-cache-seed';
+    const ro = `31 25 0:27 / ${root} ro,nosuid,nodev - ext4 /dev/mock rw`;
+    const rw = `32 31 0:28 / ${root} rw,nosuid,nodev - ext4 /dev/mock rw`;
+    assert.equal(readonlyMount(ro), true); // Shape only, not named-volume provenance.
+    assert.equal(readonlyMount(rw), false);
+    assert.equal(readonlyMount(`${ro}\n${rw}`), false);
+    assert.equal(readonlyMount(`${ro}\n${ro}`), false);
+    assert.equal(readonlyMount(ro.replace('ro,nosuid', 'ro,rw,nosuid')), false);
+    assert.equal(readonlyMount(ro.replace(root, root + '-other')), false);
 });

@@ -176,18 +176,27 @@ async function restoreNativePnpmSeed({ seedRoot, cacheRoot, digest, bytes, seedO
         throw error;
     } finally { await handle.close().catch(() => undefined); }
 }
+// Only confirms an unambiguous readonly mount at the fixed pathname. It
+// cannot distinguish a managed named volume from a similarly shaped bind.
+// A future trusted launch gate must independently attest the actual Docker
+// .Mounts named volume, owner/scope and exact readonly/nocopy configuration.
+function hasReadonlySeedMount(mountInfo) {
+    const matches = mountInfo.trim().split('\n').map(line => line.split(' ')).filter(parts => parts[4] === ROOT);
+    if (matches.length !== 1) return false;
+    const options = matches[0][5]?.split(',') ?? [];
+    return options.includes('ro') && !options.includes('rw');
+}
 async function run() {
     const [agentArg, digestArg, bytesArg, extra] = process.argv.slice(2);
     requireSeed(process.argv.length === 5 && !extra && agentArg?.startsWith('--agent=') && digestArg?.startsWith('--digest=') && bytesArg?.startsWith('--bytes='));
     const agent = agentArg.slice(8), digest = digestArg.slice(9), size = bytesArg.slice(8);
     requireSeed(AGENTS.has(agent) && HEX.test(digest) && /^[1-9]\d*$/.test(size) && process.geteuid() === 1000 && process.getegid() === 1000);
-    // Refuse a host path or writable mount impersonating the managed seed.
-    const mounts = (await fs.readFile('/proc/self/mountinfo', 'utf8')).trim().split('\n').map(line => line.split(' '));
-    requireSeed(mounts.some(parts => parts[4] === ROOT && parts[5].split(',').includes('ro')));
+    // This is a local read-only mount check, not proof of named-volume provenance.
+    requireSeed(hasReadonlySeedMount(await fs.readFile('/proc/self/mountinfo', 'utf8')));
     const temporary = await fs.lstat('/tmp'); requireSeed(temporary.isDirectory() && !temporary.isSymbolicLink() && temporary.uid === 0 && (temporary.mode & 0o1000));
     await createOwnDirectory(CACHE);
     const cacheRoot = path.join(CACHE, agent); await createOwnDirectory(cacheRoot);
     await restoreNativePnpmSeed({ seedRoot: ROOT, cacheRoot, digest, bytes: Number(size) });
 }
-module.exports = { restoreNativePnpmSeed };
+module.exports = { restoreNativePnpmSeed, hasReadonlySeedMount };
 if (require.main === module) void run().catch(() => { process.stderr.write('ProPR dependency seed unavailable; using ordinary setup.\n'); process.exitCode = 1; });
