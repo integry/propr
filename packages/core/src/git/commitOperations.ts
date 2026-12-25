@@ -123,12 +123,16 @@ async function stageCommitFiles(git: SimpleGit, options: CommitOptions): Promise
     const indexedRenames = before.files.filter(file => file.index === 'R' && selectedPaths.has(file.path));
     const retained = indexedRenames.flatMap(checkpointPaths).map(file => `:(exclude,literal)${file}`);
     await git.raw(['reset', 'HEAD', '--', '.', ...retained]);
-    // The retained source is already removed from the index. Re-add the
-    // tracked destination to pick up any worktree edits without forcing an
-    // ignored file into the commit or accidentally staging a recreated source.
+    // Refresh only the already-tracked destinations with -u: even an indexed
+    // file inside an ignored directory can be refused by ordinary git add.
+    // Never force untracked files or re-add the retained source deletion.
+    const destinations = new Set(indexedRenames.map(file => file.path));
     const alreadyRemoved = new Set(indexedRenames.map(file => file.from));
-    const stage = selected.filter(file => !alreadyRemoved.has(file));
+    const stage = selected.filter(file => !alreadyRemoved.has(file) && !destinations.has(file));
+    // If an ordinary add fails, the selected rename pairs are still intact
+    // exactly as they were indexed before this checkpoint.
     if (stage.length > 0) await git.raw(['add', '--', ...stage.map(file => `:(literal)${file}`)]);
+    if (destinations.size > 0) await git.raw(['add', '-u', '--', ...[...destinations].map(file => `:(literal)${file}`)]);
 }
 
 export interface CommitResult {
