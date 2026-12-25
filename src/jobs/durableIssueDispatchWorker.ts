@@ -100,10 +100,21 @@ async function runMatrix(job: Job<IssueJobData>, ledger: Ledger, owner: Dispatch
     });
 }
 
+/** No parent, replacement, publication-only, retry handoff, plugin or goal path is audited yet. */
+async function assertOrdinaryStagedIssue(data: IssueJobData): Promise<void> {
+    const { parentScopeFromIssueBody } = await import('@propr/core');
+    if (!data.isChildJob || data.issuePublication || data.replacementBranch || data.replacesTaskId || data.replacementCause
+        || data.isRetryFromRateLimit || data.pluginCommand || data.pluginCommandIntent || data.agentAdmissionParent
+        || parentScopeFromIssueBody(data.issuePayload?.body, data)) {
+        throw new UnrecoverableError('Staged worktree authority supports only ordinary issue executions');
+    }
+}
+
 async function runChild(
     job: Job<IssueJobData>, ledger: Ledger, owner: DispatchOwnership,
-    finish: (state: 'completed' | 'failed', reason: string) => Promise<boolean>,
+    options: { finish: (state: 'completed' | 'failed', reason: string) => Promise<boolean>; stageWorktreeAuthority?: true },
 ): Promise<JobResult> {
+    const { finish } = options;
     let handedOff = false;
     const evidence: IssueExecutionEvidence = { taskId: '', invoked: false, activeRuntimeCalls: 0, observedRuntimeCalls: 0 };
     const uncertain = async () => {
@@ -130,7 +141,7 @@ async function runChild(
             if (evidence.invoked && issueExecutionKnownStopped(evidence) && !await ledger.recordExecutionStop(owner)) throw lostClaim();
         },
         candidateProviderRetry(error, terminationReason) {
-            if (isTransientProviderError(error, terminationReason)) providerRetry = sanitizeErrorMessage(reason(error)).slice(0, 500);
+            if (!options.stageWorktreeAuthority && isTransientProviderError(error, terminationReason)) providerRetry = sanitizeErrorMessage(reason(error)).slice(0, 500);
         },
         async waitForRateLimit(payload, retryAt, retryReason) {
             // Commit the delayed handoff after verified stop and before
@@ -152,6 +163,12 @@ async function runChild(
     };
     let result: JobResult;
     try {
+        if (options.stageWorktreeAuthority) {
+            await assertOrdinaryStagedIssue(job.data);
+            const authority = await ledger.enrollWorktreeOwner(owner, await currentDispatchProcessIdentity());
+            if (!authority) throw lostClaim();
+            lifecycle.worktreeAuthority = authority;
+        }
         result = await withIssueExecutionEvidence(evidence, () => processGitHubIssueJob(job, lifecycle));
     } catch (error) {
         // Outer admission handles delays and recoverable disk-pressure refusals.
@@ -214,6 +231,8 @@ export async function processDurableIssueDispatch(
     job: VersionedJob,
     beforeProcess?: MainJobPreflight,
     ledger = issueDispatchLedger(db),
+    /** Internal test/staging call only. No worker/config/queue payload enables this yet. */
+    staged?: { stageWorktreeAuthority: true },
 ): Promise<JobResult> {
     const receipt = await consumeIssueDispatch(ledger, job, (owner, payload) => terminalReceipts.run(owner, ledger.finish, async finish => {
         let canRetryAdmission = true;
@@ -233,7 +252,7 @@ export async function processDurableIssueDispatch(
                 }
                 if (child) {
                     canRetryAdmission = false;
-                    return await runChild(scoped, ledger, owner, finish);
+                    return await runChild(scoped, ledger, owner, { finish, stageWorktreeAuthority: staged?.stageWorktreeAuthority });
                 }
                 const withdrawal = await readDurableIssueTriggerWithdrawal(scoped.data, owner.identity.issue);
                 if (withdrawal) {

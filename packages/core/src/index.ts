@@ -129,7 +129,7 @@ export { createHooklessGit, DISABLED_GIT_HOOKS_PATH } from './git/hooklessGit.js
 export { AI_COMMIT_AUTHOR, InvalidCheckpointScopeError, commitChanges, isGeneratedRuntimePath } from './git/commitOperations.js';
 export type { CommitResult } from './git/commitOperations.js';
 export { configureGitAuthentication, setupAuthenticatedRemote, ensureBranchAndPush, pushBranch, pushPinnedMergeHead } from './git/repoBranching.js';
-export { ensureRepoCloned, createWorktreeForIssue, getRepoUrl, fetchLatestChanges } from './git/repoManager.js';
+export { ensureRepoCloned, createWorktreeForIssue, createReservedWorktreeForIssue, getRepoUrl, fetchLatestChanges, type IssueWorktreeAuthority } from './git/repoManager.js';
 export type { WorktreeResult, WorktreeInfo, FetchLatestChangesOptions, FetchLatestChangesResult } from './git/repoManager.js';
 export { cleanupExistingBranch, clearMissingWorktreeRegistration, createWorktreeFromExistingBranch, releaseBranchFromSettledWorktree, releaseLostAttemptBranch, restartBranchFromRemoteHead, worktreeHoldingBranch } from './git/worktreeCreation.js';
 export { classifyPushError, classifyPushRejectionText, extractUnblockUrls, formatPushRejectionClass, type PushRejectionClass, type PushRejectionDiagnosis } from './git/pushRejection.js';
@@ -163,6 +163,7 @@ export { repositoryStorageLifecycle } from './storage/lifecycle.js';
 export { isDurableIssueTriggerStillCurrent, readDurableIssueTriggerWithdrawal } from './daemon/durableIssueDetection.js';
 export { guardIssueQueueMode, readIssueDispatchMode } from './queue/issueDispatchCutover.js';
 export { issueDispatchLedger, type DispatchOwnership } from './queue/issueDispatchLedger.js';
+export { assertDurableIssueWorktreeAuthority, type DurableIssueWorktreeAuthority } from './queue/issueDispatchWorktreeAuthority.js';
 export { currentDispatchProcessIdentity } from './queue/issueDispatchProcessProof.js';
 export { recoverInterruptedIssueDispatch, INTERRUPTED_ISSUE_TASK, type RecoveredIssueTaskEvidence } from './queue/issueDispatchRestart.js';
 export { installIssueDispatchPublication, kickIssueDispatchPublication } from './queue/issueDispatchPublication.js';

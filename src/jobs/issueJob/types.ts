@@ -10,6 +10,8 @@ import type { GitHubToken } from '../githubTypes.js';
 export type { GitHubToken };
 
 export interface IssueExecutionLifecycle {
+  /** Internal staged durable claim; absent for every normal production execution. */
+  worktreeAuthority?: import('@propr/core').DurableIssueWorktreeAuthority;
   bindTask(taskId: string): Promise<void>;
   startWork(): Promise<void>;
   finishRuntime(): Promise<void>;

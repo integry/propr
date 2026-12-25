@@ -12,6 +12,8 @@ const onBranchPushed = mock.fn(async () => undefined);
 const pushBranch = mock.fn(async () => undefined);
 const safeUpdateLabels = mock.fn(async () => ({ success: true, removed: ['AI-processing'], added: [], errors: [] }));
 const generateCompletionComment = mock.fn(async () => 'Generated report.');
+const cleanupWorktree = mock.fn(async () => undefined);
+const prepareProviderReplacement = mock.fn(async () => 'fixture replacement');
 const createPullRequest = mock.fn(async (..._args: Parameters<typeof import('../src/jobs/issueJobHelpers.js').createPullRequest>): Promise<unknown> => ({ success: true, pr: { number: 9, url: 'https://github.com/owner/repo/pull/9', title: 'PR' }, updatedLabels: [] }));
 const handleNoCodeChanges = mock.fn(async () => ({ success: true, pr: null, updatedLabels: ['AI-done'] }));
 const validatePRCreation = mock.fn(async () => ({ isValid: false, pr: null }));
@@ -23,7 +25,7 @@ await mock.module('@propr/core', {
     namedExports: {
         ...pushSalvageExports,
         GitHubRateLimitError,
-        cleanupWorktree: mock.fn(async () => undefined),
+        cleanupWorktree,
         cleanupPreparedVisualPreviewEvidence: mock.fn(async () => undefined),
         commitChanges,
         prepareVisualPreviewEvidence: mock.fn(async () => ({ evidence: { assets: [], toolSuggestions: [] } })),
@@ -55,6 +57,7 @@ await mock.module('../src/jobs/issueJobAutoAssignment.js', {
 });
 
 await mock.module('../src/jobs/issueJobPRRetry.js', { namedExports: { retryPRCreationViaAPI } });
+await mock.module('../src/jobs/providerReplacement.js', { namedExports: { prepareProviderReplacement } });
 
 const { performPostProcessing, handlePRValidation, performFinalValidation } = await import('../src/jobs/issueJobPostProcessing.js');
 
@@ -286,4 +289,41 @@ test('a confirmed first PR whose exact handoff cannot persist remains a publicat
     assert.equal(retainIssuePublication.mock.callCount(), 2);
     assert.equal(safeUpdateLabels.mock.callCount(), 0);
     assert.deepEqual(commentBodies(request), []);
+});
+
+
+test('staged final validation and publication deferral cannot call legacy worktree cleanup', async () => {
+    cleanupWorktree.mock.resetCalls();
+    const request = mock.fn(async () => ({ data: {} }));
+    const options = { worktreeInfo, issueRef, localRepoPath: '/tmp/worktree', claudeResult: undefined,
+        octokit: { request } as never, repoValidation: { isValid: true } as never, postProcessingResult: null, commitResult: null,
+        correlatedLogger: logger, AI_PROCESSING_TAG: 'AI-processing', AI_DONE_TAG: 'AI-done', jobId: 'original', correlationId: 'fixture' };
+    await performFinalValidation({ ...options, retainReservedWorktree: true });
+    await performFinalValidation({ ...options, worktreeInfo: undefined, retainReservedWorktree: true });
+    assert.equal(cleanupWorktree.mock.callCount(), 0);
+    await performFinalValidation(options);
+    assert.equal(cleanupWorktree.mock.callCount(), 1, 'legacy default retains existing cleanup');
+    cleanupWorktree.mock.resetCalls();
+    const defer = mock.module('../src/jobs/issuePublication.js', { namedExports: { deferIssuePublication: async () => { throw new Error('fixture deferred'); } } });
+    try {
+        const { finishPublicationDeferral } = await import('../src/jobs/issuePublicationTransition.js');
+        const publication = { job: {}, issuePublication: {}, worktreeInfo, localRepoPath: '/tmp/worktree', claudeResult: null,
+            context: { issueRef, jobId: 'original', correlatedLogger: logger, lifecycle: { worktreeAuthority: {} } } } as never;
+        await assert.rejects(finishPublicationDeferral(publication), /fixture deferred/);
+        assert.equal(cleanupWorktree.mock.callCount(), 0, 'staged deferral retains checkout even on error');
+        await assert.rejects(finishPublicationDeferral({ ...publication as object, context: { issueRef, jobId: 'original', correlatedLogger: logger } } as never), /fixture deferred/);
+        assert.equal(cleanupWorktree.mock.callCount(), 1, 'legacy deferral still cleans up');
+    } finally { defer.restore(); }
+});
+
+
+test('staged unpublishable outcome does not prepare a legacy provider replacement', async () => {
+    reset(); prepareProviderReplacement.mock.resetCalls();
+    const request = mock.fn(async () => ({ data: {} }));
+    const failed = { ...successfulAgentResult(), success: false, error: 'fixture provider failure' };
+    const staged = await run(request, { claudeResult: failed, taskId: 'original-task', retainReservedWorktree: true });
+    assert.equal(staged.postProcessingResult?.success, false);
+    assert.equal(prepareProviderReplacement.mock.callCount(), 0);
+    await run(request, { claudeResult: failed, taskId: 'ordinary-task' });
+    assert.equal(prepareProviderReplacement.mock.callCount(), 1);
 });

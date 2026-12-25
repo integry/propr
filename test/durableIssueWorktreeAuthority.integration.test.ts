@@ -1,0 +1,252 @@
+import assert from 'node:assert/strict';
+import { after, before, test, mock } from 'node:test';
+import fs from 'fs-extra';
+import path from 'node:path';
+import { tmpdir } from 'node:os';
+import knex from 'knex';
+import { simpleGit } from 'simple-git';
+import type { Job } from 'bullmq';
+import type { IssueJobData, JobResult } from '@propr/core';
+import type { IssueExecutionLifecycle } from '../src/jobs/issueJob/types.js';
+import { issueDispatchLedger } from '../packages/core/src/queue/issueDispatchLedger.js';
+import { consumeIssueDispatch, DURABLE_ISSUE_JOB, type IssueDispatchEnvelope } from '../packages/core/src/queue/issueDispatchDelivery.js';
+import { assertDurableIssueWorktreeAuthority, type DurableIssueWorktreeAuthority } from '../packages/core/src/queue/issueDispatchWorktreeAuthority.js';
+import { withIssueExecutionEvidence, issueExecutionKnownStopped, observeIssueAgentInvocation, witnessIssueRuntime } from '../packages/core/src/agents/runtime/issueExecutionEvidence.js';
+import { up as createDispatch } from '../packages/core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
+import { up as guardEffects } from '../packages/core/src/db/migrations/20261211002000_guard_issue_dispatch_effects.js';
+import { up as restartEvidence } from '../packages/core/src/db/migrations/20261211007000_record_issue_dispatch_restart_evidence.js';
+import { up as createAuthority } from '../packages/core/src/db/migrations/20261225000000_create_worktree_attempt_pins.js';
+import { beginWorktreeOwner, reserveWorktreePath, confirmExactWorktreeCoverage } from '../packages/core/src/git/worktreeAttemptAuthority.js';
+
+// Real ledger/authority SQLite and local Git. Mock all external queue/provider boundaries.
+const dir = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'propr-dispatch-worktree-')));
+const root = path.join(dir, 'worktrees');
+const clones = path.join(dir, 'clones');
+const clone = path.join(clones, 'owner', 'repo');
+const remote = path.join(dir, 'remote.git');
+process.env.GIT_CLONES_BASE_PATH = clones;
+process.env.GIT_WORKTREES_BASE_PATH = root;
+process.env.GIT_CONFIG_GLOBAL = path.join(dir, 'gitconfig');
+process.env.HOME = dir;
+process.env.DATA_DIR = path.join(dir, 'data');
+const bin = path.join(dir, 'bin'); await fs.ensureDir(bin);
+await fs.writeFile(path.join(bin, 'sudo'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
+const { createReservedWorktreeForIssue, createWorktreeForIssue } = await import('../packages/core/src/git/repoManager.js');
+const file = path.join(dir, 'fixture.sqlite');
+const database = knex({ client: 'better-sqlite3', connection: { filename: file }, useNullAsDefault: true });
+const peer = knex({ client: 'better-sqlite3', connection: { filename: file }, useNullAsDefault: true });
+const ledger = issueDispatchLedger(database);
+const fixtureProcess = { bootId: '00000000-0000-4000-8000-000000000001', pidNamespace: 'pid:[1]', pid: 1, start: '1' };
+const noOp = async () => undefined;
+const log = { info: () => undefined, warn: () => undefined, error: () => undefined, debug: () => undefined };
+const bindProjectedDispatchTask = (activeLedger: typeof ledger, owner: Parameters<typeof ledger.bindTask>[0], task: string) => activeLedger.bindTask(owner, task);
+let processor: (job: Job<IssueJobData>, lifecycle: IssueExecutionLifecycle) => Promise<JobResult> = async () => assert.fail('processor not configured');
+await mock.module('@propr/core', { namedExports: {
+    db: database, issueDispatchLedger, consumeIssueDispatch, DURABLE_ISSUE_JOB, currentDispatchProcessIdentity: async () => fixtureProcess,
+    bindProjectedDispatchTask, withIssueExecutionEvidence, issueExecutionKnownStopped,
+    repositoryStorageLifecycle: { use: (fn: () => Promise<unknown>) => fn() },
+    deferIssueJobOnDiskPressure: (_job: unknown, fn: () => Promise<unknown>) => fn(), endIssueDiskPressureWait: noOp,
+    deliverIssueDispatches: noOp, getIssueQueue: noOp, reconcileIssueDispatchEffects: noOp, recoverInterruptedIssueDispatch: noOp,
+    readDurableIssueTriggerWithdrawal: noOp, isWorktreeDiskPressureError: () => false, kickIssueDispatchPublication: () => undefined,
+    publishDurablePlanPreparation: noOp, logger: log, worktreeDiskPressureDetails: () => null,
+    parentScopeFromIssueBody: (body: unknown) => body === 'fixture-goal' ? 'goal:fixture' : undefined,
+    createReservedWorktreeForIssue, createWorktreeForIssue, assertDurableIssueWorktreeAuthority,
+} });
+await mock.module('../src/taskReplacement/index.js', { namedExports: { getTaskReplacementService: () => assert.fail('unexpected replacement') } });
+await mock.module('../src/taskReplacement/durableIssueReplacement.js', { namedExports: { settleDurableProviderRetry: () => assert.fail('unexpected replacement') } });
+await mock.module('../src/taskReplacement/policy.js', { namedExports: { isTransientProviderError: (error: unknown) => error === 'fixture provider transient' } });
+await mock.module('../src/jobs/errorSanitizer.js', { namedExports: { sanitizeErrorMessage: (message: string) => message } });
+await mock.module('../src/jobs/durableIssueFollowupComment.js', { namedExports: { publishOwnedFollowup: () => assert.fail('unexpected parent') } });
+await mock.module('../src/jobs/durableIssueLabelProjection.js', { namedExports: { publishOwnedLabels: () => assert.fail('unexpected parent') } });
+await mock.module('../src/jobs/durableIssueDispatchRecovery.js', { namedExports: { prepareInterruptedIssueTask: () => assert.fail('unexpected recovery') } });
+await mock.module('../src/jobs/issueJobDispatcher.js', { namedExports: { handleDispatch: () => assert.fail('unexpected parent') } });
+await mock.module('../src/jobs/processGitHubIssueJob.js', { namedExports: { processGitHubIssueJob: (job: Job<IssueJobData>, lifecycle: IssueExecutionLifecycle) => processor(job, lifecycle) } });
+const { processDurableIssueDispatch } = await import('../src/jobs/durableIssueDispatchWorker.js');
+const { createIssueRunWorktree, assertStagedIssueAuthority } = await import('../src/jobs/issueJob/worktreeAuthority.js');
+const stage = { stageWorktreeAuthority: true as const };
+const taskId = (id: number) => `fixture-task-${id}`;
+const row = (id: string) => peer('issue_dispatch_jobs').where({ id }).first();
+const pin = (candidate: string) => peer('worktree_authority_paths').where({ relative_path: path.relative(root, candidate).split(path.sep).join('/') }).first();
+const makeWorktree = (data: IssueJobData, authority?: DurableIssueWorktreeAuthority) => createIssueRunWorktree(clone,
+    { owner: data.repoOwner, repoName: data.repoName, issueId: data.number, issueTitle: 'Fixture' }, { baseBranch: 'main' }, authority);
+
+before(async () => {
+    await fs.ensureDir(root); await fs.ensureDir(path.dirname(clone));
+    await database.raw('PRAGMA journal_mode = WAL');
+    for (const migration of [createDispatch, guardEffects, restartEvidence, createAuthority]) await database.transaction(migration);
+    await simpleGit().raw(['init', '--bare', '--initial-branch=main', remote]);
+    const seed = path.join(dir, 'seed'); await fs.ensureDir(seed);
+    const git = simpleGit(seed); await git.init(['--initial-branch=main']);
+    await git.addConfig('user.name', 'Fixture'); await git.addConfig('user.email', 'fixture@example.com');
+    await fs.writeFile(path.join(seed, 'tracked.txt'), 'fixture'); await git.add('.').commit('fixture');
+    await git.addRemote('origin', remote).push('origin', 'main');
+    await simpleGit().clone(remote, clone);
+});
+after(async () => { await Promise.all([database.destroy(), peer.destroy()]); await fs.remove(dir); });
+
+async function child(n: number, extra: Partial<IssueJobData> = {}) {
+    const payload = { repoOwner: 'owner', repoName: 'repo', number: n, isChildJob: true, ...extra };
+    const accepted = await ledger.reserve({ issue: `github/issue/${n}`, jobPrefix: `fixture-${n}`, requestKey: `fixture-${n}`, observedGeneration: 0, parentPayload: {}, intent: {} });
+    assert.equal(accepted.outcome, 'accepted');
+    const parent = await ledger.admit(accepted.identity, accepted.jobId, accepted.jobId); assert.ok(parent);
+    assert.equal(await ledger.completeParent(parent, [{ key: 'fixture', payload }]), true);
+    const stored = await database('issue_dispatch_jobs').where({ dispatch_id: accepted.identity.dispatch_id, kind: 'execution' }).first();
+    const envelope = { identity: accepted.identity, jobId: stored.id, kind: 'execution', payload: { ...payload, number: 9999 } } as IssueDispatchEnvelope;
+    // Real claimDelivery ignores the Redis envelope's untrusted payload.
+    return { name: DURABLE_ISSUE_JOB, id: stored.id, data: envelope, token: 'fixture-queue-token', opts: { attempts: 1 }, attemptsMade: 0,
+        updateProgress: noOp, moveToDelayed: noOp } as unknown as Job<IssueDispatchEnvelope>;
+}
+
+async function verifiedFixtureRuntime(lifecycle: IssueExecutionLifecycle, id: string, worktree: string) {
+    await lifecycle.startWork();
+    observeIssueAgentInvocation(id, worktree);
+    await witnessIssueRuntime(id, worktree, async (observe, starting) => {
+        starting(); const result = { exitCode: 0 }; await observe(result, async () => true); return result;
+    });
+    await lifecycle.finishRuntime();
+}
+
+test('enrollment requires exact effects-admitted execution and process; task binding required for path use', async () => {
+    assert.equal(await beginWorktreeOwner(database, 'attempt', 'durable-issue:fixture-bypass'), null);
+    const job = await child(201);
+    const owner = await ledger.admit(job.data.identity, job.id!, job.id!); assert.ok(owner);
+    assert.equal(await ledger.enrollWorktreeOwner(owner, fixtureProcess), null);
+    assert.equal(await ledger.beginEffects(owner, fixtureProcess), true);
+    assert.equal(await ledger.enrollWorktreeOwner(owner, { ...fixtureProcess, start: '2' }), null);
+    assert.equal(await ledger.enrollWorktreeOwner({ ...owner, token: 'wrong-fixture-claim' }, fixtureProcess), null);
+    assert.equal(await ledger.enrollWorktreeOwner(owner, null), null);
+    const authority = await ledger.enrollWorktreeOwner(owner, fixtureProcess); assert.ok(authority);
+    assert.equal(await ledger.enrollWorktreeOwner(owner, fixtureProcess), null, 'duplicate claim cannot mint another fence');
+    assert.match(authority.owner.runtimeIdentity, /^durable-issue:[0-9a-f]{64}$/);
+    assert.ok(!authority.owner.runtimeIdentity.includes(owner.token));
+    await assert.rejects(assertStagedIssueAuthority(authority), /lost its durable execution claim/);
+    assert.equal(await ledger.bindTask(owner, taskId(201)), true);
+    await assertStagedIssueAuthority(authority);
+    assert.equal(await reserveWorktreePath(database, authority.owner, root, path.join(root, 'owner', 'repo', 'fixture-bypass')), false);
+    assert.equal(await ledger.finish(owner, 'failed'), true);
+    await assert.rejects(assertStagedIssueAuthority(authority), /lost its durable execution claim/);
+    assert.equal((await peer('worktree_authority_owners').where({ generation: authority.owner.generation }).first()).stop_receipt, null);
+});
+
+test('actual durable consumer enrolls before processor, routes to real reserved creator, retains pin after verified runtime stop and completion', async () => {
+    const job = await child(202);
+    let authority: DurableIssueWorktreeAuthority | undefined;
+    let candidate = '';
+    processor = async (scoped, lifecycle) => {
+        assert.equal(scoped.data.number, 202);
+        authority = lifecycle.worktreeAuthority; assert.ok(authority);
+        assert.ok(await peer('worktree_authority_owners').where({ generation: authority.owner.generation }).first());
+        await lifecycle.bindTask(taskId(202));
+        const result = await makeWorktree(scoped.data, authority); candidate = result.worktreePath;
+        assert.equal((await pin(candidate))?.generation, authority.owner.generation);
+        assert.equal(await confirmExactWorktreeCoverage(database, authority.owner, [{ root, candidate }]), false, 'staged durable owner cannot assert exact coverage');
+        await verifiedFixtureRuntime(lifecycle, taskId(202), candidate);
+        return { status: 'complete_with_pr' };
+    };
+    assert.equal((await processDurableIssueDispatch(job, undefined, ledger, stage)).status, 'complete_with_pr');
+    assert.equal((await row(job.id!)).state, 'completed');
+    assert.ok((await row(job.id!)).runtime_stopped_at);
+    assert.equal(await fs.readFile(path.join(candidate, 'tracked.txt'), 'utf8'), 'fixture');
+    assert.equal((await pin(candidate))?.generation, authority!.owner.generation);
+    assert.equal((await peer('worktree_authority_owners').where({ generation: authority!.owner.generation }).first()).stop_receipt, null);
+    await assert.rejects(assertStagedIssueAuthority(authority), /lost its durable execution claim/);
+    assert.equal((await processDurableIssueDispatch(job, undefined, ledger, stage)).status, 'skipped');
+});
+
+test('unconfirmed runtime failure and deferred handoff retain old fence and checkout', async () => {
+    for (const n of [203, 204]) {
+        const job = await child(n);
+        let authority: DurableIssueWorktreeAuthority | undefined;
+        let candidate = '';
+        processor = async (scoped, lifecycle) => {
+            authority = lifecycle.worktreeAuthority; assert.ok(authority);
+            await lifecycle.bindTask(taskId(n));
+            candidate = (await makeWorktree(scoped.data, authority)).worktreePath;
+            if (n === 203) {
+                await lifecycle.startWork(); observeIssueAgentInvocation(taskId(n), candidate);
+                throw new Error('fixture ambiguous runtime exit');
+            }
+            await verifiedFixtureRuntime(lifecycle, taskId(n), candidate);
+            await lifecycle.waitForRateLimit(scoped.data, Date.now() + 1000);
+            return { status: 'failed' };
+        };
+        if (n === 203) {
+            await assert.rejects(processDurableIssueDispatch(job, undefined, ledger, stage), /fixture ambiguous runtime exit/);
+            assert.equal((await row(job.id!)).reason, 'runtime_stop_unconfirmed');
+            assert.equal((await row(job.id!)).state, 'running');
+        } else {
+            await processDurableIssueDispatch(job, undefined, ledger, stage);
+            assert.ok(await peer('issue_dispatch_jobs').where({ handoff_from: job.id }).first());
+            await assert.rejects(assertStagedIssueAuthority(authority), /lost its durable execution claim/);
+        }
+        assert.equal((await pin(candidate))?.generation, authority!.owner.generation);
+        assert.equal((await peer('worktree_authority_owners').where({ generation: authority!.owner.generation }).first()).stop_receipt, null);
+        assert.equal(await fs.pathExists(candidate), true);
+    }
+});
+
+test('exact claim change between initial reservation and attach refuses stale host creation, retains pin', async t => {
+    const job = await child(205);
+    let authority: DurableIssueWorktreeAuthority | undefined;
+    let candidate = '';
+    const originalEnsure = fs.ensureDir.bind(fs);
+    t.mock.method(fs, 'ensureDir', async (location: string) => {
+        if (location === path.join(root, 'owner', 'repo') && authority) {
+            const existing = await peer('worktree_authority_paths').where({ generation: authority.owner.generation }).first();
+            assert.ok(existing); candidate = path.join(root, existing.relative_path);
+            // Synthetic recovery boundary: current claim is no longer the old worker's.
+            await peer('issue_dispatch_jobs').where({ id: job.id }).update({ claim_token: 'fixture-displaced-claim' });
+        }
+        return originalEnsure(location);
+    });
+    processor = async (scoped, lifecycle) => {
+        authority = lifecycle.worktreeAuthority; assert.ok(authority);
+        await lifecycle.bindTask(taskId(205));
+        await assert.rejects(makeWorktree(scoped.data, authority), /authority reservation refused/);
+        throw new Error('fixture creation refused');
+    };
+    await assert.rejects(processDurableIssueDispatch(job, undefined, ledger, stage), /lost its active claim/);
+    assert.ok(candidate);
+    assert.equal(await fs.pathExists(candidate), false);
+    assert.equal((await pin(candidate))?.generation, authority!.owner.generation);
+});
+
+test('staged verified provider failure does not stage a legacy replacement or detach its retained checkout', async () => {
+    const job = await child(210);
+    let candidate = '';
+    processor = async (scoped, lifecycle) => {
+        const authority = lifecycle.worktreeAuthority; assert.ok(authority);
+        await lifecycle.bindTask(taskId(210));
+        candidate = (await makeWorktree(scoped.data, authority)).worktreePath;
+        await verifiedFixtureRuntime(lifecycle, taskId(210), candidate);
+        lifecycle.candidateProviderRetry('fixture provider transient');
+        return { status: 'failed' };
+    };
+    // The dependency mock fails if any replacement is dispatched.
+    assert.equal((await processDurableIssueDispatch(job, undefined, ledger, stage)).status, 'failed');
+    assert.equal((await row(job.id!)).state, 'failed');
+    assert.ok(await pin(candidate));
+    assert.equal(await fs.pathExists(candidate), true);
+});
+
+test('unsupported staged child refuses before processor/enrollment; default route remains legacy even with payload spoofing', async () => {
+    for (const [n, extra] of [[206, { replacementBranch: 'fixture' }], [207, { issuePayload: { body: 'fixture-goal' } }], [208, { isRetryFromRateLimit: true }]] as const) {
+        const job = await child(n, extra);
+        const before = await peer('worktree_authority_owners').count('* as n').first();
+        processor = async () => assert.fail('unsupported staged processor called');
+        await assert.rejects(processDurableIssueDispatch(job, undefined, ledger, stage), /only ordinary issue executions/);
+        assert.deepEqual(await peer('worktree_authority_owners').count('* as n').first(), before);
+    }
+    const job = await child(209, { stageWorktreeAuthority: true } as Partial<IssueJobData>);
+    let candidate = '';
+    processor = async (scoped, lifecycle) => {
+        assert.equal(lifecycle.worktreeAuthority, undefined);
+        await lifecycle.bindTask(taskId(209));
+        candidate = (await makeWorktree(scoped.data)).worktreePath;
+        return { status: 'claude_success_no_changes' };
+    };
+    assert.equal((await processDurableIssueDispatch(job, undefined, ledger)).status, 'claude_success_no_changes');
+    assert.equal(await pin(candidate), undefined);
+    assert.equal(await fs.pathExists(candidate), true);
+});

@@ -64,7 +64,7 @@ async function handleUnpublishableAgentFailure(options: {
     issueRef: IssueJobData;
     claudeResult: ClaudeCodeResponse;
     AI_PROCESSING_TAG: string;
-    correlatedLogger: Logger; taskId?: string;
+    correlatedLogger: Logger; taskId?: string; retainReservedWorktree?: boolean;
 }): Promise<PostProcessingResult> {
     const { octokit, issueRef, claudeResult, AI_PROCESSING_TAG, correlatedLogger, taskId } = options;
     const errorMessage = (claudeResult.error && agentFailureLine(claudeResult.error)) || 'The coding agent stopped before producing publishable work.';
@@ -85,7 +85,7 @@ async function handleUnpublishableAgentFailure(options: {
         repoOwner: issueRef.repoOwner,
         repoName: issueRef.repoName,
     }, { publishedAs: 'issue_comment', ...(taskId ? { taskUrl: taskPageUrl(taskId) } : {}) });
-    const replacementSection = await prepareProviderReplacement({ taskId, error: claudeResult.error ?? errorMessage, fromAgentExecution: true, terminationReason: resolveAgentTerminationReason(claudeResult) ?? null, correlatedLogger });
+    const replacementSection = options.retainReservedWorktree ? '' : await prepareProviderReplacement({ taskId, error: claudeResult.error ?? errorMessage, fromAgentExecution: true, terminationReason: resolveAgentTerminationReason(claudeResult) ?? null, correlatedLogger });
     await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
         owner: issueRef.repoOwner,
         repo: issueRef.repoName,
@@ -104,7 +104,7 @@ async function handleUnpublishableAgentFailure(options: {
 async function settleUnpublishedOutcome(options: PostProcessOptions): Promise<PostProcessingResult | null> {
     const { octokit, issueRef, claudeResult, AI_PROCESSING_TAG, correlatedLogger, taskId } = options;
     if (!hasPublishableAgentWork(claudeResult)) {
-        return handleUnpublishableAgentFailure({ octokit, issueRef, claudeResult, AI_PROCESSING_TAG, correlatedLogger, taskId });
+        return handleUnpublishableAgentFailure({ octokit, issueRef, claudeResult, AI_PROCESSING_TAG, correlatedLogger, taskId, retainReservedWorktree: options.retainReservedWorktree });
     }
     if (!options.reportsBlockers) return null;
     return (await import('./issueJobBlocked.js')).settleReportedIssueBlocker(options);
@@ -115,7 +115,7 @@ type Octokit = {
 };
 
 export interface PostProcessOptions {
-    finishIssueUpdates?: FinishIssueUpdates;
+    finishIssueUpdates?: FinishIssueUpdates; retainReservedWorktree?: boolean;
     octokit: Octokit & Pick<Awaited<ReturnType<typeof getAuthenticatedOctokit>>, 'auth'>;
     issueRef: IssueJobData;
     worktreeInfo: WorktreeInfo;
@@ -168,7 +168,7 @@ async function handleMissingCommit(options: PostProcessOptions): Promise<PostPro
 
     return handleUnpublishableAgentFailure({
         octokit, issueRef, claudeResult, AI_PROCESSING_TAG,
-        correlatedLogger, taskId: options.taskId,
+        correlatedLogger, taskId: options.taskId, retainReservedWorktree: options.retainReservedWorktree,
     });
 }
 
@@ -419,7 +419,7 @@ export async function handlePRValidation(options: PRValidationOptions): Promise<
 }
 
 export interface CleanupOptions {
-    worktreeInfo: WorktreeInfo | undefined;
+    worktreeInfo: WorktreeInfo | undefined; retainReservedWorktree?: boolean;
     localRepoPath: string;
     claudeResult: ClaudeCodeResponse | null | undefined;
     postProcessingResult: PostProcessingResult | null;
@@ -430,7 +430,7 @@ export interface CleanupOptions {
 
 export async function cleanupWorktreeIfExists(options: CleanupOptions): Promise<void> {
     const { worktreeInfo, localRepoPath, claudeResult, postProcessingResult, jobId, issueRef, correlatedLogger } = options;
-    if (!worktreeInfo) return;
+    if (!worktreeInfo || options.retainReservedWorktree) return;
 
     try {
         const wasSuccessful = claudeResult?.success && postProcessingResult?.pr;
@@ -444,7 +444,7 @@ export async function cleanupWorktreeIfExists(options: CleanupOptions): Promise<
 }
 
 export interface FinalValidationOptions {
-    finishIssueUpdates?: FinishIssueUpdates;
+    finishIssueUpdates?: FinishIssueUpdates; retainReservedWorktree?: boolean;
     claudeResult: ClaudeCodeResponse | undefined;
     worktreeInfo: WorktreeInfo | undefined;
     issueRef: IssueJobData;
@@ -484,6 +484,6 @@ export async function performFinalValidation(options: FinalValidationOptions): P
     if (!resolvedPostProcessingResult?.pr && (!commitResult || postProcessingResult?.pushFailure || postProcessingResult?.failedStep === 'push')) {
         await options.finishIssueUpdates?.(undefined);
     }
-    await cleanupWorktreeIfExists({ worktreeInfo, localRepoPath, claudeResult, postProcessingResult: resolvedPostProcessingResult, jobId, issueRef, correlatedLogger });
+    await cleanupWorktreeIfExists({ retainReservedWorktree: options.retainReservedWorktree, worktreeInfo, localRepoPath, claudeResult, postProcessingResult: resolvedPostProcessingResult, jobId, issueRef, correlatedLogger });
     return resolvedPostProcessingResult;
 }

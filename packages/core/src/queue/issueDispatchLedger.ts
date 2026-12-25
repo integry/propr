@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { enrollIssueWorktreeClaim } from './issueDispatchWorktreeAuthority.js';
 import type { Knex } from 'knex';
 import { readIssueDispatchMode } from './issueDispatchCutover.js';
 import type { DispatchProcessIdentity } from './issueDispatchProcessProof.js';
@@ -105,6 +106,10 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         .where(q => q.whereNull('hold_until').orWhere('hold_until', '<=', now()));
     const ownedJob = (db: Knex, owner: DispatchOwnership) => exactJob(db, owner.identity, owner.jobId)
         .where({ state: 'running', claim_token: owner.token }).whereNull('last_finished_claim');
+
+    /** Staged: register this exact child after effects admission, before host work. */
+    const enrollWorktreeOwner = (owner: DispatchOwnership, processIdentity: DispatchProcessIdentity | null) =>
+        enrollIssueWorktreeClaim(database, owner, processIdentity, (tx, claim) => ownedJob(tx, claim).where({ kind: 'execution' }).whereNotNull('effects_started_at'));
 
     /** Admission is a single fenced write, including before a publish ACK. A
      * second delivery, or an expired lease without proof of termination, cannot
@@ -392,5 +397,5 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         if (errors.length) throw new AggregateError(errors, 'Could not publish one or more issue dispatch jobs');
     }
 
-    return { readGeneration, reserve, admit, claimDelivery, deferredUntil, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
+    return { readGeneration, reserve, admit, claimDelivery, enrollWorktreeOwner, deferredUntil, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
 }
