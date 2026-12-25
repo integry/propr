@@ -497,9 +497,11 @@ test('idle draft changes retain enum compatibility but cannot inject publication
   }
   const marker = { runId: 'fixture', step: 'publishing' };
   assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { context_config: { deferredGeneration: marker } })).status, 400);
-  // Publication-looking labels alone are not receipts; preserve the existing valid status contract.
-  for (const status of ['draft', 'generating', 'refining', 'review', 'approved', 'executed', 'executing', 'pr_created', 'merged', 'failed']) {
-    assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { status })).status, 200, status);
+  // Every valid requested status is accepted from a separately seeded idle draft.
+  for (const [index, status] of ['draft', 'generating', 'refining', 'review', 'approved', 'executed', 'executing', 'pr_created', 'merged', 'failed'].entries()) {
+    const freshId = `20000000-0000-4000-8000-${String(100 + index).padStart(12, '0')}`;
+    await insertDraft(freshId, [task('Fresh', { id: 'fresh' })], 'draft');
+    assert.equal((await invoke(planner.updateDraft, freshId, 'user-1', { status })).status, 200, status);
   }
   assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { status: 'review', context_config: { mode: 'import' } })).status, 200);
   await database('task_drafts').where({ draft_id: draftId }).update({ status: 'executing', context_config: JSON.stringify({ deferredGeneration: marker }) });
@@ -524,6 +526,19 @@ test('an isolated legacy publication receipt with no local rows still prevents a
   await database('task_drafts').where({ draft_id: draftId }).update({ context_config: JSON.stringify({ dependencyLinks: { links: [] } }) });
   const before = attemptedTitles.length;
   assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { context_config: {} })).status, 409);
+  assert.equal((await invoke(finalize, draftId)).status, 409);
+  assert.equal(attemptedTitles.length, before);
+});
+
+test('legacy executing state protects an interrupted publication even before durable markers existed', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000018';
+  await insertDraft(draftId, [task('Legacy interrupted', { id: 'legacy' })], 'executing');
+  const before = attemptedTitles.length;
+  const stored = await database('task_drafts').where({ draft_id: draftId }).first();
+  const stale = await invoke(planner.updateDraft, draftId, 'user-1', { status: 'review', context_config: {}, plan_json: [task('Replacement', { id: 'replacement' })] });
+  assert.equal(stale.status, 409);
+  assert.deepEqual(await database('task_drafts').where({ draft_id: draftId }).first(), stored);
+  assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { name: 'Updated display name' })).status, 200);
   assert.equal((await invoke(finalize, draftId)).status, 409);
   assert.equal(attemptedTitles.length, before);
 });

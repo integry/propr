@@ -52,9 +52,9 @@ import {
 } from './plannerExecutionSettings.js';
 export { buildUpdatedExecutionConfig, mergeExecutionContextConfig } from './plannerExecutionSettings.js';
 import { resolveEpicOnComplete } from '@propr/shared';
-import { linkTodosToDraft, pauseDraft, resumeDraft, reconcilePlanIssueRefinement, readPlanPreflight, storedEpicTrackingIssue, listPlanPrerequisites, readPlanWaitingState, setPlanPrerequisites, assertPlanDeletable, PlanPrerequisiteError, PlanDeferredGenerationError, assertDraftPublicationEditable, DraftPublicationError } from '@propr/core';
+import { linkTodosToDraft, pauseDraft, resumeDraft, reconcilePlanIssueRefinement, readPlanPreflight, storedEpicTrackingIssue, listPlanPrerequisites, readPlanWaitingState, setPlanPrerequisites, assertPlanDeletable, assertDraftPublicationEditable, DraftPublicationError } from '@propr/core';
 import { restStartRequester } from './planWaitingStartGate.js';
-import { deferredGenerationFields, parseDeferredGenerationUpdate } from './planDeferredGenerationUpdate.js';
+import { deferredGenerationFields, parseDeferredGenerationUpdate, sendPrerequisiteError } from './planDeferredGenerationUpdate.js';
 import { isDemoMode } from '../demoMode.js';
 import { timeApiStage } from '../apiPerformanceTiming.js';
 import { attachCreator, projectCreator, rememberCreator } from '../services/creatorProjection.js';
@@ -83,14 +83,6 @@ function parsePrerequisiteIds(value: unknown): string[] | undefined | Error {
     return new Error('dependsOnPlans must be an array of plan ids');
   }
   return value as string[];
-}
-
-/** Answers a refused prerequisite change or deletion with its status, code and details; false for any other error. */
-function sendPrerequisiteError(res: Response, error: unknown): boolean {
-  if (error instanceof PlanDeferredGenerationError) { res.status(error.status).json({ error: error.message, code: error.code }); return true; }
-  if (!(error instanceof PlanPrerequisiteError)) return false;
-  res.status(error.status).json({ error: error.message, code: error.code, ...(error.details ? { details: error.details } : {}) });
-  return true;
 }
 
 interface PlannerRoutesDeps {

@@ -273,6 +273,9 @@ function hasDeferredPublicationMarker(context: Record<string, unknown>): boolean
 }
 
 function storedPublicationEvidence(draft: TaskDraft): boolean {
+  // Before durable publication claims existed, REST marked the draft executing
+  // before the POST. A legacy executing row may have created an unrecorded issue.
+  if (draft.status === 'executing') return true;
   try {
     const context = contextRecord(draft.context_config);
     if (hasPublicationContextFields(context)) return true;
@@ -298,8 +301,8 @@ export async function assertDraftPublicationEditable(
 ): Promise<void> {
   const draft = await ownedDraft(database, draftId, userId);
   const linked = await database('plan_issues').where({ draft_id: draftId }).first('id');
-  // A status label alone is not a publication receipt: evidence-free draft state edits
-  // retain their existing contract, but any actual claim, receipt or link forbids them.
+  // The legacy executing state is itself an outstanding claim. Other valid
+  // status labels on otherwise evidence-free drafts retain their existing contract.
   if (storedPublicationEvidence(draft) || linked) throw new DraftPublicationError(409,
     'The plan has a publication or unresolved attempt. Inspect its issues and deliberately revise before changing its tasks, status, or stored context.', 'PUBLICATION_BUSY');
   let submittedContext: Record<string, unknown> = {};
