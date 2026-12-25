@@ -427,3 +427,78 @@ test('late source open after cancellation is closed without publishing or writin
     await finished;
     assert.deepEqual(await fs.readdir(root), []);
 });
+
+test('mutating caller identity during an awaited repository read cannot authorize a different immutable repository', async () => {
+    const f = fixture({ repo: { id: 22 } });
+    const request = f.source.octokit.request;
+    f.source.octokit = { request: async (...args: Parameters<typeof request>) => {
+        const response = await request(...args);
+        f.source.repositoryId = 22;
+        return response;
+    } } as PublicPnpmSeedSource['octokit'];
+    assert.equal((await loadPublicPnpmSeedPlan(f.source)).eligible, false);
+    assert.equal(f.calls.length, 1, 'no blobs from mismatched identity are requested');
+});
+
+test('both public rechecks and the emitted immutable scope use the original fields and captured request method', async () => {
+    const f = fixture();
+    const expected = { ...f.source };
+    const request = f.source.octokit.request;
+    let changed = false;
+    f.source.octokit = { request: async (...args: Parameters<typeof request>) => {
+        const response = await request(...args);
+        if (!changed) {
+            changed = true;
+            f.source.repositoryId = 22;
+            f.source.installationId = 99;
+            f.source.expectedBaseCommit = '9'.repeat(40);
+            f.source.expectedDefaultBranch = 'changed';
+            f.source.owner = 'changed';
+            f.source.repo = 'changed';
+            f.source.imageDigest = hash('changed image');
+            f.source.credentialBoundary = hash('changed boundary');
+            f.source.managerVersion = '1.0.0';
+            f.source.octokit.request = (() => assert.fail('must retain captured client method')) as typeof request;
+        }
+        return response;
+    } } as PublicPnpmSeedSource['octokit'];
+    const result = await loadPublicPnpmSeedPlan(f.source);
+    assert.equal(result.eligible, true, JSON.stringify(result));
+    if (!result.eligible) return;
+    assert.equal(result.plan.repositoryId, expected.repositoryId);
+    assert.equal(result.plan.installationId, expected.installationId);
+    assert.equal(result.plan.baseCommit, expected.expectedBaseCommit);
+    assert.equal(result.plan.managerVersion, expected.managerVersion);
+    assert.equal(result.plan.imageDigest, expected.imageDigest);
+    assert.equal(result.plan.credentialBoundary, expected.credentialBoundary);
+    assert.equal(f.calls.length, 8);
+});
+
+for (const creator of [true, false]) {
+    test(`cancellation during the final verification handle close cannot ${creator ? 'publish an artifact' : 'verify an existing artifact'}`, async t => {
+        const { constants } = await import('node:fs');
+        const { mock } = await import('node:test');
+        const plan = await verifiedPlan(), root = await scratch(t);
+        const previous = creator ? undefined : await createPublicPnpmSeedArtifact(root, plan, fakeTarballSource().source);
+        const controller = new AbortController();
+        const original = fs.open;
+        let cancelled = false;
+        const shim = mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+            const handle = await original(...args);
+            if (args[0] === path.join(root, PUBLIC_PNPM_SEED_FILENAME) && args[1] === (constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)) {
+                const close = handle.close.bind(handle);
+                handle.close = async () => { await close(); cancelled = true; controller.abort(); };
+            }
+            return handle;
+        });
+        t.after(() => shim.mock.restore());
+        if (creator) {
+            await assert.rejects(createPublicPnpmSeedArtifact(root, plan, fakeTarballSource().source, { signal: controller.signal }), /seed artifact unavailable/);
+            assert.deepEqual(await fs.readdir(root), []);
+        } else {
+            assert.equal(await verifyPublicPnpmSeedArtifact(root, plan, previous!, { signal: controller.signal }), false);
+            assert.deepEqual(await fs.readdir(root), [PUBLIC_PNPM_SEED_FILENAME], 'verifier never removes an existing artifact');
+        }
+        assert.equal(cancelled, true);
+    });
+}

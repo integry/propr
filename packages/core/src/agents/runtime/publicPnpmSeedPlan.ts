@@ -303,33 +303,41 @@ function validateTree(tree: { sha?: string; truncated?: boolean; tree?: GitTreeE
  * names are sent to any registry by this function.
  */
 export async function loadPublicPnpmSeedPlan(source: PublicPnpmSeedSource): Promise<PublicPnpmSeedPlanResult> {
-    if (!source || !validSource(source)) return { eligible: false, reason: 'invalid-source' };
-    const { octokit, owner, repo, repositoryId, installationId, expectedBaseCommit, expectedDefaultBranch, managerVersion, imageDigest, credentialBoundary } = source;
+    if (!source) return { eligible: false, reason: 'invalid-source' };
+    // Capture every identity field and the authenticated method once, before
+    // any asynchronous reads. Mutable caller state must never change which
+    // repository is authorized for the exact identity recorded in the plan.
+    const { octokit, owner, repo, repositoryId, installationId, expectedBaseCommit, expectedDefaultBranch, managerVersion, imageDigest, credentialBoundary, signal: callerSignal } = source;
+    const snapshot = Object.freeze({ octokit, owner, repo, repositoryId, installationId, expectedBaseCommit, expectedDefaultBranch, managerVersion, imageDigest, credentialBoundary, signal: callerSignal });
+    const requestMethod = octokit?.request;
+    if (!validSource(snapshot) || typeof requestMethod !== 'function') return { eligible: false, reason: 'invalid-source' };
+    const githubRequest = requestMethod.bind(octokit);
     const timeout = AbortSignal.timeout(30_000);
-    const signal = source.signal ? AbortSignal.any([source.signal, timeout]) : timeout;
+    const signal = callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout;
     const request = { signal };
-    const readRepository = async () => (await octokit.request('GET /repos/{owner}/{repo}', { owner, repo, request })).data;
+    const readRepository = async () => (await githubRequest('GET /repos/{owner}/{repo}', { owner, repo, request })).data;
     const branchRef = `heads/${expectedDefaultBranch}`;
-    const readHead = async () => (await octokit.request('GET /repos/{owner}/{repo}/git/ref/{ref}', { owner, repo, ref: branchRef, request })).data;
+    const readHead = async () => (await githubRequest('GET /repos/{owner}/{repo}/git/ref/{ref}', { owner, repo, ref: branchRef, request })).data;
     const matchesHead = (head: { ref: string; object: { type: string; sha: string } }) =>
         head.ref === `refs/${branchRef}` && head.object.type === 'commit' && head.object.sha === expectedBaseCommit;
     try {
         signal.throwIfAborted();
-        if (!matchesPublicRepository(await readRepository(), source)) return { eligible: false, reason: 'invalid-source' };
+        if (!matchesPublicRepository(await readRepository(), snapshot)) return { eligible: false, reason: 'invalid-source' };
         // Use the exact heads namespace; an unqualified commits endpoint
         // could resolve a same-name tag instead of the default branch.
         if (!matchesHead(await readHead())) return { eligible: false, reason: 'invalid-source' };
-        const commit = (await octokit.request('GET /repos/{owner}/{repo}/git/commits/{commit_sha}', { owner, repo, commit_sha: expectedBaseCommit, request })).data;
-        if (commit.sha !== expectedBaseCommit || !SHA1.test(commit.tree.sha)) return { eligible: false, reason: 'invalid-source' };
-        const tree = validateTree((await octokit.request('GET /repos/{owner}/{repo}/git/trees/{tree_sha}', { owner, repo, tree_sha: commit.tree.sha, request })).data, commit.tree.sha);
+        const commit = (await githubRequest('GET /repos/{owner}/{repo}/git/commits/{commit_sha}', { owner, repo, commit_sha: expectedBaseCommit, request })).data;
+        const treeSha = commit.tree.sha;
+        if (commit.sha !== expectedBaseCommit || !SHA1.test(treeSha)) return { eligible: false, reason: 'invalid-source' };
+        const tree = validateTree((await githubRequest('GET /repos/{owner}/{repo}/git/trees/{tree_sha}', { owner, repo, tree_sha: treeSha, request })).data, treeSha);
         const manifest = regularBlob(tree, ROOT_MANIFEST, MANIFEST_LIMIT), lock = regularBlob(tree, ROOT_LOCK, LOCK_LIMIT);
-        const read = async (entry: { sha: string; size: number }) => verifyBlob((await octokit.request('GET /repos/{owner}/{repo}/git/blobs/{file_sha}', {
+        const read = async (entry: { sha: string; size: number }) => verifyBlob((await githubRequest('GET /repos/{owner}/{repo}/git/blobs/{file_sha}', {
             owner, repo, file_sha: entry.sha, request,
         })).data, entry);
         const manifestBytes = await read(manifest), lockBytes = await read(lock);
         signal.throwIfAborted();
         const { lockDigest, packages } = planInputs(manifestBytes, lockBytes, managerVersion);
-        if (!matchesPublicRepository(await readRepository(), source)) return { eligible: false, reason: 'invalid-source' };
+        if (!matchesPublicRepository(await readRepository(), snapshot)) return { eligible: false, reason: 'invalid-source' };
         if (!matchesHead(await readHead())) return { eligible: false, reason: 'invalid-source' };
         signal.throwIfAborted();
         const plan = Object.freeze({ format: 'propr-public-pnpm-tarballs-v1' as const, repositoryId, installationId,

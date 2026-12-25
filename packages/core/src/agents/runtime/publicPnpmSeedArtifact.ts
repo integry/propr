@@ -212,7 +212,9 @@ export async function createPublicPnpmSeedArtifact(directory: string, plan: Publ
         const attestation = { digest: writer.digest.digest('hex'), bytes: writer.bytes };
         // Prove actual on-disk bytes, not just intended writes. The verifier
         // uses the same fixed deadline and never extracts archive contents.
-        requireArtifact(await verifyPublicPnpmSeedArtifact(root, plan, attestation, { maxBytes: limit, signal }));
+        const verified = await verifyPublicPnpmSeedArtifact(root, plan, attestation, { maxBytes: limit, signal });
+        signal.throwIfAborted();
+        requireArtifact(verified);
         return attestation;
     } catch {
         await handle?.close().catch(() => undefined);
@@ -267,6 +269,7 @@ export async function verifyPublicPnpmSeedArtifact(directory: string, plan: Publ
         const root = await privateArtifactDirectory(directory);
         const filename = path.join(root, PUBLIC_PNPM_SEED_FILENAME);
         const file = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        let verified = false;
         try {
             const info = await file.stat();
             requireArtifact(safeFile(info, limit) && info.size === attestation.bytes);
@@ -278,11 +281,13 @@ export async function verifyPublicPnpmSeedArtifact(directory: string, plan: Publ
             const final = await file.stat();
             const named = await fs.lstat(filename);
             signal.throwIfAborted();
-            return reader.bytes === info.size && safeFile(final, limit) && final.size === info.size
+            verified = reader.bytes === info.size && safeFile(final, limit) && final.size === info.size
                 && final.mtimeMs === info.mtimeMs && final.ctimeMs === info.ctimeMs
                 && safeFile(named, limit) && named.dev === final.dev && named.ino === final.ino
                 && named.size === final.size && named.mtimeMs === final.mtimeMs && named.ctimeMs === final.ctimeMs
                 && reader.digest.digest('hex') === attestation.digest;
         } finally { await file.close(); }
+        signal.throwIfAborted(); // cancellation can arrive during the awaited close
+        return verified;
     } catch { return false; }
 }
