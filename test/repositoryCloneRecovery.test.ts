@@ -74,7 +74,7 @@ await mock.module('../packages/core/src/git/hooklessGit.js', { namedExports: {
     return instance;
   },
 } });
-const { ensureRepoCloned } = await import('../packages/core/src/git/repoManager.js');
+const { ensureRepoCloned, fetchLatestChanges } = await import('../packages/core/src/git/repoManager.js');
 const clone = (name: string, baseBranch?: string) => ensureRepoCloned({ repoUrl: repoUrl(name), owner, repoName: name, authToken: 'unused-fixture-token', baseBranch });
 
 test('failed first unconfigured clone leaves no destination and succeeds after remote becomes reachable', async () => {
@@ -258,5 +258,45 @@ test('matching remote head and tag still check out the real branch', async () =>
   await git(fixture.directory, 'push', `file://${remote(name)}`, 'HEAD:refs/heads/trunk', 'refs/tags/trunk');
   assert.equal(await clone(name, 'trunk'), local(name));
   assert.equal(await git(local(name), 'symbolic-ref', 'HEAD'), 'refs/heads/trunk');
+  assert.equal(await git(local(name), 'rev-parse', 'HEAD'), fixture.revision);
+});
+
+
+test('one-off shallow branch requests refresh exactly and do not break ordinary fetch after upstream deletion', async () => {
+  const name = 'temporary-base';
+  await initRemote(name);
+  const fixture = await writer(name);
+  const upstream = `file://${remote(name)}`;
+  await git(fixture.directory, 'push', upstream, 'main');
+  assert.equal(await clone(name, 'main'), local(name));
+  const baseline = await git(local(name), 'config', '--get-all', 'remote.origin.fetch');
+  assert.equal(baseline, '+refs/heads/main:refs/remotes/origin/main');
+  await git(fixture.directory, 'checkout', '-b', 'trunk');
+  await fs.appendFile(path.join(fixture.directory, 'notes'), 'temporary branch fixture\n');
+  await git(fixture.directory, 'commit', '-am', 'Temporary base');
+  await git(fixture.directory, 'push', upstream, 'trunk');
+  assert.equal(await clone(name, 'trunk'), local(name));
+  assert.equal(await git(local(name), 'symbolic-ref', 'HEAD'), 'refs/heads/trunk');
+  assert.equal(await git(local(name), 'rev-parse', 'origin/trunk'), await git(fixture.directory, 'rev-parse', 'HEAD'));
+  await fs.appendFile(path.join(fixture.directory, 'notes'), 'new upstream fixture\n');
+  await git(fixture.directory, 'commit', '-am', 'Moved temporary base');
+  await git(fixture.directory, 'push', upstream, 'trunk');
+  assert.equal(await clone(name, 'trunk'), local(name));
+  assert.equal(await git(local(name), 'rev-parse', 'origin/trunk'), await git(fixture.directory, 'rev-parse', 'HEAD'));
+  // The indexing-specific refresh must also refresh the ref without relying
+  // on a fetch mapping added by ensureRepoCloned.
+  await fs.appendFile(path.join(fixture.directory, 'notes'), 'new index fixture\n');
+  await git(fixture.directory, 'commit', '-am', 'Moved index base');
+  await git(fixture.directory, 'push', upstream, 'trunk');
+  assert.equal((await fetchLatestChanges({ owner, repoName: name, authToken: 'unused-fixture-token', branch: 'trunk' })).success, true);
+  assert.equal(await git(local(name), 'rev-parse', 'HEAD'), await git(fixture.directory, 'rev-parse', 'HEAD'));
+
+  await git(fixture.directory, 'push', upstream, '--delete', 'trunk');
+  assert.equal(await clone(name), local(name));
+  assert.equal(await git(local(name), 'symbolic-ref', 'HEAD'), 'refs/heads/main');
+  assert.equal(await git(local(name), 'config', '--get-all', 'remote.origin.fetch'), baseline);
+  await assert.rejects(git(local(name), 'config', '--get', 'branch.trunk.remote'));
+  await assert.rejects(clone(name, 'trunk'), /couldn't find remote ref/i);
+  assert.equal(await clone(name, 'main'), local(name));
   assert.equal(await git(local(name), 'rev-parse', 'HEAD'), fixture.revision);
 });

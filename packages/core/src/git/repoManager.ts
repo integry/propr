@@ -209,17 +209,13 @@ async function cloneNewRepo({ localRepoPath, opts }: UpdateExistingRepoParams): 
     await withRepositoryPreparation(repoGit, () => finishNewRepoClone(repoGit, { localRepoPath, opts }));
 }
 
-async function fetchRequestedBranch(git: SimpleGit, branch: string): Promise<void> {
+async function fetchRequestedBranch(git: SimpleGit, branch: string, initialFetch: boolean): Promise<void> {
     const source = `refs/heads/${branch}`;
-    await git.raw(['check-ref-format', source]);
     const refspec = `+${source}:refs/remotes/origin/${branch}`;
-    const options = GIT_SHALLOW_CLONE_DEPTH ? [`--depth=${GIT_SHALLOW_CLONE_DEPTH}`] : [];
+    const options = initialFetch && GIT_SHALLOW_CLONE_DEPTH ? [`--depth=${GIT_SHALLOW_CLONE_DEPTH}`] : [];
+    // A branch requested once is not a permanent fetch obligation. An exact
+    // configured refspec for a later-deleted branch would break ordinary fetches.
     await git.fetch(['origin', ...options, refspec]);
-    const { values } = await git.getConfig('remote.origin.fetch');
-    if (!values.some(value => [refspec.slice(1), 'refs/heads/*:refs/remotes/origin/*'].includes(value.replace(/^\+/, '')))) {
-        // Only persist the explicit mapping once the remote branch was found.
-        await git.addConfig('remote.origin.fetch', refspec, true);
-    }
 }
 
 async function refExists(git: SimpleGit, ref: string): Promise<boolean> {
@@ -232,10 +228,15 @@ async function checkoutRequestedBranch(git: SimpleGit, branch: string): Promise<
     const remoteRef = `refs/remotes/origin/${branch}`;
     if (branch.startsWith('-')) throw new Error('Invalid requested branch name');
     await git.raw(['check-ref-format', localRef]);
-    // A shallow clone may not yet track the requested branch. Fetch the exact
-    // remote head, never a same-named tag or an arbitrary local ref.
-    if (!await refExists(git, remoteRef)) await fetchRequestedBranch(git, branch);
-    if (!await refExists(git, localRef)) await git.checkout(['-b', branch, '--track', remoteRef]);
+    // A shallow clone may not track the requested branch. Only trust the
+    // ordinary refresh to have updated a ref with a covered mapping. Do not
+    // trust an old one-off ref after a rename, deletion, or new upstream tip.
+    const { values } = await git.getConfig('remote.origin.fetch');
+    const mapped = !values.some(value => value.startsWith('^')) && values.some(value =>
+        [`${localRef}:${remoteRef}`, 'refs/heads/*:refs/remotes/origin/*'].includes(value.replace(/^\+/, '')));
+    const remotePresent = await refExists(git, remoteRef);
+    if (!mapped || !remotePresent) await fetchRequestedBranch(git, branch, !remotePresent);
+    if (!await refExists(git, localRef)) await git.checkout(['-b', branch, mapped ? '--track' : '--no-track', remoteRef]);
     else await git.checkout([branch, '--']);
     if ((await git.raw(['symbolic-ref', 'HEAD'])).trim() !== localRef) throw new Error(`Could not check out requested branch ${branch}`);
 }
