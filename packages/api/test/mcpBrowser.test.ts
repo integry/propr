@@ -1,17 +1,15 @@
 import assert from 'node:assert/strict';
-import { after, test, type TestContext } from 'node:test';
+import { after, test } from 'node:test';
 import { randomBytes, createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer as createHttpServer } from 'node:http';
-import { createServer } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import express from 'express';
 import session from 'express-session';
-import { chromium, type BrowserContext, type Page } from 'playwright';
+import type { Page } from 'playwright';
 import knex from 'knex';
 import { closeConnection } from '@propr/core';
 import { up } from '../../core/src/db/migrations/20260910220000_add_mcp.js';
@@ -22,6 +20,7 @@ import { GitHubReauthRequired, mountMcpBrowser } from '../mcp/browser.js';
 import { configureDemoMode } from '../demoMode.js';
 import { mountMcp } from '../mcp/server.js';
 import { configureApiProxyTrust } from '../requestRateLimits.js';
+import { launchConsentBrowser, listenHttpsFixture, restrictFixtureRequests, waitForCallback } from './fixtures/mcpBrowser.js';
 
 after(async () => closeConnection());
 
@@ -97,38 +96,7 @@ test('authorize limits GET and POST before client lookup and respects explicit p
   }
 });
 
-async function listenHttpsFixture(t: TestContext, app: ReturnType<typeof express>, tls: { key: Buffer; cert: Buffer }) {
-  const server = createServer(tls, app);
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(async () => {
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-  });
-  return `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
-}
-
-async function restrictFixtureRequests(context: BrowserContext, origins: string[]) {
-  await context.route('**/*', route => origins.includes(new URL(route.request().url()).origin)
-    ? route.continue() : route.abort('blockedbyclient'));
-}
-
-async function waitForCallback(page: Page, callback: string, timeout?: number) {
-  // Playwright routing does not intercept every request in a redirect chain.
-  // Require the real registered callback document, not a synthetic route or
-  // a Chromium error page that happens to have the expected URL.
-  const expected = new URL(callback);
-  await page.waitForURL(url => url.origin === expected.origin && url.pathname === expected.pathname,
-    { waitUntil: 'domcontentloaded', timeout });
-  await page.getByRole('heading', { name: 'OAuth test callback', exact: true }).waitFor({ state: 'visible', timeout });
-  return new URL(page.url()).searchParams;
-}
-
 test('real consent and connected-app routes work at desktop/mobile widths and enforce CSRF and revocation', async t => {
-  // Like the Dot consent fixture, CI must use the installed Playwright
-  // revision rather than silently substitute a different system browser.
-  const executablePath = process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true' ? undefined
-    : process.env.CHROMIUM_PATH || (existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
-  if (executablePath) assert.ok(existsSync(executablePath), 'Chromium executable not found: check CHROMIUM_PATH');
   configureDemoMode(false);
   const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
   t.after(() => db.destroy());
@@ -170,7 +138,7 @@ test('real consent and connected-app routes work at desktop/mobile widths and en
   const consent = await authorize();
   let browser;
   try {
-    browser = await chromium.launch({ executablePath, args: ['--no-sandbox'] });
+    browser = await launchConsentBrowser();
     const context = await browser.newContext({ viewport: { width: 1200, height: 1000 }, ignoreHTTPSErrors: true });
     await restrictFixtureRequests(context, [origin, clientOrigin]);
     const page = await context.newPage();
