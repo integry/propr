@@ -17,14 +17,18 @@ export interface UserRepoPreferences {
 /**
  * Get user repo preferences from database.
  */
+async function readUserRepoPrefs(userId: string, database: Knex): Promise<UserRepoPreferences> {
+  const key = `user_repo_prefs_${userId}`;
+  const result = await database('system_configs').where({ key }).first();
+  if (result && result.value !== undefined && result.value !== null) {
+    return typeof result.value === 'string' ? JSON.parse(result.value) : result.value;
+  }
+  return {};
+}
+
 export async function getUserRepoPrefs(userId: string, database: Knex = db): Promise<UserRepoPreferences> {
   try {
-    const key = `user_repo_prefs_${userId}`;
-    const result = await database('system_configs').where({ key }).first();
-    if (result && result.value !== undefined && result.value !== null) {
-      return typeof result.value === 'string' ? JSON.parse(result.value) : result.value;
-    }
-    return {};
+    return await readUserRepoPrefs(userId, database);
   } catch (error) {
     const err = error as Error;
     logger.error({ error: err.message, userId }, 'Failed to load user repo preferences');
@@ -35,21 +39,21 @@ export async function getUserRepoPrefs(userId: string, database: Knex = db): Pro
 /**
  * Save user repo preferences to database.
  */
-async function saveUserRepoPrefs(userId: string, prefs: UserRepoPreferences): Promise<boolean> {
+async function saveUserRepoPrefs(userId: string, prefs: UserRepoPreferences, database: Knex): Promise<boolean> {
   try {
     const key = `user_repo_prefs_${userId}`;
     const jsonValue = JSON.stringify(prefs);
-    await db('system_configs')
+    await database('system_configs')
       .insert({
         key,
         value: jsonValue,
-        updated_at: db.fn.now(),
-        created_at: db.fn.now()
+        updated_at: database.fn.now(),
+        created_at: database.fn.now()
       })
       .onConflict('key')
       .merge({
         value: jsonValue,
-        updated_at: db.fn.now()
+        updated_at: database.fn.now()
       });
     return true;
   } catch (error) {
@@ -57,6 +61,42 @@ async function saveUserRepoPrefs(userId: string, prefs: UserRepoPreferences): Pr
     logger.error({ error: err.message, userId }, 'Failed to save user repo preferences');
     throw error;
   }
+}
+
+/**
+ * Apply a partial patch without dropping unrelated repository settings.
+ * Explicit null removes one repository; false removes only the named flag.
+ */
+function mergeUserRepoPrefs(existingPrefs: UserRepoPreferences, updates: Record<string, UserRepoPreferences[string] | null>): UserRepoPreferences {
+  const mergedPrefs: UserRepoPreferences = { ...existingPrefs };
+
+  for (const [repoName, newPrefs] of Object.entries(updates)) {
+    if (newPrefs === null) {
+      // Remove preference entry if null is passed
+      delete mergedPrefs[repoName];
+    } else {
+      // Merge preferences for this repo
+      mergedPrefs[repoName] = {
+        ...mergedPrefs[repoName],
+        ...newPrefs
+      };
+
+      // Clean up false values to keep storage lean
+      if (mergedPrefs[repoName].starred === false) {
+        delete mergedPrefs[repoName].starred;
+      }
+      if (mergedPrefs[repoName].hidden === false) {
+        delete mergedPrefs[repoName].hidden;
+      }
+
+      // Remove empty preference objects
+      if (Object.keys(mergedPrefs[repoName]).length === 0) {
+        delete mergedPrefs[repoName];
+      }
+    }
+  }
+
+  return mergedPrefs;
 }
 
 export function createUserRepoPreferencesRoutes() {
@@ -112,37 +152,18 @@ export function createUserRepoPreferencesRoutes() {
         }
       }
 
-      // Load existing preferences and merge with new ones
-      const existingPrefs = await getUserRepoPrefs(req.user.id);
-      const mergedPrefs: UserRepoPreferences = { ...existingPrefs };
-
-      for (const [repoName, newPrefs] of Object.entries(preferences as UserRepoPreferences)) {
-        if (newPrefs === null) {
-          // Remove preference entry if null is passed
-          delete mergedPrefs[repoName];
-        } else {
-          // Merge preferences for this repo
-          mergedPrefs[repoName] = {
-            ...mergedPrefs[repoName],
-            ...newPrefs
-          };
-
-          // Clean up false values to keep storage lean
-          if (mergedPrefs[repoName].starred === false) {
-            delete mergedPrefs[repoName].starred;
-          }
-          if (mergedPrefs[repoName].hidden === false) {
-            delete mergedPrefs[repoName].hidden;
-          }
-
-          // Remove empty preference objects
-          if (Object.keys(mergedPrefs[repoName]).length === 0) {
-            delete mergedPrefs[repoName];
-          }
-        }
-      }
-
-      await saveUserRepoPrefs(req.user.id, mergedPrefs);
+      const userId = req.user.id;
+      // The core SQLite retry wrapper opens outer transactions with
+      // BEGIN IMMEDIATE. Every concurrent patch reads the preceding committed
+      // preferences while holding the same write lock as its own save.
+      const mergedPrefs = await db.transaction(async trx => {
+        // Unlike the read-only GET fallback, a failed read must abort this
+        // write rather than silently replacing already saved preferences.
+        const existingPrefs = await readUserRepoPrefs(userId, trx);
+        const merged = mergeUserRepoPrefs(existingPrefs, preferences);
+        await saveUserRepoPrefs(userId, merged, trx);
+        return merged;
+      });
       res.json({ success: true, preferences: mergedPrefs });
     } catch (error) {
       console.error('Error updating user repo preferences:', error);
