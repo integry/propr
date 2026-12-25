@@ -61,7 +61,9 @@ export function pageSummary(tool: McpTool, result: Args): string | undefined {
   if (!entity) return undefined;
   const [key, singular, plural] = entity;
   const more = result.nextOffset != null || result.nextPage != null || result.nextCursor != null || result.hasMore === true ? ' More follow.' : '';
-  return `${countOf(result[key].length, singular, plural)} in this page.${more}`;
+  const caveat = tool.name === 'search_repository_files' && typeof result.literalSearchCaveat === 'string'
+    ? ` ${result.literalSearchCaveat}` : '';
+  return `${countOf(result[key].length, singular, plural)} in this page.${more}${caveat}`;
 }
 
 const words = (code: unknown) => String(code).replaceAll('_', ' ');

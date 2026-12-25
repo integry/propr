@@ -133,7 +133,14 @@ export function streamGitGrep(
   maxOutputBytes = MAX_GREP_OUTPUT_BYTES,
 ): Promise<{ scanTruncated: boolean }> {
   return new Promise((resolve, reject) => {
-    const child = spawn('git', ['-c', `core.hooksPath=${DISABLED_GIT_HOOKS_PATH}`, ...args], { cwd: repoPath, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Git's case-insensitive fixed-string grep depends on its C library's
+    // locale, not Node's Unicode handling. C.UTF-8 is available in supported
+    // Linux images (musl/glibc); macOS supplies en_US.UTF-8. Keep this local to
+    // the subprocess, overriding an inherited LC_ALL=C.
+    const locale = process.platform === 'darwin' ? 'en_US.UTF-8' : 'C.UTF-8';
+    const child = spawn('git', ['-c', `core.hooksPath=${DISABLED_GIT_HOOKS_PATH}`, ...args], {
+      cwd: repoPath, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, LANG: locale, LC_ALL: locale },
+    });
     const decoder = new StringDecoder('utf8');
     let bytes = 0;
     let scanTruncated = false;

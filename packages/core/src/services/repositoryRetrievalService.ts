@@ -400,7 +400,9 @@ async function searchLiteral({ options, query, pathPrefix, offset, limit }: Sear
   });
 
   // --no-column keeps a configured grep.column from adding a third metadata
-  // field that the parser would read as line text.
+  // field that the parser would read as line text. Retain -I: overriding Git's
+  // binary classification with -a would expose binary bytes as line previews.
+  // Report its deliberate scope in the result, including for zero matches.
   const args = ['grep', '-n', '-I', '-z', '--no-color', '--no-column', '-F'];
   if (!options.caseSensitive) args.push('-i');
   args.push('-e', query, target.commit, '--');
@@ -439,6 +441,8 @@ async function searchLiteral({ options, query, pathPrefix, offset, limit }: Sear
     matches,
     pagination: buildPagination(offset, limit, all.length),
     scanTruncated,
+    literalSearchCaveat: 'Files Git classifies as binary (including text files marked -diff) are skipped and not counted. An empty result does not rule out matches in skipped files.'
+      + (options.caseSensitive ? '' : ' Case-insensitive Unicode matching requests a UTF-8 locale and depends on installed Git and locale support.'),
     ...(target.refCaveat ? { refCaveat: target.refCaveat } : {}),
   };
 }
