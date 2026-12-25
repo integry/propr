@@ -786,6 +786,7 @@ export {
     updateTodo,
     deleteTodo,
     batchReorderTodos,
+    RepoTodoValidationError,
     linkTodosToDraft,
     completeTodosForDraft,
     getTodosForDraft,
