@@ -1,4 +1,5 @@
 import { isReviewProcessorReceipt } from '@propr/shared';
+import { isFollowupHandoffOwnershipLossReceipt } from './jobs/prCommentHandoffReceipt.js';
 import {
     executeDockerCommand,
     inspectLegacyDockerContainerLivenessForTask,
@@ -217,9 +218,10 @@ async function reconcileQueueJob(
     }
     if (jobState === 'completed') {
         const receipt = job.returnvalue;
-        // A reused job ID can still point at an earlier review attempt's receipt.
-        // Recover an actual terminal Redis transition above, not a queue acknowledgement.
-        if (isReviewProcessorReceipt(receipt)) {
+        // A reused job ID can still point at an earlier review attempt's or
+        // relinquished follow-up owner's receipt. Recover an actual terminal
+        // Redis transition above, not a queue acknowledgement.
+        if (isReviewProcessorReceipt(receipt) || isFollowupHandoffOwnershipLossReceipt(receipt)) {
             summary.skipped++;
             return;
         }

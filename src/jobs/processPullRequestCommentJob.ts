@@ -60,7 +60,9 @@ import { stopOriginalPRReviewCycle } from './prContinuationReview.js';
 import { loadOriginalContributionDiscussion } from './prContributionDiscussion.js';
 import { PullRequestPublication } from './prPublication.js';
 import { AutomaticCiHeadChanged } from './prAutomaticCiHeadChanged.js';
-import { assertFollowupHandoffOwnsPublication } from './prCommentHandoffOwnership.js';
+import { assertFollowupHandoffOwnsPublication, loseFollowupHandoffOwnership } from './prCommentHandoffOwnership.js';
+import type { JobErrorOptions } from './prCommentJobErrorTypes.js';
+import { HANDOFF_ACTIVE, HANDOFF_AWAITING_OPERATOR, handoffRepositoryKey, loadFollowupHandoff } from './followupHandoffStore.js';
 import { recoverPendingPublication, type ProcessingState, type ExecuteProcessingParams } from './prPublicationRecovery.js';
 import { findPRContinuation, type Contribution } from './prContinuation.js';
 import { suspendObsoleteValidationForImplementation } from './followupCiSuspension.js';
@@ -893,6 +895,7 @@ async function processLockedPRCommentJob(
                 await stateManager.updateTaskState(taskId, TaskStates.FAILED, { reason });
                 return { status: 'failed', reason: 'automatic_ci_receipts_unavailable', pullRequestNumber };
             }
+            if (activation.status === 'expired') return finishExpiredBatch(batch, ciSpool);
             if (activation.status === 'skip') {
                 capacityRefused = true;
                 return { status: 'skipped', reason: 'automatic_ci_batch_not_owned_or_empty' };
@@ -915,7 +918,7 @@ async function processLockedPRCommentJob(
                 }
             }
         };
-        const failJob = (failure: Error, terminalFailure = false) => handleJobError(failure, job, { ...(terminalFailure ? { terminalFailure } : {}), pullRequestNumber, repoOwner, repoName, authorsText: state.authorsText, unprocessedComments: state.unprocessedComments, octokit: state.octokit, startingWorkComment: state.startingWorkComment, claudeResult: state.claudeResult, correlationId, correlatedLogger, stateManager, taskId, retryComments: ordinaryComments, ...{ effectiveModel: state.effectiveFollowupModel }, publicationStatus: state.publication?.status, followupHandoff: state.followupHandoff, checkpointUsageLimitRetry: stage => checkpointExecutionHandoffUsageLimitRetry(state, stage, correlatedLogger) });
+        const failJob = (failure: Error, terminalFailure?: JobErrorOptions['terminalFailure']) => handleJobError(failure, job, { ...(terminalFailure ? { terminalFailure } : {}), pullRequestNumber, repoOwner, repoName, authorsText: state.authorsText, unprocessedComments: state.unprocessedComments, octokit: state.octokit, startingWorkComment: state.startingWorkComment, claudeResult: state.claudeResult, correlationId, correlatedLogger, stateManager, taskId, retryComments: ordinaryComments, ...{ effectiveModel: state.effectiveFollowupModel }, publicationStatus: state.publication?.status, followupHandoff: state.followupHandoff, checkpointUsageLimitRetry: stage => checkpointExecutionHandoffUsageLimitRetry(state, stage, correlatedLogger) });
         const capacityOrUnavailablePin = async (error: unknown): Promise<JobResult | undefined> => {
             if ((error as Error).name === 'UnavailableUltrafixPin') {
                 const reason = (error as Error).message;
@@ -940,30 +943,63 @@ async function processLockedPRCommentJob(
                 throw error;
             }
         };
+        const assertExpiryOwnership = async () => {
+            if (state.followupHandoffOwnershipLost || executionSignal.aborted) loseFollowupHandoffOwnership(state, 'automatic_ci_expiry_owner_lost');
+            if (state.followupHandoff) await assertFollowupHandoffOwnsPublication(state, redisClient, lockKey, lockToken);
+            else {
+                // On redelivery, the predecessor gate may already have
+                // settled the old handoff. Never assume an unbound standing
+                // row (even for this task ID) belongs to this writer.
+                const prior = await loadFollowupHandoff({}, { repository: handoffRepositoryKey(repoOwner, repoName), pull_request: pullRequestNumber });
+                if (prior?.status === HANDOFF_ACTIVE || prior?.status === HANDOFF_AWAITING_OPERATOR) {
+                    loseFollowupHandoffOwnership(state, 'automatic_ci_expiry_unbound_handoff');
+                }
+                if (!await isCurrentPRProcessingLock(redisClient, { lockKey, lockToken, signal: executionSignal })) {
+                    loseFollowupHandoffOwnership(state, 'automatic_ci_expiry_pr_lease_lost');
+                }
+            }
+            if (executionSignal.aborted) loseFollowupHandoffOwnership(state, 'automatic_ci_expiry_owner_lost');
+        };
         const finishExpiredBatch = async (handle: NonNullable<typeof batch>, spool: NonNullable<typeof ciSpool>): Promise<JobResult> => {
-            // The sealed ledger explicitly refused this further delay.
-            // Deliver one terminal diagnostic, without granting retry
-            // authority even if subsequent cleanup/acknowledgement fails.
+            // The sealed ledger explicitly refused this further delay. Prove
+            // our durable handoff and fence the task CAS, rather than let a
+            // stale writer report a terminal failure for its successor.
             capacityRefused = true;
-            if (!await isCurrentPRProcessingLock(redisClient, { lockKey, lockToken, signal: executionSignal })) {
-                throw new Error('Automatic CI batch lost its PR processing lease before reporting expiry');
+            try {
+                await assertExpiryOwnership();
+                const expiry = new Error('Automatic CI batch cannot retain the requested cooldown within its original collector window; no additional run was scheduled.');
+                await failJob(expiry, { assertOwnership: assertExpiryOwnership, lease: { key: lockKey, token: lockToken } });
+                const finalState = await stateManager.getTaskState(taskId);
+                await assertExpiryOwnership();
+                if (!finalState || ![TaskStates.FAILED, TaskStates.CANCELLED, TaskStates.COMPLETED].some(terminal => terminal === finalState.state)) {
+                    throw new Error('Automatic CI batch expiry could not verify its terminal task state');
+                }
+                const settled = await spool.settleHandoff(handle.scope, handle.lease);
+                if (settled.status === 'lease-lost') loseFollowupHandoffOwnership(state, 'automatic_ci_expiry_spool_lease_lost');
+                if (settled.status !== 'terminal') throw new Error('Could not settle expired automatic CI batch ownership');
+                // The spool is terminal. Only its still-current writer may
+                // settle the known publication handoff; no unbound task-ID
+                // lookup may retire a same-task successor's incarnation.
+                await assertExpiryOwnership();
+                if (state.followupHandoff) {
+                    await settleExecutionHandoffAfterError({ ref: context, taskId, error: expiry,
+                        cancelledState: finalState, cancelledStateName: TaskStates.CANCELLED, correlatedLogger,
+                        ownership: { expected: state.followupHandoff, assertCurrent: assertExpiryOwnership } });
+                }
+                if (finalState.state === TaskStates.CANCELLED) return { status: 'cancelled', reason: finalState.terminalReason };
+                if (finalState.state === TaskStates.COMPLETED) return { status: 'skipped', reason: 'automatic_ci_batch_not_owned_or_empty' };
+                return { status: 'failed', reason: 'automatic_ci_retry_expired', pullRequestNumber };
+            } catch (error) {
+                // CLOSED is durable; subsequent unconfirmed disposition is
+                // not permission to execute again (including lost Redis or
+                // BullMQ acknowledgements). Leave any retained handoff for
+                // recovery, and never let this receipt finalize the task.
+                state.followupHandoff = null;
+                state.followupHandoffOwnershipLost = true;
+                const relinquished = error instanceof FollowupHandoffOwnershipLostError ? error
+                    : new FollowupHandoffOwnershipLostError('automatic_ci_expiry_disposition_unverified', error);
+                return stopAfterHandoffOwnershipLoss(relinquished, correlatedLogger);
             }
-            const expiry = new Error('Automatic CI batch cannot retain the requested cooldown within its original collector window; no additional run was scheduled.');
-            await failJob(expiry, true);
-            const finalState = await stateManager.getTaskState(taskId);
-            if (!finalState || ![TaskStates.FAILED, TaskStates.CANCELLED, TaskStates.COMPLETED].some(terminal => terminal === finalState.state)) {
-                throw new Error('Automatic CI batch expiry could not verify its terminal task state');
-            }
-            // Keep the publication handoff's ordinary failure/Stop
-            // settlement rules (including retained unpublished work).
-            await settleExecutionHandoffAfterError({ ref: context, taskId, error: expiry,
-                cancelledState: finalState, cancelledStateName: TaskStates.CANCELLED, correlatedLogger });
-            if ((await spool.settleHandoff(handle.scope, handle.lease)).status !== 'terminal') {
-                throw new Error('Could not settle expired automatic CI batch ownership');
-            }
-            if (finalState.state === TaskStates.CANCELLED) return { status: 'cancelled', reason: finalState.terminalReason };
-            if (finalState.state === TaskStates.COMPLETED) return { status: 'skipped', reason: 'automatic_ci_batch_not_owned_or_empty' };
-            return { status: 'failed', reason: 'automatic_ci_retry_expired', pullRequestNumber };
         };
         const delayActiveBatch = async (error: unknown): Promise<JobResult | undefined> => {
             if (!batch || !ciSpool || (!batchActive && !context.automaticCiHead) || !isAutomaticCiDeferralError(error)) return;

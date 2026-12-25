@@ -10,6 +10,7 @@ import {
     type WorkerStateManager,
 } from '@propr/core';
 import { sanitizeErrorMessage } from './errorSanitizer.js';
+import { isFollowupHandoffOwnershipLossReceipt } from './prCommentHandoffReceipt.js';
 
 const MAX_FINALIZATION_RETRY_DELAY_MS = 1_000;
 const TERMINAL_STATES = new Set<TaskState>([
@@ -28,6 +29,7 @@ export type PRCommentTaskFinalizationOutcome =
     | 'partial_publication'
     | 'already_terminal'
     | 'owned_by_review_processor'
+    | 'owned_by_followup_handoff'
     | 'retry_pending'
     | 'retry_scheduled'
     | 'state_changed'
@@ -187,6 +189,12 @@ export async function finalizeCompletedPRCommentTask(
 ): Promise<PRCommentTaskFinalizationResult> {
     if (isReviewProcessorReceipt(result)) {
         return { outcome: 'owned_by_review_processor', stateChanged: false };
+    }
+    // This worker did not own the result or the task anymore. The successor
+    // is the only writer permitted to finalize it, even when BullMQ reports
+    // that the relinquishing delivery completed normally.
+    if (isFollowupHandoffOwnershipLossReceipt(result)) {
+        return { outcome: 'owned_by_followup_handoff', stateChanged: false };
     }
     return applyFinalTransition(taskId, completedTransition(result), stateManager, options);
 }

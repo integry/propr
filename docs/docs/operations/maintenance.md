@@ -41,6 +41,8 @@ A safe upgrade, in order:
 
 Restart all service containers in the same upgrade: while versions are mixed, a [storage lifecycle gate](#the-storage-lifecycle-gate) created by an older service carries no holder record and is removed after 10 minutes regardless of whether that service is still inside its operation.
 
+The internal automatic CI cooldown collector (`PROPR_INTERNAL_AUTOMATIC_CI_COOLDOWN=1`) is disabled by default. Enable it only after every ingress and worker process has been upgraded to the compatible build. Do not mix old and new binaries while a staged cooldown generation remains outstanding. An older collector-aware worker can see the terminal execution fence and must not run those reports again, but it does not understand the pending terminal diagnosis; its task finalization can therefore report an inaccurate skipped/completed state. The updated workers reconcile that pending diagnosis without launching another agent.
+
 After the upgrade, the API's public `/api/compatibility` endpoint reports the stack version and the API/UI compatibility contract — the hosted UI checks it before login and stops at a clear version-mismatch screen rather than running against an incompatible stack. `/api/status` includes the same metadata for authenticated diagnostics.
 
 The unified agent image replaces the older per-agent image families. After confirming the upgraded worker is healthy, reclaim disk used by stale local agent images with `docker image ls 'propr/*agent*'` and remove only obsolete per-agent repositories that are no longer referenced by your running containers or configuration.

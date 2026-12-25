@@ -11,7 +11,7 @@ import {
 import {
     advanceFollowupHandoff, finalizeFollowupHandoff, handoffRepositoryKey, loadFollowupHandoff, loadFollowupHandoffs, parseClaimedComments, retryOwnsClaims,
     HANDOFF_ACTIVE, HANDOFF_AWAITING_OPERATOR, HANDOFF_RELEASED,
-    type FollowupHandoffKey, type FollowupHandoffRecord, type FollowupHandoffStoreDeps,
+    type FollowupHandoffChanges, type FollowupHandoffKey, type FollowupHandoffRecord,
 } from './followupHandoffStore.js';
 import { pendingRetryHold } from './followupHandoffTaskState.js';
 import { createFollowupHandoffGitOps } from './followupHandoffGitOps.js';
@@ -27,6 +27,7 @@ export {
     type FollowupHandoffStatus, type OperatorResumeResult,
 } from './followupHandoffOperator.js';
 import { predecessorReleasable, releasePredecessorInline, settleStuckHolds } from './followupHandoffAutoRelease.js';
+import { FollowupHandoffOwnershipLostError, sameActiveFollowupHandoffOwner } from './prCommentHandoffOwnership.js';
 
 /**
  * Discovers follow-up publication handoffs a worker restart interrupted and
@@ -331,14 +332,9 @@ async function publicationCheckpointRetained(
  * cleanup or recovery proves before retiring. A user cancellation holds it
  * for an explicit operator decision.
  */
-async function settleOwnershipElsewhere(store: FollowupHandoffStoreDeps, record: FollowupHandoffRecord, cancelled: boolean): Promise<boolean> {
-    if (retryOwnsClaims(record)) {
-        await advanceFollowupHandoff(store, record, { phase: 'cleanup_pending', status_reason: 'usage_limit_retry' });
-        return true;
-    }
-    if (!cancelled) return false;
-    await advanceFollowupHandoff(store, record, { status: HANDOFF_AWAITING_OPERATOR, status_reason: 'cancelled_by_user' });
-    return true;
+function settlementOwnedElsewhere(record: FollowupHandoffRecord, cancelled: boolean): FollowupHandoffChanges | undefined {
+    if (retryOwnsClaims(record)) return { phase: 'cleanup_pending', status_reason: 'usage_limit_retry' };
+    return cancelled ? { status: HANDOFF_AWAITING_OPERATOR, status_reason: 'cancelled_by_user' } : undefined;
 }
 
 export interface HandoffFailureSettlement {
@@ -347,6 +343,14 @@ export interface HandoffFailureSettlement {
     pullRequestNumber: number;
     taskId: string;
     cancelled: boolean;
+    /** For an exact terminal disposition, refuse even a same-task successor. */
+    ownership?: { expected: FollowupHandoffRecord; assertCurrent: () => Promise<void> };
+}
+
+function assertFailureSettlementOwner(expected: FollowupHandoffRecord, record: FollowupHandoffRecord | undefined): void {
+    if (!sameActiveFollowupHandoffOwner(expected, record) || record.lock_key !== expected.lock_key) {
+        throw new FollowupHandoffOwnershipLostError('handoff_changed_before_failure_settlement');
+    }
 }
 
 /**
@@ -367,16 +371,29 @@ export async function settleFollowupHandoffAfterFailure(
         repository: handoffRepositoryKey(params.repoOwner, params.repoName),
         pull_request: params.pullRequestNumber,
     });
+    const ownership = params.ownership;
+    if (ownership) assertFailureSettlementOwner(ownership.expected, record);
     if (!record || record.task_id !== params.taskId || record.status !== HANDOFF_ACTIVE) return;
+    const advance = async (changes: FollowupHandoffChanges) => {
+        if (ownership) await ownership.assertCurrent();
+        const updated = await advanceFollowupHandoff(store, record, changes);
+        if (ownership && !updated) throw new FollowupHandoffOwnershipLostError('handoff_changed_during_failure_settlement');
+    };
+    const finalize = async () => {
+        if (ownership) await ownership.assertCurrent();
+        const deleted = await finalizeFollowupHandoff(store, record);
+        if (ownership && !deleted) throw new FollowupHandoffOwnershipLostError('handoff_changed_during_failure_settlement');
+    };
     // When the continuation machinery holds a durable publication checkpoint
     // for this pull request, that established recovery path owns the
     // obligation end to end — including retiring cancelled checkpoints without
     // replaying them — so the handoff may retire.
     if (await publicationCheckpointRetained(store, params)) {
-        await finalizeFollowupHandoff(store, record);
+        await finalize();
         return;
     }
-    if (await settleOwnershipElsewhere(store, record, params.cancelled)) return;
+    const displaced = settlementOwnedElsewhere(record, params.cancelled);
+    if (displaced) { await advance(displaced); return; }
     // Publication already completed; only task finalization or branch release
     // is owed, which recovery retries without republishing.
     if (record.phase === 'comment_published' || record.phase === 'cleanup_pending') return;
@@ -411,11 +428,11 @@ export async function settleFollowupHandoffAfterFailure(
         // cleanup_pending until recovery proves branch release, so a worker
         // death before worktree cleanup never strands the branch undiscoverably.
         if (branchHeld) {
-            await advanceFollowupHandoff(store, record, { phase: 'cleanup_pending', status_reason: 'publication_settled' });
+            await advance({ phase: 'cleanup_pending', status_reason: 'publication_settled' });
             return;
         }
-        await finalizeFollowupHandoff(store, record);
+        await finalize();
         return;
     }
-    await advanceFollowupHandoff(store, record, { status_reason: 'publication_failed' });
+    await advance({ status_reason: 'publication_failed' });
 }

@@ -27,7 +27,7 @@ if op == 'finish-delivery' then
     if not isPrimary and not isFallback then return {'wrong-owner'} end
     if redis.call('GET', KEYS[2]) ~= ARGV[3] then return {'lease-lost'} end
     if sealed then
-        if executor == ARGV[2] and ARGV[5] == 'withdraw' and not terminal then settleExecutor() end
+        if executor == ARGV[2] and ARGV[5] == 'withdraw' and (not terminal or cooldownClosed) then settleExecutor() end
         return {'duplicate'}
     end
     if not isPrimary then return {'duplicate'} end

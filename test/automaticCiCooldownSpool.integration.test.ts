@@ -6,7 +6,7 @@ import { Redis } from 'ioredis';
 import {
     AutomaticCiCooldownSpool, type AutomaticCiSpoolLease,
 } from '../packages/core/src/webhook/automaticCiCooldownSpool.js';
-import { MAX_AUTOMATIC_CI_COOLDOWN_MS } from '../packages/core/src/webhook/automaticCiCooldownPolicy.js';
+import { AUTOMATIC_CI_WAKE_SLACK_MS, MAX_AUTOMATIC_CI_COOLDOWN_MS } from '../packages/core/src/webhook/automaticCiCooldownPolicy.js';
 import { automaticCiFixtureRedisPort } from './helpers/automaticCiFixtureRedis.js';
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
@@ -324,6 +324,37 @@ withFixture('a later provider quota keeps the exact sealed batch through fresh l
     await f.acquire(retry);
     assert.deepEqual(await spool.readHandoff(scope, retry), { status: 'sealed', comments: [comment(7)] });
     assert.equal((await spool.deferExecution(scope, retry, when + MAX_AUTOMATIC_CI_COOLDOWN_MS)).status, 'closed');
+    const maxWake = Number(await redis.hget(key, 'maxWake'));
+    assert.equal(await redis.pexpiretime(key), maxWake + AUTOMATIC_CI_WAKE_SLACK_MS, 'retains the closed proof through the original bounded window');
+    assert.equal(await redis.hget(key, 'terminal'), '1', 'legacy collector readers must also refuse execution');
+    assert.equal(await redis.hget(key, 'cooldownClosed'), '1', 'the exact new owner may finish the pending disposition');
+    // These are the previous collector's terminal-first claim/read checks,
+    // including the same PR lock and executor proof. It must not read or
+    // delete the retained handoff merely because it sees terminal.
+    const legacy = `
+        if redis.call('GET', KEYS[2]) ~= ARGV[1] then return {'lease-lost'} end
+        local executor = redis.call('HGET', KEYS[1], 'sealedBy')
+        if ARGV[2] == 'read' and executor ~= ARGV[3] then return {'wrong-owner'} end
+        if redis.call('HEXISTS', KEYS[1], 'terminal') == 1 then
+            if ARGV[2] == 'read' then return {'terminal'} end
+            return {'terminal', executor}
+        end
+        return {'sealed', executor}
+    `;
+    assert.deepEqual(await redis.eval(legacy, 2, key, retry.lockKey, retry.lockToken, 'claim', retry.jobId), ['terminal', retry.jobId]);
+    assert.deepEqual(await redis.eval(legacy, 2, key, retry.lockKey, retry.lockToken, 'read', retry.jobId), ['terminal']);
+    assert.equal(await redis.hget(key, 'h:7'), comment(7).payload);
+    assert.equal((await spool.deferExecution(scope, retry, Date.now() + 60_000)).status, 'closed', 'a shorter reset cannot reopen the refusal');
+    assert.deepEqual(await spool.claim(scope, retry), { status: 'closed', executionJobId: primary.jobId });
+    assert.deepEqual(await spool.readHandoff(scope, retry), { status: 'closed' });
+    await f.acquire(fallback);
+    assert.deepEqual(await spool.claim(scope, fallback, takeFallback), { status: 'terminal', executionJobId: primary.jobId });
+    assert.equal((await spool.readHandoff(scope, fallback)).status, 'wrong-owner');
+    await f.acquire(retry);
+    assert.equal((await spool.settleHandoff(scope, retry)).status, 'terminal');
+    assert.deepEqual(await spool.claim(scope, retry), { status: 'terminal', executionJobId: primary.jobId });
+    assert.equal(await redis.hget(key, 'cooldownClosed'), null);
+    assert.equal(await redis.hget(key, 'h:7'), null);
 });
 
 test('BullMQ second quota uses the same durable job ID and does not count a failure attempt', { timeout: 8000 }, async t => {

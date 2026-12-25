@@ -134,7 +134,7 @@ function createStore(
         candidate: PersistedTaskStateCandidate;
         transition: PersistedTaskTerminalTransition;
     }> = [];
-    const store: PersistedTaskStateStore = {
+    const store = {
         scanNonTerminalTasks: mock.fn(async () => ({ tasks, nextCursor: '17' })),
         recordMissing: mock.fn(async () => observation),
         clearMissing: mock.fn(async () => {}),
@@ -143,7 +143,7 @@ function createStore(
             transitions.push({ candidate, transition });
             return { stateChanged: true, eventPublished: true };
         }),
-    };
+    } satisfies PersistedTaskStateStore;
     return { store, transitions };
 }
 
@@ -211,6 +211,36 @@ test('does not settle a newer stale review from a processor-owned BullMQ complet
         assert.equal(stateManager.updateTaskStateIfCurrentDetailed.mock.callCount(), 0, status);
         assert.deepEqual(transitions, [], status);
     }
+});
+
+test('does not reconcile an active successor from a relinquished follow-up queue receipt', async () => {
+    const candidate = makeCandidate('followup-successor', { jobId: 'reused-followup-job', taskType: 'pr-comment' });
+    const current = makeRedisState(candidate, { version: 6, attempts: 2 });
+    const stateManager = createStateManager(new Map([[candidate.taskId, current]]));
+    const { store, transitions } = createStore([candidate]);
+    const getJob = mock.fn(async (_jobId: string) => ({
+        returnvalue: { status: 'skipped', reason: 'followup_handoff_ownership_lost' },
+        getState: async () => 'completed',
+    }));
+    const result = await reconcileStaleTaskStates({ queue: { getJob }, stateManager, store, now: NOW });
+    assert.equal(result.summary.skipped, 1);
+    assert.equal(result.summary.recovered, 0);
+    assert.equal(stateManager.updateTaskStateIfCurrentDetailed.mock.callCount(), 0);
+    assert.deepEqual(transitions, []);
+});
+
+test('replays an authoritative terminal Redis write despite an unconfirmed follow-up receipt', async () => {
+    const candidate = makeCandidate('followup-expiry-ack', { jobId: 'reused-followup-job', taskType: 'pr-comment' });
+    const updatedAt = new Date(NOW - 1_000).toISOString();
+    const terminal = makeRedisState(candidate, { state: TaskStates.FAILED, updatedAt,
+        history: [{ state: TaskStates.FAILED, timestamp: updatedAt, reason: 'Automatic CI batch expired' }] });
+    const stateManager = createStateManager(new Map([[candidate.taskId, terminal]]));
+    const { store, transitions } = createStore([candidate]);
+    const getJob = mock.fn(async () => ({ returnvalue: { status: 'skipped', reason: 'followup_handoff_ownership_lost' }, getState: async () => 'completed' }));
+    const result = await reconcileStaleTaskStates({ queue: { getJob }, stateManager, store, now: NOW });
+    assert.equal(result.summary.recovered, 1);
+    assert.equal(getJob.mock.callCount(), 0);
+    assert.equal(transitions[0].transition.state, TaskStates.FAILED);
 });
 
 test('replays the current terminal review from Redis before consulting its marked BullMQ receipt', async () => {

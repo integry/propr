@@ -29,6 +29,7 @@ import { automaticRetryFailureMetadata } from './prCommentAutomaticRetry.js';
 import { normalFailureHandoffMarkers } from './followupHandoffMarker.js';
 import type { JobErrorOptions } from './prCommentJobErrorTypes.js';
 import { buildAgentCommitMessage } from './agentCommitMessage.js';
+import { recordOwnedTerminalFailure } from './prCommentTerminalFailure.js';
 
 export type { JobErrorOptions } from './prCommentJobErrorTypes.js';
 
@@ -288,14 +289,17 @@ function ultrafixTerminalMetadata(job: Job<CommentJobData>, outcome: 'stopped' |
     };
 }
 
+async function postCancellationForStartedJob(options: JobErrorOptions): Promise<void> {
+    const { repoOwner, repoName, octokit, startingWorkComment, correlatedLogger } = options;
+    if (octokit && startingWorkComment) await postCancellationComment({ octokit, repoOwner, repoName, commentId: startingWorkComment.data.id, correlatedLogger, publicationStatus: options.publicationStatus });
+}
+
 async function handleUserCancellation(job: Job<CommentJobData>, options: JobErrorOptions, errorMessage: string): Promise<void> {
-    const { repoOwner, repoName, octokit, startingWorkComment, correlatedLogger, stateManager, taskId } = options;
+    const { correlatedLogger, stateManager, taskId } = options;
     await stateManager.updateTaskState(taskId, TaskStates.CANCELLED, { reason: 'Task cancelled by user', error: { message: errorMessage },
         historyMetadata: ultrafixTerminalMetadata(job, 'stopped') });
     correlatedLogger.info({ taskId }, 'Task marked as cancelled due to user abort');
-    if (octokit && startingWorkComment) {
-        await postCancellationComment({ octokit, repoOwner, repoName, commentId: startingWorkComment.data.id, correlatedLogger, publicationStatus: options.publicationStatus });
-    }
+    await postCancellationForStartedJob(options);
 }
 
 async function handleGenericError(error: Error, job: Job<CommentJobData>, options: JobErrorOptions): Promise<void> {
@@ -305,16 +309,17 @@ async function handleGenericError(error: Error, job: Job<CommentJobData>, option
     // The push failure summary leads with the classification, unblock URL and recovery,
     // so it must not be cut at the generic 500-character limit.
     const sanitizedMessage = sanitizeErrorMessage(error.message, pushFailure ? 4000 : undefined);
-    const updated = await stateManager.updateTaskState(taskId, TaskStates.FAILED, { reason: pushFailure ? `PR comment processing failed: ${sanitizedMessage}` : 'PR comment processing failed', error: { message: sanitizedMessage, ...(pushFailure ? { category: 'git_operation' } : {}) },
+    const metadata = { reason: pushFailure ? `PR comment processing failed: ${sanitizedMessage}` : 'PR comment processing failed', error: { message: sanitizedMessage, ...(pushFailure ? { category: 'git_operation' } : {}) },
         // Names this BullMQ attempt, so only the queue's own retry of it can resume the task.
         // A proven terminal disposition intentionally does not grant that authority.
-        historyMetadata: { ...ultrafixTerminalMetadata(job, 'failed'), ...(pushFailure ? { pushFailure } : {}), ...(!options.terminalFailure && automaticRetryFailureMetadata(job, taskId)) } });
+        historyMetadata: { ...ultrafixTerminalMetadata(job, 'failed'), ...(pushFailure ? { pushFailure } : {}), ...(!options.terminalFailure && automaticRetryFailureMetadata(job, taskId)) } };
+    const updated = options.terminalFailure ? await recordOwnedTerminalFailure(options, metadata)
+        : await stateManager.updateTaskState(taskId, TaskStates.FAILED, metadata);
+    if (options.terminalFailure) await options.terminalFailure.assertOwnership();
     if (options.terminalFailure && updated.state !== TaskStates.FAILED) {
         // A Stop may win the atomic task transition while the diagnostic is
         // being prepared. Preserve it rather than editing the comment to failed.
-        if (updated.state === TaskStates.CANCELLED && octokit && startingWorkComment) {
-            await postCancellationComment({ octokit, repoOwner, repoName, commentId: startingWorkComment.data.id, correlatedLogger, publicationStatus: options.publicationStatus });
-        }
+        if (updated.state === TaskStates.CANCELLED) await postCancellationForStartedJob(options);
         return;
     }
     if (claudeResult) {
@@ -325,6 +330,8 @@ async function handleGenericError(error: Error, job: Job<CommentJobData>, option
         }
     }
     if (octokit && startingWorkComment) {
+        // Never swallow loss of ownership as an ordinary GitHub delivery error.
+        if (options.terminalFailure) await options.terminalFailure.assertOwnership();
         try {
             await octokit.request('PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}', {
                 owner: repoOwner, repo: repoName, comment_id: startingWorkComment.data.id,
@@ -343,10 +350,10 @@ export async function handleJobError(error: Error, job: Job<CommentJobData>, opt
     const isUserCancelled = error.message?.includes('aborted by user');
     const isUsageLimit = error.name === 'UsageLimitError' || error.message?.includes('usage limit');
 
-    const TERMINAL_STATES: string[] = [TaskStates.COMPLETED, TaskStates.FAILED, TaskStates.CANCELLED];
     const currentState = await stateManager.getTaskState(taskId);
+    if (options.terminalFailure) await options.terminalFailure.assertOwnership();
 
-    if (currentState && TERMINAL_STATES.includes(currentState.state)) {
+    if (currentState && [TaskStates.COMPLETED, TaskStates.FAILED, TaskStates.CANCELLED].some(state => state === currentState.state)) {
         correlatedLogger.info({ taskId, currentState: currentState.state }, 'Task already in terminal state, skipping error handler state update');
         if (currentState.state === TaskStates.CANCELLED && octokit && startingWorkComment) {
             await postCancellationComment({ octokit, repoOwner, repoName, commentId: startingWorkComment.data.id, correlatedLogger, publicationStatus: options.publicationStatus });

@@ -8,13 +8,14 @@ import {
     advanceFollowupHandoff, finalizeFollowupHandoff, handoffRepositoryKey, loadCancelledClaimIds, loadFollowupHandoff, recordFollowupHandoff,
     HANDOFF_ACTIVE, SETTLEMENT_RETRY_SCHEDULED, SETTLEMENT_RETRY_SCHEDULING,
 } from './followupHandoffStore.js';
-import { adoptPredecessorFollowupHandoff, settleFollowupHandoffAfterFailure } from './followupHandoffRecovery.js';
+import { adoptPredecessorFollowupHandoff, settleFollowupHandoffAfterFailure, type HandoffFailureSettlement } from './followupHandoffRecovery.js';
 import { delayPRCommentJobInPlace, predecessorWaitDelay, schedulePRCommentRecovery } from './prCommentCollisionRecovery.js';
 import { releasePRProcessingLock, startPRProcessingLockHeartbeat } from './prProcessingLock.js';
 import { releaseHeldHandoffOfClosedPullRequest, type PullRequestClosure } from './closedPullRequestHandoffs.js';
 import type { ProcessingState } from './prPublicationRecovery.js';
 import type { PullRequestPublication } from './prPublication.js';
 import { FollowupHandoffOwnershipLostError, loseFollowupHandoffOwnership, sameActiveFollowupHandoffOwner, type HandoffCarrier } from './prCommentHandoffOwnership.js';
+import { FOLLOWUP_HANDOFF_OWNERSHIP_LOST } from './prCommentHandoffReceipt.js';
 
 export { FollowupHandoffOwnershipLostError } from './prCommentHandoffOwnership.js';
 
@@ -114,7 +115,7 @@ async function advanceExecutionHandoff(state: HandoffCarrier, changes: Parameter
  */
 export function stopAfterHandoffOwnershipLoss(error: Error, correlatedLogger: Logger): JobResult {
     correlatedLogger.warn({ error: error.message }, 'No verifiable follow-up handoff ownership; stopping without failure publication or settlement');
-    return { status: 'skipped', reason: 'followup_handoff_ownership_lost' };
+    return { status: 'skipped', reason: FOLLOWUP_HANDOFF_OWNERSHIP_LOST };
 }
 
 /**
@@ -434,6 +435,7 @@ export interface HandoffErrorSettlementParams {
     cancelledState: { state: string } | null;
     cancelledStateName: string;
     correlatedLogger: Logger;
+    ownership?: HandoffFailureSettlement['ownership'];
 }
 
 /**
@@ -448,8 +450,13 @@ export async function settleExecutionHandoffAfterError(params: HandoffErrorSettl
         await settleFollowupHandoffAfterFailure({
             ...ref, taskId,
             cancelled: cancelledState?.state === params.cancelledStateName || Boolean(error.message?.includes('aborted by user')),
+            ...(params.ownership ? { ownership: params.ownership } : {}),
         });
     } catch (settleError) {
+        if (params.ownership) {
+            if (settleError instanceof FollowupHandoffOwnershipLostError) throw settleError;
+            throw new FollowupHandoffOwnershipLostError('failure_settlement_unverified', settleError);
+        }
         correlatedLogger.warn({ error: (settleError as Error).message }, 'Could not settle the follow-up publication handoff after a failure');
     }
 }

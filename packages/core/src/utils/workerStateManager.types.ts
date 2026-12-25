@@ -80,6 +80,8 @@ export interface TaskStateExpectation {
     updatedAt: string;
     correlationId: string;
     version?: number;
+    /** Optional internal Redis lease checked in the same CAS as the task state. Never persisted. */
+    lease?: { key: string; token: string };
 }
 
 export interface TaskStatePublicationResult {

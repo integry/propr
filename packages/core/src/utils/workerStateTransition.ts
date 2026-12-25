@@ -24,6 +24,16 @@ redis.call('setex', KEYS[1], ARGV[2], ARGV[3])
 return 1
 `;
 
+// Both keys live in the worker's existing standalone Redis instance. Do not
+// fall back to an unfenced mutation if the Redis deployment refuses this CAS.
+const LEASE_FENCED_TASK_STATE_SCRIPT = `
+if redis.call('get', KEYS[2]) ~= ARGV[4] or redis.call('get', KEYS[1]) ~= ARGV[1] then
+    return 0
+end
+redis.call('setex', KEYS[1], ARGV[2], ARGV[3])
+return 1
+`;
+
 export interface TaskStateTransition {
     state: TaskStateData;
     previousState: TaskState;
@@ -141,8 +151,19 @@ export async function compareAndSetTaskStateData(
         stateExpiry: number;
         currentJson: string;
         state: TaskStateData;
+        lease?: TaskStateExpectation['lease'];
     },
 ): Promise<boolean> {
+    if (options.lease) {
+        try {
+            return Number(await redis.eval(LEASE_FENCED_TASK_STATE_SCRIPT, 2, options.key, options.lease.key,
+                options.currentJson, options.stateExpiry, JSON.stringify(options.state), options.lease.token)) === 1;
+        } catch {
+            // Redis client errors can retain the command arguments (including
+            // the private lease token). Do not expose them or retry unfenced.
+            throw new Error('Redis could not verify the fenced task-state transition');
+        }
+    }
     const updated = await redis.eval(
         COMPARE_AND_SET_TASK_STATE_SCRIPT,
         1,
@@ -175,6 +196,7 @@ export async function compareAndSetTaskState(
         stateExpiry: options.stateExpiry,
         currentJson,
         state: transition.state,
+        lease: options.expectation.lease,
     });
     return updated ? transition : null;
 }

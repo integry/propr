@@ -123,6 +123,18 @@ test('completed PR comment results close nonterminal task states', async (t) => 
     }
 });
 
+test('an ownership-loss receipt must never read or finalize the successor task', async () => {
+    const store = createStore(makeTask());
+    const result = await finalizeCompletedPRCommentTask('task-123', { status: 'skipped', reason: 'followup_handoff_ownership_lost' }, store);
+    assert.deepEqual(result, { outcome: 'owned_by_followup_handoff', stateChanged: false });
+    assert.equal(store.getTaskState.mock.callCount(), 0);
+    assert.equal(store.updateTaskStateIfCurrentDetailed.mock.callCount(), 0);
+    assert.equal(store.current().state, TaskStates.PROCESSING);
+    const ordinary = await finalizeCompletedPRCommentTask('task-123', { status: 'skipped', reason: 'ordinary_skip' }, store);
+    assert.equal(ordinary.outcome, 'finalized');
+    assert.equal(store.current().state, TaskStates.COMPLETED);
+});
+
 test('completed PR comment recovery explains known continuation outcomes', async (t) => {
     const cases = [
         ['review_moved_to_continuation', 'Review processing moved to the continuation pull request.'],

@@ -148,6 +148,30 @@ test('only an explicit closed refusal ends the sealed cooldown; missing, lost, t
     await assert.rejects(retainAutomaticCiQuotaDelay(makeSpool({ deferExecution: async () => { throw failure; } }), handle, due), failure);
 });
 
+test('a durable closed collector permits only the elected owner to reconcile termination, with no report verification', async () => {
+    for (const role of ['primary', 'fallback'] as const) {
+        const { handle } = make(role);
+        const spool = makeSpool({ claim: async () => ({ status: 'closed', executionJobId: handle.lease.jobId }),
+            seal: async () => assert.fail('closed work must not seal again'), readHandoff: async () => assert.fail('closed work must not reconstruct its prompt') });
+        assert.deepEqual(await activateAutomaticCiBatch({ ...defaults, handle, spool,
+            verify: async () => assert.fail('closed work must not verify inputs') }), { status: 'expired' });
+        const peer = make(role === 'primary' ? 'fallback' : 'primary').handle;
+        assert.deepEqual(await activateAutomaticCiBatch({ ...defaults, handle: peer, spool }), { status: 'skip' });
+        if (role === 'fallback') {
+            assert.deepEqual(await activateAutomaticCiBatch({ ...defaults, handle, spool,
+                readPrimary: async () => 'primary-stopped' }), { status: 'skip' });
+            // A late inactive read after the exact CLOSED proof belongs to
+            // fenced terminal reconciliation, not a generic skip receipt.
+            let reads = 0;
+            assert.deepEqual(await activateAutomaticCiBatch({ ...defaults, handle, spool,
+                checkActive: async () => ++reads === 1 }), { status: 'expired' });
+        }
+    }
+    const { handle } = make('primary');
+    assert.deepEqual(await activateAutomaticCiBatch({ ...defaults, handle,
+        spool: makeSpool({ claim: async () => ({ status: 'sealed', executionJobId: handle.lease.jobId }), readHandoff: async () => ({ status: 'closed' }) }) }), { status: 'expired' });
+});
+
 test('live model or reasoning changes cannot run an accepted batch on a different route', () => {
     const pinned = { ...route, reasoningLevel: 'high' as const };
     assert.doesNotThrow(() => assertAutomaticCiRoute(pinned, pinned.llm, 'high'));

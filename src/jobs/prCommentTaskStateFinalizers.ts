@@ -70,6 +70,8 @@ export function attachPRCommentTaskStateFinalizers(
                     logger.debug({ taskId }, 'PR comment job failure is retryable; task was not finalized');
                 } else if (result.outcome === 'owned_by_review_processor') {
                     logger.debug({ taskId }, 'Review processor owns finalization; completion receipt will not settle the task');
+                } else if (result.outcome === 'owned_by_followup_handoff') {
+                    logger.debug({ taskId }, 'Follow-up handoff owner must finalize the task; relinquished delivery will not settle it');
                 } else {
                     logger.debug({ taskId }, 'PR comment task was already terminal during finalization');
                 }

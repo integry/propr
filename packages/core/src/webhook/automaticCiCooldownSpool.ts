@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Redis } from 'ioredis';
 import { AUTOMATIC_CI_WAKE_SLACK_MS, MAX_AUTOMATIC_CI_COOLDOWN_MS } from './automaticCiCooldownPolicy.js';
 import { AUTOMATIC_CI_FINISH_DELIVERY_SCRIPT } from './automaticCiFinishDeliveryScript.js';
+import { AUTOMATIC_CI_SEALED_EXECUTION_SCRIPT } from './automaticCiSealedExecutionScript.js';
 
 const MAX_COMMENTS = 32; // Includes withdrawn IDs so repeated deletes cannot grow the key.
 export const MAX_AUTOMATIC_CI_ORIGINALS = MAX_COMMENTS; // Reserve a separate bounded transfer for primary originals.
@@ -55,12 +56,12 @@ type MutationStatus = 'created' | 'duplicate' | 'stored' | 'withdrawn' | 'supers
 type Mutation = { status: MutationStatus };
 type Claim =
     | { status: 'claimed'; fence: number; version: number }
-    | { status: 'sealed' | 'terminal'; executionJobId: string }
+    | { status: 'sealed' | 'terminal' | 'closed'; executionJobId: string }
     | { status: 'deferred'; resumeAt: number }
     | { status: 'missing' | 'not-ready' | 'wrong-owner' | 'busy' | 'lease-lost' | 'primary-pending' };
 type Handoff =
     | { status: 'sealed'; comments: AutomaticCiSpoolComment[] }
-    | { status: 'missing' | 'not-ready' | 'wrong-owner' | 'lease-lost' | 'terminal' };
+    | { status: 'missing' | 'not-ready' | 'wrong-owner' | 'lease-lost' | 'terminal' | 'closed' };
 
 /**
  * One Redis key per repo/PR/collector generation. Lua uses Redis time, keeps an
@@ -114,6 +115,7 @@ local fallback = redis.call('HGET', key, 'fallback')
 local executor = redis.call('HGET', key, 'sealedBy')
 local sealed = executor ~= false
 local terminal = redis.call('HEXISTS', key, 'terminal') == 1
+local cooldownClosed = redis.call('HEXISTS', key, 'cooldownClosed') == 1
 
 -- Only the actual BullMQ attempt may finish a primary outside the PR lease
 -- (including preflight and lock contention). Never alter an already elected
@@ -138,6 +140,7 @@ end
 
 local function settleExecutor()
     redis.call('HSET', key, 'terminal', '1')
+    redis.call('HDEL', key, 'cooldownClosed')
     for _, field in ipairs(redis.call('HKEYS', key)) do
         if string.sub(field, 1, 2) == 'h:' then redis.call('HDEL', key, field) end
     end
@@ -200,43 +203,14 @@ if op == 'append' or op == 'withdraw' then
     return {'stored'}
 end
 
-if op == 'read' or op == 'settle' or op == 'defer' then
-    if not sealed then
-        if ARGV[2] == primary or ARGV[2] == fallback then return {'not-ready'} end
-        return {'wrong-owner'}
-    end
-    if ARGV[2] ~= executor then return {'wrong-owner'} end
-    if terminal then return {'terminal'} end
-    if op == 'settle' then
-        settleExecutor()
-        return {'terminal'}
-    end
-    if op == 'defer' then
-        local retryAt = tonumber(ARGV[4])
-        local current = tonumber(redis.call('HGET', key, 'resumeAt') or '0')
-        if retryAt == current and retryAt > now then return {'duplicate'} end
-        if retryAt <= now or retryAt < current or retryAt > tonumber(redis.call('HGET', key, 'maxWake')) then return {'closed'} end
-        local expires = math.max(tonumber(redis.call('HGET', key, 'expires')), retryAt + tonumber(ARGV[5]))
-        redis.call('HSET', key, 'resumeAt', ARGV[4], 'expires', expires)
-        redis.call('PEXPIREAT', key, expires)
-        return {'deferred'}
-    end
-    if now < tonumber(redis.call('HGET', key, 'resumeAt') or '0') then return {'not-ready'} end
-    local result = {'sealed'}
-    for _, field in ipairs(redis.call('HKEYS', key)) do
-        if string.sub(field, 1, 2) == 'h:' then
-            local id = string.sub(field, 3)
-            table.insert(result, id)
-            table.insert(result, redis.call('HGET', key, 'r:' .. id))
-            table.insert(result, redis.call('HGET', key, field))
-        end
-    end
-    return result
-end
+${AUTOMATIC_CI_SEALED_EXECUTION_SCRIPT}
 
 local job = ARGV[2]
 if job ~= fallback and job ~= primary then return {'wrong-owner'} end
-if terminal then return {'terminal', executor} end
+if terminal then
+    if cooldownClosed and job == executor then return {'closed', executor} end
+    return {'terminal', executor}
+end
 if sealed then
     local resumeAt = redis.call('HGET', key, 'resumeAt')
     if job == executor and resumeAt and now < tonumber(resumeAt) then return {'deferred', resumeAt} end
@@ -398,7 +372,7 @@ export class AutomaticCiCooldownSpool {
         const [status, a, b] = await this.call(scope, 'claim', lease, leaseMs, options?.primaryState ?? '');
         if (status === 'deferred') return { status, resumeAt: Number(a) };
         if (status === 'claimed') return { status, fence: Number(a), version: Number(b) };
-        if (status === 'sealed' || status === 'terminal') return { status, executionJobId: a };
+        if (status === 'sealed' || status === 'terminal' || status === 'closed') return { status, executionJobId: a };
         return { status: status as 'missing' | 'not-ready' | 'wrong-owner' | 'busy' | 'lease-lost' | 'primary-pending' };
     }
 
@@ -457,7 +431,7 @@ export class AutomaticCiCooldownSpool {
 
     async readHandoff(scope: AutomaticCiSpoolScope, lease: AutomaticCiSpoolLease): Promise<Handoff> {
         const [status, ...rows] = await this.call(scope, 'read', lease);
-        if (status !== 'sealed') return { status: status as 'missing' | 'not-ready' | 'wrong-owner' | 'lease-lost' | 'terminal' };
+        if (status !== 'sealed') return { status: status as 'missing' | 'not-ready' | 'wrong-owner' | 'lease-lost' | 'terminal' | 'closed' };
         const comments: AutomaticCiSpoolComment[] = [];
         for (let i = 0; i < rows.length; i += 3) {
             comments.push({ id: Number(rows[i]), revision: Number(rows[i + 1]), payload: rows[i + 2] });

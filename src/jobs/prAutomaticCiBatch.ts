@@ -41,7 +41,7 @@ export type VerifiedAutomaticCiOverlay =
     | { status: 'unverified' };
 
 type Activation =
-    | { status: 'missing' | 'skip' }
+    | { status: 'missing' | 'skip' | 'expired' }
     | { status: 'wait'; when: number }
     | { status: 'ready'; handle: BatchHandle; overlay: UnprocessedComment[]; cohortIds: number[]; headSha?: string };
 
@@ -190,10 +190,10 @@ async function obtainAutomaticCiClaim(params: ActivationParams) {
     const { scope, lease, descriptor } = handle;
     const claim = await spool.claim(scope, lease);
     if (descriptor.role !== 'fallback') return claim;
-    const ownsSealed = claim.status === 'sealed' && claim.executionJobId === lease.jobId;
+    const ownsSealed = (claim.status === 'sealed' || claim.status === 'closed') && claim.executionJobId === lease.jobId;
     if (claim.status !== 'primary-pending' && !ownsSealed) return claim;
     const primaryState = await readPrimary(handle);
-    if (!await checkActive()) return { status: 'inactive' } as const;
+    if (!await checkActive()) return claim.status === 'closed' ? claim : { status: 'inactive' } as const;
     if (ownsSealed) {
         if (primaryState === 'primary-stopped') {
             const settled = await spool.settleHandoff(scope, lease);
@@ -210,6 +210,7 @@ async function readVerifiedOverlay(params: ActivationParams): Promise<Activation
     const { scope, lease, descriptor } = handle;
     const handoff = await spool.readHandoff(scope, lease);
     if (handoff.status === 'terminal') return { status: 'skip' };
+    if (handoff.status === 'closed') return { status: 'expired' };
     if (handoff.status === 'missing') return { status: descriptor.role === 'primary' ? 'missing' : 'skip' };
     if (handoff.status !== 'sealed') return waitForBatch(now);
     const overlay: UnprocessedComment[] = [];
@@ -248,6 +249,8 @@ export async function activateAutomaticCiBatch(params: ActivationParams): Promis
         case 'terminal':
         case 'inactive':
             return { status: 'skip' };
+        case 'closed':
+            return { status: claim.executionJobId === handle.lease.jobId ? 'expired' : 'skip' };
         case 'sealed':
             return claim.executionJobId === handle.lease.jobId ? readVerifiedOverlay(params) : { status: 'skip' };
         case 'claimed': {
