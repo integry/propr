@@ -314,12 +314,12 @@ async function handleGenericError(error: Error, job: Job<CommentJobData>, option
         // A proven terminal disposition intentionally does not grant that authority.
         historyMetadata: { ...ultrafixTerminalMetadata(job, 'failed'), ...(pushFailure ? { pushFailure } : {}), ...(!options.terminalFailure && automaticRetryFailureMetadata(job, taskId)) } };
     const updated = options.terminalFailure ? await recordOwnedTerminalFailure(options, metadata)
-        : await stateManager.updateTaskState(taskId, TaskStates.FAILED, metadata);
+        : { state: await stateManager.updateTaskState(taskId, TaskStates.FAILED, metadata), recorded: true };
     if (options.terminalFailure) await options.terminalFailure.assertOwnership();
-    if (options.terminalFailure && updated.state !== TaskStates.FAILED) {
-        // A Stop may win the atomic task transition while the diagnostic is
-        // being prepared. Preserve it rather than editing the comment to failed.
-        if (updated.state === TaskStates.CANCELLED) await postCancellationForStartedJob(options);
+    if (options.terminalFailure && !updated.recorded) {
+        // A Stop or another terminal result may win while the diagnostic is
+        // being prepared. Never replace a failure we did not record ourselves.
+        if (updated.state.state === TaskStates.CANCELLED) await postCancellationForStartedJob(options);
         return;
     }
     if (claudeResult) {

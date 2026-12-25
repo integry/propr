@@ -960,6 +960,57 @@ async function processLockedPRCommentJob(
             }
             if (executionSignal.aborted) loseFollowupHandoffOwnership(state, 'automatic_ci_expiry_owner_lost');
         };
+        const relinquishExpiredBatch = (error: unknown): JobResult => {
+            state.followupHandoff = null;
+            state.followupHandoffOwnershipLost = true;
+            const relinquished = error instanceof FollowupHandoffOwnershipLostError ? error
+                : new FollowupHandoffOwnershipLostError('automatic_ci_expiry_disposition_unverified', error);
+            return stopAfterHandoffOwnershipLoss(relinquished, correlatedLogger);
+        };
+        const retryExpiredDiagnostic = async (handle: NonNullable<typeof batch>, spool: NonNullable<typeof ciSpool>, error: unknown): Promise<JobResult> => {
+            if (error instanceof FollowupHandoffOwnershipLostError) return relinquishExpiredBatch(error);
+            try {
+                // No retry is needed if the state CAS actually committed but
+                // its acknowledgement was lost. Reconciliation can replay the
+                // authoritative Redis terminal state without another notice.
+                const current = await stateManager.getTaskState(taskId).catch(() => undefined);
+                if (current && [TaskStates.FAILED, TaskStates.CANCELLED, TaskStates.COMPLETED].some(terminal => terminal === current.state)) {
+                    return relinquishExpiredBatch(error);
+                }
+                await assertExpiryOwnership();
+                const closed = await spool.readHandoff(handle.scope, handle.lease);
+                const when = Date.now() + 60_000;
+                const token = job.token;
+                // This is a diagnostic-only retry of an irreversible refusal,
+                // not an extension of the collector or an agent retry. Use
+                // the ledger's durable absolute expiry as well as the
+                // original job horizon, and never manufacture a successor.
+                if (closed.status !== 'closed' || !Number.isSafeInteger(closed.expiresAt) || !token) {
+                    return relinquishExpiredBatch(new FollowupHandoffOwnershipLostError('automatic_ci_expiry_retry_unverified', error));
+                }
+                if (when >= closed.expiresAt || !await verifyFreshMissingCollector(job.timestamp, when)) {
+                    correlatedLogger.warn({ taskId }, 'Automatic CI terminal diagnostic remains unconfirmed at the collector deadline; review the retained task or handoff');
+                    return relinquishExpiredBatch(new FollowupHandoffOwnershipLostError('automatic_ci_expiry_diagnostic_deadline', error));
+                }
+                // A Stop or another terminal result may have landed during
+                // marker/deadline verification. It needs no diagnostic wake.
+                const latest = await stateManager.getTaskState(taskId).catch(() => undefined);
+                if (latest && [TaskStates.FAILED, TaskStates.CANCELLED, TaskStates.COMPLETED].some(terminal => terminal === latest.state)) return relinquishExpiredBatch(error);
+                await assertExpiryOwnership();
+                await job.moveToDelayed(when, token);
+                delayedInPlace = true;
+                // Retain any unpublished material for handoff recovery; this
+                // diagnostic retry has no authority to release that branch.
+                state.followupHandoff = null;
+                state.worktreeInfo = undefined;
+                state.localRepoPath = undefined;
+                correlatedLogger.warn({ taskId, when }, 'Automatic CI terminal diagnostic unconfirmed; retrying only the closed delivery');
+                throw new DelayedError();
+            } catch (retryError) {
+                if (retryError instanceof DelayedError) throw retryError;
+                return relinquishExpiredBatch(retryError);
+            }
+        };
         const finishExpiredBatch = async (handle: NonNullable<typeof batch>, spool: NonNullable<typeof ciSpool>): Promise<JobResult> => {
             // The sealed ledger explicitly refused this further delay. Prove
             // our durable handoff and fence the task CAS, rather than let a
@@ -990,15 +1041,7 @@ async function processLockedPRCommentJob(
                 if (finalState.state === TaskStates.COMPLETED) return { status: 'skipped', reason: 'automatic_ci_batch_not_owned_or_empty' };
                 return { status: 'failed', reason: 'automatic_ci_retry_expired', pullRequestNumber };
             } catch (error) {
-                // CLOSED is durable; subsequent unconfirmed disposition is
-                // not permission to execute again (including lost Redis or
-                // BullMQ acknowledgements). Leave any retained handoff for
-                // recovery, and never let this receipt finalize the task.
-                state.followupHandoff = null;
-                state.followupHandoffOwnershipLost = true;
-                const relinquished = error instanceof FollowupHandoffOwnershipLostError ? error
-                    : new FollowupHandoffOwnershipLostError('automatic_ci_expiry_disposition_unverified', error);
-                return stopAfterHandoffOwnershipLoss(relinquished, correlatedLogger);
+                return retryExpiredDiagnostic(handle, spool, error);
             }
         };
         const delayActiveBatch = async (error: unknown): Promise<JobResult | undefined> => {

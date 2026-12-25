@@ -556,11 +556,16 @@ describe('automatic CI retry collector ownership', () => {
         redisValues.set('lock:pr:acme:web:42', 'lease-token');
         let settled = false;
         let closed = false;
-        const markClosed = () => { closed = true; };
+        let closedExpiresAt = job.timestamp + core.MAX_AUTOMATIC_CI_COOLDOWN_MS + core.AUTOMATIC_CI_WAKE_SLACK_MS;
+        const markClosed = (expiresAt = closedExpiresAt) => { closed = true; closedExpiresAt = expiresAt; };
         t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'claim', async () => ({ status: settled ? 'terminal' : closed ? 'closed' : 'sealed', executionJobId: job.id }));
-        t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'readHandoff', async () => ({ status: 'sealed', comments: reports.slice(role === 'primary' ? 1 : 0).map(({ queued }) => ({
-            id: queued.id, revision: queued.automaticCiReport.updatedAt, payload: JSON.stringify({ evidence: queued.automaticCiReport, headSha: expectedHead }),
-        })) }));
+        t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'readHandoff', async () => {
+            if (settled) return { status: 'terminal' };
+            if (closed) return { status: 'closed', expiresAt: closedExpiresAt };
+            return { status: 'sealed', comments: reports.slice(role === 'primary' ? 1 : 0).map(({ queued }) => ({
+                id: queued.id, revision: queued.automaticCiReport.updatedAt, payload: JSON.stringify({ evidence: queued.automaticCiReport, headSha: expectedHead }),
+            })) };
+        });
         const settle = t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'settleHandoff', async () => {
             handoffEvents.push('settle-spool');
             settled = true;
@@ -775,6 +780,58 @@ describe('automatic CI retry collector ownership', () => {
         assert.equal(settle.mock.callCount(), 0);
     });
 
+    test('a competing FAILED state that wins after the error-handler read keeps its own diagnostic', async t => {
+        const { job, settle, markClosed } = await sealedFixture(t, 'primary');
+        let closed = false;
+        t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'deferExecution', async () => { closed = true; markClosed(); return { status: 'closed' }; });
+        const read = stateManager.getTaskState.bind(stateManager);
+        t.mock.method(stateManager, 'getTaskState', async (id: string) => {
+            const previous = await read(id);
+            if (closed) {
+                closed = false;
+                await stateManager.updateTaskState(job.id, TaskStates.FAILED, { reason: 'Fixture independent terminal result', error: { message: 'Fixture previous diagnostic' } });
+            }
+            return previous;
+        });
+        agentOutcomes = ['usage_limit'];
+        assert.deepEqual(await run(job), { status: 'failed', reason: 'automatic_ci_retry_expired', pullRequestNumber: 42 });
+        const terminal = await read(job.id);
+        assert.equal(terminal?.state, TaskStates.FAILED);
+        assert.equal(terminal?.lastError?.message, 'Fixture previous diagnostic');
+        assert.equal(terminal?.history.filter(entry => entry.state === TaskStates.FAILED).length, 1);
+        assert.equal(github.writes.filter(write => write.method === 'PATCH').length, 0, 'expiry did not author the existing failure');
+        assert.equal(settle.mock.callCount(), 1);
+        assert.deepEqual(handoffEvents, ['settle-spool', 'settle:failed', 'retire']);
+        assert.equal(agentRuns.length, 1);
+        assert.equal(queued.size, 0);
+    });
+
+    test('a competing FAILED state that invalidates the exact terminal CAS cannot authorize another diagnostic', async t => {
+        const { job, settle, markClosed } = await sealedFixture(t, 'primary');
+        t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'deferExecution', async () => { markClosed(); return { status: 'closed' }; });
+        const update = stateManager.updateTaskStateIfCurrent.bind(stateManager);
+        let raced = false;
+        t.mock.method(stateManager, 'updateTaskStateIfCurrent', async (...args: Parameters<typeof update>) => {
+            if (!raced && args[0] === job.id && args[2] === TaskStates.FAILED) {
+                raced = true;
+                await stateManager.updateTaskState(job.id, TaskStates.FAILED, { reason: 'Fixture independent terminal result', error: { message: 'Fixture previous diagnostic' } });
+            }
+            return update(...args);
+        });
+        agentOutcomes = ['usage_limit'];
+        assert.deepEqual(await run(job), { status: 'failed', reason: 'automatic_ci_retry_expired', pullRequestNumber: 42 });
+        assert.equal(raced, true);
+        const terminal = await stateManager.getTaskState(job.id);
+        assert.equal(terminal?.state, TaskStates.FAILED);
+        assert.equal(terminal?.lastError?.message, 'Fixture previous diagnostic');
+        assert.equal(terminal?.history.filter(entry => entry.state === TaskStates.FAILED).length, 1);
+        assert.equal(github.writes.filter(write => write.method === 'PATCH').length, 0);
+        assert.equal(settle.mock.callCount(), 1);
+        assert.deepEqual(handoffEvents, ['settle-spool', 'settle:failed', 'retire']);
+        assert.equal(agentRuns.length, 1);
+        assert.equal(queued.size, 0);
+    });
+
     test('a lost processing lease after a closed refusal cannot publish a terminal diagnostic', async t => {
         const { job, settle } = await sealedFixture(t, 'primary');
         t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'deferExecution', async () => {
@@ -796,10 +853,16 @@ describe('automatic CI retry collector ownership', () => {
             t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'deferExecution', async () => { markClosed(); return { status: 'closed' }; });
             beforeLeaseFencedCas = () => { throw new Error('fixture: terminal CAS unavailable'); };
             agentOutcomes = ['usage_limit'];
-            await assertRelinquished(await run(job), job);
+            const { DelayedError } = await import('bullmq');
+            await assert.rejects(run(job), DelayedError);
+            assert.equal(job.state, 'delayed');
+            assert.equal(job.attemptsMade, 0);
             assert.notEqual((await stateManager.getTaskState(job.id))?.state, TaskStates.FAILED);
             assert.equal(settle.mock.callCount(), 0);
             assert.equal(agentRuns.length, 1);
+            assert.equal(lostWriterCleanup.at(-1), false);
+            assert.equal(github.writes.filter(write => write.method === 'PATCH').length, 0);
+            assert.equal(queued.size, 0);
             beforeLeaseFencedCas = undefined;
             // Lost delivery acknowledgement: the same job redelivers, but an
             // unbound prior handoff is not ours to overwrite. No new run or
@@ -835,6 +898,72 @@ describe('automatic CI retry collector ownership', () => {
         await assertRelinquished(await run(job), job);
         assert.equal(agentRuns.length, 1);
         assert.equal(settle.mock.callCount(), 0);
+    });
+
+    test('a closed redelivery with no retained handoff retries a transient diagnostic CAS and never launches an agent', async t => {
+        const { job, settle, markClosed } = await sealedFixture(t, 'primary');
+        markClosed();
+        beforeLeaseFencedCas = () => { throw new Error('fixture: terminal CAS temporarily unavailable'); };
+        const { DelayedError } = await import('bullmq');
+        await assert.rejects(run(job), DelayedError);
+        assert.equal(job.state, 'delayed');
+        assert.equal(job.attemptsMade, 0);
+        assert.notEqual((await stateManager.getTaskState(job.id))?.state, TaskStates.FAILED);
+        assert.equal(settle.mock.callCount(), 0);
+        assert.equal(agentRuns.length, 0);
+        assert.equal(github.writes.length, 0);
+        assert.equal(queued.size, 0);
+        beforeLeaseFencedCas = undefined;
+        assert.deepEqual(await run(job), { status: 'failed', reason: 'automatic_ci_retry_expired', pullRequestNumber: 42 });
+        assert.equal((await stateManager.getTaskState(job.id))?.state, TaskStates.FAILED);
+        assert.equal(settle.mock.callCount(), 1);
+        assert.equal(agentRuns.length, 0);
+        assert.equal(github.writes.length, 0);
+        assert.equal(queued.size, 0);
+    });
+
+    test('a Stop during closed diagnostic retry proof cannot be scheduled over', async t => {
+        const { job, settle, markClosed } = await sealedFixture(t, 'primary');
+        const expiresAt = Date.now() + 120_000;
+        markClosed(expiresAt);
+        beforeLeaseFencedCas = () => { throw new Error('fixture: terminal CAS temporarily unavailable'); };
+        t.mock.method(core.AutomaticCiCooldownSpool.prototype, 'readHandoff', async () => {
+            await stateManager.markTaskCancelled(job.id, 'system', { reason: 'Fixture Stop', terminalReason: 'cancelled_by_user' });
+            return { status: 'closed', expiresAt } as const;
+        });
+        await assertRelinquished(await run(job), job);
+        assert.equal((await stateManager.getTaskState(job.id))?.state, TaskStates.CANCELLED);
+        assert.equal(job.state, 'completed', 'the stopped delivery was not delayed');
+        assert.equal(settle.mock.callCount(), 0);
+        assert.equal(agentRuns.length, 0);
+        assert.equal(github.writes.length, 0);
+        assert.equal(queued.size, 0);
+    });
+
+    test('diagnostic reconciliation uses the same queue identity and stops at the actual durable collector deadline', async t => {
+        const { job, settle, markClosed } = await sealedFixture(t, 'primary');
+        let now = Date.now();
+        const expiresAt = now + 125_000;
+        markClosed(expiresAt);
+        t.mock.method(Date, 'now', () => now);
+        beforeLeaseFencedCas = () => { throw new Error('fixture: terminal CAS temporarily unavailable'); };
+        const { DelayedError } = await import('bullmq');
+        for (let attempt = 0; attempt < 2; attempt++) {
+            await assert.rejects(run(job), DelayedError);
+            assert.equal(job.state, 'delayed');
+            assert.equal(job.delay, now + 60_000);
+            assert.ok(job.delay < expiresAt);
+            assert.equal(job.attemptsMade, 0);
+            assert.equal(agentRuns.length, 0);
+            assert.equal(queued.size, 0);
+            now += 60_000;
+        }
+        await assertRelinquished(await run(job), job);
+        assert.notEqual((await stateManager.getTaskState(job.id))?.state, TaskStates.FAILED);
+        assert.equal(settle.mock.callCount(), 0);
+        assert.equal(agentRuns.length, 0);
+        assert.equal(github.writes.length, 0);
+        assert.equal(queued.size, 0);
     });
 
     test('a terminal Redis CAS whose acknowledgement is lost cannot relaunch on durable closed redelivery', async t => {

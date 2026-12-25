@@ -61,7 +61,8 @@ type Claim =
     | { status: 'missing' | 'not-ready' | 'wrong-owner' | 'busy' | 'lease-lost' | 'primary-pending' };
 type Handoff =
     | { status: 'sealed'; comments: AutomaticCiSpoolComment[] }
-    | { status: 'missing' | 'not-ready' | 'wrong-owner' | 'lease-lost' | 'terminal' | 'closed' };
+    | { status: 'closed'; expiresAt: number }
+    | { status: 'missing' | 'not-ready' | 'wrong-owner' | 'lease-lost' | 'terminal' };
 
 /**
  * One Redis key per repo/PR/collector generation. Lua uses Redis time, keeps an
@@ -431,7 +432,8 @@ export class AutomaticCiCooldownSpool {
 
     async readHandoff(scope: AutomaticCiSpoolScope, lease: AutomaticCiSpoolLease): Promise<Handoff> {
         const [status, ...rows] = await this.call(scope, 'read', lease);
-        if (status !== 'sealed') return { status: status as 'missing' | 'not-ready' | 'wrong-owner' | 'lease-lost' | 'terminal' | 'closed' };
+        if (status === 'closed') return { status, expiresAt: Number(rows[0]) };
+        if (status !== 'sealed') return { status: status as 'missing' | 'not-ready' | 'wrong-owner' | 'lease-lost' | 'terminal' };
         const comments: AutomaticCiSpoolComment[] = [];
         for (let i = 0; i < rows.length; i += 3) {
             comments.push({ id: Number(rows[i]), revision: Number(rows[i + 1]), payload: rows[i + 2] });

@@ -14,7 +14,7 @@ if op == 'read' or op == 'settle' or op == 'defer' then
     -- A refused sealed cooldown is irreversible, even if the worker dies
     -- before recording the terminal task state or acknowledging delivery.
     -- Retain the closed proof for the bounded original verification window.
-    if cooldownClosed then return {'closed'} end
+    if cooldownClosed then return {'closed', redis.call('HGET', key, 'expires')} end
     if op == 'defer' then
         local retryAt = tonumber(ARGV[4])
         local current = tonumber(redis.call('HGET', key, 'resumeAt') or '0')

@@ -169,7 +169,7 @@ test('a durable closed collector permits only the elected owner to reconcile ter
     }
     const { handle } = make('primary');
     assert.deepEqual(await activateAutomaticCiBatch({ ...defaults, handle,
-        spool: makeSpool({ claim: async () => ({ status: 'sealed', executionJobId: handle.lease.jobId }), readHandoff: async () => ({ status: 'closed' }) }) }), { status: 'expired' });
+        spool: makeSpool({ claim: async () => ({ status: 'sealed', executionJobId: handle.lease.jobId }), readHandoff: async () => ({ status: 'closed', expiresAt: 10_000 }) }) }), { status: 'expired' });
 });
 
 test('live model or reasoning changes cannot run an accepted batch on a different route', () => {

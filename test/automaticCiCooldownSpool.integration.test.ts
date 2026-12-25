@@ -346,7 +346,7 @@ withFixture('a later provider quota keeps the exact sealed batch through fresh l
     assert.equal(await redis.hget(key, 'h:7'), comment(7).payload);
     assert.equal((await spool.deferExecution(scope, retry, Date.now() + 60_000)).status, 'closed', 'a shorter reset cannot reopen the refusal');
     assert.deepEqual(await spool.claim(scope, retry), { status: 'closed', executionJobId: primary.jobId });
-    assert.deepEqual(await spool.readHandoff(scope, retry), { status: 'closed' });
+    assert.deepEqual(await spool.readHandoff(scope, retry), { status: 'closed', expiresAt: maxWake + AUTOMATIC_CI_WAKE_SLACK_MS });
     await f.acquire(fallback);
     assert.deepEqual(await spool.claim(scope, fallback, takeFallback), { status: 'terminal', executionJobId: primary.jobId });
     assert.equal((await spool.readHandoff(scope, fallback)).status, 'wrong-owner');
