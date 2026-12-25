@@ -4,6 +4,20 @@ import { ImageSourceError, type inspectImageSource } from './repositoryImageSour
 import { scopeFields, trustSchema, signedArtifactReceiptSchema, type TrustConfig, type Payload, type SignedArtifactReceipt, type ArtifactProof, artifactProofSchema } from './repositoryImageArtifactSchemas.js';
 type Candidate = Awaited<ReturnType<typeof inspectImageSource>>;
 
+function canonicalControllerKey(pem: string) {
+  // A single canonical Ed25519 SPKI PEM, not a permissive OpenSSL PEM search.
+  // Never send opaque mixed PEM material to createPublicKey, which also accepts private keys.
+  const match = /^-----BEGIN PUBLIC KEY-----\n([A-Za-z0-9+/]{59}=)\n-----END PUBLIC KEY-----\n?$/.exec(pem);
+  if (!match || match[0] !== pem) return undefined;
+  const bytes = Buffer.from(match[1], 'base64');
+  if (bytes.length !== 44 || bytes.toString('base64') !== match[1]) return undefined;
+  try {
+    const key = createPublicKey({ key: bytes, format: 'der', type: 'spki' });
+    if (key.asymmetricKeyType !== 'ed25519' || !key.export({ type: 'spki', format: 'der' }).equals(bytes)) return undefined;
+    return key;
+  } catch { return undefined; }
+}
+
 /** No trust is inferred from GitHub tags, labels, user-provided keys or general settings.
  * Environment is controlled by the installation operator, separate from the web API.
  * This is a trust envelope for an out-of-band controller, not an actual builder. */
@@ -12,7 +26,7 @@ export function readArtifactTrust(environment: NodeJS.ProcessEnv = process.env):
   if (!raw || raw.length > 8192) return undefined;
   try {
     const config = trustSchema.parse(JSON.parse(raw));
-    if (createPublicKey(config.publicKey).asymmetricKeyType !== 'ed25519' || !config.publicKey.includes('-----BEGIN PUBLIC KEY-----')) return undefined;
+    if (!canonicalControllerKey(config.publicKey)) return undefined;
     return config;
   } catch { return undefined; }
 }
@@ -34,8 +48,8 @@ export function verifyArtifactReceipt(receipt: SignedArtifactReceipt, trust: Tru
   }
   const bytes = Buffer.from(receipt.signature, 'base64');
   const message = canonicalReceipt(p);
-  const key = createPublicKey(trust.publicKey);
-  if (key.asymmetricKeyType !== 'ed25519' || bytes.length !== 64 || bytes.toString('base64') !== receipt.signature ||
+  const key = canonicalControllerKey(trust.publicKey);
+  if (!key || bytes.length !== 64 || bytes.toString('base64') !== receipt.signature ||
       !verify(null, message, key, bytes)) throw new ImageSourceError(409, 'Artifact receipt signature is not trusted.');
   // Keep the exact key fingerprint and pinned scope alongside the receipt;
   // subsequent consumers MUST verify against the CURRENT trust configuration.
@@ -72,12 +86,16 @@ function verifyLayerMetadata(manifest: Record<string, unknown>, config: Record<s
   if (!Array.isArray(manifest.layers) || manifest.layers.length > 512 || root?.type !== 'layers' ||
       !Array.isArray(root.diff_ids) || root.diff_ids.length !== manifest.layers.length ||
       root.diff_ids.some(d => typeof d !== 'string' || !digest.test(d))) return invalidObjects();
-  for (const layer of manifest.layers) {
+  for (const [index, layer] of manifest.layers.entries()) {
     if (!layer || typeof layer !== 'object' || typeof layer.digest !== 'string' || !digest.test(layer.digest) ||
         !Number.isSafeInteger(layer.size) || layer.size <= 0 || layer.urls !== undefined ||
+        (layer.mediaType === 'application/vnd.oci.image.layer.v1.tar' && layer.digest !== root.diff_ids[index]) ||
         !['application/vnd.oci.image.layer.v1.tar', 'application/vnd.oci.image.layer.v1.tar+gzip',
           'application/vnd.oci.image.layer.v1.tar+zstd', 'application/vnd.docker.image.rootfs.diff.tar.gzip'].includes(layer.mediaType)) return invalidObjects();
   }
+}
+function hasMediaType(value: unknown, types: readonly string[]): boolean {
+  return typeof value === 'string' && types.includes(value);
 }
 /** Verifies the exact single-platform manifest digest and its referenced config digest, not a mutable tag.
  * This intentionally neither fetches/verifies layer bytes nor proves presence on a runner. */
@@ -85,12 +103,12 @@ function verifyImageObjects(proof: ArtifactProof['base'], manifestDigest: string
   const manifest = jsonObject(verifiedBytes(proof.manifestBase64, manifestDigest));
   const configBytes = verifiedBytes(proof.configBase64, imageId);
   const config = jsonObject(configBytes);
-  const descriptor = manifest.config as { digest?: unknown; size?: unknown; mediaType?: unknown } | null;
+  const descriptor = manifest.config as { digest?: unknown; size?: unknown; mediaType?: unknown; urls?: unknown } | null;
   if (manifest.schemaVersion !== 2 ||
-      !['application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json'].includes(String(manifest.mediaType)) ||
-      descriptor?.digest !== imageId || descriptor.size !== configBytes.length ||
-      !['application/vnd.oci.image.config.v1+json', 'application/vnd.docker.container.image.v1+json'].includes(String(descriptor.mediaType)) ||
-      config.os !== 'linux' || platform !== 'linux/' + config.architecture ||
+      !hasMediaType(manifest.mediaType, ['application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json']) ||
+      descriptor?.digest !== imageId || descriptor.size !== configBytes.length || descriptor.urls !== undefined ||
+      !hasMediaType(descriptor.mediaType, ['application/vnd.oci.image.config.v1+json', 'application/vnd.docker.container.image.v1+json']) ||
+      config.os !== 'linux' || typeof config.architecture !== 'string' || platform !== 'linux/' + config.architecture ||
       (config.variant !== undefined && !(platform === 'linux/arm64' && config.variant === 'v8'))) return invalidObjects();
   verifyLayerMetadata(manifest, config);
 }

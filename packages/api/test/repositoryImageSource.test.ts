@@ -310,7 +310,11 @@ test('operator trust must be configured and pin an Ed25519 public key, immutable
   assert.equal(read({ ...trust, baseImageId: 'image:latest' }), undefined);
   assert.equal(read({ ...trust, runner: 'remote' }), undefined);
   assert.equal(read({ ...trust, publicKey: 'not a key' }), undefined);
-  assert.equal(read({ ...trust, publicKey: generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString() }), undefined);
+  const disposablePrivate = generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  for (const invalidKey of [disposablePrivate, disposablePrivate + trust.publicKey, trust.publicKey + disposablePrivate,
+    trust.publicKey + trust.publicKey, trust.publicKey + '\n', trust.publicKey.replace(/=\n/, 'A\n')]) {
+    assert.equal(read({ ...trust, publicKey: invalidKey }), undefined);
+  }
 });
 
 test('artifact approval requires exact cryptographic receipt, explicit immutable output and independent admin consent', async () => {
