@@ -80,12 +80,14 @@ indexed, indexing is running or failed, or the index was built from an older
 (or unrecorded) commit, the search still answers, but marks the result `stale`
 with a `caveat`.
 Re-index the branch with `index_repository` if the caveat matters. Literal mode
-greps the exact commit and needs no index. An empty result means no match, not
-an error. `read_repository_file` returns at most 800 lines (or `maxLines`, up
+greps the exact commit and needs no index. An empty result means no match in
+the searched files, not an error. `literalSearchCaveat` explains that files Git
+classifies as binary (including text marked `-diff`) are skipped.
+`read_repository_file` returns at most 800 lines (or `maxLines`, up
 to 1000) and 120000 bytes (or `maxBytes`) per call. A capped read sets
 `truncated: true` and `nextStartLine` for the next call. Both tools report the
 `commit` they read; pass it back as `ref` to keep a multi-step lookup on one
-snapshot. Binary files, paths with `..`, and repositories outside the grant
+snapshot. Binary file reads, paths with `..`, and repositories outside the grant
 are rejected with `BINARY_FILE`, `INVALID_PATH` and `REPOSITORY_FORBIDDEN`.
 
 `create_goal` accepts `ultrafix: true` to have the agent run Ultrafix before
