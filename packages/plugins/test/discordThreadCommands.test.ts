@@ -113,3 +113,12 @@ test('retirement skips live command reservations and definite retryable replies'
   const next=String(first+201n);assert.ok(await makeRoomForThread(k.ctx,discordThreadKey(app,guild,parent,next),next));
   assert.ok(k.state.has(route));assert.ok(k.state.has(discordThreadKey(app,guild,parent,String(first+1n))));assert.equal(k.state.get(DISCORD_THREAD_FLOOR),String(first+2n));
 });
+test('a start title cut at an emoji boundary keeps whole code points and ends with an ellipsis',async()=>{
+  const k=kit();const start=call('start',null);
+  const job=JSON.parse(start.body);job.request.text='Fix the checkout button '+'x'.repeat(175)+'🙂 on mobile';
+  await handleDiscordCommand({...start,body:JSON.stringify(job)},k.ctx);
+  const title=(k.calls.find(c=>c.operation==='createIssue')!.args[1] as {title:string}).title;
+  assert.equal(title,'Fix the checkout button '+'x'.repeat(175)+'…');
+  assert.ok(title.length<=200);
+  assert.doesNotMatch(title,/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/);
+});
