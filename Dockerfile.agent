@@ -473,6 +473,7 @@ COPY scripts/pi-credentials.py /opt/propr/pi-credentials.py
 COPY scripts/privileged-post-task.sh /opt/propr/privileged-post-task.sh
 COPY scripts/task-file-transfer.py /opt/propr/task-file-transfer.py
 COPY scripts/oauth_refresh_policy.py /opt/propr/oauth_refresh_policy.py
+COPY scripts/propr-pnpm-seed-consumer.cjs /opt/propr/propr-pnpm-seed-consumer.cjs
 COPY --chown=node:node scripts/opencode-run.sh /usr/local/bin/opencode-run
 COPY --chown=node:node scripts/vibe-prompt-file-runner.py /usr/local/bin/propr-vibe-prompt-file
 RUN set -eu; \
@@ -488,6 +489,7 @@ RUN set -eu; \
     && link_npm_bin @earendil-works/pi-coding-agent pi \
     && ln -s /opt/propr/pi-entrypoint.sh /home/node/pi-entrypoint.sh \
     && chmod 0755 /opt/propr/pi-entrypoint.sh /opt/propr/grok-entrypoint.sh \
+    && chmod 0444 /opt/propr/propr-pnpm-seed-consumer.cjs \
     && chmod 0700 /root \
     && ln -s /opt/uv/tools/mistral-vibe/bin/vibe /usr/local/bin/vibe \
     && link_npm_bin agent-tank agent-tank \

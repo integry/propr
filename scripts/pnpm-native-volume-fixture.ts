@@ -9,14 +9,14 @@ import { mkdir, readFile, writeFile, readdir, unlink } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import { syntheticNativeFixturePlan } from './pnpm-native-helper-fixture.js';
-import { networklessPnpmReplayContract, preparePublicPnpmReplay, PNPM_NATIVE_TOOL_INTEGRITY, PNPM_REPLAY_PROTOCOL } from '../packages/core/src/agents/runtime/publicPnpmSeedReplay.js';
+import { networklessPnpmReplayContract, preparePublicPnpmReplay, PNPM_NATIVE_TOOL_INTEGRITY, PNPM_REPLAY_PROTOCOL, makePublicPnpmReplayBlueprint } from '../packages/core/src/agents/runtime/publicPnpmSeedReplay.js';
 import { receivePublicPnpmNativeSeed, discardReceivedNativeSeed } from '../packages/core/src/agents/runtime/publicPnpmNativeReceiver.js';
 import { NATIVE_SEED_IMPORTER_PATH, NATIVE_SEED_IMPORT_PROTOCOL } from '../packages/core/src/agents/runtime/publicPnpmNativeImporter.js';
 import { prepareReceivedNativeSeedVolume } from '../packages/core/src/agents/runtime/publicPnpmNativeVolumeImport.js';
 import { RepositoryDependencySeedVolumes } from '../packages/core/src/agents/runtime/repositoryDependencySeedVolumes.js';
 
 const exec = promisify(execFile), hash = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
-const [root, dockerBin, config, helperImage, helperDigest, helperContainer, daemonDigest, importerImage, importerDigest] = process.argv.slice(2);
+const [root, dockerBin, config, helperImage, helperDigest, helperContainer, daemonDigest, importerImage, importerDigest, consumerImage] = process.argv.slice(2);
 assert.ok(process.env.PROPR_PNPM_NATIVE_VOLUME_ACCEPTANCE === '1' && [root, dockerBin, config].every(value => value && path.isAbsolute(value)));
 for (const digest of [helperDigest, helperContainer, daemonDigest, importerDigest]) assert.match(digest, /^[a-f0-9]{64}$/);
 for (const image of [helperImage, importerImage]) assert.match(image, /^sha256:[a-f0-9]{64}$/);
@@ -131,6 +131,44 @@ async function main() {
             } finally { await removeExact(id); }
         });
         assert.deepEqual(result, { attached: true, value: true });
+        if (consumerImage && process.env.PROPR_PNPM_NATIVE_CONSUMER_ACCEPTANCE === '1') {
+            assert.match(consumerImage, /^sha256:[a-f0-9]{64}$/);
+            const blueprint = makePublicPnpmReplayBlueprint(plan, false);
+            const consumer = await volumes.withSeed(seed.scope, async (mount, attestation) => {
+                // No repository scripts execute. First reject wrong digest; then restore
+                // and exercise actual pinned pnpm's ordinary integrity-only offline install.
+                const code = `const fs=require('node:fs'),cp=require('node:child_process'),c=require('node:crypto'),assert=require('node:assert/strict');
+const root='/tmp/propr-setup-cache/codex/pnpm-store',script='/opt/propr/propr-pnpm-seed-consumer.cjs',node='/usr/local/bin/node',pnpm='/opt/propr/pnpm-replay/pnpm/bin/pnpm.cjs';
+const bytes=${attestation.bytes}, digest='${attestation.digest}';
+const run=(d)=>cp.spawnSync(node,[script,'--agent=codex','--digest='+d,'--bytes='+bytes],{encoding:'utf8'});
+assert.notEqual(run('0'.repeat(64)).status,0); assert.ok(!fs.existsSync(root));
+const good=run(digest); assert.equal(good.status,0,good.stderr);assert.ok(fs.existsSync(root+'/v10'));
+assert.notEqual(run(digest).status,0);assert.ok(fs.existsSync(root+'/v10'));
+fs.mkdirSync('/tmp/work');fs.writeFileSync('/tmp/work/package.json',${JSON.stringify(blueprint.manifestJson)});fs.writeFileSync('/tmp/work/pnpm-lock.yaml',${JSON.stringify(blueprint.lockYaml)});
+const env={PATH:'/usr/local/bin:/usr/bin:/bin',HOME:'/tmp',CI:'true',COREPACK_ENABLE_NETWORK:'0',NPM_CONFIG_USERCONFIG:'/dev/null',NPM_CONFIG_GLOBALCONFIG:'/dev/null',npm_config_manage_package_manager_versions:'false',npm_config_update_notifier:'false',npm_config_audit:'false',npm_config_fund:'false'};
+assert.equal(cp.spawnSync(node,[pnpm,'--version'],{env,encoding:'utf8'}).stdout.trim(),'10.12.1');
+const install=(store)=>cp.spawnSync(node,[pnpm,'install','--offline','--frozen-lockfile','--ignore-scripts','--store-dir',store],{cwd:'/tmp/work',env,encoding:'utf8',timeout:30000});
+const cold=install('/tmp/cold');assert.notEqual(cold.status,0);assert.match(cold.stdout+cold.stderr,/ERR_PNPM_NO_OFFLINE_TARBALL/);fs.rmSync('/tmp/work/node_modules',{recursive:true,force:true});
+const warm=install(root);assert.equal(warm.status,0,warm.stdout+warm.stderr);assert.match(warm.stdout,/reused 2,/);assert.match(warm.stdout,/downloaded 0,/);
+assert.equal(fs.readFileSync('/tmp/work/node_modules/propr-native-replay-fixture/index.js','utf8'),'module.exports = "parent synthetic seed";\\n');
+assert.equal(fs.readFileSync('/tmp/work/node_modules/.pnpm/@propr+seed-fixture@2.0.0/node_modules/@propr/seed-fixture/index.js','utf8'),'module.exports = \"transitive synthetic seed\";\\n');
+assert.ok(!fs.existsSync('/scratch/store/lifecycle-script-ran'));
+assert.equal(c.createHash('sha256').update(fs.readFileSync('/opt/propr/dependency-cache-seed/propr-pnpm-native-store-v1.bin')).digest('hex'),digest);
+process.stdout.write('warm reused 2, downloaded 0; cold refused; wrong digest and repeat refused');`;
+                const id = await docker(['create','--pull=never','--interactive','--network','none','--read-only','--user','1000:1000','--cap-drop','ALL','--security-opt','no-new-privileges',
+                    '--pids-limit','32','--memory','256m','--memory-swap','256m','--cpus','1','--tmpfs','/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777',
+                    ...mount,'--entrypoint','/usr/bin/env',consumerImage,'-i','PATH=/usr/local/bin:/usr/bin:/bin','/usr/local/bin/node','-e',code]);
+                assert.match(id,/^[a-f0-9]{64}$/);
+                try {
+                    const [c] = JSON.parse(await docker(['inspect',id]));
+                    assert.equal(c.Image,consumerImage); assert.equal(c.Config.User,'1000:1000'); assert.equal(c.HostConfig.NetworkMode,'none'); assert.equal(c.HostConfig.ReadonlyRootfs,true);
+                    assert.equal(c.Mounts.length,1); assert.equal(c.Mounts[0].Name,owned); assert.equal(c.Mounts[0].RW,false);
+                    const check=await startFixture(id,Buffer.alloc(0),new AbortController().signal);
+                    assert.equal(check.exitCode,0); console.log(check.stdout.toString('utf8')); return true;
+                } finally { await removeExact(id); }
+            });
+            assert.deepEqual(consumer,{attached:true,value:true});
+        }
         console.log(`Verified actual managed seed volume and nonroot read-only reattach: ${seed.artifact.bytes} complete packed bytes, exact SHA256.`);
     } finally {
         await discardReceivedNativeSeed(seed);
