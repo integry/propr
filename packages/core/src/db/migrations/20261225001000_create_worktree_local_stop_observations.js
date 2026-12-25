@@ -11,6 +11,7 @@ export async function up(knex) {
         daemon_id TEXT NOT NULL,
         container_id TEXT NOT NULL,
         socket_identity TEXT NOT NULL,
+        container_path TEXT NOT NULL,
         observed_at INTEGER NOT NULL
     ) STRICT`);
 }

@@ -77,6 +77,8 @@ await mock.module('../src/jobs/issueJobDispatcher.js', { namedExports: { handleD
 await mock.module('../src/jobs/processGitHubIssueJob.js', { namedExports: { processGitHubIssueJob: (job: Job<IssueJobData>, lifecycle: IssueExecutionLifecycle) => processor(job, lifecycle) } });
 const { executeDockerCommand } = await import('../packages/core/src/claude/docker/dockerExecutor.js');
 const { launchResolvedRun } = await import('../packages/core/src/agents/runtime/providerRunLaunch.js');
+const { AgentRunSpecBuilder, agentRunNetwork } = await import('../packages/core/src/agents/runtime/agentRunSpec.js');
+const { renderDockerRunArgs } = await import('../packages/core/src/agents/runtime/dockerRunArgs.js');
 const { placedAgentAdmission } = await import('../packages/core/src/agents/agentRunAdmissionHold.js');
 const { processDurableIssueDispatch } = await import('../src/jobs/durableIssueDispatchWorker.js');
 const { createIssueRunWorktree, assertStagedIssueAuthority } = await import('../src/jobs/issueJob/worktreeAuthority.js');
@@ -348,11 +350,16 @@ test('subsequent reservation and admission recheck authoritative handoff marker'
 const fixtureContainerId = 'a'.repeat(64);
 
 async function localRuntimeFixture(lifecycle: IssueExecutionLifecycle, id: string, worktree: string,
-    behavior: 'normal' | 'remaining' | 'daemon-changed' | 'query-error' | 'legacy' | 'remote' | 'wrong-created-id') {
+    behavior: 'normal' | 'remaining' | 'daemon-changed' | 'query-error' | 'legacy' | 'remote' | 'wrong-created-id' | 'missing-bind' | 'wrong-bind' | 'multiple-binds' | 'readonly-bind' | 'wrong-destination' | 'context-changed' | 'unexpected-context') {
     const socket = path.join(dir, `socket-${id}`);
     const state = path.join(dir, `docker-state-${id}`);
     const daemon = path.join(dir, `docker-daemon-${id}`);
+    const context = path.join(dir, `docker-context-${id}`);
+    const mountsFile = path.join(dir, `docker-mounts-${id}`);
+    const endpoint = `unix://${socket}`;
+    const destination = '/home/node/workspace';
     await fs.writeFile(daemon, 'fixture-daemon');
+    await fs.writeFile(context, behavior === 'unexpected-context' ? 'other-context' : 'default');
     const server = createServer();
     await new Promise<void>((resolve, reject) => server.once('error', reject).listen(socket, resolve));
     const previous = { PROPR_AGENT_RUN_LIMIT: process.env.PROPR_AGENT_RUN_LIMIT, PROPR_INSTANCE_ID: process.env.PROPR_INSTANCE_ID };
@@ -361,19 +368,48 @@ async function localRuntimeFixture(lifecycle: IssueExecutionLifecycle, id: strin
     // credential store or real container is contacted.
     await fs.writeFile(path.join(bin, 'docker'), `#!${process.execPath}
 const fs = require('node:fs');
-const a = process.argv.slice(2);
+let a = process.argv.slice(2);
 const id = ${JSON.stringify(fixtureContainerId)};
 const state = ${JSON.stringify(state)};
 const daemon = ${JSON.stringify(daemon)};
+const context = ${JSON.stringify(context)};
+const mountsFile = ${JSON.stringify(mountsFile)};
+const endpoint = ${JSON.stringify(endpoint)};
+const workspace = ${JSON.stringify(destination)};
 const mode = ${JSON.stringify(behavior)};
-if (a[0] === 'context' && a[1] === 'show') console.log('default');
-else if (a[0] === 'info') console.log(fs.readFileSync(daemon, 'utf8'));
-else if (a[0] === 'create') { fs.writeFileSync(state, 'created'); console.log(id); }
-else if (a[0] === 'inspect' && a.at(-1) === id && fs.existsSync(state)) console.log((mode === 'wrong-created-id' ? 'b'.repeat(64) : id) + ' ' + fs.readFileSync(state, 'utf8'));
-else if (a[0] === 'start' && a.at(-1) === id) { fs.writeFileSync(state, 'exited'); console.log('fixture result'); }
-else if (a[0] === 'run' && mode === 'legacy') console.log('fixture legacy result');
-else if (a[0] === 'ps' && mode === 'query-error') process.exitCode = 1;
-else if (a[0] === 'ps' && a.includes('id=' + id)) { if (fs.existsSync(state)) console.log(id); }
+const pinned = a[0] === '--host';
+if (pinned) {
+  if (a[1] !== endpoint || process.env.DOCKER_HOST !== endpoint || process.env.DOCKER_CONTEXT !== undefined) process.exit(2);
+  a = a.slice(2);
+}
+if (a[0] === 'context' && a[1] === 'show' && !pinned) console.log(fs.readFileSync(context, 'utf8'));
+else if (a[0] === 'context' && a[1] === 'inspect' && !pinned) console.log(endpoint);
+else if (a[0] === 'info' && pinned) console.log(fs.readFileSync(daemon, 'utf8'));
+else if (a[0] === 'create' && !pinned) {
+  const mounts = [];
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== '-v') continue;
+    const [Source, Destination, rw] = a[++i].split(':');
+    mounts.push({ Type: 'bind', Source, Destination, RW: rw === 'rw' });
+  }
+  const main = mounts.find(m => m.Destination === workspace);
+  if (!main || !main.RW) process.exit(3); // the real renderer must pass the primary bind
+  if (mode === 'missing-bind') mounts.splice(mounts.indexOf(main), 1);
+  if (mode === 'wrong-bind') main.Source += '-other';
+  if (mode === 'wrong-destination') main.Destination += '-other';
+  if (mode === 'readonly-bind') main.RW = false;
+  if (mode === 'multiple-binds') mounts.push({ ...main, Destination: workspace + '-other' });
+  fs.writeFileSync(mountsFile, JSON.stringify(mounts));
+  fs.writeFileSync(state, 'created'); console.log(id);
+}
+else if (a[0] === 'inspect' && pinned && a.at(-1) === id && fs.existsSync(state)) {
+  if (!a[a.indexOf('--format') + 1].includes('.Mounts')) process.exit(4);
+  console.log((mode === 'wrong-created-id' ? 'b'.repeat(64) : id) + ' ' + fs.readFileSync(state, 'utf8') + '\\n' + fs.readFileSync(mountsFile, 'utf8'));
+}
+else if (a[0] === 'start' && a.at(-1) === id && !pinned) { fs.writeFileSync(state, 'exited'); console.log('fixture result'); }
+else if (a[0] === 'run' && mode === 'legacy' && !pinned) console.log('fixture legacy result');
+else if (a[0] === 'ps' && mode === 'query-error' && pinned) process.exitCode = 1;
+else if (a[0] === 'ps' && a.includes('id=' + id) && pinned) { if (fs.existsSync(state)) console.log(id); }
 else process.exitCode = 1;
 `, { mode: 0o755 });
     let container: string | undefined;
@@ -386,6 +422,7 @@ else process.exitCode = 1;
         async finish() {
             if (behavior !== 'remaining') await fs.remove(state);
             if (behavior === 'daemon-changed') await fs.writeFile(daemon, 'different-fixture-daemon');
+            if (behavior === 'context-changed') await fs.writeFile(context, 'other-context');
         },
         abandon() {},
     };
@@ -393,23 +430,25 @@ else process.exitCode = 1;
         await lifecycle.startWork();
         observeIssueAgentInvocation(id, worktree);
         noteStagedProviderInvocation();
-        const spec = { profile: { agentType: 'codex', image: 'fixture-image' }, name: 'fixture-local',
-            args: [], stdin: false, workdir: worktree, workspace: { kind: 'repository', mode: 'bind', hostPath: worktree, containerPath: worktree, readOnly: false },
-            env: [], mounts: [], envFiles: [], network: {}, security: {}, labels: {} } as never;
+        const spec = new AgentRunSpecBuilder({ agentType: 'codex', image: 'fixture-image', name: 'fixture-local', stdin: false,
+            workdir: destination, network: agentRunNetwork('bridge'), security: {},
+            workspace: { kind: 'repository', mode: 'bind', hostPath: worktree, containerPath: destination, readOnly: false },
+        }).workspaceMount().bind(path.join(worktree, '.git'), destination + '/.git', true, 'git')
+            .bind(root, '/fixture-shared-git-root', true, 'git').command('fixture').build();
         const result = await witnessIssueRuntime(id, worktree, (observe, starting) => launchResolvedRun({
             // Real provider wrapper, with only its runtime placement and legacy
             // handle inspection mocked; actual physical Docker executor below.
             runtime: {
                 kind: 'docker', capabilities: { supportsBindMounts: true, workspaceTransports: ['bind'] },
                 start: (_spec: unknown, options: Parameters<typeof executeDockerCommand>[2]) => {
-                    const execution = executeDockerCommand('docker', ['run', '--name', 'fixture-local', 'fixture-image'], {
+                    const execution = executeDockerCommand('docker', renderDockerRunArgs(spec), {
                         ...options, agentRun: { spec },
                     });
                     return { wait: () => execution, inspect: async () => ({ liveness: 'not_found' }) };
                 },
             } as never, resolved: spec, mode: 'bind', options: {
                 taskId: id, worktreePath: worktree, timeout: 15_000, networkPolicyExempt: 'Synthetic local Docker fixture',
-                extraEnvVars: { DOCKER_HOST: behavior === 'remote' ? 'tcp://fixture.invalid:2375' : `unix://${socket}`, DOCKER_CONTEXT: '', DOCKER_TLS_VERIFY: '', DOCKER_CERT_PATH: '' },
+                extraEnvVars: { DOCKER_HOST: behavior === 'remote' ? 'tcp://fixture.invalid:2375' : behavior === 'normal' ? '' : endpoint, DOCKER_CONTEXT: '', DOCKER_TLS_VERIFY: '', DOCKER_CERT_PATH: '' },
                 ...(behavior === 'legacy' ? { costCapExempt: true } : { placedAdmission: placedAgentAdmission(hold) }),
                 // The actual executor awaits this callback before completing.
                 onContainerId: async () => { await new Promise<void>(resolve => setImmediate(resolve)); callbackDrained = true; },
@@ -455,6 +494,7 @@ test('actual staged processor records exact local Docker observation only after 
     const observation = await peer('worktree_local_stop_observations').where({ generation: authority!.owner.generation }).first();
     assert.equal(observation.daemon_id, 'fixture-daemon');
     assert.equal(observation.container_id, fixtureContainerId);
+    assert.equal(observation.container_path, '/home/node/workspace');
     assert.equal(observation.job_id, job.id);
     assert.equal(observation.task_id, taskId(240));
     assert.equal(observation.relative_path, path.relative(root, candidate).split(path.sep).join('/'));
@@ -466,7 +506,7 @@ test('actual staged processor records exact local Docker observation only after 
     assert.equal(stored.coverage, 'unknown');
 });
 
-for (const [index, behavior] of (['remaining', 'daemon-changed', 'query-error', 'legacy', 'remote', 'wrong-created-id'] as const).entries()) {
+for (const [index, behavior] of (['remaining', 'daemon-changed', 'query-error', 'legacy', 'remote', 'wrong-created-id', 'missing-bind', 'wrong-bind', 'multiple-binds', 'readonly-bind', 'wrong-destination', 'context-changed', 'unexpected-context'] as const).entries()) {
     test(`staged local observation refuses ${behavior}; legacy terminal success does not retire pin`, async () => {
         const n = 241 + index; const job = await child(n);
         let authority: DurableIssueWorktreeAuthority | undefined;
@@ -487,7 +527,7 @@ for (const [index, behavior] of (['remaining', 'daemon-changed', 'query-error', 
 
 
 test('terminal observation insert failure rolls back the observation transaction, retains pin, uses legacy terminal CAS', async () => {
-    const n = 248; const job = await child(n);
+    const n = 260; const job = await child(n);
     let authority: DurableIssueWorktreeAuthority | undefined;
     let candidate = '';
     processor = async (scoped, lifecycle) => {
@@ -507,7 +547,7 @@ test('terminal observation insert failure rolls back the observation transaction
 });
 
 test('host user still awaiting at processor return prevents local stop observation', async () => {
-    const n = 249; const job = await child(n);
+    const n = 261; const job = await child(n);
     let authority: DurableIssueWorktreeAuthority | undefined;
     let candidate = '';
     let pending: Promise<void> | undefined;
@@ -529,7 +569,7 @@ test('host user still awaiting at processor return prevents local stop observati
 
 
 test('second provider invocation invalidates the narrow single-container observation', async () => {
-    const n = 250; const job = await child(n);
+    const n = 262; const job = await child(n);
     let authority: DurableIssueWorktreeAuthority | undefined;
     let candidate = '';
     processor = async (scoped, lifecycle) => {

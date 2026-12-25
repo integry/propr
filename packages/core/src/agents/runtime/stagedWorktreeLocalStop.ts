@@ -10,10 +10,12 @@ export interface StagedLocalDockerLaunch { readonly [launchBrand]: true }
 declare const receiptBrand: unique symbol;
 /** Positive observation only; never authorizes path retirement or exact coverage. */
 export interface StagedLocalWorktreeStop { readonly [receiptBrand]: true }
+export interface StagedCheckoutMount { readonly source: string; readonly destination: string }
 export interface LocalDockerObservation {
     readonly daemonId: string;
     readonly containerId: string;
     readonly socketIdentity: string;
+    readonly checkoutMount: StagedCheckoutMount;
 }
 interface Scope {
     authority: DurableIssueWorktreeAuthority;
@@ -25,7 +27,7 @@ interface Scope {
     localBind: boolean;
     providerHostDrained: boolean;
     activeHostOperations: number;
-    launch?: { token: StagedLocalDockerLaunch; taskId: string; worktree: string; observation?: LocalDockerObservation };
+    launch?: { token: StagedLocalDockerLaunch; taskId: string; worktree: string; mount: StagedCheckoutMount; observation?: LocalDockerObservation };
 }
 interface Receipt {
     authority: DurableIssueWorktreeAuthority;
@@ -120,31 +122,31 @@ export async function withStagedLocalHostOperation<T>(authority: DurableIssueWor
 
 /** One primary writable local bind launch is the sole supported receipt shape.
  * Any helper/second/unidentified container invalidates it, never guesses coverage. */
-export function beginStagedLocalDockerLaunch(input: { taskId?: string; worktree?: string; supported: boolean }): StagedLocalDockerLaunch | undefined {
+export function beginStagedLocalDockerLaunch(input: { taskId?: string; worktree?: string; destination?: string; supported: boolean }): StagedLocalDockerLaunch | undefined {
     const scope = current.getStore();
     if (!scope) return undefined;
     assertStagedLocalStartOpen();
-    if (scope.launch || !scope.localBind || !input.supported || !input.taskId || !input.worktree || !scope.evidence.invoked
+    if (scope.launch || !scope.localBind || !input.supported || !input.taskId || !input.worktree || !input.destination || !scope.evidence.invoked
         || input.taskId !== scope.evidence.taskId || input.worktree !== scope.evidence.worktree) {
         scope.uncertain = true;
         return undefined;
     }
     const token = Object.freeze({}) as StagedLocalDockerLaunch;
-    scope.launch = { token, taskId: input.taskId, worktree: input.worktree };
+    scope.launch = { token, taskId: input.taskId, worktree: input.worktree, mount: Object.freeze({ source: input.worktree, destination: input.destination }) };
     return token;
 }
 
 /** Physical admission is an additional gate, including callers bypassing the
  * ordinary executor. No caller-supplied container name is proof. */
-export function stagedLocalAdmissionOpen(token?: StagedLocalDockerLaunch): boolean {
+export function stagedLocalAdmissionMount(token?: StagedLocalDockerLaunch): StagedCheckoutMount | null {
     const scope = current.getStore();
-    if (!scope) return false;
+    if (!scope) return null;
     assertStagedLocalStartOpen();
     if (!token || scope.launch?.token !== token || scope.uncertain) {
         scope.uncertain = true;
-        return false;
+        return null;
     }
-    return true;
+    return scope.launch.mount;
 }
 
 /** Called only after physical admission and its exact immutable-ID stop check. */
@@ -152,7 +154,8 @@ export function observeStagedLocalDockerStop(token: StagedLocalDockerLaunch, pro
     const scope = current.getStore();
     if (!scope || scope.sealed || scope.uncertain || scope.launch?.token !== token || scope.launch.observation) return;
     const observed = readLocalDockerStopProof(proof);
-    if (observed?.launch === token) scope.launch.observation = observed.observation;
+    if (observed?.launch === token && observed.observation.checkoutMount.source === scope.launch.mount.source
+        && observed.observation.checkoutMount.destination === scope.launch.mount.destination) scope.launch.observation = observed.observation;
 }
 
 /** Issued record, tied to the exact original admission and root connection. */
@@ -167,7 +170,7 @@ export function rawDockerStarts(command: string, args: readonly string[]): boole
 export function stagedDockerLaunch(command: string, args: readonly string[], options: DockerCommandOptions): StagedLocalDockerLaunch | undefined {
     const workspace = options.agentRun?.spec.workspace;
     if (startsContainer(command, args, options)) {
-        return beginStagedLocalDockerLaunch({ taskId: options.taskId, worktree: options.worktreePath || workspace?.hostPath,
+        return beginStagedLocalDockerLaunch({ taskId: options.taskId, worktree: options.worktreePath || workspace?.hostPath, destination: workspace?.containerPath,
             supported: Boolean(command === 'docker' && workspace && (workspace.mode === 'bind' || workspace.mode === undefined)
                 && !workspace.readOnly && workspace.hostPath === (options.worktreePath || workspace.hostPath)) });
     }

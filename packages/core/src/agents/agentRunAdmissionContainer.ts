@@ -9,7 +9,7 @@ import logger from '../utils/logger.js';
 import { assertNativeLogAdmission } from '../diagnostics/nativeLogAdmission.js';
 import { resolveAgentRunAdmission } from './agentRunAdmissionConfig.js';
 import { admissionDocker, dockerAdmissionHooks } from './agentRunAdmissionDocker.js';
-import { assertStagedLocalLaunchAuthority, assertStagedLocalStartOpen, stagedLocalAdmissionOpen, observeStagedLocalDockerStop, type StagedLocalDockerLaunch } from './runtime/stagedWorktreeLocalStop.js';
+import { assertStagedLocalLaunchAuthority, assertStagedLocalStartOpen, stagedLocalAdmissionMount, observeStagedLocalDockerStop, type StagedLocalDockerLaunch, type StagedCheckoutMount } from './runtime/stagedWorktreeLocalStop.js';
 import { localDockerStopProbe } from './runtime/localDockerStopProbe.js';
 import {
     DEFAULT_ADMISSION_RUNNER, admissionFailure, admitAgentExecution, checkAdmissionAbort,
@@ -25,9 +25,9 @@ const sha256 = (value: string) => createHash('sha256').update(value).digest('hex
 export type LocallyObservedAdmission = AdmittedAgent & { confirmLocalStop?(): Promise<void> };
 type LocalAdmissionOptions = AdmissionOptions & { localStopLaunch?: StagedLocalDockerLaunch };
 
-async function prepareLocalProbe(options: LocalAdmissionOptions, runner: AdmissionRunnerRef, environment: NodeJS.ProcessEnv, tracked: boolean) {
-    return options.localStopLaunch && tracked && !options.docker && runner.id === DEFAULT_ADMISSION_RUNNER.id
-        ? localDockerStopProbe(options.localStopLaunch, environment, options.cwd) : null;
+async function prepareLocalProbe(options: LocalAdmissionOptions, runner: AdmissionRunnerRef, environment: NodeJS.ProcessEnv, mount: StagedCheckoutMount | null) {
+    return options.localStopLaunch && mount && !options.docker && runner.id === DEFAULT_ADMISSION_RUNNER.id
+        ? localDockerStopProbe(options.localStopLaunch, mount, environment, options.cwd) : null;
 }
 
 async function stopConfirmation(launch: StagedLocalDockerLaunch | undefined, probe: Awaited<ReturnType<typeof localDockerStopProbe>>, id: string) {
@@ -41,7 +41,7 @@ async function stopConfirmation(launch: StagedLocalDockerLaunch | undefined, pro
 export async function prepareAdmittedAgent(args: string[], options: LocalAdmissionOptions = {}): Promise<LocallyObservedAdmission | null> {
     assertNativeLogAdmission(args);
     const localLaunch = options.localStopLaunch;
-    const trackedLocal = stagedLocalAdmissionOpen(localLaunch);
+    const localMount = stagedLocalAdmissionMount(localLaunch);
     const config = options.config ?? resolveAgentRunAdmission();
     if (!config) return null;
     const environment = { ...process.env, ...options.extraEnvVars };
@@ -56,7 +56,7 @@ export async function prepareAdmittedAgent(args: string[], options: LocalAdmissi
         // call is separately bounded), then remove it without ever starting it.
         const createArgs = await options.createArgs?.() ?? args;
         assertNativeLogAdmission(createArgs);
-        const probe = await prepareLocalProbe(options, runner, environment, trackedLocal);
+        const probe = await prepareLocalProbe(options, runner, environment, localMount);
         await assertStagedLocalLaunchAuthority();
         const id = await docker.create(['run', '--label', `propr.agent-admission.token=${hold.token}`, '--label', `propr.agent-admission.instance=${sha256(config.instance)}`,
             '--label', `propr.agent-admission.runner=${runner.id}`, ...createArgs.slice(1)], options.extraEnvVars, options.cwd);

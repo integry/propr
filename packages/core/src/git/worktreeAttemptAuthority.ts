@@ -307,7 +307,7 @@ export async function finishDurableIssueWithLocalStopObservation(db: Knex, input
     const { detail, now } = terminal;
     const dispatch = { ...input, identity: { ...input.identity } };
     const observed = readStagedLocalWorktreeStop(stop);
-    if (!observed || observed.authority.database !== db) return false;
+    if (!observed || observed.authority.database !== db || observed.runtime.checkoutMount.source !== observed.worktree) return false;
     const fence = snapshotFence(observed.authority.owner);
     const { admission } = observed.authority;
     if (!matchesDurableWorktreeDispatch(db, admission, dispatch)) return false;
@@ -328,7 +328,7 @@ export async function finishDurableIssueWithLocalStopObservation(db: Knex, input
             generation: fence.generation, dispatch_id: dispatch.identity.dispatch_id, dispatch_generation: dispatch.identity.generation,
             job_id: dispatch.jobId, task_id: observed.taskId, relative_path: target.relative_path,
             daemon_id: observed.runtime.daemonId, container_id: observed.runtime.containerId,
-            socket_identity: observed.runtime.socketIdentity, observed_at: now,
+            socket_identity: observed.runtime.socketIdentity, container_path: observed.runtime.checkoutMount.destination, observed_at: now,
         });
         return true;
     }).catch(() => { throw new Error('Local worktree stop observation transaction unavailable'); });
