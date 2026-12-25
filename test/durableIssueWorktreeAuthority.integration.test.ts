@@ -16,7 +16,7 @@ import { up as createDispatch } from '../packages/core/src/db/migrations/2026121
 import { up as guardEffects } from '../packages/core/src/db/migrations/20261211002000_guard_issue_dispatch_effects.js';
 import { up as restartEvidence } from '../packages/core/src/db/migrations/20261211007000_record_issue_dispatch_restart_evidence.js';
 import { up as createAuthority } from '../packages/core/src/db/migrations/20261225000000_create_worktree_attempt_pins.js';
-import { beginWorktreeOwner, reserveWorktreePath, reserveAdmittedWorktreePath, checkWorktreeOwnerAdmission, confirmExactWorktreeCoverage, transferStoppedWorktreePaths, type WorktreeOwnerFence } from '../packages/core/src/git/worktreeAttemptAuthority.js';
+import { beginWorktreeOwner, reserveWorktreePath, reserveAdmittedWorktreePath, checkWorktreeOwnerAdmission, confirmExactWorktreeCoverage, transferStoppedWorktreePaths, retireWorktreeOwner, type WorktreeOwnerFence } from '../packages/core/src/git/worktreeAttemptAuthority.js';
 
 // Real ledger/authority SQLite and local Git. Mock all external queue/provider boundaries.
 const dir = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'propr-dispatch-worktree-')));
@@ -150,6 +150,10 @@ test('actual durable consumer enrolls before processor, routes to real reserved 
     assert.equal(await fs.readFile(path.join(candidate, 'tracked.txt'), 'utf8'), 'fixture');
     assert.equal((await pin(candidate))?.generation, authority!.owner.generation);
     assert.equal((await peer('worktree_authority_owners').where({ generation: authority!.owner.generation }).first()).stop_receipt, null);
+    let verifierCalled = false;
+    assert.equal(await retireWorktreeOwner(database, authority!.owner, async () => { verifierCalled = true; return null; }), false);
+    assert.equal(verifierCalled, false, 'staged durable owners have no generic retirement path');
+    assert.equal((await pin(candidate))?.generation, authority!.owner.generation);
     await assert.rejects(assertStagedIssueAuthority(authority), /lost its durable execution claim/);
     assert.equal((await processDurableIssueDispatch(job, undefined, ledger, stage)).status, 'skipped');
 });
