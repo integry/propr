@@ -45,6 +45,57 @@ function validateScopedPath(file: string): string {
 // Staging and the commit type share one runtime-path policy (`@propr/shared`).
 export { isGeneratedRuntimePath };
 
+/** Git reports a staged rename as a single status entry, with two changed
+ * paths. Do not infer a rename from unrelated unstaged additions/deletions. */
+function checkpointPaths(file: FileStatusResult): string[] {
+    if (file.index !== 'R' && file.working_dir !== 'R') return [file.path];
+    if (!file.from || !file.path || file.from === file.path || file.from.includes('\0') || file.path.includes('\0')) {
+        throw new InvalidCheckpointScopeError('Checkpoint rename paths could not be resolved safely');
+    }
+    return [file.from, file.path];
+}
+
+function selectedCheckpointPaths(files: FileStatusResult[], include: string[] | undefined, exclude: Set<string>): string[] {
+    const changes = files.map(file => ({ file, paths: checkpointPaths(file) }));
+    const counts = new Map<string, number>();
+    for (const { paths } of changes) {
+        for (const file of paths) counts.set(file, (counts.get(file) ?? 0) + 1);
+    }
+    const missing = include?.filter(file => !counts.has(file)) ?? [];
+    if (missing.length > 0) throw new InvalidCheckpointScopeError(`Checkpoint include path is not a changed file: ${missing.join(', ')}`);
+    const included = include && new Set(include);
+    const requested = changes.filter(({ paths }) => !included || paths.some(file => included.has(file)));
+    if (included && requested.some(({ paths }) => paths.some(file => exclude.has(file)))) {
+        throw new InvalidCheckpointScopeError('Checkpoint include and exclude paths must not overlap a rename');
+    }
+    // Excluding either end also excludes the other. In particular, never turn
+    // a rename into a deletion by filtering out a generated runtime destination.
+    const omitted = new Set(changes.filter(({ paths }) => paths.some(file => exclude.has(file) || isGeneratedRuntimePath(file)))
+        .flatMap(({ paths }) => paths));
+    const selected = requested.filter(({ paths }) => !paths.some(file => omitted.has(file)));
+    for (const { file, paths } of selected) {
+        // A recreated source or removed destination is no longer the same
+        // logical rename in the working tree. Refuse an ambiguous checkpoint
+        // rather than staging unrelated content at the reused source path.
+        if (paths.length > 1 && (file.working_dir === 'D' || paths.some(name => (counts.get(name) ?? 0) > 1))) {
+            throw new InvalidCheckpointScopeError('Checkpoint rename has changed since staging; finish the move or exclude both paths');
+        }
+    }
+    return [...new Set(selected.flatMap(({ paths }) => paths))];
+}
+
+async function assertRenameSourcesAbsent(git: SimpleGit, files: FileStatusResult[], selected: string[]): Promise<void> {
+    const selectedPaths = new Set(selected);
+    const sources = files.filter(file => checkpointPaths(file).length > 1 && selectedPaths.has(file.path))
+        .map(file => `:(literal)${file.from}`);
+    // Status hides ignored files, but reset + add would stage a recreated,
+    // ignored source because it was tracked in HEAD. Inspect the selected
+    // sources including ignored untracked entries before touching the index.
+    if (sources.length > 0 && await git.raw(['ls-files', '--others', '-z', '--', ...sources])) {
+        throw new InvalidCheckpointScopeError('Checkpoint rename source has been recreated; finish the move or exclude both paths');
+    }
+}
+
 async function stageCommitFiles(git: SimpleGit, options: CommitOptions): Promise<void> {
     const scoped = options.include !== undefined || options.exclude !== undefined;
     if (!scoped) {
@@ -59,12 +110,11 @@ async function stageCommitFiles(git: SimpleGit, options: CommitOptions): Promise
     if (include?.some(file => exclude.has(file))) {
         throw new InvalidCheckpointScopeError('Checkpoint include and exclude paths must not overlap');
     }
-    const before = await git.status();
-    const changed = new Set(before.files.map(file => file.path));
-    const missing = include?.filter(file => !changed.has(file)) ?? [];
-    if (missing.length > 0) throw new InvalidCheckpointScopeError(`Checkpoint include path is not a changed file: ${missing.join(', ')}`);
-    const selected = (include ?? [...changed])
-        .filter(file => !exclude.has(file) && !isGeneratedRuntimePath(file));
+    // Resolve reported renames before reset loses the relationship. Explicitly
+    // request detection even when the repository disables status.renames.
+    const before = await git.status(['--renames']);
+    const selected = selectedCheckpointPaths(before.files, include, exclude);
+    await assertRenameSourcesAbsent(git, before.files, selected);
     // The worker owns the index. Clear it before staging the declared scope so
     // unrelated parallel work cannot leak into this commit.
     await git.raw(['reset', 'HEAD', '--', '.']);
