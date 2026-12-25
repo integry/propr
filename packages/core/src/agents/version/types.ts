@@ -107,6 +107,7 @@ export const AGENT_BUNDLE_CONTENT_FILES = [
     'scripts/privileged-post-task.sh',
     'scripts/task-file-transfer.py',
     'scripts/oauth_refresh_policy.py',
+    'scripts/propr-pnpm-seed-consumer.cjs',
     'scripts/opencode-run.sh',
     'scripts/vibe-entrypoint.sh',
     'scripts/vibe-prompt-file-runner.py',
