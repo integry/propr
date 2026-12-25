@@ -682,7 +682,7 @@ for (const mode of ['mounted', 'unavailable', 'late-mounted']) {
 if [ "$1" = ps ]; then
   ${mode === 'unavailable' ? 'exit 1' : 'echo container'}
 else
-  ${mode === 'late-mounted' ? `if [ -f '${count}' ]; then echo 'null\tnull\t[{"Source":"${path.dirname(worktree)}"}]'; else touch '${count}'; fi` : `echo 'null\tnull\t[{"Source":"${path.dirname(worktree)}"}]'`}
+  ${mode === 'late-mounted' ? `if [ -f '${count}' ]; then echo 'null\tnull\t[{"Source":"${path.dirname(worktree)}"}]'; else touch '${count}'; echo 'null\tnull\t[]'; fi` : `echo 'null\tnull\t[{"Source":"${path.dirname(worktree)}"}]'`}
 fi
 `, { mode: 0o755 });
         try {

@@ -3,10 +3,11 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
+import { realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import logger from '../utils/logger.js';
 import { isSalvageRetainedWorktree } from './pushSalvage.js';
-import { resolveRepositoryWorktreeRoot } from './repositoryPaths.js';
+import { resolveRepositoryWorktreeRoot, resolveRepositoryWorktreePath } from './repositoryPaths.js';
 import { generatedPayloadStorage } from '../storage/generatedPayloads.js';
 import { repositoryStorageLifecycle } from '../storage/lifecycle.js';
 
@@ -277,12 +278,34 @@ function pathsOverlap(first: string, second: string): boolean {
     return containsPath(first, second) || containsPath(second, first);
 }
 
-/** Shared storage mounts are exempt only for recognized service containers.
- * Even services protect mounts below the root (owner/repository/checkouts). */
+/** A separately mounted symlink may also resolve into a checkout. */
+function mountPathOverlaps(source: string, worktreePath: string): boolean {
+    if (pathsOverlap(source, worktreePath)) return true;
+    try { return pathsOverlap(realpathSync(source), realpathSync(worktreePath)); }
+    catch { return false; }
+}
+
+/** Existing service exemptions, plus the exact shared read-only Git mount
+ * of an identified agent with a separately proven own workspace. No other
+ * ancestor or child mount is exempt, and its own checkout stays pinned. */
 export function mountUsesWorktree(mount: WorktreeMount, worktreePath: string, root = worktreesRoot()): boolean {
-    const source = typeof mount === 'string' ? mount : mount.source;
-    if (typeof mount !== 'string' && mount.service && containsPath(source, root)) return false;
-    return pathsOverlap(source, worktreePath);
+    if (typeof mount === 'string') return mountPathOverlaps(mount, worktreePath);
+    const sources = [mount.source, ...(mount.mappedSource ? [mount.mappedSource] : [])];
+    return sources.some(source => {
+        if (mount.service && containsPath(source, root)) return false;
+        if (mount.agentWorkspace && path.resolve(source, 'worktrees') === path.resolve(root)) {
+            try {
+                const workspace = resolveRepositoryWorktreePath(root, ...mount.agentWorkspace);
+                // A symlinked/missing or differently mapped workspace cannot
+                // prove which checkout the running container actually owns.
+                const expected = path.resolve(realpathSync(root), ...mount.agentWorkspace);
+                if (realpathSync(workspace) === expected && statSync(expected).isDirectory()) {
+                    return pathsOverlap(workspace, worktreePath);
+                }
+            } catch { /* Invalid proof: retain the ordinary overlap check. */ }
+        }
+        return mountPathOverlaps(source, worktreePath);
+    });
 }
 
 /** Worktree directories at <root>/<owner>/<repo>/<task>. */

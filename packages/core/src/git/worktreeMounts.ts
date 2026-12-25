@@ -3,10 +3,11 @@ import { promisify } from 'node:util';
 import logger from '../utils/logger.js';
 import type { AgentRunLiveness } from '../agents/runtime/types.js';
 import { resolveRepositoryWorktreeRoot } from './repositoryPaths.js';
+import { classifyDockerWorktreeMounts, type WorktreeMount } from './worktreeMountClassification.js';
+export type { WorktreeMount } from './worktreeMountClassification.js';
 
 const execFileAsync = promisify(execFile);
 
-export type WorktreeMount = string | { source: string; service: boolean };
 type DockerQuery = (command: string, args: string[], options: { timeout: number }) => Promise<{ exitCode: number | null; stdout: string; stderr: string }>;
 
 // Keep mount inspection independent of agent execution, queues and their timers.
@@ -30,11 +31,15 @@ export async function runningContainerMountSources(executeDockerCommand: DockerQ
     const inspected = await executeDockerCommand('docker', [
         'inspect', '--format', '{{json .Config.Cmd}}\t{{json .Config.Labels}}\t{{json .Mounts}}', ...ids,
     ], { timeout: 30_000 });
-    // A container can exit between ps and inspect; any other failure is unknown liveness.
-    if (inspected.exitCode !== 0 && !/No such (object|container)/i.test(inspected.stderr)) {
-        throw new Error(`docker inspect failed: ${inspected.stderr.trim()}`);
-    }
-    return inspected.stdout.split('\n').filter(line => line.trim()).flatMap(line => {
+    // A container can exit between ps and inspect; only an explicit
+    // disappearance for every absent row is a known liveness observation.
+    const rows = inspected.stdout.split('\n').filter(line => line.trim());
+    const errors = inspected.stderr.split('\n').map(line => line.trim()).filter(Boolean);
+    const disappeared = inspected.exitCode === 1 && errors.length > 0
+        && errors.every(line => /^(?:Error(?: response from daemon)?:\s*)?No such (?:object|container):?\s+.+$/i.test(line));
+    if (inspected.exitCode !== 0 && !disappeared) throw new Error(`docker inspect failed: ${inspected.stderr.trim()}`);
+    if (rows.length + (disappeared ? errors.length : 0) < ids.length) throw new Error('docker inspect returned incomplete mount information');
+    return rows.flatMap(line => {
         const [commandJson, labelsJson, mountsJson] = line.split('\t');
         const command: unknown = JSON.parse(commandJson);
         const labels = JSON.parse(labelsJson) as Record<string, string> | null;
@@ -44,11 +49,7 @@ export async function runningContainerMountSources(executeDockerCommand: DockerQ
         const services = ['daemon', 'worker', 'indexing-worker', 'api'];
         const service = services.includes(labels?.['propr.service'] ?? '')
             || services.includes(labels?.['com.docker.compose.service'] ?? '');
-        void command; // Parse/validate the complete Docker response even with label identity.
-        return mounts.map(mount => {
-            if (typeof mount.Source !== 'string') throw new Error('Invalid Docker mount source');
-            return { source: mount.Source, service };
-        });
+        return classifyDockerWorktreeMounts(command, labels, mounts, service);
     });
 }
 
