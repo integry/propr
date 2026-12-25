@@ -105,11 +105,39 @@ export function validatePathGlobList(paths: unknown, field: string, maxItems: nu
         if (typeof pattern !== 'string' || !pattern.trim() || pattern.includes('\0')) {
             return `${field}[${index}] must be a nonempty string without NUL bytes`;
         }
-        if (normalizePath(pattern).split('/').some(part => part === '..')) return `${field}[${index}] must not contain '..' segments`;
+        const glob = trimTrailingSlashes(normalizePath(pattern));
+        if (glob.split('/').some(part => part === '..')) return `${field}[${index}] must not contain '..' segments`;
+        const unsupported = unsupportedPathGlob(glob);
+        if (unsupported) return `${field}[${index}] ${unsupported}`;
         try {
             compileProtectedPathGlob(pattern);
         } catch {
             return `${field}[${index}] is not a valid glob`;
+        }
+    }
+    return null;
+}
+
+/** Check only the supported configuration grammar, leaving the matcher unchanged. */
+function unsupportedPathGlob(glob: string): string | null {
+    if (!glob || glob.split('/').every(part => part === '.')) {
+        return `must name a nonempty repository-relative path or glob (use '**' to select all paths)`;
+    }
+    if (glob.replace(/^(?:\.\/)+/, '').startsWith('!')) {
+        return `does not support leading '!' negation; list positive globs only`;
+    }
+    // Recognize character classes exactly as the matcher does, including a literal
+    // first ']' and unmatched '['. Braces inside a class remain literal characters.
+    let noMoreClasses = false;
+    for (let index = 0; index < glob.length; index++) {
+        const char = glob[index];
+        if (char === '[' && !noMoreClasses) {
+            const close = glob.indexOf(']', index + 2);
+            if (close !== -1) { index = close; continue; }
+            noMoreClasses = true;
+        }
+        if (char === '{' || char === '}') {
+            return `does not support braces outside a character class; list alternatives separately or use '[{]' and '[}]' for literal braces`;
         }
     }
     return null;

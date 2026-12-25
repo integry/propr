@@ -2,6 +2,7 @@ import { isReviewProcessorReceipt } from '@propr/shared';
 import { readDotImplementationStatus } from './dotImplementationStatus.js';
 import { addTaskGitHubGrants } from './taskGitHubGrants.js';
 import { fetchUsageMetrics } from './taskHistoryUsage.js';
+import { attributeHistoryExecutions, historyMetadata } from './taskHistoryExecutions.js';
 import { loadAgentRunsByTask, taskModelIdentity } from './taskModelIdentity.js';
 import type { Response } from 'express';
 import { redactVisualPreviewValue } from '@propr/core';
@@ -126,14 +127,9 @@ async function getHistoryFromDb(db: Knex, taskId: string, previewReader: typeof 
     ]);
     if (attemptLineage) taskInfo.attemptLineage = attemptLineage;
 
-    const executionsByHistoryId = new Map<number, Record<string, unknown>>();
-    const executionsBySessionId = new Map<string, Record<string, unknown>>();
-    llmExecutions.forEach((exec: Record<string, unknown>) => {
-      if (exec.history_id) executionsByHistoryId.set(exec.history_id as number, exec);
-      if (exec.session_id) executionsBySessionId.set(exec.session_id as string, exec);
-    });
+    const executionsByHistoryId = attributeHistoryExecutions(historyRecords, llmExecutions);
     const history = historyRecords.map((record: Record<string, unknown>) =>
-      mapDbHistoryRecord(record, executionsByHistoryId, executionsBySessionId)
+      mapDbHistoryRecord(record, executionsByHistoryId)
     );
 
     Object.assign(taskInfo, taskModelIdentity(task, historyRecords, llmExecutions, agentRuns.get(taskId)));
@@ -182,8 +178,7 @@ function parseJobData(initialJobData: unknown): { title: string | null; subtitle
 
 function mapDbHistoryRecord(
   record: Record<string, unknown>,
-  executionsByHistoryId: Map<number, Record<string, unknown>>,
-  executionsBySessionId: Map<string, Record<string, unknown>>
+  executionsByHistoryId: Map<number, Record<string, unknown>>
 ): Record<string, unknown> {
   const historyItem: Record<string, unknown> = {
     state: record.state,
@@ -191,12 +186,8 @@ function mapDbHistoryRecord(
     reason: record.reason
   };
 
-  let metadata: Record<string, unknown> | null = record.metadata
-    ? (typeof record.metadata === 'string' ? JSON.parse(record.metadata) : record.metadata as Record<string, unknown>)
-    : null;
-
-  let execution = executionsByHistoryId.get(record.history_id as number);
-  if (!execution && metadata?.sessionId) execution = executionsBySessionId.get(metadata.sessionId as string);
+  let metadata = historyMetadata(record);
+  const execution = executionsByHistoryId.get(record.history_id as number);
 
   if (execution) {
     metadata = enrichMetadataWithExecution(metadata || {}, execution);

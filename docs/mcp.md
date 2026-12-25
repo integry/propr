@@ -775,7 +775,9 @@ in the shared clone; it only clones a repository that has no clone yet.
 { "repository": "acme/web", "mode": "literal", "query": "validateToken(", "ref": "main", "commit": "4f1c…", "pathPrefix": "src/",
   "matches": [{ "path": "src/auth/login.ts", "matchCount": 2,
                 "lineMatches": [{ "lineNumber": 4, "text": "  if (!validateToken(token)) throw new Error('denied');" }] }],
-  "pagination": { "offset": 0, "limit": 20, "totalMatches": 1, "nextOffset": null } }
+  "pagination": { "offset": 0, "limit": 20, "totalMatches": 1, "nextOffset": null },
+  "scanTruncated": false,
+  "literalSearchCaveat": "Files Git classifies as binary (including text files marked -diff) are skipped and not counted. An empty result does not rule out matches in skipped files. Case-insensitive Unicode matching requests a UTF-8 locale and depends on installed Git and locale support." }
 ```
 
 Semantic mode ranks files with the planner's relevance engine: indexed file
@@ -798,8 +800,12 @@ not rerun the ranking.
 Literal mode is an exact, fixed-string (non-regex) `git grep` of the resolved
 commit. It needs no index and so carries no `freshness`. Each file reports its
 total `matchCount` and up to five `lineMatches` (text capped at 500
-characters). Binary files are skipped. No match is an ordinary result with an
-empty `matches` array and `totalMatches: 0`, not an error. Follow
+characters). The `literalSearchCaveat` identifies the deliberate search scope:
+files Git classifies as binary are skipped and not counted, including text
+files marked `-diff` in Git attributes. Case-insensitive search requests a
+UTF-8 locale; Unicode case matching depends on the installed Git and locale.
+No match is an ordinary result with an empty `matches` array and
+`totalMatches: 0`, not an error or proof that skipped files contain no match. Follow
 `pagination.nextOffset` until it is `null` to see every file. A page whose
 previews would not fit in the 256 KiB response ends early, with `nextOffset`
 pointing at the first file left out. The grep output is streamed with a

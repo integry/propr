@@ -64,6 +64,21 @@ test('retrieval failures map onto MCP codes by their typed kind, not their wordi
   assert.deepEqual(await readError(new RepositoryRetrievalError('Invalid ref-looking binary file message', 400)), { code: 'INVALID_INPUT', status: 400 });
 });
 
+test('an empty literal search retains its skip disclosure in the MCP result and page summary', async () => {
+  const { fitSearchResult } = await import('../mcp/toolsContext.js');
+  const { genericReadSummary } = await import('../mcp/readSummaries.js');
+  const caveat = 'Files Git classifies as binary (including text files marked -diff) are skipped and not counted.';
+  const result = fitSearchResult({
+    repository, mode: 'literal', query: 'ordinary text', ref: 'main', commit: 'a'.repeat(40),
+    pathPrefix: 'docs/', matches: [], pagination: { offset: 0, limit: 20, nextOffset: null, totalMatches: 0 },
+    scanTruncated: false, literalSearchCaveat: caveat,
+  });
+  assert.equal(result.literalSearchCaveat, caveat);
+  assert.match(search.description, /literalSearchCaveat/);
+  assert.equal(genericReadSummary(search, {}, result),
+    `search repository files: 0 file matches in this page. ${caveat}`);
+});
+
 test('a fitted search page is measured with every text field already masked', async () => {
   const { fitSearchResult } = await import('../mcp/toolsContext.js');
   const { MAX_TOOL_RESULT_BYTES } = await import('../mcp/config.js');

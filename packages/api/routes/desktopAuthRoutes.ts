@@ -1,3 +1,5 @@
+import { isTrustedApprovalOrigin as isTrustedPairingApprovalOrigin } from '../authApprovalOrigin.js';
+export { isTrustedPairingApprovalOrigin };
 import type { Request, RequestHandler, Response } from 'express';
 import {
   DesktopAuthError,
@@ -10,8 +12,6 @@ import {
   DESKTOP_TOKEN_REVOCATION_ENDPOINT,
   DESKTOP_TOKEN_REVOCATION_SCHEMA,
   DESKTOP_TOKEN_REVOCATION_VERSION,
-  canonicalProprHttpUrlOrigin,
-  normalizeProprApiOrigin,
 } from '@propr/shared';
 
 interface DesktopAuthRoutesOptions {
@@ -30,13 +30,6 @@ function sendDesktopAuthError(error: unknown, res: Response): void {
   }
   console.error('[desktop-auth] Request failed:', error);
   res.status(500).json({ code: 'DESKTOP_AUTH_FAILED', error: 'Desktop authentication request failed' });
-}
-
-export function isTrustedPairingApprovalOrigin(origin: string | undefined, frontendUrl: string | undefined): boolean {
-  if (!origin || !frontendUrl) return false;
-  const expected = canonicalProprHttpUrlOrigin(frontendUrl);
-  const supplied = normalizeProprApiOrigin(origin);
-  return expected !== null && supplied === expected;
 }
 
 /** Pairing approval is intentionally session-only. */

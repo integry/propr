@@ -8,6 +8,7 @@
  * {@link GoalMutationUncertainError} with the key needed to recover safely.
  */
 
+import { encodeId } from "../utils/identifiers.js";
 import { randomUUID } from "node:crypto";
 import { GOAL_WAIT_MAX_TIMEOUT_SECONDS } from "@propr/shared";
 import type { GoalAttention, GoalWaitCondition, GoalWaitEvent, GoalWaitOutcome } from "@propr/shared";
@@ -220,7 +221,7 @@ export function resolveIdempotencyKey(supplied: string | undefined): string {
 }
 
 function goalPath(goalId: string, suffix = ""): string {
-  return `/api/goals/${encodeURIComponent(goalId)}${suffix}`;
+  return `/api/goals/${encodeId(goalId, "Goal ID")}${suffix}`;
 }
 
 /** Transport failures and gateway errors that never carry a definitive server answer. */
