@@ -4,6 +4,7 @@ import fs from 'fs-extra';
 import path from 'node:path';
 import os from 'node:os';
 import knex from 'knex';
+import { up as createAuthority } from '../packages/core/src/db/migrations/20261225000000_create_worktree_attempt_pins.js';
 import { simpleGit, type SimpleGit } from 'simple-git';
 
 // Use only fixture Git repositories and a fake Docker command. All production
@@ -26,6 +27,7 @@ await handoffDb.schema.createTable('tasks', table => { table.string('task_id'); 
 await handoffDb.schema.createTable('task_history', table => {
     table.increments('history_id'); table.string('task_id'); table.string('state'); table.text('metadata');
 });
+await handoffDb.transaction(createAuthority);
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: handoffDb } });
 const { cleanupWorktree } = await import('../packages/core/src/git/worktreeOperations.js');
 const { sweepIdleWorktrees } = await import('../packages/core/src/git/worktreeReclaim.js');

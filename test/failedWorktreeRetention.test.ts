@@ -1,18 +1,28 @@
-import { test } from 'node:test';
+import { after, mock, test } from 'node:test';
+import knex from 'knex';
+import { up as createAuthority } from '../packages/core/src/db/migrations/20261225000000_create_worktree_attempt_pins.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { simpleGit } from 'simple-git';
-import { addWorktreeWithoutTracking } from '../packages/core/src/git/worktreeCreation.js';
-import { cleanupExpiredWorktrees, cleanupWorktree, safePruneWorktrees } from '../packages/core/src/git/worktreeOperations.js';
+const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+await database.transaction(createAuthority);
+await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: database } });
+const { addWorktreeWithoutTracking } = await import('../packages/core/src/git/worktreeCreation.js');
+const { cleanupExpiredWorktrees, cleanupWorktree, safePruneWorktrees } = await import('../packages/core/src/git/worktreeOperations.js');
+after(() => database.destroy());
 
 for (const retentionStrategy of ['keep_on_failure', 'keep_for_hours']) {
     test(`${retentionStrategy} preserves edits and frees the branch for retry`, async () => {
-        const root = await fs.mkdtemp(path.join(os.tmpdir(), 'failed-worktree-'));
+        const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'failed-worktree-')));
+        const previousBase = process.env.GIT_WORKTREES_BASE_PATH;
+        const base = path.join(root, 'worktrees');
+        process.env.GIT_WORKTREES_BASE_PATH = base;
         try {
             const repo = path.join(root, 'repo');
-            const worktree = path.join(root, 'worktree');
+            const worktree = path.join(base, 'owner', 'repo', 'checkout');
+            await fs.mkdir(path.dirname(worktree), { recursive: true });
             await fs.mkdir(repo);
             const git = simpleGit(repo);
             await git.init(['--initial-branch=main']);
@@ -62,6 +72,7 @@ for (const retentionStrategy of ['keep_on_failure', 'keep_for_hours']) {
             assert.equal(await fs.readFile(path.join(retry, 'tracked.txt'), 'utf8'), 'unpublished work');
             await assertPreserved();
         } finally {
+            if (previousBase === undefined) delete process.env.GIT_WORKTREES_BASE_PATH; else process.env.GIT_WORKTREES_BASE_PATH = previousBase;
             await fs.rm(root, { recursive: true, force: true });
         }
     });

@@ -10,6 +10,7 @@ import { isSalvageRetainedWorktree } from './pushSalvage.js';
 import { resolveRepositoryWorktreeRoot, resolveRepositoryWorktreePath } from './repositoryPaths.js';
 import { generatedPayloadStorage } from '../storage/generatedPayloads.js';
 import { repositoryStorageLifecycle } from '../storage/lifecycle.js';
+import { knownRemovalCommandExit, retainRemovalScope, verifyRemovalScope, withWorktreeRemovalExclusion, type WorktreeRemovalScope } from './worktreeRemovalExclusion.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -38,7 +39,7 @@ export type WorktreeDisposability =
 
 const IN_PROGRESS_MARKERS = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'rebase-merge', 'rebase-apply', 'sequencer'];
 
-function worktreesRoot(): string {
+export function worktreesRoot(): string {
     return path.resolve(process.env.GIT_WORKTREES_BASE_PATH || '/tmp/git-processor/worktrees');
 }
 
@@ -94,8 +95,22 @@ export async function worktreeGitDir(worktreePath: string): Promise<string | nul
 }
 
 /** Also used by cleanup's fallback so configured filters never run on the host. */
-export async function detachRetainedWorktree(worktreePath: string): Promise<void> {
-    await git(worktreePath, ['checkout', '--detach']);
+export async function detachRetainedWorktree(worktreePath: string, root: string, scope: WorktreeRemovalScope): Promise<void> {
+    if (!await verifyRemovalScope(scope, root, worktreePath)) return;
+    try {
+        // A non-worktree directory could let git -C resolve an enclosing repo.
+        // Require an actual linked checkout and its exact registration first.
+        if (!await worktreeGitDir(worktreePath)) return;
+        const topLevel = (await git(worktreePath, ['rev-parse', '--path-format=absolute', '--show-toplevel'])).trim();
+        if (await fs.realpath(topLevel) !== await fs.realpath(worktreePath)) return;
+        const registered = (await git(worktreePath, ['worktree', 'list', '--porcelain', '-z'])).split('\0');
+        if (!registered.includes(`worktree ${path.resolve(worktreePath)}`)) return;
+        if (!await verifyRemovalScope(scope, root, worktreePath)) return;
+        await git(worktreePath, ['checkout', '--detach']);
+    } catch (error) {
+        if (!knownRemovalCommandExit(error)) retainRemovalScope(scope);
+        throw error;
+    }
 }
 
 /** Proves that removing the checkout cannot lose work. Changes nothing. */
@@ -180,16 +195,30 @@ async function removalMayBeInterrupted(worktreePath: string, commonDir: string):
  * Branches are kept. Uses `git worktree remove` without --force, so Git refuses
  * anything that became dirty after the proof, and worktrees with submodules.
  */
-export async function removeWorktreeIfDisposable(
-    worktreePath: string, root = worktreesRoot(),
-    stillUnused?: (afterDetach: boolean) => Promise<boolean>,
-): Promise<{ removed: true } | { removed: false; reason: WorktreeKeepReason }> {
+type RemovalResult = { removed: true } | { removed: false; reason: WorktreeKeepReason };
+function retainUnknownProof(scope: WorktreeRemovalScope, proof: Extract<WorktreeDisposability, { disposable: false }>): void {
+    if (proof.reason === 'unknown_git_state') retainRemovalScope(scope);
+}
+export async function removeWorktreeIfDisposable(worktreePath: string, root = worktreesRoot(),
+    stillUnused?: (afterDetach: boolean) => Promise<boolean>, scope?: WorktreeRemovalScope): Promise<RemovalResult> {
+    if (scope) return removeUnderExclusion(worktreePath, root, stillUnused, scope);
+    const claimed = await withWorktreeRemovalExclusion(root, worktreePath, active => removeUnderExclusion(worktreePath, root, stillUnused, active));
+    return claimed.claimed ? claimed.value : { removed: false, reason: 'in_use' };
+}
+
+async function removeUnderExclusion(worktreePath: string, root: string, stillUnused: ((afterDetach: boolean) => Promise<boolean>) | undefined,
+    scope: WorktreeRemovalScope): Promise<RemovalResult> {
     // Covers proof, deletion and record retirement. Generated-payload cleanup
     // and clone quarantine take the exclusive side of this cross-process gate.
     return repositoryStorageLifecycle.use(async () => {
+        if (!await verifyRemovalScope(scope, root, worktreePath)) return { removed: false, reason: 'in_use' };
         let proof = await proveWorktreeDisposable(worktreePath, root);
-        if (!proof.disposable) return { removed: false, reason: proof.reason };
+        if (!proof.disposable) {
+            retainUnknownProof(scope, proof);
+            return { removed: false, reason: proof.reason };
+        }
         if (stillUnused && !await stillUnused(false)) return { removed: false, reason: 'in_use' };
+        if (!await verifyRemovalScope(scope, root, worktreePath)) return { removed: false, reason: 'in_use' };
         const recordRoot = worktreeRemovalRecordsRoot();
         const recordFile = path.join(recordRoot, `${createHash('sha256').update(path.resolve(worktreePath)).digest('hex')}.json`);
         let removalStarted = false;
@@ -214,8 +243,13 @@ export async function removeWorktreeIfDisposable(
             // hidden-index, operation and ref evidence after those boundaries.
             proof = await proveWorktreeDisposable(worktreePath, root);
             if (!proof.disposable) {
+                retainUnknownProof(scope, proof);
                 await fs.unlink(recordFile);
                 return { removed: false, reason: proof.reason };
+            }
+            if (!await verifyRemovalScope(scope, root, worktreePath)) {
+                await fs.unlink(recordFile);
+                return { removed: false, reason: 'in_use' };
             }
             removalStarted = true;
             await git(proof.commonDir, ['worktree', 'remove', path.resolve(worktreePath)], 15 * 60_000);
@@ -226,6 +260,7 @@ export async function removeWorktreeIfDisposable(
                     diagnosticNeeded = await removalMayBeInterrupted(worktreePath, proof.disposable ? proof.commonDir : root);
                 } catch { /* Unknown/partial state keeps the diagnostic. */ }
             }
+            if (diagnosticNeeded || !knownRemovalCommandExit(error)) retainRemovalScope(scope);
             if (recordWritten && !diagnosticNeeded) await fs.unlink(recordFile).catch(() => undefined);
             logger.warn({ worktreePath, recordFile, error: (error as Error).message },
                 diagnosticNeeded ? 'Worktree removal failed or was interrupted; inspect the remnant and permissions before operator recovery (no forced retry)' : 'Worktree removal refused or already completed; no interrupted-removal evidence');

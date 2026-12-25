@@ -186,25 +186,66 @@ export async function confirmExactWorktreeCoverage(db: Knex, owner: WorktreeOwne
     });
 }
 
+/** Find an exact coordinate not pinned by any registered owner; unknown coverage is global. */
+async function unclaimedRemovalTarget(tx: Knex.Transaction, root: string, candidate: string): Promise<ReservationPath | null> {
+    const target = reservationPath(root, candidate);
+    if (!target || await tx<OwnerRow>(OWNERS).where({ coverage: 'unknown' }).whereNull('stop_receipt').first()
+        || await tx<PathRow>(PATHS).where({ path_key: target.path_key }).first()) return null;
+    return target;
+}
+
+async function createRemovalOwner(tx: Knex.Transaction, runtimeIdentity: string, target: ReservationPath): Promise<WorktreeOwnerFence | null> {
+    const owner = await createOwner(tx, 'removal', runtimeIdentity, 'exact');
+    if (!owner) return null;
+    await tx<PathRow>(PATHS).insert({ ...target, generation: owner.generation });
+    return owner;
+}
+
 /**
  * Reserve the path against registered producers; NOT permission to delete it.
  * Missing/legacy activity requires an audited inventory verifier under the same
  * transaction. Docker/remote checks and all Git disposal proofs still apply.
- * No production verifier/remover calls this prerequisite yet.
+ * No production complete-inventory verifier exists yet.
  */
 export async function tryClaimWorktreeRemovalReservation(db: Knex, runtimeIdentity: string,
     location: { root: string; candidate: string }, verifyInventory?: VerifyWorktreeInventory): Promise<WorktreeOwnerFence | null> {
     if (!validIdentity(runtimeIdentity) || runtimeIdentity.startsWith(DURABLE_ISSUE_WORKTREE_OWNER_PREFIX)) return null;
     const { root, candidate } = snapshotLocation(location);
     return serialized(db, async tx => {
+        const target = await unclaimedRemovalTarget(tx, root, candidate);
+        if (!target || !verifyInventory || await verifyInventory(tx, target.relative_path) !== true) return null;
+        return createRemovalOwner(tx, runtimeIdentity, target);
+    });
+}
+
+/**
+ * Compatibility exclusion for legacy job-end cleanup and idle sweep. Serializes
+ * against registered producers (including staged durable owners), but does NOT
+ * certify complete inventory or replace any existing legacy liveness checks.
+ * Unknown registered owners, noncanonical paths and DB errors fail closed.
+ */
+export async function tryClaimLegacyWorktreeRemovalExclusion(db: Knex, runtimeIdentity: string,
+    location: { root: string; candidate: string }): Promise<WorktreeOwnerFence | null> {
+    if (!validIdentity(runtimeIdentity) || runtimeIdentity.startsWith(DURABLE_ISSUE_WORKTREE_OWNER_PREFIX)) return null;
+    const { root, candidate } = snapshotLocation(location);
+    return serialized(db, async tx => {
+        const target = await unclaimedRemovalTarget(tx, root, candidate);
+        return target ? createRemovalOwner(tx, runtimeIdentity, target) : null;
+    });
+}
+
+/** The current removal fence must still be the sole exact owner of this path. */
+export async function checkWorktreeRemovalExclusion(db: Knex, owner: WorktreeOwnerFence,
+    location: { root: string; candidate: string }): Promise<boolean> {
+    const fence = snapshotFence(owner);
+    const { root, candidate } = snapshotLocation(location);
+    if (fence.kind !== 'removal' || isDurableOwner(fence)) return false;
+    return serialized(db, async tx => {
         const target = reservationPath(root, candidate);
-        if (!target || await tx<OwnerRow>(OWNERS).where({ coverage: 'unknown' }).whereNull('stop_receipt').first()
-            || await tx<PathRow>(PATHS).where({ path_key: target.path_key }).first()
-            || !verifyInventory || await verifyInventory(tx, target.relative_path) !== true) return null;
-        const owner = await createOwner(tx, 'removal', runtimeIdentity, 'exact');
-        if (!owner) return null;
-        await tx<PathRow>(PATHS).insert({ ...target, generation: owner.generation });
-        return owner;
+        if (!target || (await active(tx, fence))?.coverage !== 'exact'
+            || await tx<OwnerRow>(OWNERS).where({ coverage: 'unknown' }).whereNull('stop_receipt').first()) return false;
+        const rows = await tx<PathRow>(PATHS).where({ generation: fence.generation });
+        return rows.length === 1 && rows[0].path_key === target.path_key && rows[0].relative_path === target.relative_path;
     });
 }
 
