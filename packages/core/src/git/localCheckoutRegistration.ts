@@ -64,14 +64,17 @@ export async function boundedLocalCheckoutRegistration(checkout: string, commonD
         if (!await exactDirectory(checkout) || !await exactDirectory(commonDir) || !await exactDirectory(administrativeRoot)) return null;
         const marker = path.join(checkout, '.git');
         const pointer = singlePointer(await readRegistrationFile(marker), 'gitdir: ');
-        if (!pointer) return null;
-        const gitDir = path.resolve(checkout, pointer);
+        if (!pointer || !path.isAbsolute(pointer) || path.resolve(pointer) !== pointer) return null;
+        const gitDir = pointer;
         // Reject unrelated lexical coordinates BEFORE touching their filesystem.
         if (path.dirname(gitDir) !== administrativeRoot || !/^[A-Za-z0-9._-]+$/.test(path.basename(gitDir))
             || !await exactDirectory(gitDir)) return null;
         const backwards = singlePointer(await readRegistrationFile(path.join(gitDir, 'gitdir')));
         const common = singlePointer(await readRegistrationFile(path.join(gitDir, 'commondir')));
-        if (!backwards || path.resolve(gitDir, backwards) !== marker || !common || path.resolve(gitDir, common) !== commonDir) return null;
+        // Git's ordinary absolute reciprocal pointers and exact ../.. common
+        // directory are the supported forms. Normalizing a raw path through a
+        // nonexistent directory (or an alias) would not establish reachability.
+        if (backwards !== marker || common !== '../..' && common !== commonDir) return null;
         // A registered ordinary linked checkout has these administrative files;
         // the index may change during execution, so never read its contents or
         // include its inode in the storage identity.

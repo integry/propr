@@ -389,11 +389,11 @@ async function syntheticWorkerKernel(behavior: string, socket: string): Promise<
 }
 
 type RegistrationFailure = 'marker-outside' | 'marker-oversized' | 'marker-symlink' | 'backpointer-oversized'
-    | 'backpointer-wrong' | 'commondir-outside' | 'admin-alias';
+    | 'backpointer-wrong' | 'commondir-outside' | 'admin-alias' | 'marker-raw-alias' | 'backpointer-raw-alias' | 'commondir-raw-alias';
 
 /** Only alter a disposable fixture's own metadata and restore it afterwards. */
 async function alterFixtureRegistration(worktree: string, behavior: string): Promise<() => Promise<void>> {
-    if (!['marker-outside', 'marker-oversized', 'marker-symlink', 'backpointer-oversized', 'backpointer-wrong', 'commondir-outside', 'admin-alias'].includes(behavior)) return async () => {};
+    if (!['marker-outside', 'marker-oversized', 'marker-symlink', 'backpointer-oversized', 'backpointer-wrong', 'commondir-outside', 'admin-alias', 'marker-raw-alias', 'backpointer-raw-alias', 'commondir-raw-alias'].includes(behavior)) return async () => {};
     const marker = path.join(worktree, '.git');
     const gitDir = path.resolve(worktree, (await fs.readFile(marker, 'utf8')).trim().slice('gitdir: '.length));
     const unrelated = path.join(dir, 'unrelated-fixture-registration');
@@ -425,6 +425,15 @@ async function alterFixtureRegistration(worktree: string, behavior: string): Pro
             return replace(file, () => fs.writeFile(file, unrelated + '\n'));
         }
         case 'admin-alias': return replace(gitDir, () => fs.symlink(unrelated, gitDir));
+        case 'marker-raw-alias': return replace(marker, () => fs.writeFile(marker, `gitdir: ${gitDir}/missing-directory/..\n`));
+        case 'backpointer-raw-alias': {
+            const file = path.join(gitDir, 'gitdir');
+            return replace(file, () => fs.writeFile(file, `${worktree}/missing-directory/../.git\n`));
+        }
+        case 'commondir-raw-alias': {
+            const file = path.join(gitDir, 'commondir');
+            return replace(file, () => fs.writeFile(file, `${path.dirname(path.dirname(gitDir))}/missing-directory/..\n`));
+        }
     }
 }
 
@@ -698,7 +707,8 @@ for (const [index, behavior] of (['worker-id-mismatch', 'worker-wrong-mount', 'w
     'kernel-nested-bind', 'kernel-missing-id', 'kernel-conflicting-id', 'kernel-replaced', 'checkout-identity-replaced',
     'worker-missing-socket', 'kernel-missing-socket', 'worker-source-alias', 'worker-malformed-mount',
     'kernel-unknown-path', 'kernel-truncated-id', 'kernel-mixed-paths', 'kernel-incomplete-line', 'kernel-root-whitespace',
-    'marker-outside', 'marker-oversized', 'marker-symlink', 'backpointer-oversized', 'backpointer-wrong', 'commondir-outside', 'admin-alias'] as const).entries()) {
+    'marker-outside', 'marker-oversized', 'marker-symlink', 'backpointer-oversized', 'backpointer-wrong', 'commondir-outside', 'admin-alias',
+    'marker-raw-alias', 'backpointer-raw-alias', 'commondir-raw-alias'] as const).entries()) {
     test(`physical storage observation refuses ${behavior}; exact local stop remains diagnostic and pin stays`, async () => {
         const n = 270 + index; const job = await child(n);
         let authority: DurableIssueWorktreeAuthority | undefined;
