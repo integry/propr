@@ -3,6 +3,7 @@ import type { SettingsNavigationSection } from './SettingsNavigation';
 import type { SettingsMatch } from './settingsSearch';
 
 export const REVIEW_PANEL_SIZE_FIELD = 'ultrafix_review_panel_size';
+export const REVIEW_PANEL_SIZE_ANCHOR = `setting-${REVIEW_PANEL_SIZE_FIELD}`;
 export const SettingsFieldJumpContext = createContext<((fieldId: string) => boolean) | null>(null);
 
 /** Resolve only a mounted, annotated setting in one of the viewer's sections. */

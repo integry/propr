@@ -1,5 +1,5 @@
 import { useLocation, useSearchParams } from 'react-router-dom';
-import { REVIEW_PANEL_SIZE_FIELD } from './settingsFieldJump';
+import { REVIEW_PANEL_SIZE_ANCHOR, REVIEW_PANEL_SIZE_FIELD } from './settingsFieldJump';
 import { DEFAULT_SETTINGS_CATEGORY, SETTINGS_CATEGORIES, type SettingsCategoryId } from './SettingsNavigation';
 
 /** Retired category ids, kept so saved links keep landing nearby. */
@@ -41,5 +41,5 @@ export const useSettingsCategoryRoute = (): {
     }, { replace: true });
   };
 
-  return { activeCategory, onActiveCategoryChange, openCategoryOnMobile: searchParams.has('tab'), settingAnchor: hash === `#${REVIEW_PANEL_SIZE_FIELD}` ? REVIEW_PANEL_SIZE_FIELD : undefined };
+  return { activeCategory, onActiveCategoryChange, openCategoryOnMobile: searchParams.has('tab'), settingAnchor: hash === `#${REVIEW_PANEL_SIZE_ANCHOR}` ? REVIEW_PANEL_SIZE_FIELD : undefined };
 };

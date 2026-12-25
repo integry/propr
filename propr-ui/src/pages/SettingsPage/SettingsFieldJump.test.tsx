@@ -3,7 +3,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { test, expect } from 'vitest';
 import SettingsNavigation, { type SettingsNavigationSection } from './SettingsNavigation';
-import { SettingsFieldJumpContext, REVIEW_PANEL_SIZE_FIELD } from './settingsFieldJump';
+import { SettingsFieldJumpContext, REVIEW_PANEL_SIZE_ANCHOR, REVIEW_PANEL_SIZE_FIELD } from './settingsFieldJump';
 import { SettingsField } from './SettingsLayout';
 import { useSettingsCategoryRoute } from './useSettingsCategoryRoute';
 
@@ -19,7 +19,7 @@ const JumpExample = () => {
 
 const jumpSections: SettingsNavigationSection[] = [
   { id: 'models', category: 'models', searchText: '', content: <JumpExample /> },
-  { id: 'ultrafix', category: 'ultrafix', searchText: '', content: <SettingsField label="Reviewers per cycle" htmlFor={REVIEW_PANEL_SIZE_FIELD}><select id={REVIEW_PANEL_SIZE_FIELD} defaultValue="1"><option value="1">1 reviewer</option></select></SettingsField> },
+  { id: 'ultrafix', category: 'ultrafix', searchText: '', content: <SettingsField label="Reviewers per cycle" htmlFor={REVIEW_PANEL_SIZE_FIELD} anchorId={REVIEW_PANEL_SIZE_ANCHOR}><select id={REVIEW_PANEL_SIZE_FIELD} defaultValue="1"><option value="1">1 reviewer</option></select></SettingsField> },
 ];
 
 test('direct setting jump opens the owning routed category and focuses the non-editable field wrapper', () => {
@@ -31,7 +31,7 @@ test('direct setting jump opens the owning routed category and focuses the non-e
 });
 
 test('a direct reviewers-per-cycle anchor focuses the exact field in its category', () => {
-  render(<MemoryRouter initialEntries={['/settings?tab=ultrafix#ultrafix_review_panel_size']}><RoutedSettingsNavigation settingsSections={jumpSections}/></MemoryRouter>);
+  render(<MemoryRouter initialEntries={['/settings?tab=ultrafix#setting-ultrafix_review_panel_size']}><RoutedSettingsNavigation settingsSections={jumpSections}/></MemoryRouter>);
   expect(screen.getByRole('group', { name: 'Setting: Reviewers per cycle' })).toHaveFocus();
   expect(screen.getByLabelText('Reviewers per cycle')).toHaveValue('1');
 });

@@ -1,3 +1,4 @@
+import { REVIEW_PANEL_SIZE_ANCHOR } from './settingsFieldJump';
 import React from 'react';
 import { formatModelName } from '../../utils/modelDisplay';
 import { SettingsCheckboxField, SettingsField, SettingsSection } from './SettingsLayout';
@@ -156,6 +157,7 @@ const UltrafixSettingsSection: React.FC<UltrafixSettingsSectionProps> = ({
       <SettingsField
         label="Reviewers per cycle"
         htmlFor="ultrafix_review_panel_size"
+        anchorId={REVIEW_PANEL_SIZE_ANCHOR}
         helperText="Number of independent reviewers per Ultrafix review cycle and per plain /review when the multi-agent review panel is enabled. With 2 or more, ProPR selects distinct models from the reviewer pool and posts each review on the PR."
       >
         <select

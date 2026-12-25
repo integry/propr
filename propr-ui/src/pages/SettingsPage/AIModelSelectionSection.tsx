@@ -19,7 +19,7 @@ import { buildReasoningLevelSelectOptions, formatReasoningLevelOption } from './
 import ReviewContextSettings from './ReviewContextSettings';
 import { pathWithActiveHostedTunnelFlow } from '../../config/runtimeConfig';
 import { SettingsCheckboxField, SettingsField, SettingsSection } from './SettingsLayout';
-import { REVIEW_PANEL_SIZE_FIELD, SettingsFieldJumpContext } from './settingsFieldJump';
+import { REVIEW_PANEL_SIZE_ANCHOR, REVIEW_PANEL_SIZE_FIELD, SettingsFieldJumpContext } from './settingsFieldJump';
 import { SETTINGS_CONTROL } from './settingsStyles';
 
 interface AIModelSelectionSettings {
@@ -399,7 +399,7 @@ function ReviewPanelToggle({ usePanel, panelSize, onSettingChange }: {
   const jump = useContext(SettingsFieldJumpContext);
   const params = new URLSearchParams(typeof window === 'undefined' ? '' : window.location.search);
   params.set('tab', 'ultrafix');
-  const href = pathWithActiveHostedTunnelFlow(`/settings?${params}#${REVIEW_PANEL_SIZE_FIELD}`, typeof window === 'undefined' ? '' : window.location.hostname);
+  const href = pathWithActiveHostedTunnelFlow(`/settings?${params}#${REVIEW_PANEL_SIZE_ANCHOR}`, typeof window === 'undefined' ? '' : window.location.hostname);
   return (
     <SettingsCheckboxField
       id="pr_review_use_panel"

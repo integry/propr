@@ -78,7 +78,7 @@ for (const width of [320, 1280]) {
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await capture(page, `review-panel-warning-${width}`, warning);
     const link = warning.getByRole('link', { name: /Ultrafix & escalation.*Reviewers per cycle/ });
-    await expect(link).toHaveAttribute('href', /tab=ultrafix#ultrafix_review_panel_size$/);
+    await expect(link).toHaveAttribute('href', /tab=ultrafix#setting-ultrafix_review_panel_size$/);
     if (width === 320) await link.click();
     else { await link.focus(); await page.keyboard.press('Enter'); }
     await expect(page).toHaveURL(/tab=ultrafix/);
@@ -88,7 +88,11 @@ for (const width of [320, 1280]) {
     await expect(page.getByRole('group', { name: 'Setting: Reviewers per cycle' })).toBeFocused();
     await capture(page, `review-panel-jump-${width}`, field);
     expect(writes).toEqual([]);
-    await page.goto('/settings?tab=ultrafix#ultrafix_review_panel_size');
+    await page.goto('/settings?tab=ultrafix#setting-ultrafix_review_panel_size');
+    await expect(page.getByRole('group', { name: 'Setting: Reviewers per cycle' })).toBeFocused();
+    await expect(page.getByLabel('Reviewers per cycle', { exact: true })).toBeInViewport();
+    expect(writes).toEqual([]);
+    await page.reload();
     await expect(page.getByRole('group', { name: 'Setting: Reviewers per cycle' })).toBeFocused();
     await expect(page.getByLabel('Reviewers per cycle', { exact: true })).toBeInViewport();
     expect(writes).toEqual([]);
