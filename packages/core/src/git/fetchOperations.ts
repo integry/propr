@@ -47,7 +47,11 @@ async function resetCurrentBranchToRemote(git: SimpleGit, owner: string, repoNam
 
 async function fetchSpecificBranch(git: SimpleGit, repo: string, branch: string, authToken: string): Promise<void> {
     logger.info({ repo, branch }, 'Fetching latest changes for specific branch...');
-    await fetchWithObjectRecovery(git, () => git.fetch(['origin', branch, '--prune']), branch, authToken);
+    const source = `refs/heads/${branch}`;
+    await git.raw(['check-ref-format', source]);
+    // The branch may have been fetched once without a persistent mapping.
+    // Fetching a bare branch name would leave its remote-tracking ref stale.
+    await fetchWithObjectRecovery(git, () => git.fetch(['origin', `+${source}:refs/remotes/origin/${branch}`, '--prune']), branch, authToken);
     try {
         await git.checkout(branch);
         await git.reset(['--hard', `origin/${branch}`]);

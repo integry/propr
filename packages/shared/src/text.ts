@@ -11,9 +11,9 @@ const TRAILING_PUNCTUATION = /[\s.,;:!?…\-–—/\\([{'"`]+$/u;
 export function truncateAtWord(text: string, max: number): string {
   if (text.length <= max) return text;
   if (max <= 1) return '…'.slice(0, Math.max(0, max));
-  const prefix = text.slice(0, max);
+  const prefix = cappedText(text, max);
   const boundary = prefix.search(/\s\S*$/u);
-  const head = boundary > 0 ? prefix.slice(0, boundary) : text.slice(0, max - 1);
+  const head = boundary > 0 ? prefix.slice(0, boundary) : cappedText(text, max - 1);
   return `${head.replace(TRAILING_PUNCTUATION, '') || head}…`;
 }
 

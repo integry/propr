@@ -1,14 +1,14 @@
 import type { Request, Response } from 'express';
 import type { FlatRequest } from '../requestTypes.js';
 import { Knex } from 'knex';
-import multer from 'multer';
 import { ALL_REPOSITORIES, repositoryScopeOrRespond, resolveRepositoryScope, type RepositoryScopeResolver } from '../repositoryScope.js';
 import { createListBlockedEventsHandler, createRetryQueueIssueHandler, createSkipQueueIssueHandler } from './planExecutionQueueActionHandlers.js';
 import path from 'path';
 import fs from 'fs-extra';
 import crypto from 'crypto';
 import { validatePagination, validateRepository, validateEnum, validateUUID } from './validation.js';
-import { AttachmentUploadRejectedError, validateAttachmentUpload, wrapAttachmentUploadMiddleware } from './attachmentUploadFilter.js';
+import { wrapAttachmentUploadMiddleware } from './attachmentUploadFilter.js';
+import { createAttachmentUploader } from './attachmentUpload.js';
 import {
   checkDbAndAuth,
   sendCheckError,
@@ -63,16 +63,7 @@ import { attachCreator, projectCreator, rememberCreator } from '../services/crea
 const uploadDir = path.join(process.cwd(), 'temp_uploads');
 fs.ensureDirSync(uploadDir);
 
-const upload = multer({
-  dest: uploadDir,
-  limits: { fileSize: 10 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => {
-    const check = validateAttachmentUpload(file);
-    if (!check.valid) return cb(new AttachmentUploadRejectedError(check.error));
-    file.mimetype = check.normalizedMimeType;
-    cb(null, true);
-  },
-});
+const upload = createAttachmentUploader(uploadDir);
 
 export const attachmentUpload = wrapAttachmentUploadMiddleware(upload.single('file'));
 export const goalAttachmentUpload = upload.array('files', 10);
@@ -393,14 +384,17 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
     if (!idValidation.valid) { res.status(400).json({ error: idValidation.error }); return; }
 
     try {
-      const ownership = await verifyDraftOwnership(db!, req.params.id, req.user!.id, ['user_id', 'context_config']);
-      if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
-      const existingConfig = parseExistingExecutionConfig(ownership.draft!.context_config);
-      const updatedConfig = buildUpdatedExecutionConfig(existingConfig, req.body as Record<string, unknown>);
-      const persistedConfig = mergeExecutionContextConfig(ownership.draft!.context_config, updatedConfig);
-
-      await db!('task_drafts').where({ draft_id: req.params.id }).update({ context_config: JSON.stringify(persistedConfig), updated_at: db!.fn.now() });
-      sendExecutionSettingsResponse(res, updatedConfig);
+      const result = await db!.transaction(async trx => {
+        const ownership = await verifyDraftOwnership(trx, req.params.id, req.user!.id, ['user_id', 'context_config']);
+        if (!ownership.authorized) return { status: ownership.status!, error: ownership.error };
+        const existingConfig = parseExistingExecutionConfig(ownership.draft!.context_config);
+        const updatedConfig = buildUpdatedExecutionConfig(existingConfig, req.body as Record<string, unknown>);
+        const persistedConfig = mergeExecutionContextConfig(ownership.draft!.context_config, updatedConfig);
+        await trx('task_drafts').where({ draft_id: req.params.id }).update({ context_config: JSON.stringify(persistedConfig), updated_at: trx.fn.now() });
+        return { updatedConfig };
+      });
+      if (!result.updatedConfig) { res.status(result.status!).json({ error: result.error }); return; }
+      sendExecutionSettingsResponse(res, result.updatedConfig);
     } catch (error) {
       if (error instanceof ExecutionSettingsValidationError) {
         res.status(400).json({ error: error.message });

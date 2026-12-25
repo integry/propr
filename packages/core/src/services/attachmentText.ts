@@ -1,4 +1,5 @@
 import { cappedText } from '@propr/shared';
+import { AttachmentContentValidationError } from './attachmentContentValidation.js';
 
 const MAX_TEXT_CHARS = 100000;
 const HEAD_CHARS = 5000;
@@ -9,14 +10,14 @@ export function decodeUploadedText(bytes: Buffer, options: { planImport?: boolea
   try {
     content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
-    throw new Error('Invalid UTF-8 text is not supported. Save the file as UTF-8 and reattach it.');
+    throw new AttachmentContentValidationError('Invalid UTF-8 text is not supported. Save the file as UTF-8 and reattach it.');
   }
   if (content.includes('\0')) {
-    throw new Error('Binary files are not supported. The file appears to contain binary data.');
+    throw new AttachmentContentValidationError('Binary files are not supported. The file appears to contain binary data.');
   }
   if (content.length <= MAX_TEXT_CHARS) return content;
   if (options.planImport || options.fullTextRequired) {
-    throw new Error(`Text files over ${MAX_TEXT_CHARS} characters are not supported for ${options.planImport ? 'plan import' : 'plan generation'}. Shorten the attachment before uploading it.`);
+    throw new AttachmentContentValidationError(`Text files over ${MAX_TEXT_CHARS} characters are not supported for ${options.planImport ? 'plan import' : 'plan generation'}. Shorten the attachment before uploading it.`);
   }
   const head = cappedText(content, HEAD_CHARS);
   const tail = cappedText(content, TAIL_CHARS, 'tail');

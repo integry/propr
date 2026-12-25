@@ -6,6 +6,7 @@
  * needs an instance administrator, as Settings > Runners does.
  */
 
+import { encodeId } from "../utils/identifiers.js";
 import type { AddRemoteRunnerResponse, AgentRunnerRate, RotateRunnerEnrolmentTokenResponse, RunnerStatus, RunnersStatusResponse } from "@propr/shared";
 import { createApiClient, type ApiClient } from "./client.js";
 
@@ -76,7 +77,7 @@ export interface ReleaseRunnerRunsResponse {
 
 /** The route of one runner, with its id encoded. */
 export function runnerPath(id: string, action: string): string {
-  return `${RUNNERS_API_BASE}/${encodeURIComponent(id)}/${action}`;
+  return `${RUNNERS_API_BASE}/${encodeId(id, "Runner ID")}/${action}`;
 }
 
 const clientOf = async (options: RunnerApiOptions): Promise<ApiClient> => options.client ?? await createApiClient();

@@ -251,3 +251,78 @@ test('a wait for the gate is reported, with the holder, instead of staying silen
   await fs.rm(path.join(dir, 'gate'), { recursive: true }); // the holder finishes
   assert.equal(await waiting, 'done');
 });
+
+const strictProbe = { ...quickProbe, strictEmptyGateReclaim: true };
+
+test('strict empty-only reclaim keeps the grace period and recovers a genuinely empty old gate', async t => {
+  const dir = await root(t);
+  const gate = await plantGate(dir);
+  const lifecycle = new StorageLifecycle(dir, probe(false), strictProbe);
+  await assert.rejects(lifecycle.exclusive(async () => assert.fail('young gate'), 200), StorageBusyError);
+  const old = new Date(Date.now() - 11 * 60_000);
+  await fs.utimes(gate, old, old);
+  const warn = mock.method(console, 'warn', () => undefined);
+  t.after(async () => warn.mock.restore());
+  assert.equal(await lifecycle.exclusive(async () => 'ran', 2_000), 'ran');
+  assert.ok(warn.mock.calls.some(call => String(call.arguments[0]).includes('abandoned storage lifecycle gate')));
+  await assert.rejects(fs.stat(gate), { code: 'ENOENT' });
+});
+
+test('strict empty-only reclaim never unlinks a malformed record, known owner or other present entry', async t => {
+  const dir = await root(t);
+  const gate = await plantGate(dir);
+  const malformed = path.join(gate, 'owner-truncated');
+  const unknown = path.join(gate, 'unexpected-entry');
+  const known = path.join(gate, 'owner-dead');
+  await fs.writeFile(malformed, '{"token":');
+  await fs.writeFile(unknown, 'unknown');
+  await fs.writeFile(known, JSON.stringify({ owner: deadOwner, token: 'dead', takenAt: Date.now() }));
+  const old = new Date(Date.now() - 11 * 60_000);
+  await fs.utimes(gate, old, old);
+  const noProbe: ClaimOwnerProbe = { ...probe(false), containerStartedAt: async () => assert.fail('strict mode does not inspect a recorded owner') };
+  const lifecycle = new StorageLifecycle(dir, noProbe, strictProbe);
+  await assert.rejects(lifecycle.exclusive(async () => assert.fail('nonempty gate'), 200), StorageBusyError);
+  assert.equal(await fs.readFile(malformed, 'utf8'), '{"token":');
+  assert.equal(await fs.readFile(unknown, 'utf8'), 'unknown');
+  assert.equal(JSON.parse(await fs.readFile(known, 'utf8')).token, 'dead');
+});
+
+test('strict empty-only reclaim treats a readdir error as uncertainty, even when old gate is actually empty', async t => {
+  const dir = await root(t);
+  const gate = await plantGate(dir);
+  const old = new Date(Date.now() - 11 * 60_000);
+  await fs.utimes(gate, old, old);
+  const original = fs.readdir;
+  const denied = mock.method(fs, 'readdir', async (...args: Parameters<typeof fs.readdir>) => {
+    if (args[0] === gate) throw Object.assign(new Error('unreadable'), { code: 'EACCES' });
+    return original(...args);
+  });
+  t.after(async () => denied.mock.restore());
+  const lifecycle = new StorageLifecycle(dir, probe(false), strictProbe);
+  await assert.rejects(lifecycle.exclusive(async () => assert.fail('unknown gate'), 200), StorageBusyError);
+  assert.equal((await fs.lstat(gate)).isDirectory(), true);
+  denied.mock.restore();
+  assert.deepEqual(await fs.readdir(gate), []);
+});
+
+test('strict empty-only reclaim uses atomic rmdir and never consumes a late entry', async t => {
+  const dir = await root(t);
+  const gate = await plantGate(dir);
+  const old = new Date(Date.now() - 11 * 60_000);
+  await fs.utimes(gate, old, old);
+  const file = path.join(gate, 'owner-late');
+  const original = fs.rmdir;
+  let inserted = false;
+  const racing = mock.method(fs, 'rmdir', async (...args: Parameters<typeof fs.rmdir>) => {
+    if (args[0] === gate && !inserted) {
+      inserted = true;
+      await fs.writeFile(file, JSON.stringify({ owner: deadOwner, token: 'late', takenAt: Date.now() }));
+    }
+    return original(...args);
+  });
+  t.after(async () => racing.mock.restore());
+  const lifecycle = new StorageLifecycle(dir, probe(false), strictProbe);
+  await assert.rejects(lifecycle.exclusive(async () => assert.fail('late holder'), 200), StorageBusyError);
+  assert.equal(inserted, true);
+  assert.equal(JSON.parse(await fs.readFile(file, 'utf8')).token, 'late');
+});

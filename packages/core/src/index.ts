@@ -317,6 +317,7 @@ export { claimDraftPublication, failDraftPublication, reviseDraftPublication, as
 export type { IssueLink, ExecutionResult, EpicPRResult, EnsureEpicPROptions } from './services/taskExecutionService.js';
 export { validateAttachmentBaseUrlConfig } from './services/taskExecutionHelpers.js';
 export { AttachmentService } from './services/attachmentService.js';
+export { AttachmentContentValidationError } from './services/attachmentContentValidation.js';
 export type { Attachment, MulterFile } from './services/attachmentService.js';
 export * from './services/visualPreviewService.js';
 export * from './services/publishedVisualPreviewService.js';
@@ -754,6 +755,8 @@ export { effectiveAgentBaseImage } from './agents/managedAgentPin.js';
 export {
     getMessagesForRepository,
     saveMessage,
+    saveMessagesForRepository,
+    ChatMessageConflictError,
     deleteMessage,
     clearMessagesForRepository
 } from './services/repoChatMessages.js';
@@ -788,6 +791,7 @@ export {
     updateTodo,
     deleteTodo,
     batchReorderTodos,
+    RepoTodoValidationError,
     linkTodosToDraft,
     completeTodosForDraft,
     getTodosForDraft,
@@ -862,7 +866,7 @@ export * from './workflow/repositoryValidationResult.js';
 export * from './workflow/reviewDigest.js';
 export * from './workflow/reviewDigestMarkdown.js';
 export { findAddedDependencies } from './workflow/reviewDependencies.js';
-export { collectReviewDigest } from './workflow/reviewDigestCollect.js';
+export { collectReviewDigest, collectReviewDigestChanges } from './workflow/reviewDigestCollect.js';
 export { withRepositoryWorkflowSlot, releaseRepositoryWorkflowSlot, reconcileRepositoryWorkflowSlot, forgetRepositoryWorkflowWaiter, RepositoryWorkflowCapacityError, RepositoryWorkflowLeaseLostError } from './workflow/workflowConcurrency.js';
 export * from './services/taskCancellation.js';
 export * from './services/taskIntent.js';

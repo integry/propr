@@ -6,6 +6,7 @@
  * with `instance.manage_settings`; responses never carry connection secrets.
  */
 
+import { encodeId } from "../utils/identifiers.js";
 import { PLUGIN_API_BASE, type PluginDetail, type PluginView } from "@propr/shared";
 import { createApiClient, type ApiClient } from "./client.js";
 
@@ -16,7 +17,7 @@ export interface PluginApiOptions {
 
 /** The route of one plugin, with its id encoded. */
 export function pluginPath(id: string): string {
-  return `${PLUGIN_API_BASE}/${encodeURIComponent(id)}`;
+  return `${PLUGIN_API_BASE}/${encodeId(id, "Plugin ID")}`;
 }
 
 /** Every plugin of the registry, and installed plugins the registry no longer has, in catalog order. */

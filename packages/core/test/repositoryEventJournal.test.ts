@@ -12,7 +12,7 @@ await mock.module('../src/utils/eventPublisher.js', { namedExports: {
 } });
 const {
   appendRepositoryEvent, listRepositoryEvents, pruneRepositoryEvents, getRepositoryEventFloor,
-  getRepositoryEventJournalStats, repositoryEventActivity,
+  getRepositoryEventJournalStats, repositoryEventActivity, capRepositoryEventReason, REPOSITORY_EVENT_REASON_MAX_CHARS,
 } = await import('../src/services/repositoryEventJournal.js');
 
 const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
@@ -27,6 +27,18 @@ beforeEach(async () => {
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const event = (overrides: Record<string, unknown> = {}) => ({
   repository: 'acme/app', domain: 'pull_request' as const, type: 'opened', entityId: 7, prNumber: 7, ...overrides,
+});
+
+test('repository event reasons trim and cap without splitting a supplementary character', () => {
+  const prefix = '修'.repeat(REPOSITORY_EVENT_REASON_MAX_CHARS - 2);
+  assert.equal(capRepositoryEventReason(`  ${prefix}🙂 more  `), `${prefix}…`);
+  const fittingPair = `${prefix.slice(0, -1)}🙂`;
+  assert.equal(capRepositoryEventReason(`${fittingPair} more`), `${fittingPair}…`);
+  const atLimit = `${prefix}🙂`;
+  assert.equal(atLimit.length, REPOSITORY_EVENT_REASON_MAX_CHARS);
+  assert.equal(capRepositoryEventReason(`  ${atLimit}  `), atLimit);
+  assert.equal(capRepositoryEventReason('  '), null);
+  assert.equal(capRepositoryEventReason(undefined), null);
 });
 
 describe('repository event journal', () => {

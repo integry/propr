@@ -226,11 +226,17 @@ export async function persistDraftExecutionSettings(
 ): Promise<DraftExecutionConfig | null> {
   const body = Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined));
   if (!Object.keys(body).length) return null;
-  const draft = await database('task_drafts').where({ draft_id: draftId }).first('context_config');
-  if (!draft) return null;
-  const updatedConfig = buildUpdatedExecutionConfig(parseExistingExecutionConfig(draft.context_config), body);
-  const persistedConfig = mergeExecutionContextConfig(draft.context_config, updatedConfig);
-  await database('task_drafts').where({ draft_id: draftId })
-    .update({ context_config: JSON.stringify(persistedConfig), updated_at: database.fn.now() });
-  return updatedConfig;
+  const persist = async (trx: Knex.Transaction): Promise<DraftExecutionConfig | null> => {
+    const draft = await trx('task_drafts').where({ draft_id: draftId }).first('context_config');
+    if (!draft) return null;
+    const updatedConfig = buildUpdatedExecutionConfig(parseExistingExecutionConfig(draft.context_config), body);
+    const persistedConfig = mergeExecutionContextConfig(draft.context_config, updatedConfig);
+    await trx('task_drafts').where({ draft_id: draftId })
+      .update({ context_config: JSON.stringify(persistedConfig), updated_at: trx.fn.now() });
+    return updatedConfig;
+  };
+  // MCP already owns the start transaction. REST starts have no outer transaction, so
+  // acquire SQLite's write lock before reading context_config on the same connection.
+  if (database.isTransaction) return persist(database as Knex.Transaction);
+  return database.transaction(persist);
 }

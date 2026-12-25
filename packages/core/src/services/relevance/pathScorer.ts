@@ -38,8 +38,8 @@ const UI_DIRECTORIES = ['templates', 'components', 'views', 'pages', 'screens', 
 export async function listTrackedFiles(repoPath: string, revision?: string): Promise<string[]> {
   const git = simpleGit(repoPath);
   if (!revision) {
-    const result = await git.raw(['ls-files']);
-    return result.split('\n').filter(f => f.trim().length > 0);
+    const result = await git.raw(['ls-files', '-z']);
+    return result.split('\0').filter(f => f.length > 0);
   }
   const result = await git.raw(['ls-tree', '-r', '-z', '--name-only', '--full-tree', revision]);
   return result.split('\0').filter(f => f.length > 0);
