@@ -1,6 +1,7 @@
 import { AGENT_EXECUTION_RUNTIME_LABELS } from '@propr/shared';
 import { applyHostWorkspaceRequirement } from './hostWorkspaceRequirement.js';
 import { witnessIssueRuntime } from './issueExecutionEvidence.js';
+import { noteStagedProviderInvocation } from './stagedWorktreeLocalStop.js';
 import { launchResolvedRun, type RunWitness } from './providerRunLaunch.js';
 import type { ExecutionResult } from '../../claude/docker/dockerExecutor.js';
 import { runtimeWorkspaceTransports, WORKSPACE_TRANSPORT_ENV } from '../../git/workspaceTransportMode.js';
@@ -336,6 +337,7 @@ export async function runAgent(
         onStart?: (handle: AgentRunHandle<ExecutionResult>) => void;
     },
 ): Promise<ExecutionResult> {
+    noteStagedProviderInvocation();
     return witnessIssueRuntime(options.taskId, spec.workspace.readOnly ? undefined : options.worktreePath || spec.workspace.hostPath,
         (observe, starting) => runProviderAgent(config, spec, options, { witness: { observe, starting }, onStart: hooks?.onStart }));
 }

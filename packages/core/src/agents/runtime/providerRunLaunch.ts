@@ -5,6 +5,7 @@ import { assertAgentRuntimeSupports } from './agentRuntimeRequirements.js';
 import { withComputeCost } from './computeUsage.js';
 import type { AgentRunOptions } from './dockerRuntime.js';
 import type { StopEvidence } from './issueExecutionEvidence.js';
+import { assertStagedLocalStartOpen, assertStagedLocalLaunchAuthority, noteStagedProviderPlacement, noteStagedProviderHostDrained } from './stagedWorktreeLocalStop.js';
 import type { ProviderAgentRuntime } from './registry.js';
 import { remoteRunStops } from './remoteRunStop.js';
 import type { AgentRunHandle, AgentRunSpec, WorkspaceTransportMode } from './types.js';
@@ -17,6 +18,7 @@ export async function launchResolvedRun(
     { runtime, resolved, mode, options }: { runtime: ProviderAgentRuntime; resolved: AgentRunSpec; mode: WorkspaceTransportMode | 'none'; options: AgentRunOptions },
     { witness, onStart: onRunStart }: { witness: RunWitness; onStart?: (handle: AgentRunHandle<ExecutionResult>) => void },
 ): Promise<ExecutionResult> {
+    noteStagedProviderPlacement(runtime.kind, mode);
     // Workspace transport changes only the checkout and its git mounts. Runtimes
     // that can bind host credential paths still get per-run copies on the host.
     const staged = runtime.capabilities.supportsBindMounts
@@ -27,16 +29,19 @@ export async function launchResolvedRun(
         stops.watch(handle);
         onRunStart?.(handle);
     };
+    let result: ExecutionResult;
     try {
         const runSpec = staged?.spec ?? resolved;
         const runOptions = staged && Object.keys(staged.secretEnv).length > 0
             ? { ...stops.options, extraEnvVars: { ...options.extraEnvVars, ...staged.secretEnv } }
             : stops.options;
-        return await runProviderTransport({ runtime, spec: runSpec, options: runOptions, mode, watch: onStart, witness });
+        result = await runProviderTransport({ runtime, spec: runSpec, options: runOptions, mode, watch: onStart, witness });
     } finally {
         await stops.close();
         await staged?.complete();
     }
+    noteStagedProviderHostDrained();
+    return result;
 }
 
 async function runProviderTransport({ runtime, spec, options, mode, watch, witness }: {
@@ -49,6 +54,7 @@ async function runProviderTransport({ runtime, spec, options, mode, watch, witne
     const workspaceFree = mode === 'none' && !spec.workspace.kind;
     if (mode === 'bind' || workspaceFree) {
         assertAgentRuntimeSupports(runtime, spec);
+        await assertStagedLocalLaunchAuthority();
         witness.starting();
         const handle = runtime.start(spec, options);
         watch(handle);
@@ -64,7 +70,7 @@ async function runProviderTransport({ runtime, spec, options, mode, watch, witne
     const result = await runWithWorkspaceTransport(runtime, spec, options, {
         transport: await createWorkspaceTransport(mode),
         assertSupported: prepared => assertAgentRuntimeSupports(runtime, prepared),
-        beforeStart: witness.starting,
+        beforeStart: () => { assertStagedLocalStartOpen(); witness.starting(); },
         onStart: handle => { launched = handle; watch(handle); },
     });
     const handle = launched;

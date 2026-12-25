@@ -1,4 +1,5 @@
 import type { Knex } from 'knex';
+import { assertStagedLocalStartOpen } from '../agents/runtime/stagedWorktreeLocalStop.js';
 import type { IssueWorktreeAuthority } from '../git/repoManager.js';
 import { beginDurableIssueWorktreeOwner, checkWorktreeOwnerAdmission } from '../git/worktreeAttemptAuthority.js';
 import { snapshotDurableWorktreeClaim, type DurableIssueWorktreeAdmission } from './issueDispatchWorktreeClaimProof.js';
@@ -19,6 +20,7 @@ export async function enrollIssueWorktreeClaim(database: Knex, owner: DispatchOw
 
 /** Check after task binding and before subsequent host operation boundaries. */
 export async function assertDurableIssueWorktreeAuthority(authority?: DurableIssueWorktreeAuthority): Promise<void> {
+    if (authority) assertStagedLocalStartOpen();
     if (authority && !await checkWorktreeOwnerAdmission(authority.database, authority.owner, authority.admission)) {
         throw new Error('Issue worktree owner lost its durable execution claim; checkout retained');
     }

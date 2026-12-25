@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
+import path from 'node:path';
 import { DelayedError, UnrecoverableError, type Job, type Queue } from 'bullmq';
 import {
     bindProjectedDispatchTask, consumeIssueDispatch, currentDispatchProcessIdentity, DURABLE_ISSUE_JOB, db, deferIssueJobOnDiskPressure, deliverIssueDispatches, endIssueDiskPressureWait, getIssueQueue, reconcileIssueDispatchEffects, recoverInterruptedIssueDispatch,
     readDurableIssueTriggerWithdrawal, isWorktreeDiskPressureError, issueDispatchLedger, kickIssueDispatchPublication, issueExecutionKnownStopped, publishDurablePlanPreparation, logger, withIssueExecutionEvidence, repositoryStorageLifecycle, worktreeDiskPressureDetails, type DispatchOwnership, type IssueDispatchEnvelope,
-    type IssueExecutionEvidence, type IssueJobData, type JobResult,
+    type IssueExecutionEvidence, type IssueJobData, type JobResult, type StagedLocalWorktreeStop,
 } from '@propr/core';
 import type { MainJobPreflight } from '../workerFactory.js';
 import { getTaskReplacementService } from '../taskReplacement/index.js';
@@ -110,9 +111,36 @@ async function assertOrdinaryStagedIssue(data: IssueJobData): Promise<void> {
     }
 }
 
+async function processChildWithLocalObservation(job: Job<IssueJobData>, lifecycle: IssueExecutionLifecycle, evidence: IssueExecutionEvidence):
+    Promise<{ result: JobResult; stop?: StagedLocalWorktreeStop }> {
+    const operation = () => withIssueExecutionEvidence(evidence, () => processGitHubIssueJob(job, lifecycle));
+    if (!lifecycle.worktreeAuthority) return { result: await operation() };
+    const { withStagedLocalWorktreeStop } = await import('@propr/core');
+    return withStagedLocalWorktreeStop(lifecycle.worktreeAuthority, evidence,
+        path.resolve(process.env.GIT_WORKTREES_BASE_PATH || '/tmp/git-processor/worktrees'), operation);
+}
+
+type FinishChild = (state: 'completed' | 'failed', reason: string) => Promise<boolean>;
+async function finishChildWithLocalObservation({ ledger, owner, finish, result, localStop }: {
+    ledger: Ledger; owner: DispatchOwnership; finish: FinishChild; result: JobResult; localStop?: StagedLocalWorktreeStop;
+}): Promise<void> {
+    const successful = ['complete_with_pr', 'partial_with_pr', 'claude_success_no_changes'].includes(result.status);
+    const detail = String(result.reason ?? result.status);
+    if (successful && localStop) {
+        try {
+            if (await ledger.finishWithLocalStopObservation(owner, localStop, detail)) return;
+        } catch {
+            // No raw SQLite error (which can include the claim token), and no
+            // path release even if the terminal transaction's ACK was lost.
+            logger.warn({ dispatchId: owner.identity.dispatch_id, jobId: owner.jobId }, 'Local worktree stop observation unavailable; checkout retained');
+        }
+    }
+    if (!await finish(successful ? 'completed' : 'failed', detail)) throw lostClaim();
+}
+
 async function runChild(
     job: Job<IssueJobData>, ledger: Ledger, owner: DispatchOwnership,
-    options: { finish: (state: 'completed' | 'failed', reason: string) => Promise<boolean>; stageWorktreeAuthority?: true },
+    options: { finish: FinishChild; stageWorktreeAuthority?: true },
 ): Promise<JobResult> {
     const { finish } = options;
     let handedOff = false;
@@ -162,6 +190,7 @@ async function runChild(
         await persistentDelay(when, token);
     };
     let result: JobResult;
+    let localStop: StagedLocalWorktreeStop | undefined;
     try {
         if (options.stageWorktreeAuthority) {
             await assertOrdinaryStagedIssue(job.data);
@@ -169,7 +198,7 @@ async function runChild(
             if (!authority) throw lostClaim();
             lifecycle.worktreeAuthority = authority;
         }
-        result = await withIssueExecutionEvidence(evidence, () => processGitHubIssueJob(job, lifecycle));
+        ({ result, stop: localStop } = await processChildWithLocalObservation(job, lifecycle, evidence));
     } catch (error) {
         // Outer admission handles delays and recoverable disk-pressure refusals.
         if (delayed(error)) throw error;
@@ -189,8 +218,7 @@ async function runChild(
         await uncertain();
         throw new UnrecoverableError('Issue runtime stop could not be verified; dispatch remains occupied');
     }
-    const successful = ['complete_with_pr', 'partial_with_pr', 'claude_success_no_changes'].includes(result.status);
-    if (!await finish(successful ? 'completed' : 'failed', String(result.reason ?? result.status))) throw lostClaim();
+    await finishChildWithLocalObservation({ ledger, owner, finish, result, localStop });
     return result;
 }
 

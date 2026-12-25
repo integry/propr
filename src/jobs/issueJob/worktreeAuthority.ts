@@ -5,8 +5,8 @@ export async function createIssueRunWorktree(localRepoPath: string, issueInfo: P
     options: Parameters<typeof createWorktreeForIssue>[2], authority?: DurableIssueWorktreeAuthority): Promise<WorktreeInfo> {
     if (!authority) return (await import('@propr/core')).createWorktreeForIssue(localRepoPath, issueInfo, options);
     if (!authority.admission) throw new Error('Missing durable issue worktree admission proof');
-    const { createReservedWorktreeForIssue } = await import('@propr/core');
-    return createReservedWorktreeForIssue(localRepoPath, issueInfo, options ?? {}, authority);
+    const { createReservedWorktreeForIssue, withStagedLocalHostOperation } = await import('@propr/core');
+    return withStagedLocalHostOperation(authority, () => createReservedWorktreeForIssue(localRepoPath, issueInfo, options ?? {}, authority));
 }
 
 export async function assertStagedIssueAuthority(authority?: DurableIssueWorktreeAuthority): Promise<void> {
@@ -16,5 +16,7 @@ export async function assertStagedIssueAuthority(authority?: DurableIssueWorktre
 
 /** The normal path calls the operation directly; only a staged owner adds an admission check. */
 export function withStagedIssueAuthority<T>(authority: DurableIssueWorktreeAuthority | undefined, operation: () => Promise<T>): Promise<T> {
-    return authority ? assertStagedIssueAuthority(authority).then(operation) : operation();
+    if (!authority) return operation();
+    return import('@propr/core').then(({ withStagedLocalHostOperation }) =>
+        withStagedLocalHostOperation(authority, () => assertStagedIssueAuthority(authority).then(operation)));
 }

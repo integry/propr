@@ -1004,6 +1004,7 @@ export {
 } from './intake/agentIntakeReadiness.js';
 
 export { readTriggerApplicationEvidence } from './daemon/triggerApplicationEvidence.js';
+export { withStagedLocalWorktreeStop, withStagedLocalHostOperation, type StagedLocalWorktreeStop } from './agents/runtime/stagedWorktreeLocalStop.js';
 export { issueExecutionKnownStopped, observeIssueAgentInvocation, withIssueExecutionEvidence, type IssueExecutionEvidence } from './agents/runtime/issueExecutionEvidence.js';
 
 export { durablePlanSelectors } from './services/taskPlanning/durablePlanSelectors.js';
