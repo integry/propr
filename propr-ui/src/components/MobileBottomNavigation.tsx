@@ -421,11 +421,11 @@ const MobileBottomNavigation: React.FC<MobileBottomNavigationProps> = ({
         </button>
         <MobileNavLink
           to="/inbox"
-          label="Inbox"
+          label="Feed"
           active={active.inbox}
           accessibleLabel={unread > 0
-            ? `Inbox, ${unread} unread notifications`
-            : 'Inbox'}
+            ? `Feed, ${unread} unread notifications`
+            : 'Feed'}
           icon={<Inbox className="h-5 w-5" aria-hidden="true" />}
           badge={unreadBadge}
         />

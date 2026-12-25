@@ -4,8 +4,8 @@ import { InboxState } from './InboxPageComponents';
 
 describe('InboxState', () => {
   it.each([
-    ['error', 'Couldn’t load your Inbox', 'Your notifications could not be read. Try again in a moment.'],
-    ['offline', 'Inbox unavailable offline', 'Reconnect to see your latest notifications.'],
+    ['error', 'Couldn’t load your Feed', 'Your notifications could not be read. Try again in a moment.'],
+    ['offline', 'Feed unavailable offline', 'Reconnect to see your latest notifications.'],
     ['empty', 'You’re all caught up', 'New operational updates will appear here.'],
   ] as const)('gives %s a sentence of its own when the read sent no message', (kind, heading, copy) => {
     render(<InboxState kind={kind} onRefresh={() => {}} />);

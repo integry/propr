@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { notificationSchema, type ActivityUpdatePayload, type Notification } from '@propr/shared';
 import { ToastProvider } from '../components/ui/Toast';
 import InboxPage from './InboxPage';
+vi.mock('./Feed/useFeedAttention', () => ({ useFeedAttention: () => ({ states: new Map(), checking: false, unavailable: 0 }) }));
 import { dismissNotification, listNotifications, markNotificationRead } from '../api/notificationApi';
 import { getFileChanges } from '../api/fileChangesApi';
 import { getTaskHistory, getTasks, postTaskFollowup } from '../api/proprApi';

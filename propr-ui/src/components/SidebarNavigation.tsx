@@ -51,7 +51,7 @@ export interface NavigationState {
 
 const CORE_NAVIGATION: NavItem[] = [
   { name: 'Dashboard', href: '/', icon: LayoutDashboard },
-  { name: 'Inbox', href: '/inbox', icon: Inbox },
+  { name: 'Feed', href: '/inbox', icon: Inbox },
   { name: 'Tasks', href: '/tasks', icon: ListTodo },
   { name: 'Goals', href: '/goals', icon: Target },
   { name: 'Automations', href: '/automations', icon: Workflow },
@@ -124,7 +124,7 @@ function ReadinessIndicator({ message, desktop }: { message: string | null; desk
 }
 
 function InboxBadge({ name, unreadCount }: { name: string; unreadCount: number | null }) {
-  if (name !== 'Inbox' || unreadCount === null || unreadCount <= 0) return null;
+  if (name !== 'Feed' || unreadCount === null || unreadCount <= 0) return null;
   return <NavBadge>{unreadCount > 99 ? '99+' : unreadCount}</NavBadge>;
 }
 
