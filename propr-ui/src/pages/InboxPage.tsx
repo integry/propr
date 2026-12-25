@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { Notification } from '@propr/shared';
 import { RefreshCw, X } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { InboxClearAllButton } from '../components/Inbox/InboxClearAllButton';
@@ -37,11 +38,7 @@ function InboxHeader({ inbox, showShortcuts }: { inbox: InboxNotificationsState;
     <div className={`mx-auto flex w-full flex-none items-center gap-3 px-1 pb-4 ${showShortcuts ? '' : 'max-w-[46rem]'}`}>
       <div className="mr-auto flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
         <PageHeading>Feed</PageHeading>
-        {hasItems && inbox.unreadCount !== null && inbox.unreadCount > 0 && (
-          <span className="rounded-md bg-teal-50 px-2 py-1 text-xs font-medium tabular-nums text-teal-700">
-            {inbox.unreadCount} unread
-          </span>
-        )}
+
       </div>
       {showShortcuts && (
         <span className="flex items-center gap-1 text-xs text-muted">
@@ -62,6 +59,57 @@ function InboxHeader({ inbox, showShortcuts }: { inbox: InboxNotificationsState;
       )}
     </div>
   );
+}
+
+function useFeed(inbox: InboxNotificationsState) {
+  const [view, setView] = useState<FeedView>('all');
+  const [kind, setKind] = useState<FeedKindFilter>('all');
+  const [repository, setRepository] = useState('all');
+  const groups = useMemo(() => groupFeedEvents(inbox.notifications), [inbox.notifications]);
+  const repositories = useMemo(() => [...new Set(groups.filter(group => group.entity !== 'system').map(group => group.repository))].sort(), [groups]);
+  const scoped = useMemo(() => groups.filter(group => matchesFeedGroup(group, repository, kind, 'all', new Set())), [groups, repository, kind]);
+  const { states, checking, unavailable } = useFeedAttention(scoped, inbox.isOnline);
+  const attention = useMemo(() => attentionKeys(scoped, states), [scoped, states]);
+  const separateSystem = view === 'all' && kind === 'all' && repository === 'all';
+  const visible = useMemo(() => scoped.filter(group => matchesFeedGroup(group, repository, kind, view, attention)
+    && (!separateSystem || group.entity !== 'system' && group.entity !== 'indexing')), [scoped, repository, kind, view, attention, separateSystem]);
+  return { view, setView, kind, setKind, repository, setRepository, repositories, checking, unavailable, states, attention, separateSystem, visible };
+}
+
+interface FeedQueueProps {
+  inbox: InboxNotificationsState;
+  feed: ReturnType<typeof useFeed>;
+  selected: Notification | null;
+  isSplitViewport: boolean;
+  activity: Notification[];
+  system: Notification[];
+  listProps: { onDismiss: InboxNotificationsState['dismiss']; onOpen: InboxNotificationsState['open']; mutationsEnabled: boolean };
+  openFromQueue: (id: string) => void;
+}
+
+function FeedQueue({ inbox, feed, selected, isSplitViewport, activity, system, listProps, openFromQueue }: FeedQueueProps) {
+  const { view, separateSystem, visible, checking, states, attention } = feed;
+  const showState = inboxState(inbox);
+
+  return showState ? (
+    <InboxState kind={showState} message={inbox.error ?? undefined} onRefresh={() => void inbox.refresh()} />
+  ) : (
+    <div className={`mx-auto w-full min-w-0 ${selected ? 'px-2 pt-2' : 'max-w-[46rem] pb-5'}`}>
+      {selected ? <p className="px-2 pb-3 text-xs font-medium text-muted">Triage · All loaded activity</p> : <FeedFilters {...feed} count={attention.size} />}
+      {selected ? <InboxList notifications={activity} {...listProps} selectedId={selected.id} onSelect={openFromQueue} compact /> :
+        <FeedList groups={visible} actions={{ ...listProps, ...(isSplitViewport ? { onSelect: openFromQueue } : {}) }} states={states} attention={attention} />}
+      {!selected && visible.length === 0 && !(separateSystem && system.length > 0) && <FeedEmpty view={view} checking={checking} hasMore={inbox.hasMore} />}
+      {inbox.hasMore && (
+        <button type="button" onClick={() => void inbox.loadMore()} disabled={inbox.loadingMore || inbox.clearing}
+          className="mt-3 flex min-h-11 w-full items-center justify-center gap-2 rounded-lg border border-hairline bg-white px-4 text-sm font-medium text-teal-700 hover:bg-slate-50 hover:text-teal-800 disabled:cursor-wait disabled:opacity-60">
+          {inbox.loadingMore && <RefreshCw className="h-4 w-4 animate-spin" aria-hidden="true" />}
+          {inbox.loadingMore ? 'Loading…' : 'Load more'}
+        </button>
+      )}
+      {(separateSystem || selected) && system.length > 0 && <div className="mt-4 overflow-hidden rounded-lg border border-hairline bg-white"><InboxSystemSection notifications={system} {...listProps} /></div>}
+    </div>
+  );
+
 }
 
 const InboxPage: React.FC = () => {
@@ -85,17 +133,7 @@ const InboxPage: React.FC = () => {
     void dismiss(notificationId);
   }, [dismiss, location.hash, location.pathname, location.search, navigate]);
 
-  const [view, setView] = useState<FeedView>('all');
-  const [kind, setKind] = useState<FeedKindFilter>('all');
-  const [repository, setRepository] = useState('all');
-  const groups = useMemo(() => groupFeedEvents(inbox.notifications), [inbox.notifications]);
-  const repositories = useMemo(() => [...new Set(groups.filter(group => group.entity !== 'system').map(group => group.repository))].sort(), [groups]);
-  const scoped = useMemo(() => groups.filter(group => matchesFeedGroup(group, repository, kind, 'all', new Set())), [groups, repository, kind]);
-  const { states, checking, unavailable } = useFeedAttention(scoped, inbox.isOnline);
-  const attention = useMemo(() => attentionKeys(scoped, states), [scoped, states]);
-  const separateSystem = view === 'all' && kind === 'all' && repository === 'all';
-  const visible = useMemo(() => scoped.filter(group => matchesFeedGroup(group, repository, kind, view, attention)
-    && (!separateSystem || group.entity !== 'system' && group.entity !== 'indexing')), [scoped, repository, kind, view, attention, separateSystem]);
+  const feed = useFeed(inbox);
   // A read or temporary current-state refresh must not close a selected verdict.
   const activity = useMemo(() => inbox.notifications.filter(event => !isSystemNotification(event)).sort(compareNewestFirst), [inbox.notifications]);
   const system = useMemo(() => inbox.notifications.filter(isSystemNotification), [inbox.notifications]);
@@ -124,26 +162,7 @@ const InboxPage: React.FC = () => {
     select(id, { push: selectedRef.current === null });
   }, [select]);
 
-  const showState = inboxState(inbox);
-
-  const queue = showState ? (
-    <InboxState kind={showState} message={inbox.error ?? undefined} onRefresh={() => void inbox.refresh()} />
-  ) : (
-    <div className={`mx-auto w-full min-w-0 ${selected ? 'px-2 pt-2' : 'max-w-[46rem] pb-5'}`}>
-      {selected ? <p className="px-2 pb-3 text-xs font-medium text-muted">Triage · All loaded activity</p> : <FeedFilters {...{ view, setView, kind, setKind, repository, setRepository, repositories, checking, unavailable }} count={attention.size} />}
-      {selected ? <InboxList notifications={activity} {...listProps} selectedId={selected.id} onSelect={openFromQueue} compact /> :
-        <FeedList groups={visible} actions={{ ...listProps, ...(isSplitViewport ? { onSelect: openFromQueue } : {}) }} states={states} attention={attention} unread={inbox.unreadCount ?? 0} />}
-      {!selected && visible.length === 0 && !(separateSystem && system.length > 0) && <FeedEmpty view={view} checking={checking} hasMore={inbox.hasMore} />}
-      {inbox.hasMore && (
-        <button type="button" onClick={() => void inbox.loadMore()} disabled={inbox.loadingMore || inbox.clearing}
-          className="mt-3 flex min-h-11 w-full items-center justify-center gap-2 rounded-lg border border-hairline bg-white px-4 text-sm font-medium text-teal-700 hover:bg-slate-50 hover:text-teal-800 disabled:cursor-wait disabled:opacity-60">
-          {inbox.loadingMore && <RefreshCw className="h-4 w-4 animate-spin" aria-hidden="true" />}
-          {inbox.loadingMore ? 'Loading…' : 'Load more'}
-        </button>
-      )}
-      {(separateSystem || selected) && system.length > 0 && <div className="mt-4 overflow-hidden rounded-lg border border-hairline bg-white"><InboxSystemSection notifications={system} {...listProps} /></div>}
-    </div>
-  );
+  const queue = <FeedQueue {...{ inbox, feed, selected, isSplitViewport, activity, system, listProps, openFromQueue }} />;
 
   return (
     <div className={`w-full min-w-0 bg-canvas p-3 sm:p-5 lg:p-6 ${isSplitViewport ? 'flex h-full min-h-0 flex-col' : 'min-h-full'}`}>

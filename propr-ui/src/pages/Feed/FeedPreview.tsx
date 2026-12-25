@@ -3,11 +3,20 @@ import { Film } from 'lucide-react';
 import { isNotificationPreviewEligible, trustedApplicationPreviewMediaUrl, trustedPreviewMedia, type Notification } from '@propr/shared';
 import { PreviewImage, PreviewVideo } from '../../components/PreviewMedia';
 
+function matchesPreviewRepository(event: Notification, url: string): boolean {
+  const trusted = trustedApplicationPreviewMediaUrl(url);
+  if (!trusted || event.target.type === 'system_failure') return false;
+  const parts = trusted.split('/');
+  if (`${parts[4]}/${parts[5]}` !== event.target.repository) return false;
+  const prNumber = event.target.type === 'task' || event.target.type === 'review' || event.target.type === 'pull_request' ? event.target.prNumber : undefined;
+  return parts[3] !== 'pulls' || prNumber === undefined || parts[6] === String(prNumber);
+}
+
 /** Only the existing application-authorized projection may load inline here.
  * No Markdown discovery, arbitrary URL fetching or cross-origin media request. */
 export function FeedPreview({ events }: { events: readonly Notification[] }) {
   const match = events.flatMap(event => isNotificationPreviewEligible(event)
-    ? trustedPreviewMedia(event.previewMedia).filter(preview => trustedApplicationPreviewMediaUrl(preview.url)).map(preview => ({ event, preview }))
+    ? trustedPreviewMedia(event.previewMedia).filter(preview => matchesPreviewRepository(event, preview.url)).map(preview => ({ event, preview }))
     : [])[0];
   return match ? <FeedMedia key={match.preview.url} {...match} historical={match.event.id !== events[0]?.id} /> : null;
 }

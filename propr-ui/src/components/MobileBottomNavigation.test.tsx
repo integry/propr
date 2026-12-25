@@ -101,7 +101,9 @@ describe('MobileBottomNavigation', () => {
       'Feed',
       'More',
     ]);
-    expect(within(navigation).getByText('7')).toBeInTheDocument();
+    expect(within(navigation).getByTestId('feed-unread-dot')).toBeInTheDocument();
+    expect(within(navigation).getByRole('link', { name: 'Feed, 7 unread notifications' })).toBeInTheDocument();
+    expect(within(navigation).queryByText('7')).not.toBeInTheDocument();
     expect(within(navigation).getByRole('link', { name: 'Dashboard' })).toHaveAttribute('aria-current', 'page');
     expect(within(navigation).getByRole('link', { name: 'Tasks' })).toHaveAttribute('href', '/tasks');
     expect(within(navigation).getByRole('link', { name: /Feed/ })).not.toHaveAttribute('aria-current');

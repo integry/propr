@@ -300,9 +300,7 @@ const MobileBottomNavigation: React.FC<MobileBottomNavigationProps> = ({
 
   const unread = unreadCount ?? 0;
   const unreadBadge = unread > 0 ? (
-    <span className="absolute -right-0.5 -top-0.5 inline-flex min-w-4 items-center justify-center rounded-full bg-teal-600 px-1 text-[10px] font-semibold leading-4 tabular-nums text-white ring-1 ring-white">
-      {unread > 99 ? '99+' : unread}
-    </span>
+    <span data-testid="feed-unread-dot" aria-hidden="true" className="absolute right-0 top-0 h-2.5 w-2.5 rounded-full bg-teal-600 ring-2 ring-white" />
   ) : undefined;
 
   return (

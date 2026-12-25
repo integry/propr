@@ -4,9 +4,9 @@ import type { TaskGroup } from '../../components/TaskList/types';
 import { attentionKeys, attentionRequest, currentTaskAttention, UNVERIFIED } from './feedAttention';
 import { feedDayLabel, groupFeedEvents, matchesFeedGroup } from './feedModel';
 
-const event = (id: string, time: string, taskId: string, repository = 'demo/project', prNumber?: number, readAt: string | null = null) => notificationSchema.parse({
+const event = (id: string, time: string, taskId: string, repository = 'demo/project', prNumber?: number) => notificationSchema.parse({
   id, deduplicationKey: id, title: id, body: 'Synthetic task', kind: 'task', severity: 'error', target: { type: 'task', taskId, repository, ...(prNumber ? { prNumber } : { issueNumber: 7 }) }, occurredAt: time, createdAt: time,
-  readAt, dismissedAt: null, actions: ['dismiss'],
+  readAt: null, dismissedAt: null, actions: ['dismiss'],
 });
 const latest = '2026-12-25T10:00:00.000Z';
 const older = '2026-12-24T10:00:00.000Z';
@@ -25,8 +25,16 @@ describe('Feed subjects and current decisions', () => {
     expect(matchesFeedGroup(pr, 'demo/other', 'all', 'all', new Set())).toBe(false);
   });
 
+  it('groups an earlier issue attempt only when its explicit same-repository issue link resolves uniquely', () => {
+    const fail = event('previous-attempt', older, 'old');
+    const linked = notificationSchema.parse({ ...event('linked-pr', latest, 'new', 'demo/project', 9), target: { type: 'task', repository: 'demo/project', taskId: 'new', issueNumber: 7, prNumber: 9 } });
+    expect(groupFeedEvents([fail, linked])).toHaveLength(1);
+    const another = notificationSchema.parse({ ...event('other-pr', latest, 'another', 'demo/project', 10), target: { type: 'task', repository: 'demo/project', taskId: 'another', issueNumber: 7, prNumber: 10 } });
+    expect(groupFeedEvents([fail, linked, another])).toHaveLength(3);
+  });
+
   it('uses the current task group, suppresses old failures after success or merge, and keeps read attention', () => {
-    const [feed] = groupFeedEvents([event('retry', latest, 'old', 'demo/project', 7, latest)]);
+    const [feed] = groupFeedEvents([notificationSchema.parse({ ...event('retry', latest, 'old', 'demo/project', 7), readAt: latest })]);
     const request = attentionRequest(feed)!;
     const group: TaskGroup = { key: 'demo/project:7', repoOwner: 'demo', repoName: 'project', tasks: [
       { id: 'new', repository: 'demo/project', prNumber: 7, status: 'failed', createdAt: latest },

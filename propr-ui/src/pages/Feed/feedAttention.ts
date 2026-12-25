@@ -63,22 +63,27 @@ export function currentTaskAttention(request: AttentionRequest, group: TaskGroup
   if (group.tasks.some(task => task.prState === 'merged') || ['merged', 'closed'].includes(head.planIssueStatus?.toLowerCase() ?? '')) {
     return { ...base, attention: false, label: 'Merged or closed' };
   }
+  const outcome = taskOutcome(head);
+  return outcome === UNVERIFIED ? UNVERIFIED : { ...base, ...outcome };
+}
+
+function taskOutcome(head: TaskGroup['tasks'][number]): FeedCurrentState {
   switch (head.status) {
-    case 'failed': return { ...base, attention: true, label: 'Latest run failed' };
+    case 'failed': return { attention: true, label: 'Latest run failed' };
     case 'completed':
-      if (head.reviewOutcome === 'findings') return { ...base, attention: true, label: 'Latest review has findings' };
-      if (head.reviewOutcome === 'reviewer_failed') return { ...base, attention: true, label: 'Latest review incomplete' };
-      return { ...base, attention: false, label: 'Latest run completed' };
-    case 'merged': return { ...base, attention: false, label: 'Merged' };
-    case 'cancelled': return { ...base, attention: false, label: 'Latest run cancelled' };
+      if (head.reviewOutcome === 'findings') return { attention: true, label: 'Latest review has findings' };
+      if (head.reviewOutcome === 'reviewer_failed') return { attention: true, label: 'Latest review incomplete' };
+      return { attention: false, label: 'Latest run completed' };
+    case 'merged': return { attention: false, label: 'Merged' };
+    case 'cancelled': return { attention: false, label: 'Latest run cancelled' };
     case 'waiting':
     case 'queued':
-    case 'pending': return { ...base, attention: false, label: 'Newer work queued' };
+    case 'pending': return { attention: false, label: 'Newer work queued' };
     case 'processing':
     case 'active':
     case 'implementing':
     case 'claude_execution':
-    case 'post_processing': return { ...base, attention: false, label: 'Work in progress' };
+    case 'post_processing': return { attention: false, label: 'Work in progress' };
     default: return UNVERIFIED;
   }
 }

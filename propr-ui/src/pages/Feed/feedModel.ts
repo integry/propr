@@ -31,24 +31,29 @@ export function feedTaskId(group: FeedGroup): string | undefined {
   return group.events.map(targetTaskId).find(Boolean);
 }
 
-/** Alias only an exact task ID observed in the same repository with exactly one
- * explicit PR number. Never infer ownership from titles, issue/PR number
+/** Alias exact task IDs or explicitly linked issue IDs observed in the same
+ * repository with exactly one explicit PR number. Never infer ownership from titles, issue/PR number
  * coincidences, repo basename, or a task in another repository. */
-function taskPrAliases(events: readonly Notification[]): Map<string, Set<number>> {
+function subjectPrAliases(events: readonly Notification[]): Map<string, Set<number>> {
   const aliases = new Map<string, Set<number>>();
   for (const event of events) {
     if (event.target.type === 'system_failure') continue;
     const taskId = targetTaskId(event), pr = targetPrNumber(event);
-    if (!taskId || pr === undefined) continue;
-    const key = identity([event.target.repository, taskId]);
-    const options = aliases.get(key) ?? new Set<number>();
-    options.add(pr);
-    aliases.set(key, options);
+    if (pr === undefined) continue;
+    const subjects = [
+      ...(taskId ? [identity([event.target.repository, 'task', taskId])] : []),
+      ...(event.target.type === 'task' && event.target.issueNumber !== undefined ? [identity([event.target.repository, 'issue', event.target.issueNumber])] : []),
+    ];
+    for (const key of subjects) {
+      const options = aliases.get(key) ?? new Set<number>();
+      options.add(pr);
+      aliases.set(key, options);
+    }
   }
   return aliases;
 }
 
-function groupIdentity(event: Notification, aliases: ReturnType<typeof taskPrAliases>): Pick<FeedGroup, 'key' | 'repository' | 'entity' | 'reference'> {
+function groupIdentity(event: Notification, aliases: ReturnType<typeof subjectPrAliases>): Pick<FeedGroup, 'key' | 'repository' | 'entity' | 'reference'> {
   const { target } = event;
   if (target.type === 'system_failure') {
     // A component alone is not evidence that separate incidents are the same.
@@ -56,8 +61,11 @@ function groupIdentity(event: Notification, aliases: ReturnType<typeof taskPrAli
   }
   const repository = target.repository;
   const taskId = targetTaskId(event);
-  const known = taskId ? aliases.get(identity([repository, taskId])) : undefined;
-  const pr = targetPrNumber(event) ?? (known?.size === 1 ? [...known][0] : undefined);
+  const known = taskId ? aliases.get(identity([repository, 'task', taskId])) : undefined;
+  const knownIssue = target.type === 'task' && target.issueNumber !== undefined
+    ? aliases.get(identity([repository, 'issue', target.issueNumber])) : undefined;
+  const candidates = new Set([...(known ?? []), ...(knownIssue ?? [])]);
+  const pr = targetPrNumber(event) ?? (candidates.size === 1 ? [...candidates][0] : undefined);
   if (pr !== undefined) return { key: identity([repository, 'pr', pr]), repository, entity: 'pr', reference: pr };
   if (target.type === 'task') {
     if (target.issueNumber !== undefined) return { key: identity([repository, 'issue', target.issueNumber]), repository, entity: 'issue', reference: target.issueNumber };
@@ -70,7 +78,7 @@ function groupIdentity(event: Notification, aliases: ReturnType<typeof taskPrAli
 
 export function groupFeedEvents(events: readonly Notification[]): FeedGroup[] {
   const ordered = [...events].sort(compareNewestFirst);
-  const aliases = taskPrAliases(ordered);
+  const aliases = subjectPrAliases(ordered);
   const groups = new Map<string, FeedGroup>();
   for (const event of ordered) {
     const target = groupIdentity(event, aliases);

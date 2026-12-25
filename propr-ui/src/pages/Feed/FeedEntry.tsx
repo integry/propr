@@ -84,20 +84,30 @@ function PastEvent({ event, actions }: { event: Notification; actions: FeedActio
   );
 }
 
-export function FeedEntry({ group, actions, current, attention }: {
-  group: FeedGroup; actions: FeedActions; current?: FeedCurrentState; attention: boolean;
-}) {
-  const event = group.latest;
-  const [expanded, setExpanded] = useState(false);
-  const selectedHistory = group.events.slice(1).some(item => item.id === actions.selectedId);
-  const showHistory = expanded || selectedHistory;
+function EventBody({ body }: { body: string }) {
   const [fullBody, setFullBody] = useState(false);
+  if (!body) return null;
+  const canExpand = body.length > 200 || body.split('\n').length > 3;
+  return <><p className={`mt-1 whitespace-pre-line text-sm leading-6 text-slate-600 [overflow-wrap:anywhere] ${fullBody || !canExpand ? '' : 'line-clamp-3'}`}>{body}</p>
+    {canExpand && <button type="button" onClick={() => setFullBody(value => !value)} aria-expanded={fullBody} className="mt-1 text-xs font-medium text-teal-700 hover:underline focus-visible:outline-teal-500">{fullBody ? 'Show less' : 'Read more'}</button>}</>;
+}
+
+function CurrentState({ current, attention }: { current?: FeedCurrentState; attention: boolean }) {
+  if (!current?.identity) return null;
+  return <div className={`mt-3 flex flex-wrap items-center gap-2 rounded-md px-2.5 py-2 text-xs ${attention ? 'bg-amber-50 text-amber-900' : 'bg-slate-50 text-slate-600'}`}>
+    <span className="font-medium">{attention ? 'Needs attention · ' : 'Current · '}{current.label}</span>
+    {current.taskId && <Link to={taskPath(current.taskId)} className="font-medium underline underline-offset-2 focus-visible:outline-teal-500">View current run</Link>}
+  </div>;
+}
+
+interface FeedEntryProps { group: FeedGroup; actions: FeedActions; current?: FeedCurrentState; attention: boolean }
+
+function LatestEvent({ group, actions, current, attention }: FeedEntryProps) {
+  const event = group.latest;
   const swipe = useSwipeToDismiss(actions.mutationsEnabled && event.actions.includes('dismiss'), () => void actions.onDismiss(event.id));
   const isSystem = event.target.type === 'system_failure';
-  const selected = actions.selectedId === event.id;
   const unread = event.readAt === null;
   return (
-    <section className={`min-w-0 overflow-hidden rounded-xl border bg-white shadow-sm ${selected ? 'border-teal-500' : 'border-hairline'}`}>
       <div className="relative overflow-hidden" style={{ touchAction: actions.mutationsEnabled ? 'pan-y' : undefined }} {...swipe.handlers}>
         <article aria-label={event.title} style={{ transform: `translate3d(${swipe.offset}px,0,0)` }}
           className={`bg-white p-3 sm:p-5 transition-transform motion-reduce:transition-none ${swipe.dragging ? 'duration-0' : 'duration-200 ease-out'}`}>
@@ -110,7 +120,7 @@ export function FeedEntry({ group, actions, current, attention }: {
                 <span title={group.repository} className="min-w-0 text-sm font-medium text-slate-700 [overflow-wrap:anywhere]">{group.repository}</span>
                 <FeedReference event={event} onOpen={actions.onOpen} />
                 {group.unread > 0 && <span className="inline-flex items-center gap-1 rounded-full bg-teal-50 px-2 py-0.5 text-[11px] font-medium text-teal-800" title={`${group.unread} unread updates in this group`}>
-                  <span className="h-1.5 w-1.5 rounded-full bg-teal-600" aria-hidden="true" />{group.unread === 1 ? 'New' : `${group.unread} unread`}
+                  <span className="h-1.5 w-1.5 rounded-full bg-teal-600" aria-hidden="true" />{group.unread === 1 && unread ? 'New' : `${group.unread} unread`}
                 </span>}
               </div>
               <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1"><EventOutcome event={event} /><EventTime event={event} /></div>
@@ -121,16 +131,24 @@ export function FeedEntry({ group, actions, current, attention }: {
             <h3 className={`text-[15px] leading-6 ${unread ? 'font-semibold' : 'font-medium'}`}>
               <EventTitle event={event} actions={actions} />
             </h3>
-            {event.body && <><p className={`mt-1 whitespace-pre-line text-sm leading-6 text-slate-600 [overflow-wrap:anywhere] ${fullBody ? '' : 'line-clamp-3'}`}>{event.body}</p>
-              {(event.body.length > 200 || event.body.split('\n').length > 3) && <button type="button" onClick={() => setFullBody(value => !value)} aria-expanded={fullBody} className="mt-1 text-xs font-medium text-teal-700 hover:underline focus-visible:outline-teal-500">{fullBody ? 'Show less' : 'Read more'}</button>}</>}
-            {current && current.identity && <div className={`mt-3 flex flex-wrap items-center gap-2 rounded-md px-2.5 py-2 text-xs ${attention ? 'bg-amber-50 text-amber-900' : 'bg-slate-50 text-slate-600'}`}>
-              <span className="font-medium">{attention ? 'Needs attention · ' : 'Current · '}{current.label}</span>
-              {current.taskId && <Link to={taskPath(current.taskId)} className="font-medium underline underline-offset-2 focus-visible:outline-teal-500">View current run</Link>}
-            </div>}
+            <EventBody body={event.body} />
+            <CurrentState current={current} attention={attention} />
             <FeedPreview events={group.events} />
           </div>
         </article>
       </div>
+  );
+}
+
+export function FeedEntry(props: FeedEntryProps) {
+  const { group, actions } = props;
+  const [expanded, setExpanded] = useState(false);
+  const selectedHistory = group.events.slice(1).some(item => item.id === actions.selectedId);
+  const showHistory = expanded || selectedHistory;
+  const selected = actions.selectedId === group.latest.id;
+  return (
+    <section className={`min-w-0 overflow-hidden rounded-xl border bg-white shadow-sm ${selected ? 'border-teal-500' : 'border-hairline'}`}>
+      <LatestEvent key={group.latest.id} {...props} />
       {group.events.length > 1 && <>
         <button type="button" aria-expanded={showHistory} onClick={() => setExpanded(value => !value)} className="flex min-h-11 w-full items-center gap-2 border-t border-hairline px-3 py-2 text-left text-xs font-medium text-slate-600 hover:bg-slate-50 focus-visible:outline-teal-500 sm:px-5">
           <ChevronDown className={`h-4 w-4 transition-transform ${showHistory ? 'rotate-180' : ''}`} aria-hidden="true" />

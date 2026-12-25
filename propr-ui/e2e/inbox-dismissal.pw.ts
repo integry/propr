@@ -180,6 +180,7 @@ test('touch swipe moves the card out without extra affordances or undo', async (
   });
   await expect(page.getByRole('article', { name: prTitle })).toHaveCount(1);
   await expect(page.getByText('Score 8/10 · 2 issues found', { exact: false })).toHaveCount(0);
+  await expect(page.getByText('Fixed 2 review findings in 3 files; tests pass.')).toBeInViewport();
   await expect(page.getByRole('button', { name: 'Undo' })).toHaveCount(0);
 });
 
@@ -279,6 +280,26 @@ test('a preview image that fails to load leaves no placeholder in the rail', asy
   await expect(ready.getByRole('heading', { level: 3 })).toBeVisible();
   await expect(ready.locator('figure')).toHaveCount(0);
   await expect(ready.getByRole('img', { name: /image unavailable/ })).toHaveCount(0);
+});
+
+
+test('Feed does not request external or unrelated preview media', async ({ page }) => {
+  const ready = triageNotifications[0];
+  const items = [{ ...ready, previewMedia: [
+    { type: 'image', title: 'Unrelated repository', url: '/api/preview-media/pulls/another/project/2498/other' },
+    { type: 'image', title: 'Unrelated pull request', url: '/api/preview-media/pulls/integry/propr/9999/other' },
+    { type: 'image', title: 'External source', url: 'https://github.com/user-attachments/assets/fake' },
+  ] }];
+  await stubInbox(page, items);
+  const requested: string[] = [];
+  await page.route(/(?:\/api\/preview-media\/|github\.com\/user-attachments\/assets\/)/, route => {
+    requested.push(route.request().url());
+    return route.abort();
+  });
+  await page.goto('/inbox');
+  await expect(page.getByRole('heading', { name: 'Ready for review' })).toBeVisible();
+  await expect(page.getByRole('article').locator('figure')).toHaveCount(0);
+  expect(requested).toEqual([]);
 });
 
 for (const viewport of [singleColumnDesktop, { width: 390, height: 844 }]) {
@@ -472,7 +493,8 @@ test('the phone Inbox shows the unread count and keeps Clear all confirmation in
   await page.setViewportSize({ width: 360, height: 800 });
   await stubInbox(page);
   await page.goto('/inbox');
-  await expect(page.getByText('2 unread', { exact: true })).toBeVisible();
+  await expect(page.getByRole('navigation', { name: 'Primary navigation' }).getByRole('link', { name: 'Feed, 2 unread notifications' })).toBeVisible();
+  await expect(page.getByText('Unread updates')).toBeVisible();
   await page.getByText('Manage feed').click();
   const clear = page.getByRole('button', { name: 'Clear all' });
   await clear.click();
@@ -499,4 +521,43 @@ test('on a tablet a long recap leaves the status, repository and timestamp reada
     }
     expect(await review.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
   }
+});
+
+test('attention uses current run state rather than unread or historical failure; type and repo filters remain local', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const active = triageItem('failed-active', 2, {
+    kind: 'task', severity: 'error', target: { type: 'task', repository: 'integry/propr', taskId: 'old-active', prNumber: 510 },
+    title: 'Retry the failed delivery', body: 'Temporary fixture failure', actions: ['dismiss'], readAt: minutesAgo(1),
+  });
+  const resolved = triageItem('failed-resolved', 3, {
+    kind: 'task', severity: 'error', target: { type: 'task', repository: 'integry/propr', taskId: 'old-resolved', prNumber: 511 },
+    title: 'Already fixed by a newer run', body: 'Historical fixture failure', actions: ['dismiss'],
+  });
+  const earlier = triageItem('failed-earlier', 8, {
+    kind: 'task', severity: 'error', target: { type: 'task', repository: 'integry/propr', taskId: 'old-active', prNumber: 510 },
+    title: 'Earlier attempt on delivery', body: 'Earlier fixture failure', actions: ['dismiss'],
+  });
+  await stubInbox(page, [active, resolved, earlier]);
+  await stubTaskGroups(page, {
+    510: [{ ...taskRun('new-active', 510, 'Retry failed', 1), status: 'failed' }, { ...taskRun('old-active', 510, 'Old failed', 8), status: 'failed' }],
+    511: [taskRun('new-resolved', 511, 'Fixed', 1), { ...taskRun('old-resolved', 511, 'Old failed', 3), status: 'failed' }],
+  });
+  await page.goto('/inbox');
+  await expect(page.getByRole('button', { name: 'Needs attention, 1 verified loaded groups' })).toBeVisible();
+  await expect(page.getByRole('article')).toHaveCount(2);
+  await page.getByRole('button', { name: 'Needs attention, 1 verified loaded groups' }).click();
+  await expect(page.getByRole('article')).toHaveCount(1);
+  const card = page.getByRole('article', { name: 'Retry the failed delivery' });
+  await expect(card).toContainText('Latest run failed');
+  await expect(card.getByRole('link', { name: 'View current run' })).toHaveAttribute('href', '/tasks/new-active');
+  await expect(page.getByRole('article', { name: 'Already fixed by a newer run' })).toHaveCount(0);
+  await page.getByRole('button', { name: /Show 1 earlier update/ }).click();
+  await expect(page.getByRole('article', { name: 'Earlier attempt on delivery' })).toBeVisible();
+  await page.getByLabel('Activity type').selectOption('review');
+  await expect(page.getByRole('heading', { name: 'No verified attention needed' })).toBeVisible();
+  await page.getByLabel('Activity type').selectOption('all');
+  await page.getByRole('button', { name: 'All activity' }).click();
+  await page.getByLabel('Repository', { exact: true }).selectOption('integry/propr');
+  await expect(page.getByRole('article', { name: 'Already fixed by a newer run' })).toBeVisible();
+  await capture(page, 'feed-verified-attention.png');
 });

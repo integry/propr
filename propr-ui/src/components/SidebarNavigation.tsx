@@ -125,7 +125,7 @@ function ReadinessIndicator({ message, desktop }: { message: string | null; desk
 
 function InboxBadge({ name, unreadCount }: { name: string; unreadCount: number | null }) {
   if (name !== 'Feed' || unreadCount === null || unreadCount <= 0) return null;
-  return <NavBadge>{unreadCount > 99 ? '99+' : unreadCount}</NavBadge>;
+  return <span data-testid="feed-unread-dot" aria-hidden="true" title={`${unreadCount} unread notifications`} className="h-2 w-2 flex-none rounded-full bg-teal-600" />;
 }
 
 function UpdateBadge({ name, version }: { name: string; version: string | null | undefined }) {
@@ -185,6 +185,7 @@ function NavigationItem({ item, state, dense, nested = false }: { item: NavItem;
       to={item.href}
       {...rowAttribute}
       aria-current={active ? 'page' : undefined}
+      aria-label={item.name === 'Feed' && (state.unreadCount ?? 0) > 0 ? `Feed, ${state.unreadCount} unread notifications` : undefined}
       className={getNavigationItemClassName(state.desktop, active, dense)}
     >
       {/* A group's children indent their label, not their row: the active and
