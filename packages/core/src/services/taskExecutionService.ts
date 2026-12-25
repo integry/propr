@@ -15,9 +15,10 @@ import { syncPlanDependencyLinks, type PlanDependencyLinksResult } from './planD
 import { syncEpicTrackingIssue } from './taskPlanning/epicTrackingIssue.js';
 import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
 import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
+import { MARKER_KEY } from './taskPlanning/planDeferredGenerationSetting.js';
 import {
-  assertDraftPublicationClaim, claimDraftPublication, inspectPublication, parseContextConfig, parsePublicationPlan,
-  type DraftPublicationClaim, type TaskDraft, type TaskExecutionContextConfig
+  assertExecutionPublicationClaim, claimDraftPublication, DraftPublicationError, inspectPublication, parseContextConfig, parsePublicationPlan,
+  type ExecutionPublicationClaim, type TaskDraft, type TaskExecutionContextConfig
 } from './taskExecutionPublication.js';
 export { parseContextConfig } from './taskExecutionPublication.js';
 
@@ -72,8 +73,8 @@ export function buildExecutionContextConfig(
   return updatedConfig;
 }
 
-async function validateAndPrepareDraft(draftId: string, userId: string, claim?: DraftPublicationClaim): Promise<ValidatedDraftData> {
-  const draft = claim ? await assertDraftPublicationClaim(db, draftId, userId, claim)
+async function validateAndPrepareDraft(draftId: string, userId: string, claim?: ExecutionPublicationClaim): Promise<ValidatedDraftData> {
+  const draft = claim ? await assertExecutionPublicationClaim(db, draftId, userId, claim)
     : await db<TaskDraft>('task_drafts').where({ draft_id: draftId }).first();
   if (!draft) throw new Error('Draft not found');
   if (draft.user_id !== userId) throw new Error('Unauthorized');
@@ -84,8 +85,10 @@ async function validateAndPrepareDraft(draftId: string, userId: string, claim?: 
   if (!owner || !repoName) throw new Error(`Invalid repository format: ${draft.repository}`);
   const contextConfig = parseContextConfig(draft.context_config);
   const inspectionContext = { ...contextConfig };
-  if (claim) delete inspectionContext.restPublicationAttempt;
-  const inspection = await inspectPublication(db, { ...draft, status: claim?.previousStatus ?? draft.status }, planJson, inspectionContext);
+  if (claim && 'deferred' in claim) delete inspectionContext[MARKER_KEY];
+  if (claim && 'token' in claim) delete inspectionContext.restPublicationAttempt;
+  const previousStatus = claim && 'previousStatus' in claim ? claim.previousStatus : draft.status;
+  const inspection = await inspectPublication(db, { ...draft, status: previousStatus }, planJson, inspectionContext);
   if (inspection.complete) throw new Error('The publication already has all its issues; no new issue was created.');
   return { draft, planJson, owner, repoName, contextConfig, reused: inspection.reused };
 }
@@ -142,27 +145,34 @@ async function recordUntrackedIssues(
   return untracked;
 }
 
-export async function executeDraft(draftId: string, userId: string, correlationId?: string, admittedClaim?: DraftPublicationClaim): Promise<ExecutionResult> {
+async function resolveExecutionClaim(draftId: string, userId: string, correlationId: string | undefined,
+  admittedClaim: ExecutionPublicationClaim | undefined): Promise<ExecutionPublicationClaim | { alreadyExecuted: true; status: string } | undefined> {
+  if (admittedClaim) return admittedClaim;
+  // The legacy asynchronous entrypoint supplied a correlation id; it must not
+  // be mistaken for a deliberate new publication or infer a replacement lease.
+  if (correlationId !== undefined) throw new DraftPublicationError(409,
+    'The publication no longer owns this plan. Inspect its issues before publishing again.', 'PUBLICATION_CLAIM_LOST');
+  const current = await db<TaskDraft>('task_drafts').where({ draft_id: draftId }).first('status');
+  if (current?.status === 'executing') return undefined;
+  return claimDraftPublication(db, draftId, userId, { token: randomUUID(), deliberateRepublish: true });
+}
+
+export async function executeDraft(draftId: string, userId: string, correlationId?: string, admittedClaim?: ExecutionPublicationClaim): Promise<ExecutionResult> {
   const correlatedLogger = correlationId ? logger.withCorrelation(correlationId) : logger;
   const eventPublisher = getEventPublisher();
 
   correlatedLogger.info({ draftId }, 'Starting draft execution');
 
   let validatedData;
-  let claim = admittedClaim;
+  let claim: ExecutionPublicationClaim | undefined;
   try {
-    // The deferred publisher already owns an executing claim. A direct, deliberate internal
-    // publication otherwise admits under the same transaction as the REST route.
-    if (!claim) {
-      const current = await db<TaskDraft>('task_drafts').where({ draft_id: draftId }).first('status');
-      if (current?.status !== 'executing') {
-        const admitted = await claimDraftPublication(db, draftId, userId, { token: randomUUID(), deliberateRepublish: true });
-        if (admitted.alreadyExecuted) return { success: true, alreadyExecuted: true };
-        claim = admitted;
-      }
-    }
+    const admitted = await resolveExecutionClaim(draftId, userId, correlationId, admittedClaim);
+    if (admitted && 'alreadyExecuted' in admitted && admitted.alreadyExecuted) return { success: true, alreadyExecuted: true };
+    claim = admitted;
     validatedData = await validateAndPrepareDraft(draftId, userId, claim);
   } catch (error) {
+    // A retired publisher must not emit a failure for the plan's newer revision.
+    if (error instanceof DraftPublicationError && error.code === 'PUBLICATION_CLAIM_LOST') throw error;
     // Emit failure event if validation fails
     await eventPublisher.publishDraftUpdate({
       draftId,
@@ -218,7 +228,7 @@ export async function executeDraft(draftId: string, userId: string, correlationI
   await publishPlanTasks({
     octokit, owner, repoName, draftId, repository: draft.repository, contextConfig, planJson, totalCount,
     results, failures, eventPublisher, correlatedLogger, correlationId, reused,
-    beforeCreate: async () => claim ? assertDraftPublicationClaim(db, draftId, userId, claim) : undefined,
+    beforeCreate: async () => claim ? assertExecutionPublicationClaim(db, draftId, userId, claim) : undefined,
   });
 
   let dependencyLinks: PlanDependencyLinksResult | null | undefined;
@@ -234,6 +244,7 @@ export async function executeDraft(draftId: string, userId: string, correlationI
       issueNumbers: planJson.map(task => task.issue_number),
       issueIds: new Map(results.flatMap(issue => issue.id === undefined ? [] : [[issue.number, issue.id] as [number, number]])),
       logger: correlatedLogger,
+      beforeIssue: async () => { if (claim) await assertExecutionPublicationClaim(db, draftId, userId, claim); },
     });
   } catch (linkError) {
     correlatedLogger.warn({ draftId, err: (linkError as Error).message }, 'Failed to sync GitHub dependency links');
@@ -242,7 +253,7 @@ export async function executeDraft(draftId: string, userId: string, correlationI
   // The publication owns only its results and dependency receipt. Merge them into the
   // latest context so a setting or tracking issue saved during publication is not lost.
   const trackingFailures = await db!.transaction(async trx => {
-    const current = claim ? await assertDraftPublicationClaim(trx, draftId, userId, claim)
+    const current = claim ? await assertExecutionPublicationClaim(trx, draftId, userId, claim)
       : await lockPlanRow<{ context_config?: unknown }>(trx, draftId, ['context_config']);
     if (!current) throw new Error('Draft no longer exists');
     const untracked = await recordUntrackedIssues(trx, draft, planJson, failures);
@@ -250,7 +261,7 @@ export async function executeDraft(draftId: string, userId: string, correlationI
     delete updatedConfig[DEPENDENCY_LINKS_READBACK_KEY];
     if (dependencyLinks) updatedConfig.dependencyLinks = dependencyLinks;
     else delete updatedConfig.dependencyLinks;
-    if (claim) delete updatedConfig.restPublicationAttempt;
+    if (claim && 'token' in claim) delete updatedConfig.restPublicationAttempt;
     // Prerequisites resolve to issue numbers once the new and reused issues are known.
     const trackedPlan = planJson.map((task, index) => untracked.has(index) ? { ...task, issue_number: undefined } : task);
     await recordPlanIssueDependencies(draftId, trackedPlan, trx);
@@ -259,6 +270,11 @@ export async function executeDraft(draftId: string, userId: string, correlationI
       context_config: JSON.stringify(updatedConfig), updated_at: trx.fn.now(),
     });
     return untracked.size;
+  }).catch((error: unknown) => {
+    if (error instanceof DraftPublicationError) throw error;
+    // A DB error may contain a full SQL statement with plan/context values. The user
+    // needs to know the remote work is uncertain, not see that raw statement.
+    throw new Error('Publication could not record its GitHub issue results. Inspect GitHub and plan links before publishing again.', { cause: error });
   });
 
   // Issues published after an epic plan started join its tracking issue (no-op without one).

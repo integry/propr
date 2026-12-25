@@ -49,7 +49,7 @@ export async function finishPublication(after: DraftRow, marker: DeferredMarker,
             return { outcome: 'published' as const, stopped: null };
         }
         // A publication that never got going leaves the plan at Review, as a refused REST publication does.
-        const stopped: DeferredMarker = { ...current, step: 'stopped', failedStep: 'publish', reason: failure.slice(0, 1000), notificationPending: true };
+        const stopped: DeferredMarker = { ...current, step: 'stopped', failedStep: 'publish', publicationStopped: true, reason: failure.slice(0, 1000), notificationPending: true };
         const stored = await write(stopped, row.status === 'executing' ? { status: 'review' } : {});
         return { outcome: 'publish_failed' as const, failure, stopped, stored, status: row.status === 'executing' ? 'review' : row.status };
     });

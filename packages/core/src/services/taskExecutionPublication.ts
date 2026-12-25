@@ -6,7 +6,7 @@ import type { PublishFailure } from './taskExecutionPublishTask.js';
 import type { PlanDependencyLinksResult } from './planDependencyLinks.js';
 import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
 import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
-import { markerOf } from './taskPlanning/planDeferredGenerationSetting.js';
+import { markerOf, MARKER_KEY, REQUESTER_KEY, SETTING_KEY, type DeferredMarker } from './taskPlanning/planDeferredGenerationSetting.js';
 
 export interface TaskDraft {
   draft_id: string;
@@ -36,6 +36,9 @@ export type TaskExecutionContextConfig = Partial<TaskDraftConfig> & {
   /** Written only after the admitted REST callback stopped. */
   restPublicationStopped?: string;
   publication?: unknown;
+  deferredGeneration?: DeferredMarker;
+  onPrerequisitesLanded?: unknown;
+  deferredStartRequestedBy?: unknown;
 };
 
 const RE_FINALIZABLE_STATUSES = ['approved', 'executed', 'pr_created', 'merged', 'failed'];
@@ -127,7 +130,7 @@ function assertRejectedItems(plan: PlanTask[], reused: Map<number, CreatedIssue>
 }
 
 function freshPublication(draft: TaskDraft, context: TaskExecutionContextConfig): boolean {
-  return FRESH_STATUSES.includes(draft.status) && !hasPublicationContextFields(contextRecord(context));
+  return FRESH_STATUSES.includes(draft.status) && !hasPublicationContextFields(contextRecord(context)) && !hasDeferredPublicationMarker(contextRecord(context));
 }
 
 function hasRestPublicationMarker(context: TaskExecutionContextConfig): boolean {
@@ -146,6 +149,9 @@ export async function inspectPublication(
   const links = matchRows(rows, plan, draft.repository);
   // A complete linked plan is a no-op, including legacy plans lacking item-id receipts.
   if (links.length === plan.length && !context.executionFailures?.length) return { complete: true, reused: new Map() };
+  // Only a stopped deferred callback may reuse its definitive per-item receipts.
+  // An active, legacy or lease-only marker may represent another ongoing POST.
+  if (hasDeferredPublicationMarker(contextRecord(context)) && !verifiedStoppedDeferred(contextRecord(context))) uncertainPublication();
   if (!links.length && freshPublication(draft, context)) return { complete: false, reused: new Map() };
   const reused = exactResults(links, plan, context);
   assertRejectedItems(plan, reused, context.executionFailures);
@@ -190,6 +196,27 @@ export interface DraftPublicationClaim {
   repository: string;
 }
 
+export interface DeferredPublicationClaim {
+  deferred: Pick<DeferredMarker, 'runId' | 'publishingAt'>;
+}
+
+export type ExecutionPublicationClaim = DraftPublicationClaim | DeferredPublicationClaim;
+
+export async function assertDeferredPublicationClaim(database: Knex, draftId: string, userId: string, claim: DeferredPublicationClaim): Promise<TaskDraft> {
+  const draft = await ownedDraft(database, draftId, userId);
+  const marker = markerOf(contextRecord(draft.context_config));
+  if (draft.status !== 'executing' || marker?.step !== 'publishing' || !marker.runId || marker.runId !== claim.deferred.runId ||
+      marker.publishingAt !== claim.deferred.publishingAt || marker.publicationStopped) {
+    throw new DraftPublicationError(409, 'The deferred publication no longer owns this plan. Inspect its issues before publishing again.', 'PUBLICATION_CLAIM_LOST');
+  }
+  return draft;
+}
+
+export function assertExecutionPublicationClaim(database: Knex, draftId: string, userId: string, claim: ExecutionPublicationClaim): Promise<TaskDraft> {
+  return 'deferred' in claim ? assertDeferredPublicationClaim(database, draftId, userId, claim)
+    : assertDraftPublicationClaim(database, draftId, userId, claim);
+}
+
 export type PublicationAdmission = DraftPublicationClaim | { alreadyExecuted: true; status: string };
 
 /** Claim under the same lock as the status/plan/ownership check; repeat publication is not a new claim. */
@@ -208,7 +235,7 @@ export async function claimDraftPublication(
     const inspection = await inspectPublication(trx, draft, plan, context);
     if (inspection.complete) {
       // Only a deliberate internal re-publication or an explicit revise action detaches old links.
-      if (!deliberateRepublish) return { alreadyExecuted: true, status: draft.status };
+      if (!deliberateRepublish || hasDeferredPublicationMarker(contextRecord(context))) return { alreadyExecuted: true, status: draft.status };
       await trx('plan_issues').where({ draft_id: draftId }).delete();
       plan = withoutIssueReferences(plan);
       context = withoutPublicationResults(context);
@@ -266,8 +293,8 @@ function hasIssueReferences(plan: unknown): boolean {
 }
 
 function hasDeferredPublicationMarker(context: Record<string, unknown>): boolean {
-  const marker = markerOf(context);
-  return Boolean(marker && (['publishing', 'published', 'start_requested'].includes(marker.step)
+  const marker = context[MARKER_KEY] as Partial<DeferredMarker> | undefined;
+  return Boolean(marker && (['publishing', 'published', 'start_requested'].includes(marker.step ?? '')
     || (marker.step === 'stopped' && ['publish', 'start'].includes(marker.failedStep ?? ''))
     || (marker.step === 'done' && marker.publishingAt)));
 }
@@ -280,9 +307,8 @@ function storedPublicationEvidence(draft: TaskDraft): boolean {
     const context = contextRecord(draft.context_config);
     if (hasPublicationContextFields(context)) return true;
     // A real deferred publication is marked before its first POST. A stopped deferred
-    // publication remains evidence until the operator explicitly revises the failed plan.
-    if (hasDeferredPublicationMarker(context) && draft.status !== 'review') return true;
-    if (markerOf(context)?.step === 'publishing') return true;
+    // marker remains evidence even when the outcome returned the plan to Review.
+    if (hasDeferredPublicationMarker(context)) return true;
   } catch {
     // Invalid legacy context on an otherwise idle draft can be repaired.
     if (['executing', 'executed', 'pr_created', 'merged'].includes(draft.status)) return true;
@@ -312,21 +338,52 @@ export async function assertDraftPublicationEditable(
   }
 }
 
+function verifiedStoppedDeferred(context: Record<string, unknown>): boolean {
+  const marker = markerOf(context);
+  return Boolean(marker?.step === 'stopped' && marker.failedStep === 'publish' &&
+    marker.runId.length > 0 && marker.publicationStopped === true);
+}
+
+function deferredRevision(context: TaskExecutionContextConfig): { stopped: boolean; retire: boolean } {
+  const record = contextRecord(context);
+  const marker = markerOf(record);
+  const stopped = verifiedStoppedDeferred(record);
+  const hasPublication = hasDeferredPublicationMarker(record);
+  const settled = stopped || Boolean(marker?.runId && (marker.step === 'done' ||
+    (marker.step === 'stopped' && marker.failedStep === 'start')));
+  if (hasPublication && !settled) uncertainPublication();
+  return { stopped, retire: hasPublication && settled };
+}
+
+function prepareRevisionContext(draft: TaskDraft): TaskExecutionContextConfig {
+  const context = parseContextConfig(draft.context_config);
+  const deferred = deferredRevision(context);
+  if (!RE_FINALIZABLE_STATUSES.includes(draft.status) && !(draft.status === 'review' && deferred.stopped)) {
+    throw new DraftPublicationError(400, `Cannot revise draft with status '${draft.status}'. Allowed statuses: ${RE_FINALIZABLE_STATUSES.join(', ')}`);
+  }
+  const stopped = draft.status === 'failed' && typeof context.restPublicationAttempt === 'string' &&
+    context.restPublicationAttempt.length > 0 && context.restPublicationStopped === context.restPublicationAttempt;
+  if (context.publication != null || (hasRestPublicationMarker(context) && !stopped)) uncertainPublication();
+  const revised = withoutPublicationResults(context);
+  if (deferred.retire) {
+    // Deliberate revision ends the old chain, without an automatic generation/publication rearm.
+    delete revised[MARKER_KEY];
+    delete revised[SETTING_KEY];
+    delete revised[REQUESTER_KEY];
+  }
+  return revised;
+}
+
 /** Revising is the explicit request to detach and later publish a new set of issues, never a retry. */
 export async function reviseDraftPublication(database: Knex, draftId: string, userId: string): Promise<{ previousStatus: string; issuesDetached: number }> {
   return database.transaction(async trx => {
     const draft = await ownedDraft(trx, draftId, userId);
-    if (!RE_FINALIZABLE_STATUSES.includes(draft.status)) throw new DraftPublicationError(400,
-      `Cannot revise draft with status '${draft.status}'. Allowed statuses: ${RE_FINALIZABLE_STATUSES.join(', ')}`);
-    const context = parseContextConfig(draft.context_config);
-    const stopped = draft.status === 'failed' && typeof context.restPublicationAttempt === 'string' &&
-      context.restPublicationAttempt.length > 0 && context.restPublicationStopped === context.restPublicationAttempt;
-    if (context.publication != null || (hasRestPublicationMarker(context) && !stopped)) uncertainPublication();
+    const revised = prepareRevisionContext(draft);
     const raw = typeof draft.plan_json === 'string' ? JSON.parse(draft.plan_json) : draft.plan_json;
     const planJson = Array.isArray(raw) ? JSON.stringify(withoutIssueReferences(raw)) : draft.plan_json;
     const issuesDetached = await trx('plan_issues').where({ draft_id: draftId }).delete();
     await trx('task_drafts').where({ draft_id: draftId }).update({
-      status: 'review', plan_json: planJson, context_config: JSON.stringify(withoutPublicationResults(context)), updated_at: trx.fn.now(),
+      status: 'review', plan_json: planJson, context_config: JSON.stringify(revised), updated_at: trx.fn.now(),
     });
     return { previousStatus: draft.status, issuesDetached };
   });
