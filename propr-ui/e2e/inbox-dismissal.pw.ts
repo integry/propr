@@ -368,6 +368,18 @@ async function stubTaskGroups(page: Page, groups: Record<string, ReturnType<type
     const tasks = Object.values(groups).find(runs => runs.some(run => run.id === runId)) ?? [];
     return route.fulfill({ json: { tasks, total: tasks.length ? 1 : 0, offset: 0, limit: 1, totalRuns: tasks.length } });
   });
+  await page.route(/\/api\/tasks\/feed-state\?/, route => {
+    const params = new URL(route.request().url()).searchParams;
+    const repository = params.get('repository');
+    const ids = (params.get('ids') ?? '').split(',');
+    const states = ids.flatMap(anchorId => {
+      const runs = Object.values(groups).find(group => group.some(run => run.id === anchorId && run.repository === repository));
+      const head = runs?.[0];
+      return head ? [{ anchorId, headId: head.id, repository, status: head.status, prNumber: head.prNumber, issueNumber: null,
+        merged: false, planIssueStatus: null, reviewOutcome: null }] : [];
+    });
+    return route.fulfill({ json: { states } });
+  });
   return reads;
 }
 

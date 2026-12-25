@@ -1060,6 +1060,21 @@ export interface ExtensionSelection {
   revision: number;
 }
 
+/** Bounded current local task state for requested, visible repository runs. Missing entries are unverified. */
+export interface FeedTaskStates {
+  states: Array<{
+    anchorId: string;
+    repository: string;
+    headId: string;
+    status: string;
+    prNumber: number | null;
+    issueNumber: number | null;
+    merged: boolean;
+    planIssueStatus: string | null;
+    reviewOutcome: "clean" | "findings" | "reviewer_failed" | null;
+  }>;
+}
+
 /** What a rollback from the running version does to the database. */
 export type FlyRollbackDatabase = {
   kind: "compatible";
@@ -3724,6 +3739,14 @@ export interface CostExportQuery {
   repository?: string;
   /** Comma-separated list of `day`, `repository`, `agent`, `model`, `reasoning_level`, `execution_type`, `outcome`, `runner`, `compute_cost_source`; defaults to `day`. */
   group_by?: string;
+}
+
+/** Query parameters of `getFeedTaskStates`. */
+export interface FeedTaskStatesQuery {
+  /** One configured, accessible repository; all is not accepted. */
+  repository: string;
+  /** Comma-separated run IDs; one to twenty. */
+  ids: string;
 }
 
 /** Query parameters of `getInstanceDatabaseExport`. */

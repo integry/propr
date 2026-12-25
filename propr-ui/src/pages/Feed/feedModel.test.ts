@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { notificationSchema } from '@propr/shared';
-import type { TaskGroup } from '../../components/TaskList/types';
+import type { FeedTaskState } from './feedAttention';
 import { attentionKeys, attentionRequest, currentTaskAttention, UNVERIFIED } from './feedAttention';
 import { feedDayLabel, groupFeedEvents, matchesFeedGroup } from './feedModel';
 
@@ -36,21 +36,20 @@ describe('Feed subjects and current decisions', () => {
   it('uses the current task group, suppresses old failures after success or merge, and keeps read attention', () => {
     const [feed] = groupFeedEvents([notificationSchema.parse({ ...event('retry', latest, 'old', 'demo/project', 7), readAt: latest })]);
     const request = attentionRequest(feed)!;
-    const group: TaskGroup = { key: 'demo/project:7', repoOwner: 'demo', repoName: 'project', tasks: [
-      { id: 'new', repository: 'demo/project', prNumber: 7, status: 'failed', createdAt: latest },
-      { id: 'old', repository: 'demo/project', prNumber: 7, status: 'failed', createdAt: older },
-    ] };
+    const group: FeedTaskState = { anchorId: 'old', headId: 'new', repository: 'demo/project', prNumber: 7, issueNumber: 7, status: 'failed', merged: false, planIssueStatus: null, reviewOutcome: null };
     const active = currentTaskAttention(request, group);
     expect(active).toMatchObject({ attention: true, taskId: 'new' });
     expect(attentionKeys([feed], new Map([[feed.key, active]])).has(feed.key)).toBe(true);
     expect(feed.unread).toBe(0);
-    group.tasks[0].status = 'completed';
+    group.status = 'completed';
     expect(currentTaskAttention(request, group).attention).toBe(false);
-    group.tasks[0].reviewOutcome = 'findings';
+    group.reviewOutcome = 'findings';
     expect(currentTaskAttention(request, group).attention).toBe(true);
-    group.tasks[0].prState = 'merged';
+    group.planIssueStatus = 'closed';
+    expect(currentTaskAttention(request, group).attention).toBe(true);
+    group.merged = true;
     expect(currentTaskAttention(request, group).attention).toBe(false);
-    group.tasks[0].repository = 'demo/other';
+    group.repository = 'demo/other';
     expect(currentTaskAttention(request, group)).toBe(UNVERIFIED);
   });
 

@@ -86,4 +86,3 @@ export function FeedEmpty({ view, checking, hasMore }: { view: FeedMode; checkin
     <p className="mt-1 text-sm text-muted">{hasMore ? 'Load more to check older updates.' : 'Try a different filter to see other activity.'}</p>
   </div>;
 }
-

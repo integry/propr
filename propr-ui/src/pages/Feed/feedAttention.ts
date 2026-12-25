@@ -1,5 +1,6 @@
 import type { PlannerDraft } from '../../api/plannerTypes';
-import type { TaskGroup } from '../../components/TaskList/types';
+import type { ProprApi } from '@propr/client';
+export type FeedTaskState = ProprApi.FeedTaskStates['states'][number];
 import { notificationReviewOutcome } from '../inboxUtils';
 import { feedTaskId, type FeedGroup } from './feedModel';
 
@@ -46,28 +47,25 @@ export function attentionRequest(group: FeedGroup): AttentionRequest | null {
     planDecision: latest.actions.includes('approve_execute') || latest.actions.includes('refine') };
 }
 
-function matchesTaskSubject(request: AttentionRequest, group: TaskGroup): boolean {
-  if (!request.taskId || `${group.repoOwner}/${group.repoName}` !== request.repository || !group.tasks.some(task => task.id === request.taskId) || group.tasks.some(task => (task.repository ?? `${task.repositoryOwner}/${task.repositoryName}`) !== request.repository)) return false;
-  if (request.entity === 'pr') return group.tasks.some(task => task.prNumber === request.reference);
-  if (request.entity === 'issue') return group.tasks.some(task => task.issueNumber === request.reference || task.linkedIssueNumber === request.reference);
+function matchesTaskSubject(request: AttentionRequest, state: FeedTaskState): boolean {
+  if (!request.taskId || state.anchorId !== request.taskId || state.repository.trim().toLowerCase() !== request.repository.trim().toLowerCase()) return false;
+  if (request.entity === 'pr') return state.prNumber === request.reference;
+  if (request.entity === 'issue') return state.issueNumber === request.reference;
   return request.entity === 'task';
 }
 
-export function currentTaskAttention(request: AttentionRequest, group: TaskGroup | null): FeedCurrentState {
-  if (!group || !matchesTaskSubject(request, group)) return UNVERIFIED;
-  // The actual grouped Tasks API, not notification occurrence time, decides
-  // which run superseded the old failure or review.
-  const head = group.tasks[0];
-  if (!head || (group.tasks[1] && head.createdAt === group.tasks[1].createdAt)) return UNVERIFIED;
-  const base = { identity: JSON.stringify([request.repository, group.key]), taskId: head.id };
-  if (group.tasks.some(task => task.prState === 'merged') || ['merged', 'closed'].includes(head.planIssueStatus?.toLowerCase() ?? '')) {
-    return { ...base, attention: false, label: 'Merged or closed' };
+export function currentTaskAttention(request: AttentionRequest, state: FeedTaskState | null): FeedCurrentState {
+  if (!state || !matchesTaskSubject(request, state)) return UNVERIFIED;
+  const base = { identity: JSON.stringify([state.repository.trim().toLowerCase(), state.headId]), taskId: state.headId };
+  if (state.merged) return { ...base, attention: false, label: 'Merged' };
+  if (request.entity === 'issue' && ['merged', 'closed'].includes(state.planIssueStatus?.toLowerCase() ?? '')) {
+    return { ...base, attention: false, label: 'Issue merged or closed' };
   }
-  const outcome = taskOutcome(head);
+  const outcome = taskOutcome(state);
   return outcome === UNVERIFIED ? UNVERIFIED : { ...base, ...outcome };
 }
 
-function taskOutcome(head: TaskGroup['tasks'][number]): FeedCurrentState {
+function taskOutcome(head: FeedTaskState): FeedCurrentState {
   switch (head.status) {
     case 'failed': return { attention: true, label: 'Latest run failed' };
     case 'completed':

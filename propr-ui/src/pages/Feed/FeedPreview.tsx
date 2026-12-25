@@ -7,7 +7,7 @@ function matchesPreviewRepository(event: Notification, url: string): boolean {
   const trusted = trustedApplicationPreviewMediaUrl(url);
   if (!trusted || event.target.type === 'system_failure') return false;
   const parts = trusted.split('/');
-  if (`${parts[4]}/${parts[5]}` !== event.target.repository) return false;
+  if (`${parts[4]}/${parts[5]}`.trim().toLowerCase() !== event.target.repository.trim().toLowerCase()) return false;
   const prNumber = event.target.type === 'task' || event.target.type === 'review' || event.target.type === 'pull_request' ? event.target.prNumber : undefined;
   return parts[3] !== 'pulls' || prNumber === undefined || parts[6] === String(prNumber);
 }

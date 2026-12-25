@@ -192,6 +192,12 @@ export const TaskPage = component('TaskPage', z.object({
   totalRuns: z.number().int().optional().describe('With `groupBy=task`: matching runs across all tasks.'),
 }), 'A page of task runs.');
 
+export const FeedTaskStates = component('FeedTaskStates', z.object({ states: z.array(z.object({
+  anchorId: z.string(), repository: z.string(), headId: z.string(), status: z.string(),
+  prNumber: z.number().int().nullable(), issueNumber: z.number().int().nullable(), merged: z.boolean(),
+  planIssueStatus: z.string().nullable(), reviewOutcome: z.enum(['clean', 'findings', 'reviewer_failed']).nullable(),
+})) }), 'Bounded current local task state for requested, visible repository runs. Missing entries are unverified.');
+
 export const ExtensionLibraryInput = component('ExtensionLibraryInput', extensionLibraryInputSchema as unknown as z.ZodType, 'Strict shared v1 library contract: up to 32 servers and 32 skill bundle references. Each item has enabled, optional repositories (owner/repo; empty means every repository) and agents (aliases; empty means every agent) limits, and autoApply (default true; false applies the item only where an automation adds it). Items an installed plugin contributes carry managedBy (plugin id, manifest item name, active, and for OAuth servers the client registration methods the plugin permits at sign-in); their definition is read-only and only enabled, the limits and autoApply can change, and they cannot be added or removed through this route. Local package descriptors accept exact npm or PyPI versions. Operator catalog descriptors accept only immutable catalogId/digest and selected tools/capability; customer commands, arguments, environment and mount paths are rejected.');
 export const ExtensionPackageCheckRequest = component('ExtensionPackageCheckRequest', extensionPackageCheckSchema);
 export const ExtensionPackageCheckResponse = component('ExtensionPackageCheckResponse', z.strictObject({ package: extensionPackageResolutionSchema }));
@@ -302,6 +308,11 @@ export const ListTasksQuery = querySet('ListTasksQuery', z.object({
   task: z.string().optional().describe('With `groupBy=task`: only the task this run belongs to.'),
   assignee: z.string().optional().describe('`all` (default), `me` (the signed-in user), `unassigned`, or comma-separated GitHub logins.'),
   syncAssignees: z.enum(['true', 'false']).optional().describe('With `task`: refresh that run\'s assignees from GitHub first.'),
+}));
+
+export const FeedTaskStatesQuery = querySet('FeedTaskStatesQuery', z.object({
+  repository: z.string().describe('One configured, accessible repository; all is not accepted.'),
+  ids: z.string().describe('Comma-separated run IDs; one to twenty.'),
 }));
 
 export const TaskAssigneesQuery = querySet('TaskAssigneesQuery', z.object({
