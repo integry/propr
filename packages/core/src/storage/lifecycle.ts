@@ -37,6 +37,8 @@ export interface StorageLifecycleOptions {
   waitWarningMs?: number;
   /** How often a waiter probes the gate holder; the first probe waits a full interval. */
   orphanCheckMs?: number;
+  /** Isolated namespaces whose recorded ownership cannot be proven: reclaim only an actually empty, aged gate. */
+  strictEmptyGateReclaim?: boolean;
 }
 
 /** Durable instance policy, registry and audit records, outside repository working copies. */
@@ -137,7 +139,7 @@ export class StorageLifecycle {
         if (Date.now() >= nextOrphanCheck) {
           nextOrphanCheck = Date.now() + orphanCheckMs;
           const why = await this.reclaimAbandonedGate(gate);
-          if (why && await this.takeGate(gate, prepared, true)) {
+          if (why && await this.takeGate(gate, prepared, !this.options.strictEmptyGateReclaim)) {
             console.warn(`[storage] Removed an abandoned storage lifecycle gate: ${why}`);
             break;
           }
@@ -222,6 +224,7 @@ export class StorageLifecycle {
    * replaces it while it is still empty.
    */
   private async reclaimAbandonedGate(gate: string): Promise<string | null> {
+    if (this.options.strictEmptyGateReclaim) return this.reclaimEmptyGate(gate);
     const contents = await this.gateContents(gate);
     if (!contents) return null;
     if (contents.holder) {
@@ -244,6 +247,27 @@ export class StorageLifecycle {
     // Stale leftovers (a half-written record) go by the names seen above; a record written since has another name and keeps the directory.
     for (const file of contents.entries) await fs.unlink(path.join(gate, file)).catch(() => undefined);
     return `it has had no holder record for ${Math.round(age / 60_000)} minutes`;
+  }
+
+  /**
+   * Opt-in conservative ownership boundary: no recorded/unknown holder may
+   * be removed, even if its record is malformed, unreadable or would otherwise
+   * appear abandoned. Only successful observations of an empty aged directory
+   * authorize rmdir. rmdir itself is the atomic last check: a late entry makes
+   * it fail, and no existing entry is ever unlinked here.
+   */
+  private async reclaimEmptyGate(gate: string): Promise<string | null> {
+    try {
+      const observed = await fs.lstat(gate);
+      if (!observed.isDirectory() || Date.now() - observed.mtimeMs < GATE_UNOWNED_GRACE_MS) return null;
+      if ((await fs.readdir(gate)).length) return null;
+      const latest = await fs.lstat(gate);
+      const age = Date.now() - latest.mtimeMs;
+      if (!latest.isDirectory() || latest.dev !== observed.dev || latest.ino !== observed.ino
+        || latest.mtimeMs !== observed.mtimeMs || age < GATE_UNOWNED_GRACE_MS) return null;
+      await fs.rmdir(gate);
+      return `it was empty for ${Math.round(age / 60_000)} minutes`;
+    } catch { return null; } // uncertainty, changed directory, or late entry: leave it alone
   }
 
   /** Releases only the gate this call took: the record is removed under this call's token, so a gate reclaimed and retaken by another process is left alone. */
