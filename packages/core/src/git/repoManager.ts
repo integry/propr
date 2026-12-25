@@ -3,6 +3,8 @@ import { RepositoryPreparationBusyError, withRepositoryPreparation } from './rep
 import { repositoryStorageLifecycle } from '../storage/lifecycle.js';
 import { registerRepositoryCache } from '../storage/registry.js';
 import { SimpleGit } from 'simple-git';
+import type { Knex } from 'knex';
+import { reserveWorktreePath, type WorktreeOwnerFence } from './worktreeAttemptAuthority.js';
 import fs from 'fs-extra';
 import path from 'path';
 import { Octokit } from '@octokit/core';
@@ -14,7 +16,7 @@ import {
     safePruneWorktrees,
     setupWorktreePermissions,
     addToSafeDirectories,
-    getWorktreePath
+    getWorktreePath, getWorktreesRoot
 } from './worktreeOperations.js';
 import {
     addWorktreeWithoutTracking,
@@ -328,33 +330,107 @@ async function fetchReusableBranch(git: SimpleGit, branch: string): Promise<stri
     }
 }
 
+interface IssueWorktreePlan {
+    branchName: string;
+    worktreePath: string;
+}
+
+/** Internal staged caller must carry the fence of its exact admitted attempt. */
+interface IssueWorktreeAuthority {
+    database: Knex;
+    owner: WorktreeOwnerFence;
+}
+type ReservedIssueWorktree = { plan: IssueWorktreePlan; authority: IssueWorktreeAuthority };
+
+function planIssueWorktree(issueInfo: IssueInfo, modelName: CreateWorktreeOptions['modelName']): IssueWorktreePlan {
+    const { issueId, issueTitle, owner, repoName } = issueInfo;
+    const sanitizedTitle = issueTitle.toLowerCase().replace(/[^a-z0-9_-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').substring(0, 25);
+    const randomString = Math.random().toString(36).substring(2, 5);
+    const now = new Date();
+    const shortTimestamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
+    const safeModelName = modelName ? sanitizeGeneratedNameComponent(modelName, 'model') : null;
+    const branchModelPrefix = safeModelName ? `${safeModelName}-` : '';
+    const branchName = `${issueId}/${branchModelPrefix}${sanitizedTitle}-${shortTimestamp}-${randomString}`;
+    const modelSuffix = safeModelName ? `-${safeModelName}` : '';
+    const worktreeDirName = `issue-${issueId}-${shortTimestamp}${modelSuffix}-${randomString}`;
+    return { branchName, worktreePath: getWorktreePath(owner, repoName, worktreeDirName) };
+}
+
 export async function createWorktreeForIssue(localRepoPath: string, issueInfo: IssueInfo, options: CreateWorktreeOptions = {}): Promise<WorktreeResult> {
     assertRepositoryClonePath(localRepoPath, CLONES_BASE_PATH, issueInfo.owner, issueInfo.repoName);
     return repositoryStorageLifecycle.use(() => withRepositoryPreparation(createHooklessGit(localRepoPath),
         () => createWorktreeForIssueInternal(localRepoPath, issueInfo, options)));
 }
 
-async function createWorktreeForIssueInternal(localRepoPath: string, issueInfo: IssueInfo, options: CreateWorktreeOptions): Promise<WorktreeResult> {
-    const { issueId, issueTitle, owner, repoName } = issueInfo;
+async function reserveIssueDestination({ plan, authority }: ReservedIssueWorktree): Promise<void> {
+    if (!await reserveWorktreePath(authority.database, authority.owner, getWorktreesRoot(), plan.worktreePath)) {
+        throw new Error('Issue worktree authority reservation refused; checkout was not acquired');
+    }
+}
+
+/**
+ * Staged ordinary-issue creator boundary, deliberately NOT called by the worker yet.
+ * No environment switch or implicit fallback: a supplied exact attempt fence must
+ * reserve the actual generated path durably before any checkout/clone preparation.
+ * Retain its pin on every failure, as no verified runtime/host release exists here.
+ * Replacement branches need their own audit; never route them through this boundary.
+ */
+export async function createReservedWorktreeForIssue(localRepoPath: string, issueInfo: IssueInfo,
+    options: CreateWorktreeOptions, authority: IssueWorktreeAuthority): Promise<WorktreeResult> {
+    assertRepositoryClonePath(localRepoPath, CLONES_BASE_PATH, issueInfo.owner, issueInfo.repoName);
+    if (authority?.owner?.kind !== 'attempt' || options.reuseBranch) {
+        throw new Error('Reserved worktree creation requires an ordinary issue attempt');
+    }
+    const stagedOptions = { ...options, reuseBranch: null };
+    const reserved = { plan: planIssueWorktree(issueInfo, stagedOptions.modelName),
+        authority: { database: authority.database, owner: { ...authority.owner } } };
+    return repositoryStorageLifecycle.use(async () => {
+        await reserveIssueDestination(reserved);
+        return withRepositoryPreparation(createHooklessGit(localRepoPath), () => createWorktreeForIssueInternal(localRepoPath, issueInfo, stagedOptions, reserved));
+    });
+}
+
+/** Existing directories, including empty ones, and missing-but-registered paths are never reclaimed here. */
+async function assertUnoccupiedIssueDestination(git: SimpleGit, worktreePath: string): Promise<void> {
+    try {
+        await fs.lstat(worktreePath);
+        throw new Error('Reserved issue worktree destination already exists; retained without cleanup');
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    const listing = await git.raw(['worktree', 'list', '--porcelain', '-z']);
+    const foldedPath = worktreePath.toLowerCase();
+    if (listing.split('\0').some(entry => entry.startsWith('worktree ') && path.resolve(entry.slice(9)).toLowerCase() === foldedPath)) {
+        throw new Error('Reserved issue worktree destination already registered; retained without cleanup');
+    }
+}
+
+async function acquireReservedIssueDirectory(git: SimpleGit, reserved?: ReservedIssueWorktree): Promise<void> {
+    if (!reserved) return;
+    // Revalidate the exact fence and canonical path after awaited preparation.
+    // Exclusive mkdir refuses a path that appeared since the first check;
+    // the empty directory is then attached by Git. Never remove a remnant.
+    await reserveIssueDestination(reserved);
+    await assertUnoccupiedIssueDestination(git, reserved.plan.worktreePath);
+    await fs.mkdir(reserved.plan.worktreePath);
+}
+
+async function createWorktreeForIssueInternal(localRepoPath: string, issueInfo: IssueInfo,
+    options: CreateWorktreeOptions, reserved?: ReservedIssueWorktree): Promise<WorktreeResult> {
+    const { issueId, owner, repoName } = issueInfo;
     const { baseBranch = null, octokit = null, modelName = null, startRevision = null, reuseBranch = null } = options;
     assertRepositoryClonePath(localRepoPath, CLONES_BASE_PATH, owner, repoName);
 
-    const sanitizedTitle = issueTitle.toLowerCase().replace(/[^a-z0-9_-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').substring(0, 25);
-    const randomString = Math.random().toString(36).substring(2, 5);
-    const now = new Date();
-    const shortTimestamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
-
-    const safeModelName = modelName ? sanitizeGeneratedNameComponent(modelName, 'model') : null;
-    const branchModelPrefix = safeModelName ? `${safeModelName}-` : '';
-    let branchName = `${issueId}/${branchModelPrefix}${sanitizedTitle}-${shortTimestamp}-${randomString}`;
-    const modelSuffix = safeModelName ? `-${safeModelName}` : '';
-    const worktreeDirName = `issue-${issueId}-${shortTimestamp}${modelSuffix}-${randomString}`;
-    const worktreePath = getWorktreePath(owner, repoName, worktreeDirName);
+    const plan = reserved?.plan ?? planIssueWorktree(issueInfo, modelName);
+    let { branchName } = plan;
+    const { worktreePath } = plan;
 
     try {
         const git: SimpleGit = createHooklessGit(localRepoPath);
 
-        if (await fs.pathExists(worktreePath)) {
+        if (reserved) {
+            await assertUnoccupiedIssueDestination(git, worktreePath);
+        } else if (await fs.pathExists(worktreePath)) {
             logger.warn({ worktreePath, issueId }, 'Worktree path already exists. Removing existing worktree...');
             await cleanupWorktree(localRepoPath, worktreePath, branchName);
         }
@@ -407,6 +483,7 @@ async function createWorktreeForIssueInternal(localRepoPath: string, issueInfo: 
 
         const startPoint = reusedStartPoint ?? await resolveIssueStartPoint(git, issueId, resolvedBaseBranch, startRevision);
 
+        await acquireReservedIssueDirectory(git, reserved);
         await addWorktreeWithoutTracking(
             git,
             worktreePath,
