@@ -85,6 +85,7 @@ export function createUploadAttachmentHandler(deps: UploadAttachmentDeps) {
 
       const attachment = await AttachmentService.processUpload(req.file as MulterFile, req.params.id, {
         tempRoot: deps.tempRoot,
+        draftOwnerId: typeof ownership.draft?.user_id === 'string' ? ownership.draft.user_id : req.user!.id,
         fullTextRequired: true,
         planImport: parseExistingContextConfig(ownership.draft?.context_config as TaskDraftConfig | string | null)?.mode === 'import',
       });
@@ -127,7 +128,8 @@ export function createDeleteAttachmentHandler(deps: DeleteAttachmentDeps) {
       const ownership = await deps.verifyOwnership(req.params.id, req.user!.id);
       if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
 
-      await AttachmentService.deleteAttachment(req.params.id, req.params.attachmentId);
+      const ownerId = typeof ownership.draft?.user_id === 'string' ? ownership.draft.user_id : req.user!.id;
+      await AttachmentService.deleteAttachment(req.params.id, req.params.attachmentId, ownerId);
       res.status(204).send();
     } catch (error) {
       console.error('Delete attachment error:', error);

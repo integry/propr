@@ -3,6 +3,7 @@ import fs from 'fs-extra';
 import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 import { db } from '../db/connection.js';
+import { replayableTransaction } from '../db/sqliteRetry.js';
 import type { Logger } from 'pino';
 import { decodeUploadedText } from './attachmentText.js';
 import { fetchRemoteImage } from './remoteImageFetch.js';
@@ -207,6 +208,8 @@ export interface ProcessUploadOptions {
   fullTextRequired?: boolean;
   storageRoot?: string;
   tempRoot?: string;
+  /** Owner of the draft verified by the planner handler. */
+  draftOwnerId?: string;
   persistAttachment?: (draftId: string, attachment: Attachment) => Promise<void>;
 }
 
@@ -266,24 +269,43 @@ function isBinaryType(mimetype: string, ext: string): boolean {
   return binaryExtensions.includes(ext);
 }
 
-async function persistAttachment(draftId: string, attachment: Attachment): Promise<void> {
-  const draft = await db('task_drafts').where({ draft_id: draftId }).first();
-  if (!draft) throw new Error('Draft not found');
-
-  let currentAttachments: Attachment[] = [];
-  if (typeof draft.attachments === 'string') {
-    try { currentAttachments = JSON.parse(draft.attachments); } catch { currentAttachments = []; }
-  } else if (Array.isArray(draft.attachments)) {
-    currentAttachments = draft.attachments;
+function parseDraftAttachments(raw: unknown): Attachment[] {
+  if (typeof raw === 'string') {
+    try { return JSON.parse(raw); } catch { return []; }
   }
+  return Array.isArray(raw) ? raw : [];
+}
 
-  const updated = await db('task_drafts')
-    .where({ draft_id: draftId })
-    .update({
-      attachments: JSON.stringify([...currentAttachments, attachment]),
-      updated_at: db.fn.now()
+/**
+ * Serialize the list read and write in SQLite's immediate transaction. The
+ * callback does only SQL/pure list work, so the retry layer may replay it.
+ * Files must not be changed before the metadata commit is known to succeed.
+ */
+async function changeDraftAttachments<T>(
+    draftId: string,
+    ownerId: string | undefined,
+    change: (current: Attachment[]) => { attachments: Attachment[]; result: T },
+): Promise<T> {
+  return db.transaction(async (trx): Promise<T> => {
+    const draftQuery = trx('task_drafts').where({ draft_id: draftId });
+    if (ownerId !== undefined) draftQuery.andWhere({ user_id: ownerId });
+    const draft = await draftQuery.clone().first('attachments');
+    if (!draft) throw new Error('Draft not found');
+    const changed = change(parseDraftAttachments(draft.attachments));
+    const updated = await draftQuery.update({
+      attachments: JSON.stringify(changed.attachments),
+      updated_at: trx.fn.now(),
     });
-  if (updated !== 1) throw new Error('Draft was removed while saving the attachment');
+    if (updated !== 1) throw new Error('Draft not found');
+    return changed.result;
+  }, replayableTransaction());
+}
+
+async function persistAttachment(draftId: string, attachment: Attachment, ownerId?: string): Promise<void> {
+  await changeDraftAttachments(draftId, ownerId, current => ({
+    attachments: [...current, attachment],
+    result: undefined,
+  }));
 }
 
 export class AttachmentService {
@@ -319,7 +341,12 @@ export class AttachmentService {
       }
 
       await fs.ensureDir(draftDir);
-      finalPath = path.join(draftDir, `${fileId}${isImage ? '.webp' : ext || '.txt'}`);
+      const candidatePath = path.join(draftDir, `${fileId}${isImage ? '.webp' : ext || '.txt'}`);
+      // Reserve the generated path exclusively. If it already exists, neither
+      // processing nor rollback is authorized to overwrite/remove that file.
+      const fd = await fs.open(candidatePath, 'wx');
+      finalPath = candidatePath;
+      await fs.close(fd);
       let tokenEstimate = 0;
       let fileSize = 0;
 
@@ -347,7 +374,8 @@ export class AttachmentService {
         tokenEstimate,
         type: isImage ? 'image' : 'text'
       };
-      await (options.persistAttachment ?? persistAttachment)(safeDraftId, attachment);
+      if (options.persistAttachment) await options.persistAttachment(safeDraftId, attachment);
+      else await persistAttachment(safeDraftId, attachment, options.draftOwnerId);
       return attachment;
     } catch (error) {
       if (finalPath) await fs.remove(finalPath).catch(() => undefined);
@@ -357,38 +385,24 @@ export class AttachmentService {
     }
   }
 
-  static async deleteAttachment(draftId: string, attachmentId: string): Promise<void> {
-    if (!db) {
-      throw new Error('Database not available');
-    }
+  static async deleteAttachment(draftId: string, attachmentId: string, ownerId?: string): Promise<void> {
+    if (!db) throw new Error('Database not available');
 
-    const draft = await db('task_drafts').where({ draft_id: draftId }).first();
-    if (!draft) {
-      throw new Error('Draft not found');
-    }
+    const detached = await changeDraftAttachments(draftId, ownerId, current => {
+      const attachment = current.find(a => a.id === attachmentId);
+      if (!attachment) throw new Error('Attachment not found');
+      const attachments = current.filter(a => a.id !== attachmentId);
+      return {
+        attachments,
+        // A legacy duplicate path that is still listed must remain readable.
+        result: attachments.some(a => a.storedPath === attachment.storedPath) ? undefined : attachment,
+      };
+    });
 
-    let attachments: Attachment[] = [];
-    if (typeof draft.attachments === 'string') {
-      try { attachments = JSON.parse(draft.attachments); } catch { attachments = []; }
-    } else if (Array.isArray(draft.attachments)) {
-      attachments = draft.attachments;
-    }
-    const attachment = attachments.find(a => a.id === attachmentId);
-
-    if (!attachment) {
-      throw new Error('Attachment not found');
-    }
-
-    const filePath = path.join(process.cwd(), attachment.storedPath);
-    await fs.remove(filePath);
-
-    const updatedAttachments = attachments.filter(a => a.id !== attachmentId);
-    await db('task_drafts')
-      .where({ draft_id: draftId })
-      .update({
-        attachments: JSON.stringify(updatedAttachments),
-        updated_at: db.fn.now()
-      });
+    // A failed/rolled-back DB write leaves the file intact. Once committed, a
+    // concurrent upload cannot restore the removed entry, and unlink failure
+    // can at worst leave an unlisted file (never a broken visible attachment).
+    if (detached) await fs.remove(path.join(process.cwd(), detached.storedPath));
   }
 
   static async getAttachmentContent(storedPath: string): Promise<Buffer> {
