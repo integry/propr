@@ -9,8 +9,9 @@ import { deleteTask, followupTask, stopTask } from "./tasks.js";
 import { getPlugin, pluginPath } from "./plugins.js";
 import { runnerPath, setRunnerLimit } from "./runners.js";
 import { deleteCategory, deleteTodo, getTodo, updateCategory, updateTodo } from "./todos.js";
-import { checkAgentHealth, deleteAgent, setAgentEnabled, setAgentRuntime } from "./agents.js";
+import { addAgent, checkAgentHealth, deleteAgent, setAgentEnabled, setAgentRuntime } from "./agents.js";
 import { enrollRelayToken, listRelayTokens, revokeRelayToken } from "./relay.js";
+import { listRepositoryEvents, waitRepositoryEvents } from "./repositoryEvents.js";
 import { deleteSyntheticAgent } from "./syntheticPools.js";
 import { encodeId, requireNonBlankId } from "../utils/identifiers.js";
 
@@ -35,6 +36,9 @@ test("individual API wrappers reject empty and blank IDs without touching the fa
     id => getPlugin(id, options), id => setRunnerLimit(id, 1, options),
     id => getTodo(id, client), id => updateTodo(id, { isCompleted: true }, client), id => deleteTodo(id, client),
     id => updateCategory(id, { name: "renamed" }, client), id => deleteCategory(id, client),
+    id => addAgent({ alias: id, type: "codex", models: ["fixture-model"] }, client),
+    id => listRepositoryEvents({ repository: "acme/app", planId: id }, options),
+    id => waitRepositoryEvents({ repository: "acme/app", planId: id, timeoutSeconds: 0 }, options),
     id => deleteAgent(id, client), id => setAgentEnabled(id, true, client), id => setAgentRuntime(id, "local", client),
     id => checkAgentHealth(id, client), id => deleteSyntheticAgent(id, client),
   ];

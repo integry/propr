@@ -202,6 +202,7 @@ export async function addAgent(
   options: AddAgentOptions,
   client?: ApiClient
 ): Promise<SaveAgentsResponse> {
+  requireNonBlankId(options.alias, "Agent alias");
   const apiClient = client ?? (await createApiClient());
 
   // Fetch existing agents

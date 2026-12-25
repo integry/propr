@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -7,6 +7,9 @@ import { Command, CommanderError } from "commander";
 import { createAgentCommand } from "./agentCommands.js";
 import { createAgentPoolCommand } from "./agentPoolCommands.js";
 import { createAutomationCommand } from "./automationCommands.js";
+import { createDeployCommand } from "./deployFly.js";
+import { createEventsCommand } from "./eventCommands.js";
+import { createTunnelCommand } from "./tunnelCommand.js";
 import { createGoalCommand } from "./goalCommands.js";
 import { createHandoffsCommand } from "./handoffCommands.js";
 import { createPrCommand } from "./prCommands.js";
@@ -118,6 +121,8 @@ test("all explicitly declared positional IDs and ID options reject empty/blank w
     [createAgentCommand, id => ["set", "agent-1", "--runtime", id]],
     [createAgentCommand, id => ["add", "alias", "--runtime", id]],
     [createAgentPoolCommand, id => ["delete", id]],
+    [createEventsCommand, id => ["list", "--project", "acme/app", "--plan", id]],
+    [createEventsCommand, id => ["wait", "--project", "acme/app", "--plan", id]],
     [createLogCommand, id => ["list", "--draft", id]],
     [createLogCommand, id => ["list", "--agent", id]],
     ...["get", "complete", "delete"].map(name => [createTodoCommand, (id: string) => [name, id]] as const),
@@ -170,4 +175,43 @@ test("a valid opaque ID stays intact, and omitted task inspection/list IDs still
   assert.equal(inspect.exitCode, 0);
   assert.equal(inspect.requests[0].url.pathname, "/api/tasks");
   assert.equal(JSON.parse(inspect.stdout).kind, "task-list");
+});
+
+
+test("explicit deploy, tunnel and runner identity options reject blanks during option parsing only", () => {
+  // Deliberately never invoke these commands' actions, including for the valid
+  // and omitted cases: no deploy, tunnel, local runner or service is started.
+  const cases: Array<readonly [() => Command, string, string, string[]]> = [
+    ...["machine", "installation", "instance-id"].map(flag => [() => createDeployCommand().commands.find(command => command.name() === "fly")!, flag, flag.replace(/-([a-z])/g, (_, char) => char.toUpperCase()), ["--app", "fixture-app"]] as const),
+    [createTunnelCommand, "instance-id", "instanceId", ["setup"]],
+    [() => createRunnerCommand().commands.find(command => command.name() === "run")!, "instance", "instance", []],
+  ];
+  for (const [factory, flag, key, initial] of cases) {
+    for (const blank of ["", " \t "]) {
+      const output: string[] = [];
+      const command = factory().exitOverride().configureOutput({ writeErr: text => output.push(text) });
+      assert.throws(() => command.parseOptions([...initial, `--${flag}`, blank]), (error: unknown) => error instanceof CommanderError && error.exitCode === 1);
+      assert.match(output.join(""), /must not be empty or whitespace-only/);
+    }
+    const omitted = factory();
+    omitted.parseOptions(initial);
+    assert.equal(omitted.getOptionValue(key), undefined);
+    const valid = factory();
+    valid.parseOptions([...initial, `--${flag}`, "opaque-ID"]);
+    assert.equal(valid.getOptionValue(key), "opaque-ID");
+  }
+});
+
+test("agent add from JSON refuses a blank alias before retrieving the agent list", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "propr-blank-agent-file-"));
+  const file = join(dir, "agent.json");
+  try {
+    for (const alias of ["", " \t "]) {
+      writeFileSync(file, JSON.stringify({ alias, type: "codex", models: ["fixture-model"] }));
+      const result = await invoke(createAgentCommand, ["add", "--file", file, "--json"]);
+      assert.notEqual(result.exitCode, 0);
+      assert.match(result.stderr, /Agent alias must not be empty or whitespace-only/);
+      assert.equal(result.requests.length, 0);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

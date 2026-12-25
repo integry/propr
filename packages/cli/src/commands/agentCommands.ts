@@ -7,6 +7,7 @@
 
 import { Command } from "commander";
 import { identifierArgument, parseIdentifier } from "../utils/identifierArguments.js";
+import { requireNonBlankId } from "../utils/identifiers.js";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -311,7 +312,7 @@ Examples:
                 if (!AGENT_ADD_FILE_KEYS.has(key)) console.error(`Warning: Unknown agent configuration key ${JSON.stringify(key)} ignored`);
               }
 
-              alias = jsonConfig.alias;
+              alias = requireNonBlankId(jsonConfig.alias, "Agent alias");
               type = jsonConfig.type.toLowerCase();
               models = jsonConfig.models;
               defaultModel = jsonConfig.defaultModel;
