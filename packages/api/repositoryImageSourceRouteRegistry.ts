@@ -9,5 +9,7 @@ export function repositoryImageSourceRouteEntries(routes: ReturnType<typeof crea
     ['get', path, requireManageRuntime, requireHumanBrowserSession, limit, routes.readImageSource],
     ['get', path + '/decision', requireManageRuntime, requireHumanBrowserSession, limit, routes.readImageSourceDecision],
     ['post', path + '/decision', requireManageRuntime, requireHumanBrowserSession, limit, routes.decideImageSource],
+    ['get', path + '/artifact-decision', requireManageRuntime, requireHumanBrowserSession, limit, routes.readArtifactDecision],
+    ['post', path + '/artifact-decision', requireManageRuntime, requireHumanBrowserSession, limit, routes.decideArtifact],
   ];
 }

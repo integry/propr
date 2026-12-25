@@ -110,6 +110,8 @@ const managementRequests = [
   ['GET', '/api/agent-runtime/repository-image-sources/m1'],
   ['GET', '/api/agent-runtime/repository-image-sources/m1/decision'],
   ['POST', '/api/agent-runtime/repository-image-sources/m1/decision'],
+  ['GET', '/api/agent-runtime/repository-image-sources/m1/artifact-decision'],
+  ['POST', '/api/agent-runtime/repository-image-sources/m1/artifact-decision'],
   ['GET', '/api/agent-runtime/packages'],
   ['POST', '/api/agent-runtime/packages/verify'],
   ['GET', '/api/agents/codex/images'],

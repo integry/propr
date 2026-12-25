@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign, randomUUID } from 'node:crypto';
 import { after, test } from 'node:test';
 import type { AddressInfo } from 'node:net';
 import express from 'express';
 import knex from 'knex';
 import { closeConnection } from '@propr/core';
 import { up, down } from '../../core/src/db/migrations/20261225000000_repository_image_source_decisions.js';
+import { up as upArtifact, down as downArtifact } from '../../core/src/db/migrations/20261225010000_repository_image_artifact_decisions.js';
+import { canonicalReceipt, readArtifactTrust } from '../services/repositoryImageArtifactReceipt.js';
+import type { TrustConfig, Payload } from '../services/repositoryImageArtifactSchemas.js';
 import { inspectImageSource, ImageSourceError, type ImageMonitor } from '../services/repositoryImageSource.js';
 import { proveImageSourceAccess } from '../services/repositoryImageSourceAccess.js';
 import type { Request } from 'express';
@@ -103,13 +106,14 @@ async function setup() {
   const setMonitors = (items: ImageMonitor[]) => database('system_configs').insert({
     key: 'repos_to_monitor', value: JSON.stringify(items),
   }).onConflict('key').merge();
-  await setMonitors([monitor]); await up(database);
+  await setMonitors([monitor]); await up(database); await upArtifact(database);
   let onInspect = async () => {}; let allowed = true; let f: Fixture = {}; let count = 0; let userRepoId = '12'; let userNode = 'node-repo';
-  const routes = createRepositoryImageSourceRoutes({ database, frontendUrl: 'https://ui.test.invalid',
+  let trust: TrustConfig | undefined;
+  const routes = createRepositoryImageSourceRoutes({ database, loadArtifactTrust: () => trust, frontendUrl: 'https://ui.test.invalid',
     proveAccess: async () => { if (!allowed) throw new ImageSourceError(403, "User repo grant revoked"); return { repositoryId: userRepoId, repositoryNodeId: userNode }; },
     inspect: async (m, identity) => { count++; const r = await inspectImageSource(m, identity, github(f).client); await onInspect(); return r; },
   });
-  const app = express(); app.use(express.json());
+  const app = express(); app.use(express.json({ limit: '1mb' }));
   app.use((req, _res, next) => {
     req.authenticationMethod = (req.header('method') ?? 'session') as typeof req.authenticationMethod;
     req.user = { id: req.header('who') ?? '13' } as Express.User;
@@ -126,7 +130,7 @@ async function setup() {
       headers: { 'content-type': 'application/json', origin: 'https://ui.test.invalid', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: r.status, data: await r.json() };
   };
-  return { req, database, setMonitors, inspections: () => count, fixture: (v: Fixture) => { f = v; },
+  return { req, database, setMonitors, trust: (v: TrustConfig | undefined) => { trust = v; }, inspections: () => count, fixture: (v: Fixture) => { f = v; },
     during: (fn: typeof onInspect) => { onInspect = fn; }, repoAccess: (v: boolean) => { allowed = v; }, userIdentity: (id: string, node = "node-repo") => { userRepoId = id; userNode = node; },
     close: async () => { await new Promise<void>((ok, fail) => server.close(e => e ? fail(e) : ok())); await database.destroy(); } };
 }
@@ -258,4 +262,128 @@ test('user identity proof uses a fresh OAuth-token request and refuses redirecte
   await assert.rejects(proveImageSourceAccess(request, monitor.name, client), { status: 403 });
   revoked = true;
   await assert.rejects(proveImageSourceAccess(request, monitor.name, client), { status: 403 });
+});
+
+const output = '/artifact-decision';
+const sha256 = (n: string) => 'sha256:' + n.repeat(64);
+function imageObjects(label: string) {
+  const bytes = Buffer.from(JSON.stringify({ architecture: 'amd64', os: 'linux', rootfs: { type: 'layers', diff_ids: [] }, config: { Labels: { fixture: label } } }));
+  const digest = (b: Buffer) => 'sha256:' + createHash('sha256').update(b).digest('hex');
+  const manifest = Buffer.from(JSON.stringify({ schemaVersion: 2, mediaType: 'application/vnd.oci.image.manifest.v1+json',
+    config: { mediaType: 'application/vnd.oci.image.config.v1+json', size: bytes.length, digest: digest(bytes) }, layers: [] }));
+  return { manifestDigest: digest(manifest), imageId: digest(bytes),
+    proof: { manifestBase64: manifest.toString('base64'), configBase64: bytes.toString('base64') } };
+}
+
+function controller() {
+  const keys = generateKeyPairSync('ed25519');
+  const base = imageObjects('effective-base'), output = imageObjects('output');
+  const scope = {
+    instanceScope: randomUUID(), runner: 'docker' as const, platform: 'linux/amd64' as const,
+    baseManifestDigest: base.manifestDigest, baseImageId: base.imageId, builderPolicyDigest: sha256('3'),
+  };
+  const trust = { ...scope, publicKey: keys.publicKey.export({ type: 'spki', format: 'pem' }).toString() };
+  function command(source: Awaited<ReturnType<typeof inspectImageSource>>, overrides: Partial<Payload> = {}) {
+    const payload: Payload = {
+      version: 1, ...scope, monitoredRepositoryId: source.monitoredRepositoryId, repositoryId: source.repositoryId,
+      repositoryNodeId: source.repositoryNodeId, installationId: source.installationId, baseBranch: source.baseBranch,
+      sourceGeneration: 1, artifactGenerationFence: 0, sourceKey: source.sourceKey, sourceDigest: source.sourceDigest,
+      approvedCommit: source.commit, approvedTree: source.tree, approvedBlob: source.blob,
+      context: 'dockerfile-only', contextDigest: source.sourceDigest, artifactManifestDigest: output.manifestDigest, artifactImageId: output.imageId, ...overrides,
+    };
+    return { action: 'accept', expectedGeneration: payload.artifactGenerationFence, outputManifestDigest: payload.artifactManifestDigest,
+      outputImageId: payload.artifactImageId, proof: { base: base.proof, output: output.proof }, receipt: { payload, signature: sign(null, canonicalReceipt(payload), keys.privateKey).toString('base64') } };
+  }
+  return { trust, command };
+}
+async function approvedSource(h: Awaited<ReturnType<typeof setup>>) {
+  const source = (await h.req()).data.source;
+  assert.equal((await h.req('/decision', { action: 'approve', expectedGeneration: 0, sourceKey: source.sourceKey })).status, 200);
+  return source as Awaited<ReturnType<typeof inspectImageSource>>;
+}
+
+test('operator trust must be configured and pin an Ed25519 public key, immutable base, platform and builder policy', () => {
+  const { trust } = controller();
+  const read = (config: unknown) => readArtifactTrust({ PROPR_REPOSITORY_IMAGE_ARTIFACT_TRUST: JSON.stringify(config) });
+  assert.equal(readArtifactTrust({}), undefined);
+  assert.deepEqual(read(trust), trust);
+  assert.equal(read({ ...trust, baseImageId: 'image:latest' }), undefined);
+  assert.equal(read({ ...trust, runner: 'remote' }), undefined);
+  assert.equal(read({ ...trust, publicKey: 'not a key' }), undefined);
+  assert.equal(read({ ...trust, publicKey: generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString() }), undefined);
+});
+
+test('artifact approval requires exact cryptographic receipt, explicit immutable output and independent admin consent', async () => {
+  const h = await setup();
+  const c = controller();
+  try {
+    const source = await approvedSource(h);
+    const command = c.command(source);
+    assert.equal((await h.req(output, command)).status, 503);
+    h.trust(c.trust);
+    assert.equal((await h.req(output, controller().command(source))).status, 409);
+    assert.equal((await h.req(output, { ...command, outputImageId: sha256('a') })).status, 400);
+    assert.equal((await h.req(output, { ...command, proof: { ...command.proof, output: command.proof.base } })).status, 409);
+    assert.equal((await h.req(output, { ...command, proof: { ...command.proof, base: { ...command.proof.base, configBase64: command.proof.output.configBase64 } } })).status, 409);
+    assert.equal((await h.req(output, { ...command, receipt: { ...command.receipt, payload: { ...command.receipt.payload, artifactImageId: sha256('a') } }, outputImageId: sha256('a') })).status, 409);
+    for (const change of [
+      { baseImageId: sha256('9') }, { baseManifestDigest: sha256('9') }, { platform: 'linux/arm64' as const },
+      { instanceScope: randomUUID() }, { builderPolicyDigest: sha256('9') }, { repositoryId: '22' },
+      { repositoryNodeId: 'other' }, { installationId: '55' }, { sourceGeneration: 2 },
+      { sourceDigest: 'a'.repeat(64) }, { contextDigest: 'a'.repeat(64) }, { approvedCommit: 'a'.repeat(40) },
+      { approvedTree: 'a'.repeat(40) }, { approvedBlob: 'a'.repeat(40) }, { baseBranch: 'other' },
+    ]) assert.equal((await h.req(output, c.command(source, change))).status, 409);
+    assert.equal((await h.req(output, command, { method: 'github_bearer' })).status, 403);
+    assert.equal((await h.req(output, command, { who: '19' })).status, 403);
+    assert.equal((await h.req(output, command, { origin: 'https://other.invalid' })).status, 403);
+    const results = await Promise.all([h.req(output, command), h.req(output, command)]);
+    assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
+    const record = (await h.req(output)).data;
+    assert.equal(record.lastDecision, 'accept'); assert.equal(record.authorizesBuildOrLaunch, false);
+    assert.equal(record.sourceGeneration, 1);
+    const stored = await h.database('repository_image_artifact_decisions').first();
+    assert.deepEqual(JSON.parse(stored.receipt), command.receipt);
+    assert.match(stored.controller_key_fingerprint, /^[0-9a-f]{64}$/);
+    // Revocation is available without GitHub or the controller, and signed receipts cannot be replayed across its generation.
+    h.trust(undefined); h.repoAccess(false);
+    assert.equal((await h.req(output, { action: 'revoke', expectedGeneration: 1 })).status, 200);
+    h.trust(c.trust); h.repoAccess(true);
+    assert.equal((await h.req(output, { ...command, expectedGeneration: 2 })).status, 409);
+    assert.equal((await h.req(output, c.command(source, { artifactGenerationFence: 2 }))).status, 200);
+    assert.deepEqual((await h.database('repository_image_artifact_decisions').orderBy('generation')).map(r => r.action), ['accept', 'revoke', 'accept']);
+  } finally { await h.close(); }
+});
+
+test('source revocation, source drift, user demotion/access and controller replacement fence output approval', async () => {
+  const h = await setup();
+  const c = controller();
+  try {
+    const source = await approvedSource(h); h.trust(c.trust);
+    const command = c.command(source);
+    h.fixture({ content: Buffer.from('new recipe') });
+    assert.equal((await h.req(output, command)).status, 409);
+    h.fixture({});
+    h.during(async () => { h.trust(controller().trust); });
+    assert.equal((await h.req(output, command)).status, 409);
+    h.trust(c.trust);
+    h.during(async () => { h.repoAccess(false); });
+    assert.equal((await h.req(output, command)).status, 403);
+    h.repoAccess(true);
+    h.during(async () => { await h.database('instance_members').where({ github_user_id: '13' }).update({ role: 'member' }); });
+    assert.equal((await h.req(output, command)).status, 403);
+    await h.database('instance_members').update({ role: 'admin' });
+    h.during(async () => { assert.equal((await h.req('/decision', { action: 'revoke', expectedGeneration: 1 })).status, 200); });
+    assert.equal((await h.req(output, command)).status, 409);
+    assert.deepEqual(await h.database('repository_image_artifact_decisions'), []);
+  } finally { await h.close(); }
+});
+
+test('rollback preserves nonempty output approval and revocation history', async () => {
+  const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  try {
+    await upArtifact(database); await downArtifact(database); await upArtifact(database);
+    await database('repository_image_artifact_decisions').insert({ monitored_id: 'm', generation: 1, action: 'revoke', actor_id: '13' });
+    await assert.rejects(downArtifact(database), /Cannot roll back/);
+    assert.equal((await database('repository_image_artifact_decisions').first()).generation, 1);
+  } finally { await database.destroy(); }
 });
