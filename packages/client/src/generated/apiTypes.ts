@@ -3036,6 +3036,46 @@ export interface RepositoryEventWait {
   timeoutSeconds: number;
 }
 
+export interface RepositoryImageSourceDecision {
+  generation: number;
+  lastDecision: "approve" | "revoke" | null;
+  actorId: string | null;
+  decidedAt: string | null;
+  authorizesBuildOrLaunch: false;
+}
+
+export type RepositoryImageSourceDecisionInput = {
+  action: "approve";
+  expectedGeneration: number;
+  sourceKey: string;
+} | {
+  action: "revoke";
+  expectedGeneration: number;
+};
+
+export interface RepositoryImageSourceInspection {
+  generation: number;
+  lastDecision: "approve" | "revoke" | null;
+  actorId: string | null;
+  decidedAt: string | null;
+  authorizesBuildOrLaunch: false;
+  matchesLastSourceApproval: boolean;
+  source: {
+    repositoryId: string;
+    installationId: string;
+    baseBranch: string;
+    monitoredRepositoryId: string;
+    repository: string;
+    path: ".propr/Dockerfile";
+    commit: string;
+    tree: string;
+    blob: string;
+    sourceDigest: string;
+    sourceKey: string;
+    reviewUrl: string;
+  };
+}
+
 /** A pending runner, its new one-time enrolment token and how its machine joins with it. */
 export interface RotatedRunnerEnrolmentToken {
   runner: RemoteRunner;
