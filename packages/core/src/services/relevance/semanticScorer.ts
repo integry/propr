@@ -1,6 +1,6 @@
 import logger from '../../utils/logger.js';
 import { Agent } from '../../agents/types.js';
-import { loadFileSummaries, loadDirectorySummaries, FileSummaryRow, DirectorySummaryRow } from './contextBuilder.js';
+import { loadSummaryContextRows, summaryFallbackNotice, FileSummaryRow, DirectorySummaryRow } from './contextBuilder.js';
 import { logSummarizationCall } from './summaryMinerMetrics.js';
 import { catalogModel } from '../../config/modelCatalogView.js';
 import { persistLlmLog, createLlmLogFromAnalysis } from '../../utils/llmLogger.js';
@@ -103,7 +103,7 @@ function resolvedSemanticModel(
  * Uses AI-generated summaries to semantically score files based on the user's request.
  *
  * This function handles large repositories by processing summaries in chunks:
- * 1. Loads ALL file and directory summaries from the database
+ * 1. Loads file and directory summaries for one selected indexed branch
  * 2. Splits summaries into chunks that fit within token limits
  * 3. Queries the LLM for each chunk to identify relevant files
  * 4. Aggregates and deduplicates results across all chunks
@@ -116,35 +116,9 @@ export async function scoreSemanticRelevance(
   const correlatedLogger = correlationId ? logger.withCorrelation(correlationId) : logger;
 
   try {
-    // 1. Load ALL summaries from the database
-    let fileSummaries = await loadFileSummaries();
-    let dirSummaries = await loadDirectorySummaries();
-
-    // Filter by repository and branch if specified
-    if (repoName) {
-      const repoPrefix = repoName + '/';
-      // Try specified branch first, fall back to HEAD if no results
-      const targetBranch = branch || 'HEAD';
-
-      let filteredFiles = fileSummaries
-        .filter((f: FileSummaryRow) => f.path.startsWith(repoPrefix) && f.branch === targetBranch);
-      let filteredDirs = dirSummaries
-        .filter((d: DirectorySummaryRow) => d.path.startsWith(repoPrefix) && d.branch === targetBranch);
-
-      // If no results for specified branch and it's not HEAD, try HEAD as fallback
-      if (filteredFiles.length === 0 && filteredDirs.length === 0 && targetBranch !== 'HEAD') {
-        correlatedLogger.debug({ targetBranch }, 'No summaries for branch, falling back to HEAD');
-        filteredFiles = fileSummaries
-          .filter((f: FileSummaryRow) => f.path.startsWith(repoPrefix) && f.branch === 'HEAD');
-        filteredDirs = dirSummaries
-          .filter((d: DirectorySummaryRow) => d.path.startsWith(repoPrefix) && d.branch === 'HEAD');
-      }
-
-      fileSummaries = filteredFiles
-        .map((f: FileSummaryRow) => ({ ...f, path: f.path.slice(repoPrefix.length) }));
-      dirSummaries = filteredDirs
-        .map((d: DirectorySummaryRow) => ({ ...d, path: d.path.slice(repoPrefix.length) }));
-    }
+    const snapshot = await loadSummaryContextRows({ repoName, branch });
+    const { fileSummaries, dirSummaries } = snapshot;
+    const notice = summaryFallbackNotice(snapshot);
 
     if (fileSummaries.length === 0 && dirSummaries.length === 0) {
       correlatedLogger.debug('No summaries found, skipping semantic scoring');
@@ -159,18 +133,18 @@ export async function scoreSemanticRelevance(
 
     // 3. Split into chunks that fit within model's token budget
     const chunks: string[] = [];
-    let currentChunk = '';
+    let currentChunk = notice;
     const maxChunkTokens = getMaxChunkTokens(modelId);
     const maxChunkChars = maxChunkTokens * CHARS_PER_TOKEN_ESTIMATE;
 
     for (const item of allItems) {
-      if ((currentChunk.length + item.length + 1) > maxChunkChars && currentChunk.length > 0) {
+      if ((currentChunk.length + item.length + 1) > maxChunkChars && currentChunk.length > notice.length) {
         chunks.push(currentChunk);
-        currentChunk = '';
+        currentChunk = notice;
       }
       currentChunk += item + '\n';
     }
-    if (currentChunk.length > 0) {
+    if (currentChunk.length > notice.length) {
       chunks.push(currentChunk);
     }
 

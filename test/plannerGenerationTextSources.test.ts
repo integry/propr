@@ -20,7 +20,7 @@ mock.module('../packages/core/src/services/planning/planningUtils.js', { namedEx
 const context = await import('../packages/core/src/services/context/index.js');
 mock.module('../packages/core/src/services/context/index.js', { namedExports: { ...context, generateContext: async () => ({ includedFiles: [], totalTokens: 10, context: '<repo />' }) } });
 const summaries = await import('../packages/core/src/services/relevance/contextBuilder.js');
-mock.module('../packages/core/src/services/relevance/contextBuilder.js', { namedExports: { ...summaries, loadFileSummaries: async () => [], buildSummaryContext: async () => ({ context: '' }) } });
+mock.module('../packages/core/src/services/relevance/contextBuilder.js', { namedExports: { ...summaries, loadSummaryContextRows: async ({ repoName, branch }: { repoName?: string; branch?: string }) => ({ repoName, requestedBranch: branch || 'HEAD', summaryBranch: null, fileSummaries: [], dirSummaries: [] }), buildSummaryContext: async () => ({ context: '' }) } });
 
 const { AgentRegistry } = await import('../packages/core/src/agents/AgentRegistry.js');
 const { generatePlan, generateContextPreview } = await import('../packages/core/src/services/taskPlanningService.js');
