@@ -405,14 +405,17 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
     if (!idValidation.valid) { res.status(400).json({ error: idValidation.error }); return; }
 
     try {
-      const ownership = await verifyDraftOwnership(db!, req.params.id, req.user!.id, ['user_id', 'context_config']);
-      if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
-      const existingConfig = parseExistingExecutionConfig(ownership.draft!.context_config);
-      const updatedConfig = buildUpdatedExecutionConfig(existingConfig, req.body as Record<string, unknown>);
-      const persistedConfig = mergeExecutionContextConfig(ownership.draft!.context_config, updatedConfig);
-
-      await db!('task_drafts').where({ draft_id: req.params.id }).update({ context_config: JSON.stringify(persistedConfig), updated_at: db!.fn.now() });
-      sendExecutionSettingsResponse(res, updatedConfig);
+      const result = await db!.transaction(async trx => {
+        const ownership = await verifyDraftOwnership(trx, req.params.id, req.user!.id, ['user_id', 'context_config']);
+        if (!ownership.authorized) return { status: ownership.status!, error: ownership.error };
+        const existingConfig = parseExistingExecutionConfig(ownership.draft!.context_config);
+        const updatedConfig = buildUpdatedExecutionConfig(existingConfig, req.body as Record<string, unknown>);
+        const persistedConfig = mergeExecutionContextConfig(ownership.draft!.context_config, updatedConfig);
+        await trx('task_drafts').where({ draft_id: req.params.id }).update({ context_config: JSON.stringify(persistedConfig), updated_at: trx.fn.now() });
+        return { updatedConfig };
+      });
+      if (!result.updatedConfig) { res.status(result.status!).json({ error: result.error }); return; }
+      sendExecutionSettingsResponse(res, result.updatedConfig);
     } catch (error) {
       if (error instanceof ExecutionSettingsValidationError) {
         res.status(400).json({ error: error.message });
