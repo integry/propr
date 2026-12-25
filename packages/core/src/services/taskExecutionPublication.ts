@@ -6,7 +6,7 @@ import type { PublishFailure } from './taskExecutionPublishTask.js';
 import type { PlanDependencyLinksResult } from './planDependencyLinks.js';
 import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
 import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
-import { markerOf, MARKER_KEY, REQUESTER_KEY, SETTING_KEY, type DeferredMarker } from './taskPlanning/planDeferredGenerationSetting.js';
+import { markerOf, MARKER_KEY, PUBLICATION_RECEIPT_KEY, REQUESTER_KEY, SETTING_KEY, type DeferredMarker, type DeferredPublicationReceipt } from './taskPlanning/planDeferredGenerationSetting.js';
 
 export interface TaskDraft {
   draft_id: string;
@@ -37,6 +37,7 @@ export type TaskExecutionContextConfig = Partial<TaskDraftConfig> & {
   restPublicationStopped?: string;
   publication?: unknown;
   deferredGeneration?: DeferredMarker;
+  deferredPublicationReceipt?: DeferredPublicationReceipt;
   onPrerequisitesLanded?: unknown;
   deferredStartRequestedBy?: unknown;
 };
@@ -166,6 +167,7 @@ function withoutPublicationResults(context: TaskExecutionContextConfig): TaskExe
   delete next.restPublicationAttempt;
   delete next.restPublicationStopped;
   delete next.publication;
+  delete next[PUBLICATION_RECEIPT_KEY];
   delete next.dependencyLinks;
   delete next[DEPENDENCY_LINKS_READBACK_KEY];
   return next;
@@ -197,7 +199,7 @@ export interface DraftPublicationClaim {
 }
 
 export interface DeferredPublicationClaim {
-  deferred: Pick<DeferredMarker, 'runId' | 'publishingAt'>;
+  deferred: DeferredPublicationReceipt;
 }
 
 export type ExecutionPublicationClaim = DraftPublicationClaim | DeferredPublicationClaim;
@@ -206,7 +208,7 @@ export async function assertDeferredPublicationClaim(database: Knex, draftId: st
   const draft = await ownedDraft(database, draftId, userId);
   const marker = markerOf(contextRecord(draft.context_config));
   if (draft.status !== 'executing' || marker?.step !== 'publishing' || !marker.runId || marker.runId !== claim.deferred.runId ||
-      marker.publishingAt !== claim.deferred.publishingAt || marker.publicationStopped) {
+      !marker.publishingAt || marker.publishingAt !== claim.deferred.publishingAt || marker.publicationStopped) {
     throw new DraftPublicationError(409, 'The deferred publication no longer owns this plan. Inspect its issues before publishing again.', 'PUBLICATION_CLAIM_LOST');
   }
   return draft;
@@ -274,7 +276,7 @@ export async function failDraftPublication(database: Knex, draftId: string, user
 
 const PUBLICATION_CONTEXT_FIELDS = [
   'executionResults', 'executionFailures', 'executedAt', 'restPublicationAttempt', 'restPublicationStopped',
-  'publication', 'dependencyLinks', DEPENDENCY_LINKS_READBACK_KEY,
+  'publication', 'dependencyLinks', DEPENDENCY_LINKS_READBACK_KEY, PUBLICATION_RECEIPT_KEY,
 ] as const;
 
 function contextRecord(raw: unknown): Record<string, unknown> {

@@ -192,9 +192,10 @@ async function generationStep(draft: DraftRow, setting: OnPrerequisitesLanded, m
 /** The later steps: record a publication that completed unrecorded, request the start, record its outcome. */
 async function laterStep(draft: DraftRow, setting: OnPrerequisitesLanded, marker: DeferredMarker | null, context: StepContext): Promise<StepResult> {
     const executed = draft.status === 'executed';
-    // The publication committed (`executeDraft` left the plan executed) before its step was recorded: never published again.
-    if (marker?.step === 'publishing' && executed) {
-        const published = await finishPublication(draft, marker, null, context);
+    // A terminal publication may have committed before its step was recorded. Its exact
+    // receipt, not the independently updated draft status, proves it is safe to settle.
+    if (marker?.step === 'publishing' && (executed || draft.status === 'failed')) {
+        const published = await finishPublication(draft, marker, { source: 'sweep' }, context);
         return published === 'published' || published === 'moved' ? {} : { done: published };
     }
     // The publication's process stopped while the plan was `executing` (before or during `executeDraft`).
@@ -360,6 +361,7 @@ async function runPublication(draft: DraftRow, publishing: DeferredMarker,
     options: DeferredGenerationOptions & { database: Knex; log: Log }): Promise<'published' | 'publish_failed' | 'in_progress' | 'moved'> {
     const { database, log } = options;
     const draftId = draft.draft_id;
+    if (!publishing.publishingAt) return 'in_progress';
     const publish = options.publish ?? publisherOverride ?? defaultPublisher;
     let failure: string | null = null;
     try {
@@ -370,7 +372,7 @@ async function runPublication(draft: DraftRow, publishing: DeferredMarker,
     }
     const after = await readDraft(database, draftId);
     if (!after) return 'publish_failed';
-    return finishPublication(after, publishing, failure, { database, log });
+    return finishPublication(after, publishing, { source: 'callback', failure }, { database, log });
 }
 
 /**

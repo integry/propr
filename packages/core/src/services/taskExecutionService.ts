@@ -15,7 +15,7 @@ import { syncPlanDependencyLinks, type PlanDependencyLinksResult } from './planD
 import { syncEpicTrackingIssue } from './taskPlanning/epicTrackingIssue.js';
 import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
 import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
-import { MARKER_KEY } from './taskPlanning/planDeferredGenerationSetting.js';
+import { MARKER_KEY, PUBLICATION_RECEIPT_KEY } from './taskPlanning/planDeferredGenerationSetting.js';
 import {
   assertExecutionPublicationClaim, claimDraftPublication, DraftPublicationError, inspectPublication, parseContextConfig, parsePublicationPlan,
   type ExecutionPublicationClaim, type TaskDraft, type TaskExecutionContextConfig
@@ -262,6 +262,9 @@ export async function executeDraft(draftId: string, userId: string, correlationI
     if (dependencyLinks) updatedConfig.dependencyLinks = dependencyLinks;
     else delete updatedConfig.dependencyLinks;
     if (claim && 'token' in claim) delete updatedConfig.restPublicationAttempt;
+    // Only the terminal transaction for this exact deferred claim proves its issue calls are complete.
+    delete updatedConfig[PUBLICATION_RECEIPT_KEY];
+    if (claim && 'deferred' in claim) updatedConfig[PUBLICATION_RECEIPT_KEY] = { ...claim.deferred };
     // Prerequisites resolve to issue numbers once the new and reused issues are known.
     const trackedPlan = planJson.map((task, index) => untracked.has(index) ? { ...task, issue_number: undefined } : task);
     await recordPlanIssueDependencies(draftId, trackedPlan, trx);

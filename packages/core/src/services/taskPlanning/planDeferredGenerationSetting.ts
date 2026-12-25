@@ -106,6 +106,9 @@ export interface DeferredPendingEvent {
 /** The context_config key of the setting, of the marker and of the requester. */
 export const SETTING_KEY = 'onPrerequisitesLanded';
 export const MARKER_KEY = 'deferredGeneration';
+/** Exact publication claim whose terminal execution results were committed atomically. */
+export const PUBLICATION_RECEIPT_KEY = 'deferredPublicationReceipt';
+export type DeferredPublicationReceipt = Required<Pick<DeferredMarker, 'runId' | 'publishingAt'>>;
 export const REQUESTER_KEY = 'deferredStartRequestedBy';
 
 export type Config = Record<string, unknown>;

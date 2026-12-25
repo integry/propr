@@ -483,7 +483,7 @@ test('idle draft changes retain enum compatibility but cannot inject publication
   await insertDraft(draftId, [task('Fresh', { id: 'fresh' })], 'draft');
   const before = attemptedTitles.length;
   for (const key of ['executionResults', 'executionFailures', 'executedAt', 'restPublicationAttempt',
-    'restPublicationStopped', 'publication', 'dependencyLinks', 'dependencyLinksReadback']) {
+    'restPublicationStopped', 'publication', 'dependencyLinks', 'dependencyLinksReadback', 'deferredPublicationReceipt']) {
     const stored = await database('task_drafts').where({ draft_id: draftId }).first();
     const result = await invoke(planner.updateDraft, draftId, 'user-1', { context_config: { [key]: null } });
     assert.equal(result.status, 400);
