@@ -195,13 +195,18 @@ export async function applyControllerCommand(database: Knex, input: ControllerEn
   const { loadTrust, clock = Date.now, proveSource = proveQueuedImageSource } = options;
   const first = authenticate(input, loadTrust(), clock());
   const command = input.command;
-  // Consume the signed nonce durably before any external verification. No source bytes are returned here.
+  // Commit a valid signature's nonce independently of logical state selection. Even
+  // a correctly signed but out-of-order command must never become usable on replay
+  // after its prerequisite ACK, claim, or other state transition finally arrives.
+  await database.transaction(async cx => {
+    const now = clock();
+    if (canonical(first) !== canonical(authenticate(input, loadTrust(), now))) return conflict();
+    await consumeNonce(cx, input, now);
+  });
   const selected: Selected | null = await database.transaction(async cx => {
     const now = clock();
     const trust = loadTrust();
-    const current = authenticate(input, trust, now);
-    if (canonical(first) !== canonical(current)) return conflict();
-    await consumeNonce(cx, input, now);
+    if (canonical(first) !== canonical(authenticate(input, trust, now))) return conflict();
     await expire(cx, now);
     if (command.action === 'claim') return selectClaim(cx, trust);
     const row = await cx<Row>(table).where({ build_id: command.buildId, lease_id: command.leaseId }).whereNotNull('active_monitor').first();
@@ -241,8 +246,11 @@ export async function applyControllerCommand(database: Knex, input: ControllerEn
  * The controller supplies the bounded manifest/config proof separately to the administrator. */
 export async function readImageBuildReceipt(cx: Knex, options: { monitoredId: string; buildId: string; source: Candidate; trust: TrustConfig | undefined }) {
   const { monitoredId, buildId, source, trust } = options;
-  const row = await cx<Row>(table).where({ monitored_id: monitoredId, build_id: buildId, state: 'completed' }).first();
-  if (!row?.receipt) return conflict();
+  // Current means the newest durable request, not the newest successful one.
+  // A newer attempt permanently supersedes earlier outputs even if it later
+  // fails, expires or is cancelled. Never fall back to another artifact.
+  const row = await cx<Row>(table).where({ monitored_id: monitoredId }).orderBy('sequence', 'desc').first();
+  if (!row?.receipt || row.build_id !== buildId || row.state !== 'completed') return conflict();
   const b = await validBinding(cx, row, trust);
   if (source.sourceKey !== b.approved.sourceKey || source.sourceDigest !== b.approved.sourceDigest) return conflict();
   const receipt = JSON.parse(row.receipt);

@@ -37,10 +37,14 @@ test('only source-authorized runtime admins enqueue; signed controller handoff i
     const { buildId, leaseId } = work;
     const attested = c.command(source);
     const complete = { action: 'complete' as const, buildId, leaseId, receipt: attested.receipt, proof: attested.proof };
-    assert.equal((await h.sendController(c.envelope(complete, h.clock()))).status, 409); // ACK mandatory
+    const earlyComplete = c.envelope(complete, h.clock());
+    assert.equal((await h.sendController(earlyComplete)).status, 409); // ACK mandatory
+    assert.ok(await h.database('repository_image_controller_nonces').where({ nonce: earlyComplete.nonce }).first());
     assert.equal((await h.sendController(c.envelope({ action: 'ack', buildId, leaseId: randomUUID() }, h.clock()))).status, 409);
     assert.equal((await h.sendController(c.envelope({ action: 'ack', buildId, leaseId }, h.clock()))).status, 200);
     assert.equal((await h.database('repository_image_build_requests').first()).recipe_base64, null);
+    assert.equal((await h.sendController(earlyComplete)).status, 409); // Rejected signature cannot become valid after ACK.
+    assert.equal((await h.database('repository_image_build_requests').first()).state, 'acked');
     assert.equal((await h.sendController(c.envelope({ ...complete, receipt: c.command(source, { artifactGenerationFence: 2 }).receipt }, h.clock()))).status, 409);
     assert.equal((await h.sendController(c.envelope(complete, h.clock()))).status, 200);
     assert.equal((await h.sendController(c.envelope(complete, h.clock()))).status, 409);
@@ -218,6 +222,56 @@ test('cancel wins a completion-proof race and completed results cannot cross sou
         assert.equal((await h.req('/artifact-decision', { ...c.command(source, { sourceGeneration: 2 }), buildId })).status, 409);
       }
       assert.equal((await h.req('/artifact-decision', { ...attested, buildId })).status, 409);
+      assert.deepEqual(await h.database('repository_image_artifact_decisions'), []);
+    } finally { await h.close(); }
+  }
+});
+
+test('every newer request supersedes older completed receipts, including all active and terminal outcomes', async () => {
+  for (const outcome of ['queued','claimed','acked','failed','cancelled','expired','completed'] as const) {
+    const h = await setup(); const c = controller();
+    try {
+      const source = await approvedSource(h); h.trust(c.trust); assert.equal((await queue(h, source)).status, 200);
+      const old = (await h.sendController(c.envelope(claim, h.clock()))).data.build!;
+      assert.equal((await h.sendController(c.envelope({ action: 'ack', buildId: old.buildId, leaseId: old.leaseId }, h.clock()))).status, 200);
+      const oldOutput = c.command(source);
+      assert.equal((await h.sendController(c.envelope({ action: 'complete', buildId: old.buildId, leaseId: old.leaseId,
+        receipt: oldOutput.receipt, proof: oldOutput.proof }, h.clock()))).status, 200);
+      assert.equal((await h.req('/build/' + old.buildId + '/receipt')).status, 200);
+      const queued = await queue(h, source); assert.equal(queued.status, 200); assert.notEqual(queued.data.build.buildId, old.buildId);
+      const newerId = queued.data.build.buildId;
+      async function refuseOld() {
+        assert.equal((await h.req('/build/' + old.buildId + '/receipt')).status, 409);
+        assert.equal((await h.req('/artifact-decision', { ...oldOutput, buildId: old.buildId })).status, 409);
+        assert.equal((await h.req('/artifact-decision', oldOutput)).status, 409);
+      }
+      await refuseOld(); // supersession occurs when the next request is queued.
+      if (outcome === 'cancelled') {
+        assert.equal((await h.req('/build', { action: 'cancel', buildId: newerId })).status, 200);
+      } else if (outcome === 'expired') {
+        h.advance(60 * 60_000 + 1);
+      } else if (outcome !== 'queued') {
+        const newer = (await h.sendController(c.envelope(claim, h.clock()))).data.build!;
+        if (outcome !== 'claimed') {
+          assert.equal((await h.sendController(c.envelope({ action: 'ack', buildId: newer.buildId, leaseId: newer.leaseId }, h.clock()))).status, 200);
+        }
+        if (outcome === 'failed') {
+          assert.equal((await h.sendController(c.envelope({ action: 'fail', buildId: newer.buildId, leaseId: newer.leaseId }, h.clock()))).status, 200);
+        } else if (outcome === 'completed') {
+          const alt = imageObjects('newest-output');
+          const output = c.command(source, { artifactManifestDigest: alt.manifestDigest, artifactImageId: alt.imageId });
+          const proof = { ...output.proof, output: alt.proof };
+          assert.equal((await h.sendController(c.envelope({ action: 'complete', buildId: newer.buildId, leaseId: newer.leaseId,
+            receipt: output.receipt, proof }, h.clock()))).status, 200);
+          await refuseOld();
+          assert.deepEqual((await h.req('/build/' + newerId + '/receipt')).data.receipt, output.receipt);
+          assert.equal((await h.req('/artifact-decision', { ...oldOutput, buildId: newerId })).status, 409);
+          assert.equal((await h.req('/artifact-decision', { ...output, proof, buildId: newerId })).status, 200);
+          continue;
+        }
+      }
+      assert.equal((await h.req('/build')).data.build.state, outcome);
+      await refuseOld();
       assert.deepEqual(await h.database('repository_image_artifact_decisions'), []);
     } finally { await h.close(); }
   }
