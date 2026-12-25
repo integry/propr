@@ -20,7 +20,7 @@ import { classifyPullRequestStatusEdit, signalPullRequestStatusFromWebhook } fro
 import type { ConnectIssueLabelBinding } from '../daemon/connectIssueLedgerReceipt.js';
 import type { IssuesEvent, IssueCommentEvent, PullRequestReviewCommentEvent, PullRequestEvent, CheckRunEvent } from '@octokit/webhooks-types';
 import { getRepositoryFullName, getClosedSameRepoPullRequestHead, isIssuesEvent, isIssuesLabeledEvent, isIssueCommentEvent, isPullRequestReviewCommentEvent,
-    isPullRequestEvent, isCheckRunEvent, isCheckSuiteEvent, isPushEvent, isStatusEvent } from './webhookPayloadGuards.js';
+    isPullRequestEvent, isCheckRunEvent, isCheckSuiteEvent, isPushEvent, isStatusEvent, isUnattributableCommentEvent } from './webhookPayloadGuards.js';
 import { admitVerifiedIssue, retainPausedConnectObservation, webhookDeliveryContext, type WebhookDelivery } from './verifiedConnectIssue.js';
 import { buildDeliveryInterest, type DeliveryInterest } from '../intake/routingDeliveryInterest.js';
 import type { Redis } from 'ioredis';
@@ -461,6 +461,9 @@ export async function processWebhookEvent(
         }
     }
 
+    // Do not count, withdraw, or admit work for a comment with no attributable author.
+    if (isUnattributableCommentEvent(eventType, payload)) return { status: 'ignored', reason: 'filtered_author' };
+
     const closedPrHead = getClosedSameRepoPullRequestHead(eventType, payload);
     if (closedPrHead) void cleanupClosedPullRequestBranch(closedPrHead);
 
@@ -469,10 +472,9 @@ export async function processWebhookEvent(
     // A pause stops new work, not the authorized change journal for existing runs.
     // Keep trigger recovery and PR comment withdrawal, without other GitHub transitions.
     if (blocker) {
-        if (eventType === 'issues' || eventType === 'issue_comment' || eventType === 'pull_request_review_comment') {
-            return processStandardWebhookEvent(payload, eventType, correlationId, { blocker, deliveryId, direct, connectLabelReceipt });
-        }
-        return { status: 'ignored', reason: blocker };
+        return eventType === 'issues' || eventType === 'issue_comment' || eventType === 'pull_request_review_comment'
+            ? processStandardWebhookEvent(payload, eventType, correlationId, { blocker, deliveryId, direct, connectLabelReceipt })
+            : { status: 'ignored', reason: blocker };
     }
 
     // An edit confined to the status block is no work for any handler. ProPR's
