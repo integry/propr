@@ -6,6 +6,7 @@
  */
 
 import { Command } from "commander";
+import { identifierArgument, parseIdentifier } from "../utils/identifierArguments.js";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -221,14 +222,15 @@ Examples:
 
   // agent add
   agent
-    .command("add [alias]")
+    .command("add")
+    .addArgument(identifierArgument("[alias]"))
     .description("Add a new AI agent configuration for code implementation")
     .option("-t, --type <type>", `Agent type (${AGENT_TYPE_LIST})`)
     .option("-m, --model <models>", "Comma-separated list of supported models")
     .option("-d, --default-model <model>", "Default model to use (defaults to first model)")
     .option("--docker-image <image>", "Docker image for the agent")
     .option("--config-path <path>", "Host path to mount for configuration")
-    .option("--runtime <ids>", "Runner ID or comma-separated fallback IDs in preference order (overrides --file runtime)")
+    .option("--runtime <ids>", "Runner ID or comma-separated fallback IDs in preference order (overrides --file runtime)", parseIdentifier)
     .option("--disabled", "Create the agent in disabled state")
     .option("-f, --file <path>", "Load agent configuration from JSON file (use '-' for stdin)")
     .option("-j, --json", "Output result as JSON")
@@ -435,9 +437,10 @@ Examples:
     );
 
   agent
-    .command("set <alias>")
+    .command("set")
+    .addArgument(identifierArgument("<alias>"))
     .description("Update a configured agent without replacing the agent list")
-    .requiredOption("--runtime <ids>", "Runner ID or comma-separated fallback IDs in preference order")
+    .requiredOption("--runtime <ids>", "Runner ID or comma-separated fallback IDs in preference order", parseIdentifier)
     .option("-j, --json", "Output result as JSON")
     .action(async (alias: string, options: { runtime: string; json?: boolean }) => {
       try {
@@ -481,7 +484,8 @@ Examples:
   };
 
   agent
-    .command("enable <alias>")
+    .command("enable")
+    .addArgument(identifierArgument("<alias>"))
     .description("Enable an agent (requires the stack to be running)")
     .addHelpText("after", `
 Example:
@@ -492,7 +496,8 @@ Example:
     });
 
   agent
-    .command("disable <alias>")
+    .command("disable")
+    .addArgument(identifierArgument("<alias>"))
     .description("Disable an agent (requires the stack to be running)")
     .addHelpText("after", `
 Example:
@@ -504,7 +509,8 @@ Example:
 
   // agent delete
   agent
-    .command("delete <alias>")
+    .command("delete")
+    .addArgument(identifierArgument("<alias>"))
     .description("Delete an AI agent configuration permanently")
     .option("-f, --force", "Skip confirmation prompt")
     .addHelpText("after", `

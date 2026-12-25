@@ -6,6 +6,7 @@
  */
 
 import { Command } from "commander";
+import { identifierArgument } from "../utils/identifierArguments.js";
 import { openAsBlob } from "node:fs";
 import { basename, extname } from "node:path";
 import {
@@ -396,7 +397,8 @@ Examples:
 
   // plan get
   plan
-    .command("get <draft-id>")
+    .command("get")
+    .addArgument(identifierArgument("<draft-id>"))
     .alias("show")
     .description("Get detailed information about a specific plan, including what it has cost so far")
     .option("-j, --json", "Output as JSON for programmatic use")
@@ -446,7 +448,8 @@ Examples:
 
   // plan delete
   plan
-    .command("delete <draft-id>")
+    .command("delete")
+    .addArgument(identifierArgument("<draft-id>"))
     .description("Delete a plan from the system permanently")
     .option("-f, --force", "Skip confirmation prompt")
     .addHelpText("after", `
@@ -512,7 +515,8 @@ Examples:
 
   // plan abort
   plan
-    .command("abort <draft-id>")
+    .command("abort")
+    .addArgument(identifierArgument("<draft-id>"))
     .description("Abort ongoing LLM generation for a plan (only works for generating/refining plans)")
     .addHelpText("after", `
 Argument:
@@ -582,7 +586,8 @@ Example:
 
   // plan generate
   plan
-    .command("generate <draft-id>")
+    .command("generate")
+    .addArgument(identifierArgument("<draft-id>"))
     .description("Trigger plan generation for an existing draft")
     .option("-w, --wait", "Wait for generation to complete")
     .addHelpText("after", `
@@ -645,7 +650,8 @@ Examples:
 
   // plan finalize
   plan
-    .command("finalize <draft-id>")
+    .command("finalize")
+    .addArgument(identifierArgument("<draft-id>"))
     .description("Finalize a plan by creating GitHub issues from its items")
     .option("-j, --json", "Output as JSON for programmatic use")
     .addHelpText("after", `
@@ -680,7 +686,8 @@ Example:
 
   // plan issues
   plan
-    .command("issues <draft-id>")
+    .command("issues")
+    .addArgument(identifierArgument("<draft-id>"))
     .description("List GitHub issues created from a plan")
     .option("-j, --json", "Output as JSON for programmatic use")
     .addHelpText("after", `

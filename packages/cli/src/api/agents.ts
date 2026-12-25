@@ -5,6 +5,7 @@
  * These functions provide a typed interface to list, add, and delete agents.
  */
 
+import { encodeId, requireNonBlankId } from "../utils/identifiers.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { ApiClient, createApiClient } from "./index.js";
@@ -254,7 +255,7 @@ export async function setAgentRuntime(
   client?: ApiClient,
 ): Promise<SetAgentRuntimeResponse> {
   const apiClient = client ?? (await createApiClient());
-  return (await apiClient.patch<SetAgentRuntimeResponse>(`/api/config/agents/${encodeURIComponent(alias)}/runtime`, {
+  return (await apiClient.patch<SetAgentRuntimeResponse>(`/api/config/agents/${encodeId(alias, "Agent alias")}/runtime`, {
     body: { runtime },
   })).data;
 }
@@ -276,6 +277,7 @@ export async function deleteAgent(
   alias: string,
   client?: ApiClient
 ): Promise<SaveAgentsResponse> {
+  requireNonBlankId(alias, "Agent alias");
   const apiClient = client ?? (await createApiClient());
 
   // Fetch existing agents
@@ -321,6 +323,7 @@ export async function setAgentEnabled(
   enabled: boolean,
   client?: ApiClient
 ): Promise<SaveAgentsResponse> {
+  requireNonBlankId(alias, "Agent alias");
   const apiClient = client ?? (await createApiClient());
 
   const existingResponse = await apiClient.get<GetAgentsResponse>("/api/config/agents");
@@ -428,7 +431,7 @@ export async function checkAgentHealth(
 ): Promise<AgentHealthResponse> {
   const apiClient = client ?? (await createApiClient());
   // fresh: a login since the last check changes credentials, not config.
-  const response = await apiClient.post<AgentHealthResponse>(`/api/agents/${encodeURIComponent(agentId)}/health`, {
+  const response = await apiClient.post<AgentHealthResponse>(`/api/agents/${encodeId(agentId, "Agent ID")}/health`, {
     params: { fresh: true },
     ...(options.timeoutMs ? { timeout: options.timeoutMs } : {}),
     ...(options.signal ? { signal: options.signal } : {}),

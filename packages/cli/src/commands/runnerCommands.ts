@@ -5,7 +5,7 @@
  * carries the protocol over this process's stdin and stdout, so an instance
  * can start the runner as a child process (directly or through `ssh`).
  */
-import { Command } from "commander";
+import { Command, InvalidArgumentError } from "commander";
 import { homedir, hostname } from "node:os";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -188,7 +188,10 @@ export function createRunnerCommand(dependencies: RunnerCommandDependencies = {}
     .command("run")
     .description("Start the runner with Docker or inside a disposable agent image")
     .option("--ephemeral", "Join with PROPR_RUNNER_URL and PROPR_RUNNER_TOKEN and run once inside the agent image as root")
-    .option("--runner-id <id>", "Runner id (labels this runner's containers)", defaultRunnerId())
+    .option("--runner-id <id>", "Runner id (labels this runner's containers)", (value: string) => {
+      if (!value.trim()) throw new InvalidArgumentError("Identifier must not be empty or whitespace-only.");
+      return value;
+    }, defaultRunnerId())
     .option("--instance <hash>", "Hash of the instance this runner serves")
     .option("--state-dir <dir>", "Directory for spools and leases, one per runner id and instance (default: ~/.propr/runner/<runner-id>/<identity-key>)")
     .option("--spool-cap-mib <n>", "Per-run spool cap in MiB", String(DEFAULT_RUNNER_SPOOL_CAP_BYTES / (1024 * 1024)))

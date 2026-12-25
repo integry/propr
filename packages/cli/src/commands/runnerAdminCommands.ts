@@ -10,6 +10,7 @@
  */
 
 import { Command } from "commander";
+import { identifierArgument, parseIdentifier } from "../utils/identifierArguments.js";
 import { AGENT_RUNNER_ID_PATTERN, isBuiltInAgentRunnerId, type AgentRunnerRate, type RunnerMachine, type RunnerStatus } from "@propr/shared";
 import { createApiClient, type ApiClient } from "../api/client.js";
 import { ApiError } from "../api/errors.js";
@@ -627,7 +628,7 @@ list their machines under their row.
 
   runner.command("add [name]")
     .description("Add a remote runner (prints its one-time join command) or, with --provider, a provider-backed runner")
-    .option("--id <id>", "Runner id agents name (default: derived from the name)")
+    .option("--id <id>", "Runner id agents name (default: derived from the name)", parseIdentifier)
     .option("--label <label>", "Remote: a label for the machine (repeatable)", collect)
     .option("--expires-in <seconds>", "Remote: how long the join token stays valid")
     .option("--ssh <user@host>", "Remote: fill in the SSH command for this host")
@@ -648,7 +649,8 @@ Examples:
 `)
     .action(async (name: string | undefined, options: RunnerAddOptions) => exitWith(await runRunnerAdd(name, options, deps)));
 
-  runner.command("token <id>")
+  runner.command("token")
+    .addArgument(identifierArgument("<id>"))
     .description("Issue a new one-time join token for the pending machine of a listed runner (the old token stops working)")
     .option("--expires-in <seconds>", "How long the new token stays valid")
     .option("--ssh <user@host>", "Fill in the SSH command for this host")
@@ -659,7 +661,8 @@ machine joined.
 `)
     .action(async (id: string, options: RunnerTokenOptions) => exitWith(await runRunnerToken(id, options, deps)));
 
-  runner.command("set <id>")
+  runner.command("set")
+    .addArgument(identifierArgument("<id>"))
     .description("Change a provider-backed runner's settings in place: scaling limits and provider settings (same id, so agents need no change)")
     .option("--max-machines <n>", "Most machines at once")
     .option("--min-warm <n>", "Machines kept ready")
@@ -682,12 +685,15 @@ Examples:
 `)
     .action(async (id: string, options: RunnerSetOptions) => exitWith(await runRunnerSet(id, options, deps)));
 
-  runner.command("limit <id> <limit>")
+  runner.command("limit")
+    .addArgument(identifierArgument("<id>"))
+    .argument("<limit>")
     .description("Set a runner's operator limit on concurrent runs, or 'none' to clear it")
     .option("-j, --json", "Output JSON")
     .action(async (id: string, limit: string, options: { json?: boolean }) => exitWith(await runRunnerLimit(id, limit, options, deps)));
 
-  runner.command("rate <id>")
+  runner.command("rate")
+    .addArgument(identifierArgument("<id>"))
     .description("Set a runner's compute rate (replaces the operator rate), or clear it with --clear")
     .option("--per-hour <usd>", "US dollars per hour of wall time")
     .option("--per-cpu-second <usd>", "US dollars per CPU-second")
@@ -699,23 +705,27 @@ Examples:
     .option("-j, --json", "Output JSON")
     .action(async (id: string, options: RunnerRateOptions) => exitWith(await runRunnerRate(id, options, deps)));
 
-  runner.command("enable <id>")
+  runner.command("enable")
+    .addArgument(identifierArgument("<id>"))
     .description("Enable a runner: runs may be placed on it again")
     .option("-j, --json", "Output JSON")
     .action(async (id: string, options: { json?: boolean }) => exitWith(await runRunnerEnabled(id, true, options, deps)));
 
-  runner.command("disable <id>")
+  runner.command("disable")
+    .addArgument(identifierArgument("<id>"))
     .description("Disable a runner: no new runs are placed on it")
     .option("-j, --json", "Output JSON")
     .action(async (id: string, options: { json?: boolean }) => exitWith(await runRunnerEnabled(id, false, options, deps)));
 
-  runner.command("revoke <id>")
+  runner.command("revoke")
+    .addArgument(identifierArgument("<id>"))
     .description("Revoke the enrolled machine of a listed runner: close its connections and fence its admission holders")
     .option("-y, --yes", "Skip the confirmation prompt")
     .option("-j, --json", "Output JSON")
     .action(async (id: string, options: { yes?: boolean; json?: boolean }) => exitWith(await runRunnerRevoke(id, options, deps)));
 
-  runner.command("release <id>")
+  runner.command("release")
+    .addArgument(identifierArgument("<id>"))
     .description("Release the run slots a revoked runner still holds, once none of its runs is left on the machine")
     .option("-y, --yes", "Skip the confirmation prompt")
     .option("-j, --json", "Output JSON")
