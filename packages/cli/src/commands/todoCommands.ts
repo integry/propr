@@ -6,6 +6,7 @@
  */
 
 import { Command } from "commander";
+import { identifierArgument, parseIdentifier } from "../utils/identifierArguments.js";
 import { createConfigManager } from "../config/index.js";
 import { resolveProject, ProjectResolutionError, printOutput } from "../utils/index.js";
 import { classifyApiError, presentApiError } from "../utils/apiErrorPresentation.js";
@@ -222,7 +223,8 @@ Examples:
 
   // todo get
   todo
-    .command("get <todo-id>")
+    .command("get")
+    .addArgument(identifierArgument("<todo-id>"))
     .description("Get detailed information about a specific to-do")
     .option("-j, --json", "Output as JSON for programmatic use")
     .addHelpText("after", `
@@ -274,7 +276,7 @@ Examples:
     .command("add <content>")
     .description("Create a new to-do for a repository")
     .option("-p, --project <project>", "Target project (owner/repo)")
-    .option("-c, --category <categoryId>", "Category ID to assign the to-do to")
+    .option("-c, --category <categoryId>", "Category ID to assign the to-do to", parseIdentifier)
     .option("-j, --json", "Output as JSON for programmatic use")
     .addHelpText("after", `
 Argument:
@@ -318,7 +320,8 @@ Examples:
 
   // todo complete
   todo
-    .command("complete <todo-id>")
+    .command("complete")
+    .addArgument(identifierArgument("<todo-id>"))
     .description("Mark a to-do as completed")
     .option("--undo", "Mark a completed to-do as open again")
     .option("-j, --json", "Output as JSON for programmatic use")
@@ -370,7 +373,8 @@ Examples:
 
   // todo delete
   todo
-    .command("delete <todo-id>")
+    .command("delete")
+    .addArgument(identifierArgument("<todo-id>"))
     .description("Delete a to-do permanently")
     .option("-f, --force", "Skip confirmation prompt")
     .addHelpText("after", `
@@ -435,10 +439,12 @@ Examples:
 
   // todo move
   todo
-    .command("move <todo-id> <position>")
+    .command("move")
+    .addArgument(identifierArgument("<todo-id>"))
+    .argument("<position>")
     .description("Move a to-do to a different position or category")
     .option("-p, --project <project>", "Target project (owner/repo)")
-    .option("-c, --category <categoryId>", "Move to a different category (use 'none' for uncategorized)")
+    .option("-c, --category <categoryId>", "Move to a different category (use 'none' for uncategorized)", parseIdentifier)
     .addHelpText("after", `
 Arguments:
   todo-id     The to-do ID to move
@@ -638,7 +644,9 @@ Examples:
 
   // todo category rename
   category
-    .command("rename <category-id> <name>")
+    .command("rename")
+    .addArgument(identifierArgument("<category-id>"))
+    .argument("<name>")
     .description("Rename a to-do category")
     .option("-j, --json", "Output as JSON for programmatic use")
     .addHelpText("after", `
@@ -687,7 +695,8 @@ Example:
 
   // todo category delete
   category
-    .command("delete <category-id>")
+    .command("delete")
+    .addArgument(identifierArgument("<category-id>"))
     .description("Delete a to-do category (todos are moved to uncategorized)")
     .option("-f, --force", "Skip confirmation prompt")
     .addHelpText("after", `
@@ -742,7 +751,9 @@ Examples:
 
   // todo category move
   category
-    .command("move <category-id> <position>")
+    .command("move")
+    .addArgument(identifierArgument("<category-id>"))
+    .argument("<position>")
     .description("Move a category to a different position")
     .option("-p, --project <project>", "Target project (owner/repo)")
     .addHelpText("after", `

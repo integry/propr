@@ -4,6 +4,7 @@
  * Functions for interacting with the ProPR backend to-do endpoints.
  */
 
+import { requireNonBlankId } from "../utils/identifiers.js";
 import { ApiClient, createApiClient } from "./client.js";
 
 export interface RepoTodo {
@@ -47,7 +48,7 @@ export async function listTodos(repository: string, client?: ApiClient): Promise
 
 export async function getTodo(todoId: string, client?: ApiClient): Promise<RepoTodo> {
   const apiClient = client ?? (await createApiClient());
-  const response = await apiClient.get<RepoTodo>(`/api/repos/todos/${todoId}`);
+  const response = await apiClient.get<RepoTodo>(`/api/repos/todos/${requireNonBlankId(todoId, "To-do ID")}`);
   return response.data;
 }
 
@@ -73,7 +74,7 @@ export async function updateTodo(
   client?: ApiClient
 ): Promise<RepoTodo> {
   const apiClient = client ?? (await createApiClient());
-  const response = await apiClient.put<RepoTodo>(`/api/repos/todos/${todoId}`, {
+  const response = await apiClient.put<RepoTodo>(`/api/repos/todos/${requireNonBlankId(todoId, "To-do ID")}`, {
     body: updates,
   });
   return response.data;
@@ -81,7 +82,7 @@ export async function updateTodo(
 
 export async function deleteTodo(todoId: string, client?: ApiClient): Promise<{ success: boolean }> {
   const apiClient = client ?? (await createApiClient());
-  const response = await apiClient.delete<{ success: boolean }>(`/api/repos/todos/${todoId}`);
+  const response = await apiClient.delete<{ success: boolean }>(`/api/repos/todos/${requireNonBlankId(todoId, "To-do ID")}`);
   return response.data;
 }
 
@@ -110,7 +111,7 @@ export async function updateCategory(
   client?: ApiClient
 ): Promise<RepoTodoCategory> {
   const apiClient = client ?? (await createApiClient());
-  const response = await apiClient.put<RepoTodoCategory>(`/api/repos/todos/categories/${categoryId}`, {
+  const response = await apiClient.put<RepoTodoCategory>(`/api/repos/todos/categories/${requireNonBlankId(categoryId, "Category ID")}`, {
     body: updates,
   });
   return response.data;
@@ -118,7 +119,7 @@ export async function updateCategory(
 
 export async function deleteCategory(categoryId: string, client?: ApiClient): Promise<{ success: boolean }> {
   const apiClient = client ?? (await createApiClient());
-  const response = await apiClient.delete<{ success: boolean }>(`/api/repos/todos/categories/${categoryId}`);
+  const response = await apiClient.delete<{ success: boolean }>(`/api/repos/todos/categories/${requireNonBlankId(categoryId, "Category ID")}`);
   return response.data;
 }
 

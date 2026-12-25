@@ -5,6 +5,7 @@
  * These functions provide a typed interface to list, create, and fetch plans.
  */
 
+import { encodeId, requireNonBlankId } from "../utils/identifiers.js";
 import { ApiClient, createApiClient, ApiResponse } from "./index.js";
 import type { RequestOptions } from "./types.js";
 
@@ -313,7 +314,7 @@ export async function uploadPlanAttachment(planId: string, file: Blob, filename:
   const apiClient = await createApiClient();
   const body = new FormData();
   body.append("file", file, filename);
-  await apiClient.post(`/api/planner/drafts/${encodeURIComponent(planId)}/attachments`, { body });
+  await apiClient.post(`/api/planner/drafts/${encodeId(planId, "Plan ID")}/attachments`, { body });
 }
 
 /**
@@ -338,7 +339,7 @@ export async function getPlan(
 ): Promise<Plan> {
   const apiClient = client ?? (await createApiClient());
 
-  const response = await apiClient.get<Plan>(`/api/planner/drafts/${encodeURIComponent(planId)}`, request);
+  const response = await apiClient.get<Plan>(`/api/planner/drafts/${encodeId(planId, "Plan ID")}`, request);
 
   return response.data;
 }
@@ -362,7 +363,7 @@ export async function deletePlan(
 ): Promise<void> {
   const apiClient = client ?? (await createApiClient());
 
-  await apiClient.delete(`/api/planner/drafts/${encodeURIComponent(planId)}`);
+  await apiClient.delete(`/api/planner/drafts/${encodeId(planId, "Plan ID")}`);
 }
 
 /**
@@ -390,6 +391,7 @@ export async function abortPlan(
   planId: string,
   client?: ApiClient
 ): Promise<AbortPlanResponse> {
+  requireNonBlankId(planId, "Plan ID");
   const apiClient = client ?? (await createApiClient());
 
   const response = await apiClient.post<AbortPlanResponse>("/api/planner/abort", {
@@ -422,6 +424,7 @@ export async function finalizePlan(
   client?: ApiClient,
   request: PlanRequestOptions = {}
 ): Promise<FinalizePlanResponse> {
+  requireNonBlankId(draftId, "Plan ID");
   const apiClient = client ?? (await createApiClient());
 
   const response = await apiClient.post<FinalizePlanResponse>(
@@ -458,6 +461,7 @@ export async function generatePlan(
   client?: ApiClient,
   request: PlanRequestOptions = {}
 ): Promise<{ success: boolean; message?: string }> {
+  requireNonBlankId(draftId, "Plan ID");
   const apiClient = client ?? (await createApiClient());
 
   const body: Record<string, unknown> = { draftId, ...options };
@@ -503,7 +507,7 @@ export async function listPlanIssues(
   const apiClient = client ?? (await createApiClient());
 
   const response = await apiClient.get<PlanIssue[]>(
-    `/api/planner/drafts/${encodeURIComponent(planId)}/issues`,
+    `/api/planner/drafts/${encodeId(planId, "Plan ID")}/issues`,
     request
   );
 

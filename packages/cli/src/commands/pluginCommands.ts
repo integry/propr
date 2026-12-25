@@ -7,6 +7,7 @@
  */
 
 import { Command } from "commander";
+import { identifierArgument } from "../utils/identifierArguments.js";
 import type { PluginDetail, PluginView } from "@propr/shared";
 import { getPlugin, listPlugins } from "../api/plugins.js";
 import type { ApiClient } from "../api/client.js";
@@ -148,7 +149,8 @@ export function createPluginCommand(): Command {
       if (code !== 0) process.exit(code);
     });
 
-  plugin.command("show <id>")
+  plugin.command("show")
+    .addArgument(identifierArgument("<id>"))
     .description("Show one plugin: permissions, connections, contributions and installation")
     .option("-j, --json", "Output JSON")
     .action(async (id: string, options: { json?: boolean }) => {
