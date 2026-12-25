@@ -1,3 +1,4 @@
+import { cappedText } from '@propr/shared';
 import logger from '../../utils/logger.js';
 import { listTrackedFiles } from './pathScorer.js';
 
@@ -84,6 +85,8 @@ function resolveAlias(reference: string, aliases: FileAliases, rooted = false): 
 interface Mention {
   end: number;
   resolvedPath: string | null;
+  /** Incomplete quoting does not turn the remaining prose into a file path. */
+  preserveText?: boolean;
 }
 
 const START_PUNCTUATION = '([{<"\'`:,;!?=';
@@ -111,7 +114,12 @@ function isMentionEnd(prompt: string, offset: number, referenceStart: number): b
 }
 
 function tokenEnd(prompt: string, offset: number): number {
-  while (offset < prompt.length && !/\s/u.test(prompt[offset])) offset++;
+  while (offset < prompt.length && !/\s/u.test(prompt[offset])) {
+    // Literal tracked paths were checked first. In the unknown-token fallback,
+    // a comma/semicolon before another @ separates distinct mentions.
+    if ((prompt[offset] === ',' || prompt[offset] === ';') && prompt[offset + 1] === '@') break;
+    offset++;
+  }
   return offset;
 }
 
@@ -134,8 +142,9 @@ function parseQuotedMention(prompt: string, start: number, aliases: FileAliases)
     }
   }
   // An unclosed quote is an unresolved mention, not a series of shorter
-  // candidates (including @ signs inside the malformed reference).
-  return { end: prompt.length, resolvedPath: null };
+  // candidates (including @ signs inside the malformed reference). Retain
+  // trailing prose for context extraction rather than deleting it.
+  return { end: prompt.length, resolvedPath: null, preserveText: true };
 }
 
 function parseUnquotedMention(prompt: string, start: number, aliases: FileAliases): Mention | undefined {
@@ -190,17 +199,21 @@ export async function parseFileReferences(
   const aliases = buildFileAliases(allFiles);
   const references: FileReference[] = [];
   const retainedText: string[] = [];
+  const unresolvedDiagnostics: string[] = [];
+  let unresolvedCount = 0;
   let cursor = 0;
   let offset = prompt.indexOf('@');
   while (offset !== -1) {
     const mention = readMention(prompt, offset, aliases);
     if (mention) {
-      references.push({
-        original: prompt.slice(offset, mention.end),
-        resolvedPath: mention.resolvedPath,
-        resolved: mention.resolvedPath !== null
-      });
-      retainedText.push(prompt.slice(cursor, offset));
+      const original = prompt.slice(offset, mention.end);
+      references.push({ original, resolvedPath: mention.resolvedPath, resolved: mention.resolvedPath !== null });
+      if (mention.resolvedPath === null) {
+        unresolvedCount++;
+        if (unresolvedDiagnostics.length < 20) unresolvedDiagnostics.push(mention.preserveText
+          ? '@<unclosed quoted reference>' : cappedText(original, 256));
+      }
+      retainedText.push(prompt.slice(cursor, mention.preserveText ? mention.end : offset));
       cursor = mention.end;
     }
     offset = prompt.indexOf('@', mention ? mention.end : offset + 1);
@@ -211,8 +224,9 @@ export async function parseFileReferences(
   if (references.length > 0) {
     correlatedLogger.info({
       totalReferences: references.length,
-      resolved: references.filter(r => r.resolved).length,
-      unresolved: references.filter(r => !r.resolved).map(r => r.original)
+      resolved: references.length - unresolvedCount,
+      unresolvedCount,
+      unresolved: unresolvedDiagnostics
     }, 'Parsed file references from prompt');
   }
   return { references, cleanedPrompt };

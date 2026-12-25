@@ -5,6 +5,7 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import pino from 'pino';
 import { simpleGit } from 'simple-git';
+import logger from '../src/utils/logger.js';
 import { getResolvedPaths, parseFileReferences } from '../src/services/relevance/fileReferenceParser.js';
 import { listTrackedFiles, scorePaths } from '../src/services/relevance/pathScorer.js';
 import { filterProcessableGitFiles, scanGitFiles } from '../src/services/relevance/summaryFileFilter.js';
@@ -23,7 +24,7 @@ const literalPaths = [
   'app/users/[id]/page.tsx', 'app/(shop)/cart/page.tsx', 'src/c++/x.ts', ...unusualPaths,
   'docs/plain.md', 'app/users/page.tsx', 'docs/release.md', 'src/c.ts', 'other/plain.md',
   'pkg/nested/unique.ts', 'another/Case.ts', 'another2/case.ts', 'README', 'example.com',
-  'node_modules/fixture.js',
+  'node_modules/fixture.js', 'docs/comma,@literal.md',
 ];
 const log = pino({ level: 'silent' });
 
@@ -119,6 +120,32 @@ test('unique short references, exact case, ordinary mentions, emails and prose p
   assert.match(result.cleanedPrompt, /@somebody/);
   assert.match(result.cleanedPrompt, /@someone\./);
   assert.match(result.cleanedPrompt, /local@example\.com/);
+});
+
+test('unknown-first comma-separated mentions do not swallow the next file and literal comma-at names still win', posixOnly, async t => {
+  const { root } = await repository(t);
+  const result = await parseFileReferences('@unknown.ts,@docs/plain.md @someone,@unique.ts @missing;@./README @docs/comma,@literal.md', root);
+  assert.deepEqual(result.references.map(ref => [ref.original, ref.resolvedPath]), [
+    ['@unknown.ts', null], ['@docs/plain.md', 'docs/plain.md'], ['@unique.ts', 'pkg/nested/unique.ts'],
+    ['@./README', 'README'], ['@docs/comma,@literal.md', 'docs/comma,@literal.md'],
+  ]);
+  assert.match(result.cleanedPrompt, /@someone/);
+  assert.match(result.cleanedPrompt, /@missing/);
+});
+
+test('an unclosed quote leaves prose intact, does not resolve nested mentions and does not log the remaining prompt', posixOnly, async t => {
+  const { root } = await repository(t);
+  const logged: Record<string, unknown>[] = [];
+  t.mock.method(logger, 'info', (data: Record<string, unknown>) => { logged.push(data); });
+  const malformed = '@"missing @docs/plain.md ' + 'trailing prose fixture '.repeat(30);
+  const prompt = `Please read ${malformed}`;
+  const result = await parseFileReferences(prompt, root);
+  assert.deepEqual(result.references, [{ original: malformed, resolved: false, resolvedPath: null }]);
+  assert.equal(result.cleanedPrompt, prompt.trim());
+  assert.deepEqual(getResolvedPaths(result), []);
+  assert.deepEqual(logged.at(-1)?.unresolved, ['@<unclosed quoted reference>']);
+  assert.equal(logged.at(-1)?.unresolvedCount, 1);
+  assert.ok(!JSON.stringify(logged).includes('trailing prose fixture'));
 });
 
 test('model summary path responses prefer actual literal expected names over conflicting normalization', () => {
