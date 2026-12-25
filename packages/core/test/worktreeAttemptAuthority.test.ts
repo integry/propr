@@ -183,3 +183,33 @@ test('same relative coordinate on distinct roots and case variants conservativel
     assert.equal(await retireWorktreeOwner(peer, other, stopped), true);
     assert.equal(await tryClaimWorktreeRemovalReservation(peer, 'remove-fork', root, fork), null);
 });
+
+
+test('transaction clients cannot return uncommitted authority or invoke stop verification', async t => {
+    const { db, peer, root, at, entry, begin, pin } = await fixture(t);
+    const owner = await begin(db, 'attempt-A');
+    const successor = await begin(db, 'attempt-B');
+    await pin(db, owner, 'existing'); await pin(db, successor, 'other');
+    assert.equal(await confirmExactWorktreeCoverage(db, owner, [entry('existing')]), true);
+    assert.equal(await confirmExactWorktreeCoverage(db, successor, [entry('other')]), true);
+    let verified = 0;
+    const verify = async (fence: WorktreeOwnerFence) => { verified++; return stopped(fence); };
+    const reason = /requires a root database connection/;
+    await db.transaction(async tx => {
+        await assert.rejects(beginWorktreeOwner(tx, 'attempt', 'nested'), reason);
+        await assert.rejects(reserveWorktreePath(tx, owner, root, at('nested')), reason);
+        await assert.rejects(confirmExactWorktreeCoverage(tx, owner, [entry('existing')]), reason);
+        await assert.rejects(tryClaimWorktreeRemovalReservation(tx, 'remove-nested', root, at('nested')), reason);
+        await assert.rejects(retireWorktreeOwner(tx, owner, verify), reason);
+        await assert.rejects(transferStoppedWorktreePaths(tx, owner, successor, verify), reason);
+        assert.equal(verified, 0);
+        assert.equal(await tx('worktree_authority_owners').where({ runtime_identity: 'nested' }).first(), undefined);
+        assert.equal(await tx('worktree_authority_paths').where({ relative_path: 'owner/repo/nested' }).first(), undefined);
+        assert.equal(await tx('worktree_authority_owners').where({ generation: owner.generation }).first().then(row => row.stop_receipt), null);
+    });
+    const claim = await tryClaimWorktreeRemovalReservation(peer, 'remove-nested', root, at('nested'));
+    assert.ok(claim, 'root connection can durably claim after nested refusal');
+    assert.equal(await reserveWorktreePath(db, owner, root, at('nested')), false);
+    assert.equal(await retireWorktreeOwner(peer, claim, stopped), true);
+    await pin(db, owner, 'nested');
+});

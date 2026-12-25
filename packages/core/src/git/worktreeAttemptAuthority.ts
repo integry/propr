@@ -68,8 +68,15 @@ function reservationPath(root: string, candidate: string): ReservationPath | nul
     } catch { return null; }
 }
 
+function assertRootConnection(db: Knex): void {
+    // Knex.Transaction extends Knex structurally. A nested SAVEPOINT can return
+    // before its outer transaction commits, so it cannot durably authorize use.
+    if (db.isTransaction) throw new Error('Worktree authority requires a root database connection');
+}
+
 /** First statement is a write: even a client without BEGIN IMMEDIATE serializes reads and writes. */
 async function serialized<T>(db: Knex, action: (tx: Knex.Transaction) => Promise<T>): Promise<T> {
+    assertRootConnection(db);
     return db.transaction(async tx => {
         if (await tx(GATE).where({ singleton: 1 }).update({ singleton: 1 }) !== 1) throw new Error('Worktree authority gate missing');
         return action(tx);
@@ -166,6 +173,7 @@ async function verifiedReceipt(owner: WorktreeOwnerFence, verifyStopped: VerifyW
  * substitute for that receipt. The tombstone remains to fence stale callbacks.
  */
 export async function retireWorktreeOwner(db: Knex, owner: WorktreeOwnerFence, verifyStopped: VerifyWorktreeStopped): Promise<boolean> {
+    assertRootConnection(db);
     const receipt = await verifiedReceipt(owner, verifyStopped);
     if (!receipt) return false;
     return serialized(db, async tx => {
@@ -179,6 +187,7 @@ export async function retireWorktreeOwner(db: Knex, owner: WorktreeOwnerFence, v
 /** Explicit transfer without an unpinned window; old owner must be exactly covered and stopped. */
 export async function transferStoppedWorktreePaths(db: Knex, from: WorktreeOwnerFence, to: WorktreeOwnerFence,
     verifyStopped: VerifyWorktreeStopped): Promise<boolean> {
+    assertRootConnection(db);
     if (from.kind === 'removal' || to.kind === 'removal' || from.generation === to.generation) return false;
     const receipt = await verifiedReceipt(from, verifyStopped);
     if (!receipt) return false;
