@@ -297,7 +297,9 @@ function completeSnapshots(value: unknown, packages: Map<string, PublicPnpmSeedP
     return Object.freeze(graph);
 }
 
-function planInputs(manifestBytes: Buffer, lockBytes: Buffer, managerVersion: string): {
+/** Pure lock/manifest validation reused by the native helper. Does not mint
+ * an authenticated public source plan or grant registry access. */
+export function planInputs(manifestBytes: Buffer, lockBytes: Buffer, managerVersion: string): {
     lockDigest: string; packages: readonly PublicPnpmSeedPackage[]; graph: PublicPnpmReplayGraph;
 } {
     const manifest = object(parseDocumentStrict(sourceText(manifestBytes), true));

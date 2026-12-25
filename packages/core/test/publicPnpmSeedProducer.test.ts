@@ -6,15 +6,19 @@ import path from 'node:path';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { EventEmitter } from 'node:events';
-import { Readable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
 import https from 'node:https';
 import type { ClientRequest, IncomingMessage, IncomingHttpHeaders } from 'node:http';
 import { rootCertificates, type PeerCertificate } from 'node:tls';
 import { parse, stringify } from 'yaml';
-import { loadPublicPnpmSeedPlan, type PublicPnpmSeedPlan, type PublicPnpmSeedSource } from '../src/agents/runtime/publicPnpmSeedPlan.js';
+import { loadPublicPnpmSeedPlan, isVerifiedPublicPnpmSeedPlan, type PublicPnpmSeedPlan, type PublicPnpmSeedSource } from '../src/agents/runtime/publicPnpmSeedPlan.js';
 import { createPublicPnpmSeedArtifact, discardCreatedPublicPnpmSeedArtifact, verifyPublicPnpmSeedArtifact, PUBLIC_PNPM_SEED_FILENAME, type PublicPnpmTarballSource } from '../src/agents/runtime/publicPnpmSeedArtifact.js';
 import { producePublicPnpmRegistrySeedArtifact, type PublicPnpmRegistryTransportDependencies } from '../src/agents/runtime/publicPnpmRegistryTransport.js';
-import { preparePublicPnpmReplay, networklessPnpmReplayContract, PNPM_REPLAY_PROTOCOL, PNPM_REPLAY_HELPER_PATH, PNPM_REPLAY_SEED_TARGET, type TrustedPnpmReplayHelperPin, type InspectedPnpmReplayHelper } from '../src/agents/runtime/publicPnpmSeedReplay.js';
+import { preparePublicPnpmReplay, publicPnpmNativeInputHeader, networklessPnpmReplayContract, PNPM_NATIVE_INPUT_MAGIC, PNPM_NATIVE_STORE_MAGIC, PNPM_REPLAY_PROTOCOL, PNPM_REPLAY_HELPER_PATH, PNPM_REPLAY_SEED_TARGET, type TrustedPnpmReplayHelperPin, type InspectedPnpmReplayHelper } from '../src/agents/runtime/publicPnpmSeedReplay.js';
+
+import { parsePublicPnpmSeedReplayPlan } from '../src/agents/runtime/publicPnpmNativePlan.js';
+import { readPublicPnpmNativeInput, type NativeReplayInput } from '../src/agents/runtime/publicPnpmNativeInput.js';
+import { inspectPublicPnpmNativeStore, emitPublicPnpmNativeStore } from '../src/agents/runtime/publicPnpmNativeStore.js';
 
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const integrity = (value: Buffer) => 'sha512-' + createHash('sha512').update(value).digest('base64');
@@ -1027,6 +1031,9 @@ test('networkless launch contract requires the exact trusted local helper/target
     }
     const contract = networklessPnpmReplayContract(prepared, pin, observed);
     assert.ok(contract);
+    assert.ok(contract.noHelperMounts && contract.maxOutputBytes > contract.maxNativeStoreBytes);
+    const wrongPin = { ...pin, toolIntegrity: integrity(Buffer.from('different actual tool')) };
+    assert.equal(networklessPnpmReplayContract(prepared, wrongPin, { ...observed, ...wrongPin }), null);
     assert.equal(contract.image, `sha256:${pin.helperImageDigest}`);
     const args = contract.fixedCreateOptions;
     assert.equal(args[args.indexOf('--network') + 1], 'none');
@@ -1056,4 +1063,154 @@ test('regular USTAR entries cannot hide device numbers or private extension byte
         const f = await replayArchiveFixture(t, rawArchive(entry));
         assert.equal(await preparePublicPnpmReplay(f.directory, f.plan, f.artifact), null);
     }
+});
+
+
+function framedNativeInput(raw: Buffer, artifact = { digest: hash(raw), bytes: raw.length }): Buffer {
+    const envelope = Buffer.from(JSON.stringify({ protocol: PNPM_REPLAY_PROTOCOL, artifact }));
+    const size = Buffer.alloc(4); size.writeUInt32BE(envelope.length);
+    return Buffer.concat([Buffer.from(PNPM_NATIVE_INPUT_MAGIC), size, envelope, raw]);
+}
+async function nativeInputFixture(t: { after: (callback: () => Promise<void>) => void }) {
+    const plan = await verifiedPlan(), root = await scratch(t);
+    const artifact = await createPublicPnpmSeedArtifact(root, plan, fakeTarballSource().source);
+    const prepared = await preparePublicPnpmReplay(root, plan, artifact); assert.ok(prepared);
+    const header = publicPnpmNativeInputHeader(prepared); assert.ok(header);
+    assert.equal(publicPnpmNativeInputHeader({ ...prepared }), null);
+    const raw = await fs.readFile(path.join(root, PUBLIC_PNPM_SEED_FILENAME));
+    const framed = Buffer.concat([header, raw]);
+    assert.ok(framed.equals(framedNativeInput(raw)));
+    return { plan, root, raw, framed, artifact };
+}
+
+test('helper canonical serialized plan validates exact supported graph but never grants authenticated source brand', async () => {
+    const original = await verifiedPlan();
+    const raw = Buffer.from(JSON.stringify(original));
+    const parsed = parsePublicPnpmSeedReplayPlan(raw); assert.ok(parsed);
+    assert.deepEqual(parsed, original);
+    assert.equal(isVerifiedPublicPnpmSeedPlan(parsed), false);
+    assert.ok(Object.isFrozen(parsed) && Object.isFrozen(parsed.graph) && Object.isFrozen(parsed.packages[0].metadata));
+    const bad = [
+        { ...original, packages: original.packages.slice().reverse() },
+        { ...original, packages: original.packages.map((pkg, i) => i ? pkg : { ...pkg, tarball: 'https://other.invalid/pkg.tgz' }) },
+        { ...original, graph: { ...original.graph, snapshots: original.graph.snapshots.map(snapshot => ({ ...snapshot, references: [] })) } },
+        { ...original, graph: { ...original.graph, roots: [...original.graph.roots, original.graph.roots[0]] } },
+        { ...original, graph: { ...original.graph, roots: original.graph.roots.map(root => ({ ...root, specifier: 'file:/tmp/x' })) } },
+        { ...original, extra: true },
+    ];
+    for (const mutated of bad) assert.equal(parsePublicPnpmSeedReplayPlan(Buffer.from(JSON.stringify(mutated))), null);
+    assert.equal(parsePublicPnpmSeedReplayPlan(Buffer.from(raw.toString().replace('"repositoryId":21', '"repositoryId":99,"repositoryId":21'))), null);
+    assert.equal(parsePublicPnpmSeedReplayPlan(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), raw])), null);
+});
+
+test('native stdin revalidates exact outer digest, frames, tar contents, pinned plan and terminal EOF before publishing immutable file identities', async t => {
+    const f = await nativeInputFixture(t);
+    const root = await scratch(t);
+    async function* split(input: Buffer) { for (let offset = 0; offset < input.length; offset += 17) yield input.subarray(offset, offset + 17); }
+    const result = await readPublicPnpmNativeInput(split(f.framed), root, new AbortController().signal);
+    assert.deepEqual(result.artifact, f.artifact);
+    assert.deepEqual(result.plan, f.plan);
+    assert.ok(Object.isFrozen(result) && Object.isFrozen(result.packages) && Object.isFrozen(result.packages[0].files) && Object.isFrozen(result.packages[0].files[0].identity));
+    assert.equal(result.packages.length, 2);
+    for (const [i, pkg] of result.packages.entries()) {
+        const source = f.plan.packages[i];
+        assert.equal(pkg.pathname, new URL(source.tarball).pathname);
+        assert.equal(integrity(await fs.readFile(pkg.filename)), source.integrity);
+        assert.equal(pkg.files[0].path, 'package.json');
+        assert.equal(pkg.files[0].identity.archiveMode, 0o644);
+    }
+    const badFrame = Buffer.from(f.raw); badFrame[badFrame.length - 1] ^= 1;
+    for (const frame of [f.framed.subarray(0, -1), Buffer.concat([f.framed, Buffer.from('extra')]),
+        framedNativeInput(f.raw, { digest: hash('wrong'), bytes: f.raw.length }), framedNativeInput(badFrame),
+        framedNativeInput(f.raw, { digest: hash(f.raw), bytes: f.raw.length - 1 })]) {
+        const rejected = await scratch(t);
+        await assert.rejects(readPublicPnpmNativeInput(split(frame), rejected, new AbortController().signal));
+        assert.deepEqual(await fs.readdir(rejected), []);
+    }
+});
+
+test('native stdin declines optional graph and cancellation while awaiting a frame without leaving scratch files', async t => {
+    const lock = lockFixture();
+    Object.assign(lock.packages['@scope/b@2.1.0'], { optional: true });
+    const plan = await verifiedPlan({ lock: stringify(lock) }), rawRoot = await scratch(t), root = await scratch(t);
+    const artifact = await createPublicPnpmSeedArtifact(rawRoot, plan, fakeTarballSource().source);
+    const framed = framedNativeInput(await fs.readFile(path.join(rawRoot, PUBLIC_PNPM_SEED_FILENAME)), artifact);
+    await assert.rejects(readPublicPnpmNativeInput(Readable.from([framed]), root, new AbortController().signal));
+    assert.deepEqual(await fs.readdir(root), []);
+    const controller = new AbortController();
+    const pending = readPublicPnpmNativeInput({ async *[Symbol.asyncIterator]() { await new Promise(() => {}); } }, root, controller.signal);
+    controller.abort();
+    await assert.rejects(pending);
+    assert.deepEqual(await fs.readdir(root), []);
+});
+
+async function mockNativeStore(t: { after: (callback: () => Promise<void>) => void }) {
+    const fixture = await nativeInputFixture(t), temp = await scratch(t);
+    const input = await readPublicPnpmNativeInput(Readable.from([fixture.framed]), temp, new AbortController().signal);
+    const store = await scratch(t);
+    const contentNames: string[] = [], indexNames: string[] = [];
+    const put = async (relative: string, value: string | Buffer) => {
+        const filename = path.join(store, relative); await fs.mkdir(path.dirname(filename), { recursive: true, mode: 0o700 });
+        await fs.writeFile(filename, value, { flag: 'wx', mode: 0o600 });
+        return filename;
+    };
+    for (const [i, pkg] of input.plan.packages.entries()) {
+        const file = input.packages[i].files[0].identity;
+        const val = JSON.stringify({ name: pkg.name, version: pkg.version, scripts: { postinstall: 'not executed' } });
+        assert.equal(integrity(Buffer.from(val)), file.integrity);
+        const digest = Buffer.from(file.integrity.slice(7), 'base64').toString('hex');
+        contentNames.push(await put(`v10/files/${digest.slice(0, 2)}/${digest.slice(2)}`, val));
+        const archive = Buffer.from(pkg.integrity.slice(7), 'base64').toString('hex').slice(0, 64);
+        indexNames.push(await put(`v10/index/${archive.slice(0, 2)}/${archive.slice(2)}-${pkg.name.replace('/', '+')}@${pkg.version}.json`,
+            JSON.stringify({ name: pkg.name, version: pkg.version, requiresBuild: true, files: { 'package.json': { checkedAt: 123, integrity: file.integrity, mode: 0o644, size: file.bytes } } })));
+    }
+    return { input, store, contentNames, indexNames };
+}
+
+test('native store emits only verified exact package member and index bytes, with bounded receipt and no forged output authority', async t => {
+    const f = await mockNativeStore(t), signal = new AbortController().signal;
+    const receipt = await inspectPublicPnpmNativeStore(f.store, f.input, signal);
+    assert.equal(receipt.files.length, 4);
+    const output: Buffer[] = [];
+    const sink = new Writable({ write(chunk: Buffer, _encoding, done) { output.push(Buffer.from(chunk)); done(); } });
+    await assert.rejects(emitPublicPnpmNativeStore(f.store, { ...receipt }, sink, signal));
+    assert.equal(output.length, 0);
+    await emitPublicPnpmNativeStore(f.store, receipt, sink, signal);
+    const all = Buffer.concat(output), start = PNPM_NATIVE_STORE_MAGIC.length + 4;
+    assert.ok(all.subarray(0, PNPM_NATIVE_STORE_MAGIC.length).equals(Buffer.from(PNPM_NATIVE_STORE_MAGIC)));
+    const length = all.readUInt32BE(PNPM_NATIVE_STORE_MAGIC.length);
+    assert.deepEqual(JSON.parse(all.subarray(start, start + length).toString('utf8')), receipt);
+    let next = start + length;
+    for (const file of receipt.files) {
+        const bytes = all.subarray(next, next + file.bytes); assert.equal(hash(bytes), file.sha256); next += file.bytes;
+    }
+    assert.equal(next, all.length);
+    await assert.rejects(inspectPublicPnpmNativeStore(f.store, { ...f.input } as NativeReplayInput, signal));
+});
+
+test('native store rejects changed, incomplete, unreferenced and linked data plus altered index metadata', async t => {
+    const f = await mockNativeStore(t), signal = new AbortController().signal;
+    const original = await fs.readFile(f.contentNames[0]);
+    await fs.writeFile(f.contentNames[0], Buffer.alloc(original.length));
+    await assert.rejects(inspectPublicPnpmNativeStore(f.store, f.input, signal));
+    await fs.writeFile(f.contentNames[0], original);
+    const index = await fs.readFile(f.indexNames[0]);
+    const value = JSON.parse(index.toString('utf8'));
+    value.files['package.json'].mode = 0o4644;
+    await fs.writeFile(f.indexNames[0], JSON.stringify(value));
+    await assert.rejects(inspectPublicPnpmNativeStore(f.store, f.input, signal));
+    await fs.writeFile(f.indexNames[0], index.toString('utf8').replace('"requiresBuild":true', '"requiresBuild":false,"requiresBuild":true'));
+    await assert.rejects(inspectPublicPnpmNativeStore(f.store, f.input, signal));
+    await fs.writeFile(f.indexNames[0], index);
+    const unrelated = path.join(f.store, 'unrelated'); await fs.writeFile(unrelated, 'private home marker');
+    await assert.rejects(inspectPublicPnpmNativeStore(f.store, f.input, signal)); await fs.unlink(unrelated);
+    await fs.unlink(f.contentNames[0]);
+    await assert.rejects(inspectPublicPnpmNativeStore(f.store, f.input, signal));
+    await fs.symlink(f.contentNames[1], f.contentNames[0]);
+    await assert.rejects(inspectPublicPnpmNativeStore(f.store, f.input, signal));
+    await fs.unlink(f.contentNames[0]); await fs.writeFile(f.contentNames[0], original, { mode: 0o600 });
+    const receipt = await inspectPublicPnpmNativeStore(f.store, f.input, signal);
+    await fs.writeFile(f.contentNames[0], Buffer.alloc(original.length));
+    const sink = new Writable({ write(_bytes, _encoding, done) { done(); } });
+    await assert.rejects(emitPublicPnpmNativeStore(f.store, receipt, sink, signal));
 });

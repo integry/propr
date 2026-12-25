@@ -14,7 +14,11 @@ const LOOPBACK_REGISTRY = 'http://127.0.0.1:17381';
 const MAX_TOTAL_INFLATED_BYTES = 512 * 1024 * 1024;
 const MAX_TOTAL_ENTRIES = 100_000;
 const MAX_TOTAL_PATHS = 100_000; // including implicit parents; reserve helper inode headroom
-const MAX_NATIVE_STORE_BYTES = 512 * 1024 * 1024;
+export const MAX_NATIVE_STORE_BYTES = 512 * 1024 * 1024;
+export const MAX_NATIVE_STORE_RECEIPT_BYTES = 32 * 1024 * 1024;
+export const PNPM_NATIVE_STORE_MAGIC = 'PROPR-PNPM-NATIVE-STORE1\n';
+export const PNPM_NATIVE_TOOL_VERSION = '10.12.1';
+export const PNPM_NATIVE_TOOL_INTEGRITY = 'sha512-8N2oWA8O6UgcXHmh2Se5Fk8sR46QmSrSaLuyRlpzaYQ5HWMz0sMnkTV4soBK8zR0ylVLopwEqLEwYKcXZ1rjrA==';
 const MAX_BLUEPRINT_BYTES = 2 * 1024 * 1024;
 const TIMEOUT_MS = 180_000;
 const SHA256 = /^[a-f0-9]{64}$/;
@@ -43,7 +47,7 @@ function bound(value: number | undefined, maximum: number): number {
     return actual;
 }
 
-function syntheticBlueprint(plan: PublicPnpmSeedPlan): { manifestJson: string; lockYaml: string } {
+export function makePublicPnpmReplayBlueprint(plan: PublicPnpmSeedPlan, loopback = true): { manifestJson: string; lockYaml: string } {
     const manifest: Record<string, unknown> = {
         name: 'propr-public-pnpm-replay', version: '1.0.0', private: true, packageManager: `pnpm@${plan.managerVersion}`,
     };
@@ -60,7 +64,7 @@ function syntheticBlueprint(plan: PublicPnpmSeedPlan): { manifestJson: string; l
         // Rewrite only the origin to a fixed loopback listener controlled by
         // the networkless helper. Incoming traffic has no upstream.
         const pathname = new URL(entry.tarball).pathname;
-        packages[`${entry.name}@${entry.version}`] = { resolution: { integrity: entry.integrity, tarball: `${LOOPBACK_REGISTRY}${pathname}` }, ...entry.metadata };
+        packages[`${entry.name}@${entry.version}`] = { resolution: { integrity: entry.integrity, ...(loopback ? { tarball: `${LOOPBACK_REGISTRY}${pathname}` } : {}) }, ...entry.metadata };
     }
     for (const snapshot of plan.graph.snapshots) {
         const value: Record<string, unknown> = {};
@@ -105,13 +109,25 @@ export async function preparePublicPnpmReplay(directory: string, plan: PublicPnp
             },
         });
         if (!verified || signal.aborted) return null;
-        const blueprint = syntheticBlueprint(plan);
+        const blueprint = makePublicPnpmReplayBlueprint(plan);
         signal.throwIfAborted();
         const prepared = Object.freeze({ protocol: PNPM_REPLAY_PROTOCOL, plan, artifact, ...blueprint,
             loopbackRegistry: LOOPBACK_REGISTRY, inflatedBytes, fileBytes, entries, files, paths });
         preparedReplays.add(prepared);
         return prepared;
     } catch { return null; }
+}
+
+export const PNPM_NATIVE_INPUT_MAGIC = 'PROPR-PNPM-NATIVE-INPUT1\n';
+/** The future admitted launcher sends this small fixed envelope followed by
+ * the exact v2 artifact bytes. No repository command, config or path is sent.
+ * Helper independently checks the entire artifact and its serialized plan. */
+export function publicPnpmNativeInputHeader(prepared: PreparedPublicPnpmReplay): Buffer | null {
+    if (!preparedReplays.has(prepared)) return null;
+    const metadata = Buffer.from(JSON.stringify({ protocol: PNPM_REPLAY_PROTOCOL, artifact: prepared.artifact }));
+    const size = Buffer.alloc(4);
+    size.writeUInt32BE(metadata.length);
+    return Buffer.concat([Buffer.from(PNPM_NATIVE_INPUT_MAGIC), size, metadata]);
 }
 
 /** Future worker/release-owned pin, NOT repository input or a mutable tag.
@@ -139,20 +155,32 @@ export interface NetworklessPnpmReplayContract {
     readonly fixedCreateOptions: readonly string[];
     readonly fixedEntrypointArgs: readonly string[];
     readonly seedTarget: typeof PNPM_REPLAY_SEED_TARGET;
+    /** Future trusted receiver/importer, never a helper mount. */
     readonly requiresVerifiedManagedVolume: true;
+    readonly noHelperMounts: true;
+    readonly maxOutputBytes: number;
     readonly requiresPhysicalAdmission: true;
     readonly timeoutMs: number;
     readonly maxNativeStoreBytes: number;
     readonly prepared: PreparedPublicPnpmReplay;
 }
 
+/** Native implementation initially proves only the exact pinned non-optional,
+ * platform-independent graph. Decline unsupported conditional packages before
+ * launching rather than publishing a partial store. */
+export function supportsPinnedPnpmNativeGraph(plan: PublicPnpmSeedPlan): boolean {
+    return plan.managerVersion === PNPM_NATIVE_TOOL_VERSION
+        && plan.graph.roots.every(root => root.field !== 'optionalDependencies')
+        && plan.graph.snapshots.every(snapshot => !snapshot.optional && snapshot.references.every(edge => edge.field !== 'optionalDependencies'))
+        && plan.packages.every(entry => !entry.metadata.optional && !entry.metadata.os && !entry.metadata.cpu && !entry.metadata.libc);
+}
+
 function validReleasePin(expected: TrustedPnpmReplayHelperPin, prepared: PreparedPublicPnpmReplay): boolean {
-    const toolHash = typeof expected.toolIntegrity === 'string' ? expected.toolIntegrity.slice('sha512-'.length) : '';
     return expected.protocol === PNPM_REPLAY_PROTOCOL
         && typeof expected.helperImageDigest === 'string' && SHA256.test(expected.helperImageDigest)
         && typeof expected.helperExecutableDigest === 'string' && SHA256.test(expected.helperExecutableDigest)
-        && typeof expected.toolIntegrity === 'string' && /^sha512-[A-Za-z0-9+/]{86}==$/.test(expected.toolIntegrity)
-        && Buffer.from(toolHash, 'base64').toString('base64') === toolHash && expected.managerVersion === prepared.plan.managerVersion
+        && expected.toolIntegrity === PNPM_NATIVE_TOOL_INTEGRITY && expected.managerVersion === PNPM_NATIVE_TOOL_VERSION
+        && expected.managerVersion === prepared.plan.managerVersion
         && expected.runtimeImageDigest === prepared.plan.imageDigest;
 }
 function matchesInspection(expected: TrustedPnpmReplayHelperPin, observed: InspectedPnpmReplayHelper): boolean {
@@ -167,13 +195,13 @@ function matchesInspection(expected: TrustedPnpmReplayHelperPin, observed: Inspe
  * proof that any image/tool is safe. Fail closed unless a release-owned pin
  * is matched by trusted worker inspection and tested compatibility. Future
  * launcher must independently revalidate the pin/daemon, use physical
- * admission, confirm Stage 1a's exact writable managed volume, verify the
+ * admission, confirm the downstream Stage 1a owned volume for trusted import, verify the
  * artifact stream inside the helper, enforce actual storage limits and await
  * container removal. No production launcher can call this yet.
  */
 export function networklessPnpmReplayContract(prepared: PreparedPublicPnpmReplay, expected?: TrustedPnpmReplayHelperPin,
     observed?: InspectedPnpmReplayHelper): NetworklessPnpmReplayContract | null {
-    if (!preparedReplays.has(prepared) || !expected || !observed) return null;
+    if (!preparedReplays.has(prepared) || !expected || !observed || !supportsPinnedPnpmNativeGraph(prepared.plan)) return null;
     // A pin comes from a worker-owned reviewed release, not task input.
     // Snapshot primitives before comparing/rendering; no mutable tag or
     // repo-provided executable/command is accepted.
@@ -181,8 +209,9 @@ export function networklessPnpmReplayContract(prepared: PreparedPublicPnpmReplay
     observed = Object.freeze({ ...observed });
     if (!validReleasePin(expected, prepared) || !matchesInspection(expected, observed)) return null;
     // No complete argv, user-supplied command, mount argument, environment
-    // inheritance or tag. The future local admission boundary alone may
-    // attach the exact Stage 1a managed writable seed at the fixed target.
+    // inheritance or tag. The actual helper writes only private tmpfs;
+    // the future trusted receiver imports the exact output only after exit
+    // and cleanup, into its separately verified Stage 1a managed seed.
     const fixedCreateOptions = Object.freeze([
         '--pull=never', '--interactive', '--network', 'none', '--read-only', '--user', '1000:1000',
         '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--pids-limit', '64',
@@ -200,6 +229,7 @@ export function networklessPnpmReplayContract(prepared: PreparedPublicPnpmReplay
         PNPM_REPLAY_HELPER_PATH, `--protocol=${PNPM_REPLAY_PROTOCOL}`,
     ]);
     return Object.freeze({ protocol: PNPM_REPLAY_PROTOCOL, image: `sha256:${expected.helperImageDigest}`, fixedCreateOptions, fixedEntrypointArgs,
-        seedTarget: PNPM_REPLAY_SEED_TARGET, requiresVerifiedManagedVolume: true, requiresPhysicalAdmission: true,
-        timeoutMs: TIMEOUT_MS, maxNativeStoreBytes: MAX_NATIVE_STORE_BYTES, prepared });
+        seedTarget: PNPM_REPLAY_SEED_TARGET, requiresVerifiedManagedVolume: true, noHelperMounts: true, requiresPhysicalAdmission: true,
+        timeoutMs: TIMEOUT_MS, maxNativeStoreBytes: MAX_NATIVE_STORE_BYTES,
+        maxOutputBytes: MAX_NATIVE_STORE_BYTES + MAX_NATIVE_STORE_RECEIPT_BYTES + PNPM_NATIVE_STORE_MAGIC.length + 4, prepared });
 }
