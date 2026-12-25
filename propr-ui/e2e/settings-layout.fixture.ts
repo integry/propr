@@ -13,8 +13,8 @@ const catalogAgents = [
   { id: 'codex', kind: 'direct' as const, alias: 'codex', enabled: true, supportedModels: ['gpt-5-codex', 'gpt-6-astra'] },
 ];
 
-export async function installSettingsFixture(page: Page): Promise<void> {
-  let savedSettings: Record<string, unknown> = {};
+export async function installSettingsFixture(page: Page, initialSettings: Record<string, unknown> = {}): Promise<void> {
+  let savedSettings: Record<string, unknown> = { ...initialSettings };
   await page.routeWebSocket('**/socket.io/**', socket => socket.close());
   await page.route('**/api/**', async route => {
     const pathname = new URL(route.request().url()).pathname;

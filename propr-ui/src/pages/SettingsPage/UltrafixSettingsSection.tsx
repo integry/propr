@@ -156,7 +156,7 @@ const UltrafixSettingsSection: React.FC<UltrafixSettingsSectionProps> = ({
       <SettingsField
         label="Reviewers per cycle"
         htmlFor="ultrafix_review_panel_size"
-        helperText="Number of independent reviewers selected per Ultrafix review cycle. When set to 2 or more, ProPR picks distinct models from the reviewer pool and posts each review on the PR."
+        helperText="Number of independent reviewers per Ultrafix review cycle and per plain /review when the multi-agent review panel is enabled. With 2 or more, ProPR selects distinct models from the reviewer pool and posts each review on the PR."
       >
         <select
           id="ultrafix_review_panel_size"

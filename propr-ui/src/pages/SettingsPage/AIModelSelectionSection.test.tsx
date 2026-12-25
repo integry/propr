@@ -255,7 +255,11 @@ describe('AIModelSelectionSection', () => {
 
     const checkbox = screen.getByLabelText('Use multi-agent review panel');
     expect(checkbox).toBeChecked();
-    expect(screen.getByText(/Reviewers per cycle is currently set to 1/i)).toBeInTheDocument();
+    const warning = screen.getByText(/Reviewers per cycle is currently set to 1/i);
+    expect(warning).toBeInTheDocument();
+    expect(warning.parentElement).toContainElement(screen.getByText('Use multi-agent review panel', { selector: 'label' }));
+    expect(warning.parentElement).toContainElement(screen.getByText(/Run plain \/review commands/));
+    expect(screen.getByRole('link', { name: /Ultrafix & escalation.*Reviewers per cycle/ })).toHaveAttribute('href', '/settings?tab=ultrafix#ultrafix_review_panel_size');
     fireEvent.click(checkbox);
     expect(onSettingChange).toHaveBeenCalledTimes(1);
   });

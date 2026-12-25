@@ -20,6 +20,7 @@ import { MobileCategoryHeader, SettingsSearchField } from './SettingsNavigationP
 import { useDesktopLayout } from '../../hooks/useDesktopLayout';
 import SettingsSearchResults from './SettingsSearchResults';
 import { focusSettingsMatch, type SettingsMatch } from './settingsSearch';
+import { findSettingsField, SettingsFieldJumpContext } from './settingsFieldJump';
 import { SettingsSectionVisibleContext } from './settingsSectionVisibility';
 
 export type SettingsCategoryId =
@@ -141,6 +142,7 @@ interface SettingsNavigationProps {
    * one) rather than on the category list.
    */
   openCategoryOnMobile?: boolean;
+  settingAnchor?: string;
 }
 
 const CATEGORY_NAMES = new Map(SETTINGS_CATEGORIES.map(category => [category.id, category.label]));
@@ -263,6 +265,7 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
   onActiveCategoryChange,
   header,
   openCategoryOnMobile = false,
+  settingAnchor,
 }) => {
   const [localActiveCategory, setLocalActiveCategory] = useState<SettingsCategoryId>(DEFAULT_SETTINGS_CATEGORY);
   const [query, setQuery] = useState('');
@@ -273,6 +276,8 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
   const tabRefs = useRef<Partial<Record<SettingsCategoryId, HTMLButtonElement | null>>>({});
   const scrollRef = useRef<HTMLDivElement>(null);
   const panelsRef = useRef<HTMLDivElement>(null);
+  const sectionsRef = useRef(sections);
+  sectionsRef.current = sections;
   const pendingFocus = useRef<SettingsMatch | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const visibleCategories = useMemo(() => visibleSettingsCategories(sections), [sections]);
@@ -298,6 +303,13 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
     if (panelsRef.current?.contains(match.target)) focusSettingsMatch(match);
   }, [normalizedQuery, activeCategory]);
 
+  useEffect(() => {
+    if (!settingAnchor || normalizedQuery || (!isDesktop && !mobileCategoryOpen)) return;
+    const match = findSettingsField(panelsRef.current, sectionsRef.current, settingAnchor);
+    if (match?.section.category === activeCategory) focusSettingsMatch(match);
+    // Focus a routed anchor once; editing a setting may recreate sections.
+  }, [settingAnchor, activeCategory, normalizedQuery, mobileCategoryOpen, isDesktop]);
+
   // Phones search from the category list, so clearing a search returns there
   // rather than to a category opened before the search began.
   const handleQueryChange = (nextQuery: string): void => {
@@ -312,6 +324,19 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
     setFocusedCategory(null);
     onActiveCategoryChange?.(category);
     setQuery('');
+  };
+
+  const selectMatch = (match: SettingsMatch): void => {
+    pendingFocus.current = match;
+    selectCategory(match.section.category);
+    setMobileCategoryOpen(true);
+  };
+  const jumpToField = (fieldId: string): boolean => {
+    const match = findSettingsField(panelsRef.current, sections, fieldId);
+    if (!match) return false;
+    if (match.section.category === activeCategory && !normalizedQuery) focusSettingsMatch(match);
+    else selectMatch(match);
+    return true;
   };
 
   const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number): void => {
@@ -397,14 +422,11 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
             {normalizedQuery && (
               <SettingsSearchResults panels={panelsRef} sections={sections} query={normalizedQuery}
                 categoryNames={CATEGORY_NAMES} onClear={() => handleQueryChange('')}
-                onSelect={match => {
-                  pendingFocus.current = match;
-                  selectCategory(match.section.category);
-                  setMobileCategoryOpen(true);
-                }} />
+                onSelect={selectMatch} />
             )}
 
             <div ref={panelsRef}>
+              <SettingsFieldJumpContext.Provider value={jumpToField}>
               {visibleCategories.map(category => (
                 <SettingsCategoryPanel
                   key={category.id}
@@ -415,6 +437,7 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
                   isReadOnly={isReadOnly}
                 />
               ))}
+              </SettingsFieldJumpContext.Provider>
             </div>
           </div>
 
