@@ -1,4 +1,4 @@
-import { fetchWithObjectRecovery, RepositoryRepairRequiredError } from './objectRecovery.js';
+import { fetchWithObjectRecovery, GIT_SHALLOW_CLONE_DEPTH, RepositoryRepairRequiredError } from './objectRecovery.js';
 import { RepositoryPreparationBusyError, withRepositoryPreparation } from './repositoryPreparation.js';
 import { repositoryStorageLifecycle } from '../storage/lifecycle.js';
 import { SimpleGit } from 'simple-git';
@@ -7,6 +7,7 @@ import path from 'path';
 import logger from '../utils/logger.js';
 import { setupAuthenticatedRemote } from './repoBranching.js';
 import { createHooklessGit } from './hooklessGit.js';
+import { serializeSharedConfigWrite, withGitLockRetry } from './configLock.js';
 import { resolveRepositoryClonePath } from './repositoryPaths.js';
 
 const CLONES_BASE_PATH = process.env.GIT_CLONES_BASE_PATH || "/tmp/git-processor/clones";
@@ -45,9 +46,48 @@ async function resetCurrentBranchToRemote(git: SimpleGit, owner: string, repoNam
     }
 }
 
+/** Exact remote branch fetch, including a branch outside a shallow clone's original refspec. */
+async function fetchTrackingBranch(git: SimpleGit, branch: string, authToken: string): Promise<void> {
+    const source = `refs/heads/${branch}`;
+    await git.raw(['check-ref-format', source]);
+    const refspec = `+${source}:refs/remotes/origin/${branch}`;
+    const tracking = `refs/remotes/origin/${branch}`;
+    const existing = (await git.raw(['show-ref', '--verify', '--hash', tracking]).catch(() => '')).trim();
+    const shallow = !existing && (await git.raw(['rev-parse', '--is-shallow-repository'])).trim() === 'true';
+    const depth = shallow && GIT_SHALLOW_CLONE_DEPTH ? [`--depth=${GIT_SHALLOW_CLONE_DEPTH}`] : [];
+    await fetchWithObjectRecovery(git, () => git.fetch(['origin', '--prune', ...depth, refspec]), branch, authToken);
+    // Fetching a ref not listed in a single-branch clone's configuration may
+    // otherwise leave later fetches unable to refresh that tracked branch.
+    const hasMapping = async () => (await git.getConfig('remote.origin.fetch')).values.some(value =>
+        [refspec.slice(1), 'refs/heads/*:refs/remotes/origin/*'].includes(value.replace(/^\+/, '')));
+    if (await hasMapping()) return;
+    await serializeSharedConfigWrite(git, () => withGitLockRetry('updating remote tracking branch', async () => {
+        if (!await hasMapping()) {
+            await git.addConfig('remote.origin.fetch', refspec, true);
+        }
+    }));
+}
+
+/** Refresh origin/HEAD only from the remote's advertised symbolic HEAD. */
+async function refreshDefaultHead(git: SimpleGit, authToken: string): Promise<void> {
+    const listing = await git.raw(['ls-remote', '--symref', 'origin', 'HEAD']);
+    const target = /^ref: refs\/heads\/([^\s]+)\tHEAD$/m.exec(listing);
+    const advertised = /^([0-9a-f]{40}(?:[0-9a-f]{24})?)\tHEAD$/m.exec(listing);
+    if (!target || !advertised) throw new Error('Remote default branch is not advertised; configure an existing explicit indexing branch');
+    const branch = target[1];
+    if (branch === 'HEAD') throw new Error('Remote default branch is invalid');
+    await git.raw(['check-ref-format', `refs/heads/${branch}`]);
+    const tracking = `refs/remotes/origin/${branch}`;
+    const local = (await git.raw(['show-ref', '--verify', '--hash', tracking]).catch(() => '')).trim();
+    // HEAD may be outside the original shallow clone's tracked branch, or
+    // may have moved to another default branch since a previous scan.
+    if (local !== advertised[1]) await fetchTrackingBranch(git, branch, authToken);
+    await git.raw(['symbolic-ref', 'refs/remotes/origin/HEAD', tracking]);
+}
+
 async function fetchSpecificBranch(git: SimpleGit, repo: string, branch: string, authToken: string): Promise<void> {
     logger.info({ repo, branch }, 'Fetching latest changes for specific branch...');
-    await fetchWithObjectRecovery(git, () => git.fetch(['origin', branch, '--prune']), branch, authToken);
+    await fetchTrackingBranch(git, branch, authToken);
     try {
         await git.checkout(branch);
         await git.reset(['--hard', `origin/${branch}`]);
@@ -61,6 +101,7 @@ async function fetchSpecificBranch(git: SimpleGit, repo: string, branch: string,
 async function fetchAllBranches(git: SimpleGit, owner: string, repoName: string, authToken: string): Promise<void> {
     logger.info({ repo: `${owner}/${repoName}` }, 'Fetching latest changes from origin...');
     await fetchWithObjectRecovery(git, () => git.fetch(['origin', '--prune']), undefined, authToken);
+    await refreshDefaultHead(git, authToken);
     try {
         await resetCurrentBranchToRemote(git, owner, repoName);
     } catch (resetError) {

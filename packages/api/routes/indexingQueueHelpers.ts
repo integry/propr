@@ -137,6 +137,7 @@ async function queueResummarizationForRepo({
     const fetchResult = await deps.fetchLatestChanges({ owner, repoName: name, authToken: token, branch: baseBranch });
     if (!fetchResult.success) {
       console.warn(`Failed to fetch latest changes for ${repoFullName}: ${fetchResult.error}`);
+      return 'failedClone';
     }
   } catch (error) {
     console.error(`Failed to prepare repository ${repoFullName} for resummarization: ${(error as Error).message}`);
@@ -260,7 +261,7 @@ export async function queueIndexingJob(
 
   try {
     const fetchResult = await fetchLatestChanges({ owner, repoName: name, authToken: token, branch: baseBranch });
-    if (!fetchResult.success) console.warn(`Failed to fetch latest changes for ${repository}: ${fetchResult.error}`);
+    if (!fetchResult.success) return { success: false, error: `Failed to fetch tracked branch: ${fetchResult.error || 'unknown error'}` };
   } catch (error) {
     return { success: false, error: (error as Error).message };
   }

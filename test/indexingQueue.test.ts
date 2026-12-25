@@ -8,6 +8,7 @@ let enqueueError: Error | undefined;
 let statusError: Error | undefined;
 let statusAfterFetch: string | undefined;
 let fetchError: Error | undefined;
+let fetchFailure: string | undefined;
 let statusBeforeReject: string | undefined;
 let payloads: { fullReindex: boolean; baseBranch: string }[] = [];
 let expectedBranch = 'release';
@@ -59,6 +60,7 @@ mock.module('@propr/core', {
     getAuthenticatedOctokit: async () => ({ auth: async () => ({ token: 'fixture' }) }),
     fetchLatestChanges: async () => {
       if (fetchError) throw fetchError;
+      if (fetchFailure) return { success: false, error: fetchFailure };
       if (statusAfterFetch) status = statusAfterFetch;
       return { success: true };
     },
@@ -83,6 +85,7 @@ beforeEach(() => {
   statusError = undefined;
   statusAfterFetch = undefined;
   fetchError = undefined;
+  fetchFailure = undefined;
   statusBeforeReject = undefined;
   payloads = [];
   expectedBranch = 'release';
@@ -166,3 +169,12 @@ for (const name of ['RepositoryRepairRequiredError', 'RepositoryPreparationBusyE
     assert.deepEqual(payloads, []);
   });
 }
+
+
+test('a failed tracked branch fetch does not enqueue or modify indexing status', async () => {
+  fetchFailure = 'Remote default branch is not advertised';
+  const result = await queueIndexingJob('owner/repo', true, 'release');
+  assert.deepEqual(result, { success: false, error: `Failed to fetch tracked branch: ${fetchFailure}` });
+  assert.deepEqual(writes, []);
+  assert.deepEqual(payloads, []);
+});

@@ -42,8 +42,8 @@ export async function updateRepositoryStatus(
     if (lastIndexedHash) {
       updateData.last_indexed_hash = lastIndexedHash;
     }
-    if (lastIndexedCommitMessage) {
-      updateData.last_indexed_commit_message = lastIndexedCommitMessage;
+    if (lastIndexedCommitMessage !== undefined) {
+      updateData.last_indexed_commit_message = lastIndexedCommitMessage || null;
     }
   }
 
