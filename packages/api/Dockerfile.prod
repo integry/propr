@@ -70,12 +70,15 @@ COPY --from=builder /app/packages/api/package.json ./packages/api/
 
 # Copy built dist directory (contains src, packages/api output)
 COPY --from=builder /app/dist ./dist
+COPY scripts/link-root-build-workspace-dependencies.mjs scripts/check-root-build-workspace-dependencies.mjs ./scripts/
 
 # Keep docker-cli and script(1) for sibling agent containers and interactive
 # browser logins. Remove only the native-module build toolchain after install.
 # MCP plan admission runs a Git HTTPS dry-run before dispatch.
 RUN apk add --no-cache docker-cli util-linux-misc git python3 make g++ \
     && npm ci --production \
+    && node scripts/link-root-build-workspace-dependencies.mjs \
+    && node scripts/check-root-build-workspace-dependencies.mjs \
     && apk del make g++ \
     && git --version \
     && test -x "$(git --exec-path)/git-remote-https"

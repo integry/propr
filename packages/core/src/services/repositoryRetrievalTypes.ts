@@ -119,6 +119,12 @@ export interface SearchRepositoryFilesResult {
    * its `matchCount` is a lower bound too. Narrow the query or path.
    */
   scanTruncated?: boolean;
+  /**
+   * Literal mode: describes intentional exclusions (Git-classified binary
+   * files, including text marked -diff) and the scope of case-insensitive
+   * matching. Skipped paths are not enumerated or counted.
+   */
+  literalSearchCaveat?: string;
   /** Present when the ref could not be refreshed from origin and a cached commit answered. */
   refCaveat?: string;
 }

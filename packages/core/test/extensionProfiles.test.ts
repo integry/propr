@@ -265,7 +265,7 @@ test('automation runs launch with auto-applied plus added items, report skipped 
   const { agentTaskOptions } = await import('../../../src/jobs/agentRuns/agentTaskOptions.js');
   const { database, store } = await fixture(t);
   await database.schema.createTable('tasks', c => c.string('task_id').primary());
-  await database.schema.createTable('task_history', c => { c.string('task_id'); c.string('state'); c.string('timestamp'); c.text('reason'); c.text('metadata'); });
+  await database.schema.createTable('task_history', c => { c.increments('history_id'); c.string('task_id'); c.string('state'); c.string('timestamp'); c.text('reason'); c.text('metadata'); });
   const config = { type: 'claude' as const, alias: 'claude-main', id: randomUUID(), enabled: true, dockerImage: 'synthetic', configPath: '/unused', supportedModels: ['synthetic'] };
   const result = { success: true, executionTimeMs: 0, modifiedFiles: [], commitMessage: null, logs: '', modelUsed: 'synthetic' };
   const options = (taskId: string, extensions: { servers: string[]; skills: string[] }) => agentTaskOptions({ runId: 'run', taskId, definition: { id: 'definition', ownerId: '1', extensions, repositories: ['team/repo'], capabilities: [] } as any, issueRef: { repoOwner: 'team', repoName: 'repo', number: 1 }, prompt: 'Run phase', model: undefined, token: '', workspace: { worktreePath: '/unused', promptWorkspace: { repositoriesReadable: false } } as any });
@@ -800,7 +800,7 @@ test('library migration adds library tables, the automation field and keeps gran
 test('gateway accounting and denied resolutions survive grant cleanup in per-task telemetry', async t => {
   const { database, store } = await fixture(t);
   await database.schema.createTable('tasks', c => c.string('task_id').primary());
-  await database.schema.createTable('task_history', c => { c.string('task_id'); c.string('state'); c.string('timestamp'); c.text('reason'); c.text('metadata'); });
+  await database.schema.createTable('task_history', c => { c.increments('history_id'); c.string('task_id'); c.string('state'); c.string('timestamp'); c.text('reason'); c.text('metadata'); });
   await database('tasks').insert({ task_id: 'network-accounting' });
   await save(store, input(), { docs: secret });
   const network = { mode: 'restricted' as const, allow: ['unrelated-base-allow.example'], instanceAllow: ['10.43.21.9'] };

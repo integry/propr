@@ -16,6 +16,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createApiClientWithConfig } from "../api/client.js";
 import { addRepo } from "../api/repos.js";
 import { Command } from "commander";
+import { parseIdentifier } from "../utils/identifierArguments.js";
 import { AGENT_EXECUTION_RUNTIME_LABELS, FLY_BETA_FEEDBACK, FLY_BETA_MESSAGE, FLY_SETUP_DOCS, RUNTIME_CAPABILITY_DOCS, isBetaAgentRuntime } from "@propr/shared";
 import { existsSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
@@ -529,11 +530,11 @@ export function createDeployCommand(): Command {
     .option("--out <dir>", "Where to write fly.toml and the machine config (default: ./propr-fly)")
     .option("--tunnel-token <token>", "Connector token from ProPR Connect (enables the hosted UI tunnel)")
     .option("--tunnel-url <url>", "Public proxy URL from ProPR Connect, e.g. https://t-<id>.propr.dev")
-    .option("--instance-id <id>", "Instance id from ProPR Connect (derives the proxy URL)")
+    .option("--instance-id <id>", "Instance id from ProPR Connect (derives the proxy URL)", parseIdentifier)
     .option("--relay", "Enroll a GitHub relay token for the Machine (default: when no relay token is configured and either Connect is on or there is no GitHub App)")
     .option("--no-relay", "Do not enroll a GitHub relay token")
     .option("--relay-url <url>", "Relay base URL (default: the hosted relay)")
-    .option("--installation <id>", "GitHub App installation id for relay enrollment")
+    .option("--installation <id>", "GitHub App installation id for relay enrollment", parseIdentifier)
     .option("--idle-shutdown [after]", `Sleep when idle to save Fly compute (1m to 24h, default: ${FLY_DEFAULTS.idleShutdownAfter})`)
     .option("--no-idle-shutdown", "Keep the Machine running when idle")
     .option("--machine-stop-token <token>", "App-scoped Fly token for idle shutdown (created by flyctl by default, required for --backend api)")
@@ -544,7 +545,7 @@ export function createDeployCommand(): Command {
     .option("--version <x.y.z>", "With --update: the stable release to install (default: the latest)")
     .option("--rollback", "With --update: switch back to the image recorded before the last update")
     .option("--yes", "With --update: accepted for compatibility; the update warns about running work and does not wait for it")
-    .option("--machine <id>", "With --update: the Machine to update when the app has several")
+    .option("--machine <id>", "With --update: the Machine to update when the app has several", parseIdentifier)
     .addHelpText("after", `
 The control plane and Redis run in one Machine; SQLite and Redis persist on a
 volume. Default size: shared-cpu-1x, 1 GB (about $6.70/month always on in

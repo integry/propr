@@ -36,7 +36,7 @@ async function libraryStore(): Promise<{ database: Knex; store: ExtensionLibrary
   await database.schema.createTable('instance_members', c => { c.string('github_user_id').primary(); c.string('role'); });
   await database.schema.createTable('agent_definitions', c => { c.string('id').primary(); c.string('name'); });
   await database.schema.createTable('tasks', c => c.string('task_id').primary());
-  await database.schema.createTable('task_history', c => { c.string('task_id'); c.string('state'); c.string('timestamp'); c.text('reason'); c.text('metadata'); });
+  await database.schema.createTable('task_history', c => { c.increments('history_id'); c.string('task_id'); c.string('state'); c.string('timestamp'); c.text('reason'); c.text('metadata'); });
   await database('instance_members').insert({ github_user_id: '1', role: 'admin' });
   await profilesMigration(database); await grantMigration(database); await libraryMigration(database);
   const store = new ExtensionLibraryStore(database, { SYSTEM_TASK_SECRET: 'synthetic-capability-gates' });

@@ -5,7 +5,7 @@
  * carries the protocol over this process's stdin and stdout, so an instance
  * can start the runner as a child process (directly or through `ssh`).
  */
-import { Command } from "commander";
+import { Command, InvalidArgumentError } from "commander";
 import { homedir, hostname } from "node:os";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -26,6 +26,13 @@ import { readRunnerConfig, runnerConfigDir } from "../runner/joinConfig.js";
 import { addDialOutRunnerCommands, joinInstance, loadJoinedRunner, type RunnerDialOutDependencies } from "./runnerDialOutCommands.js";
 
 const IDLE_CHECK_MS = 1_000;
+
+// Standalone runner bundling deliberately has no dependency on the operator
+// command utilities. Use the same nonblank rule for its explicit identities.
+function parseRunnerIdentifier(value: string): string {
+  if (!value.trim()) throw new InvalidArgumentError("Identifier must not be empty or whitespace-only.");
+  return value;
+}
 
 export interface RunnerProcessOptions {
   runnerId: string;
@@ -188,8 +195,8 @@ export function createRunnerCommand(dependencies: RunnerCommandDependencies = {}
     .command("run")
     .description("Start the runner with Docker or inside a disposable agent image")
     .option("--ephemeral", "Join with PROPR_RUNNER_URL and PROPR_RUNNER_TOKEN and run once inside the agent image as root")
-    .option("--runner-id <id>", "Runner id (labels this runner's containers)", defaultRunnerId())
-    .option("--instance <hash>", "Hash of the instance this runner serves")
+    .option("--runner-id <id>", "Runner id (labels this runner's containers)", parseRunnerIdentifier, defaultRunnerId())
+    .option("--instance <hash>", "Hash of the instance this runner serves", parseRunnerIdentifier)
     .option("--state-dir <dir>", "Directory for spools and leases, one per runner id and instance (default: ~/.propr/runner/<runner-id>/<identity-key>)")
     .option("--spool-cap-mib <n>", "Per-run spool cap in MiB", String(DEFAULT_RUNNER_SPOOL_CAP_BYTES / (1024 * 1024)))
     .option("--grace-seconds <n>", "How long runs survive a dropped connection", String(DEFAULT_RUNNER_GRACE_MS / 1000))

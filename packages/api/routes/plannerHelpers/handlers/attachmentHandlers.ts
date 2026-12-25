@@ -4,10 +4,11 @@
 
 import type { Response } from 'express';
 import type { FlatRequest as Request } from '../../../requestTypes.js';
-import { AttachmentService, parseExistingContextConfig, type TaskDraftConfig } from '@propr/core';
+import { AttachmentContentValidationError, AttachmentService, parseExistingContextConfig, type TaskDraftConfig } from '@propr/core';
 import type { MulterFile } from '@propr/core';
 import type { OwnershipResult } from '../types.js';
 import { validateUUID } from '../../validation.js';
+import { inlineAttachmentDisposition } from '../../attachmentDisposition.js';
 
 interface AttachmentContentDeps {
   verifyOwnership: (draftId: string, userId: string, fields: string[]) => Promise<OwnershipResult>;
@@ -45,7 +46,7 @@ export function createGetAttachmentContentHandler(deps: AttachmentContentDeps) {
 
       const content = await AttachmentService.getAttachmentContent(attachment.storedPath);
       res.setHeader('Content-Type', attachment.mimeType);
-      res.setHeader('Content-Disposition', `inline; filename="${attachment.originalName}"`);
+      res.setHeader('Content-Disposition', inlineAttachmentDisposition(attachment.originalName));
       res.send(content);
     } catch (error) {
       console.error('Get attachment content error:', error);
@@ -85,15 +86,18 @@ export function createUploadAttachmentHandler(deps: UploadAttachmentDeps) {
 
       const attachment = await AttachmentService.processUpload(req.file as MulterFile, req.params.id, {
         tempRoot: deps.tempRoot,
+        draftOwnerId: typeof ownership.draft?.user_id === 'string' ? ownership.draft.user_id : req.user!.id,
         fullTextRequired: true,
         planImport: parseExistingContextConfig(ownership.draft?.context_config as TaskDraftConfig | string | null)?.mode === 'import',
       });
       res.json(attachment);
     } catch (error) {
+      if (error instanceof AttachmentContentValidationError) {
+        res.status(400).json({ error: error.message });
+        return;
+      }
       console.error('Upload attachment error:', error);
-      const message = error instanceof Error ? error.message : 'Processing failed';
-      const status = message.includes('not supported') || message.includes('Unsupported') ? 400 : 500;
-      res.status(status).json({ error: message });
+      res.status(500).json({ error: 'Failed to process attachment' });
     } finally {
       // AttachmentService also cleans its input. This idempotent boundary cleanup
       // covers requests rejected before the service is called and unexpected
@@ -127,7 +131,8 @@ export function createDeleteAttachmentHandler(deps: DeleteAttachmentDeps) {
       const ownership = await deps.verifyOwnership(req.params.id, req.user!.id);
       if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
 
-      await AttachmentService.deleteAttachment(req.params.id, req.params.attachmentId);
+      const ownerId = typeof ownership.draft?.user_id === 'string' ? ownership.draft.user_id : req.user!.id;
+      await AttachmentService.deleteAttachment(req.params.id, req.params.attachmentId, ownerId);
       res.status(204).send();
     } catch (error) {
       console.error('Delete attachment error:', error);

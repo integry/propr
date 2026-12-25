@@ -1,5 +1,6 @@
 /** Typed helpers for the synthetic-agent configuration endpoint. */
 
+import { requireNonBlankId } from "../utils/identifiers.js";
 import type { SyntheticAgentConfig } from "@propr/shared";
 import { ApiClient, createApiClient } from "./client.js";
 
@@ -40,6 +41,7 @@ export async function deleteSyntheticAgent(
   idOrAlias: string,
   client?: ApiClient
 ): Promise<SaveSyntheticAgentsResponse> {
+  requireNonBlankId(idOrAlias, "Synthetic pool ID or alias");
   const apiClient = client ?? (await createApiClient());
   const current = await listSyntheticAgents(apiClient);
   const idMatch = current.synthetic_agents.find((pool) => pool.id === idOrAlias);

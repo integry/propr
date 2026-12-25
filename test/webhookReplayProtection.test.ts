@@ -1,4 +1,4 @@
-import { test, describe, beforeEach, afterEach, after } from 'node:test';
+import { test, describe, beforeEach, afterEach, after, mock } from 'node:test';
 import assert from 'node:assert';
 import crypto from 'crypto';
 import http from 'node:http';
@@ -6,6 +6,8 @@ import express, { Request, Response } from 'express';
 import { handleWebhookRequest, WEBHOOK_DELIVERY_TTL_SECONDS } from '../packages/api/webhookHandler.js';
 import { recoverDirectWebhooks } from '../src/daemon/directWebhookRecovery.js';
 import { closeConnection } from '@propr/core';
+import { initializeWebhookHandler, processWebhookEvent, type WebhookEventType } from '../packages/core/src/webhook/webhookHandler.js';
+import { createWebhookIssueCommentEvent, createWebhookPRReviewCommentEvent } from './testHelpers.js';
 
 after(async () => {
   await closeConnection();
@@ -538,4 +540,59 @@ describe('Webhook Replay Protection', () => {
       assert.strictEqual(forwarded.status, 200, 'forwarded delivery with fwd- prefix must not collide with original');
     });
   });
+});
+
+
+test('signed comment deliveries without an author are acknowledged without dispatch or withdrawal', async () => {
+  const handlers = {
+    issueProcessor: mock.fn(async () => {}),
+    commentProcessor: mock.fn(async () => {}),
+    commentDeletedHandler: mock.fn(async () => {}),
+    commentEditedHandler: mock.fn(async () => {}),
+    readIntakeBlocker: mock.fn(async () => 'runtime_unavailable' as const),
+    redisClient: { get: () => assert.fail('Unexpected work-state read'), set: () => assert.fail('Unexpected work-state write') } as never,
+    repositoryFilter: () => true,
+  };
+  await initializeWebhookHandler(handlers);
+  const dispositions: Awaited<ReturnType<typeof processWebhookEvent>>[] = [];
+  const app = createTestApp(createMockRedisClient(), async (payload, event, correlationId, deliveryId) => {
+    dispositions.push(await processWebhookEvent(payload, event as WebhookEventType, correlationId, { directDeliveryId: deliveryId }));
+  });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.on('listening', resolve));
+  const send = async (event: WebhookEventType, payload: unknown) => {
+    const body = JSON.stringify(payload);
+    const response = await sendWebhook(server, body, {
+      'x-hub-signature-256': signPayload(body, WEBHOOK_SECRET),
+      'x-github-delivery': `null-author-${dispositions.length}`,
+      'x-github-event': event,
+    });
+    assert.equal(response.status, 200);
+  };
+  try {
+    for (const action of ['created', 'edited'] as const) {
+      const issue = createWebhookIssueCommentEvent({ action, comment: { body: 'Please update the documentation.' } });
+      const pr = { ...issue, issue: { ...issue.issue, pull_request: { url: 'https://api.github.com/repos/testowner/testrepo/pulls/42' } } };
+      const review = createWebhookPRReviewCommentEvent({ action, comment: { body: 'Please update the documentation.' } });
+      for (const [event, payload] of [['issue_comment', issue], ['issue_comment', pr], ['pull_request_review_comment', review]] as const) {
+        await send(event, { ...payload, comment: { ...payload.comment, user: null } });
+        assert.deepEqual(dispositions.at(-1), { status: 'ignored', reason: 'filtered_author' });
+      }
+    }
+    assert.equal(handlers.readIntakeBlocker.mock.callCount(), 0, 'ignore before any intake readiness or plan handling');
+    assert.equal(handlers.issueProcessor.mock.callCount(), 0);
+    assert.equal(handlers.commentProcessor.mock.callCount(), 0);
+    assert.equal(handlers.commentEditedHandler.mock.callCount(), 0);
+    assert.equal(handlers.commentDeletedHandler.mock.callCount(), 0);
+
+    const valid = createWebhookPRReviewCommentEvent({ action: 'created' });
+    await send('pull_request_review_comment', valid);
+    assert.equal(handlers.commentProcessor.mock.callCount(), 1, 'an attributable author still reaches normal handling');
+    const deleted = createWebhookPRReviewCommentEvent({ action: 'deleted' });
+    await send('pull_request_review_comment', { ...deleted, comment: { ...deleted.comment, user: null } });
+    assert.equal(handlers.commentDeletedHandler.mock.callCount(), 1, 'deletion still withdraws by its comment ID');
+    assert.equal(handlers.commentEditedHandler.mock.callCount(), 0);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });

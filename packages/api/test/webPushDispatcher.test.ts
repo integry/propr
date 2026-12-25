@@ -24,6 +24,7 @@ const success: SendResult = { statusCode: 201, body: '', headers: {} };
 const HISTORICAL_FIXTURE_TIME = Date.parse('2020-01-01T00:00:00.000Z');
 const DISPATCH_FIXTURE_TIME = HISTORICAL_FIXTURE_TIME + 60_000;
 const ISO_TIMESTAMP_FORMAT = '%Y-%m-%dT%H:%M:%fZ';
+let sqliteFixtureTime = DISPATCH_FIXTURE_TIME;
 
 interface TestSqliteConnection extends BetterSqliteConnection {
   function(
@@ -44,7 +45,7 @@ function dispatchFixtureTime(): Date {
 function fixtureStrftime(format: unknown, value: unknown, ...modifiers: unknown[]): string | null {
   if (format !== ISO_TIMESTAMP_FORMAT) return null;
   let timestamp = value === 'now'
-    ? DISPATCH_FIXTURE_TIME
+    ? sqliteFixtureTime
     : Date.parse(String(value));
   if (!Number.isFinite(timestamp)) return null;
   for (const modifier of modifiers) {
@@ -101,6 +102,7 @@ let notifications: NotificationService;
 let userSequence = 0;
 
 beforeEach(async () => {
+  sqliteFixtureTime = DISPATCH_FIXTURE_TIME;
   database = createDatabase();
   await createNotificationSchema(database);
   await addPreferenceApis(database);
@@ -108,6 +110,7 @@ beforeEach(async () => {
   notifications = new NotificationService({
     database,
     now: historicalFixtureTime,
+    publishUpdate: async () => undefined,
   });
 });
 
@@ -127,6 +130,7 @@ async function queuedEvent(options: {
   service?: NotificationService;
   badgeEnabled?: boolean;
   advertiseStop?: boolean;
+  prNumber?: number;
 } = {}) {
   const service = options.service ?? notifications;
   userSequence += 1;
@@ -145,7 +149,7 @@ async function queuedEvent(options: {
     deduplicationKey: `dispatcher:${userId}`,
     kind: 'task',
     severity: 'error',
-    target: { type: 'task', repository: 'integry/propr', taskId: `task-${userId}` },
+    target: { type: 'task', repository: 'integry/propr', taskId: `task-${userId}`, ...(options.prNumber === undefined ? {} : { prNumber: options.prNumber }) },
     title: 'Sensitive custom title',
     body: options.body ?? 'SECRET prompt text must stay out of the lock screen payload',
     actions: options.advertiseStop ? ['stop', 'dismiss'] : [],
@@ -473,12 +477,133 @@ describe('Web Push dispatcher', { concurrency: false }, () => {
     assert.equal((await database('push_delivery_jobs').first()).status, 'pending');
   });
 
+  test('cancels handled quiet-hour jobs for the exact recipient across subscriptions', async () => {
+    const quietHours = { start: '00:00', end: '00:02', timezone: 'UTC' };
+    const untouched = await queuedEvent({ quietHours });
+    const read = await queuedEvent({ quietHours });
+    const dismissed = await queuedEvent({ quietHours });
+    await notifications.upsertPushSubscription(read.userId, {
+      endpoint: 'https://fcm.googleapis.com/fcm/send/second-read-device',
+      expirationTime: null,
+      keys: { p256dh: browserPublicKey(8), auth: 'A'.repeat(22) },
+    });
+    const shared = await notifications.createNotificationEvent({
+      deduplicationKey: 'quiet-shared',
+      kind: 'task',
+      target: { type: 'task', repository: 'fixture/repo', taskId: 'quiet-shared' },
+      title: 'Shared fixture', body: 'Shared fixture',
+      recipients: [read.userId, untouched.userId].map(userId => ({ userId, pushEnabled: true })),
+    });
+    const sent: string[] = [];
+    const worker = dispatcher({ sendNotification: async (_subscription, payload) => {
+      sent.push(JSON.parse(payload).eventId);
+      return success;
+    } }, { now: () => new Date(sqliteFixtureTime) });
+    assert.equal(await worker.runOnce(), 0);
+    await notifications.markNotificationRead(read.userId, read.event.id);
+    await notifications.markNotificationRead(read.userId, shared.id);
+    await notifications.dismissNotification(dismissed.userId, dismissed.event.id);
+    // Cleanup must work even before the quiet period has ended.
+    assert.equal(await worker.runOnce(), 0);
+    assert.equal(await database('push_delivery_jobs').where('status', 'cancelled').then(rows => rows.length), 4);
+    sqliteFixtureTime += 60_000;
+    assert.equal(await worker.runOnce(), 2);
+    assert.deepEqual(sent.sort(), [untouched.event.id, shared.id].sort());
+    const jobs = await database('push_delivery_jobs').select('user_id', 'status');
+    assert.equal(jobs.filter(job => job.user_id === read.userId && job.status === 'cancelled').length, 3);
+    assert.equal(jobs.filter(job => job.user_id === dismissed.userId && job.status === 'cancelled').length, 1);
+    assert.equal(jobs.filter(job => job.user_id === untouched.userId && job.status === 'delivered').length, 2);
+  });
+
+  test('cancels an automatically dismissed receipt and leaves an unread retry deliverable', async () => {
+    const dismissed = await queuedEvent({ prNumber: 42 });
+    const untouched = await queuedEvent();
+    let fail = true;
+    const sent: string[] = [];
+    const worker = dispatcher({ sendNotification: async (_subscription, payload) => {
+      sent.push(JSON.parse(payload).eventId);
+      if (fail) throw { statusCode: 503 };
+      return success;
+    } }, { retryBaseMs: 10, retryCapMs: 10, now: () => new Date(sqliteFixtureTime) });
+    assert.equal(await worker.runOnce(), 2);
+    assert.equal(await notifications.dismissNotificationsForPullRequest('integry/propr', 42), 1);
+    const retry = await database('push_delivery_jobs').where('event_id', dismissed.event.id).first();
+    assert.equal(retry.status, 'retryable');
+    sqliteFixtureTime += 10;
+    fail = false;
+    sent.length = 0;
+    assert.equal(await worker.runOnce(), 1);
+    assert.deepEqual(sent, [untouched.event.id]);
+    const skipped = await database('push_delivery_jobs').where('event_id', dismissed.event.id).first();
+    assert.equal(skipped.status, 'cancelled');
+    assert.equal(skipped.attempt_count, 1);
+    assert.equal(skipped.next_retry_at, null);
+  });
+
+  test('does not claim a pending candidate read after the scan', async t => {
+    const queued = await queuedEvent();
+    const worker = dispatcher({ sendNotification: async () => assert.fail('stale candidate sent') });
+    const boundary = worker as unknown as { claim: (jobId: string, at: Date) => Promise<unknown> };
+    const claim = boundary.claim.bind(worker);
+    t.mock.method(boundary, 'claim', async (jobId, at) => {
+      await notifications.markNotificationRead(queued.userId, queued.event.id);
+      return claim(jobId, at);
+    });
+    assert.equal(await worker.runOnce(), 0);
+    assert.equal(await worker.runOnce(), 0);
+    assert.equal((await database('push_delivery_jobs').first()).status, 'cancelled');
+  });
+
+  test('skips a receipt read after claim and safely reaps the expired lease', async t => {
+    const queued = await queuedEvent();
+    let calls = 0;
+    const worker = dispatcher({ sendNotification: async () => { calls += 1; return success; } },
+      { now: () => new Date(sqliteFixtureTime) });
+    // The test intercepts the live receipt check after the atomic claim; it
+    // uses the real Inbox service and original lookup rather than faking rows.
+    const boundary = worker as unknown as { liveDelivery: (claimed: unknown) => Promise<unknown> };
+    const live = boundary.liveDelivery.bind(worker);
+    const hook = t.mock.method(boundary, 'liveDelivery', async claimed => {
+      await notifications.markNotificationRead(queued.userId, queued.event.id);
+      return live(claimed);
+    });
+    assert.equal(await worker.runOnce(), 1);
+    assert.equal(calls, 0);
+    hook.mock.restore();
+    sqliteFixtureTime += 6_000;
+    assert.equal(await worker.runOnce(), 0);
+    const job = await database('push_delivery_jobs').first();
+    assert.equal(job.status, 'cancelled');
+    assert.equal(job.attempt_count, 0);
+  });
+
+  test('skips a receipt dismissed during payload preparation before renewal', async t => {
+    const queued = await queuedEvent();
+    let calls = 0;
+    const worker = dispatcher({ sendNotification: async () => { calls += 1; return success; } },
+      { now: () => new Date(sqliteFixtureTime) });
+    const boundary = worker as unknown as { unreadCount: (userId: string) => Promise<number> };
+    const count = boundary.unreadCount.bind(worker);
+    t.mock.method(boundary, 'unreadCount', async userId => {
+      const result = await count(userId);
+      await notifications.dismissNotification(queued.userId, queued.event.id);
+      return result;
+    });
+    assert.equal(await worker.runOnce(), 1);
+    assert.equal(calls, 0);
+    sqliteFixtureTime += 6_000;
+    assert.equal(await worker.runOnce(), 0);
+    assert.equal((await database('push_delivery_jobs').first()).status, 'cancelled');
+    assert.equal(Number((await database('push_delivery_attempts').count('* as count').first())?.count), 0);
+  });
+
   test('paginates past a quiet-hour prefix larger than the scan window', async () => {
     const fixtureBaseTime = HISTORICAL_FIXTURE_TIME;
     let fixtureTick = 0;
     const fixtureService = new NotificationService({
       database,
       now: () => new Date(fixtureBaseTime + fixtureTick++),
+      publishUpdate: async () => undefined,
     });
     const quietUsers: string[] = [];
     for (let index = 0; index < 21; index += 1) {
@@ -612,6 +737,7 @@ describe('Web Push dispatcher', { concurrency: false }, () => {
       const localNotifications = new NotificationService({
         database,
         now: historicalFixtureTime,
+        publishUpdate: async () => undefined,
         allowInsecureLocalhost: true,
       });
       await queuedEvent({
@@ -652,6 +778,7 @@ describe('Web Push dispatcher', { concurrency: false }, () => {
     const localNotifications = new NotificationService({
       database,
       now: historicalFixtureTime,
+      publishUpdate: async () => undefined,
       allowInsecureLocalhost: true,
     });
     await queuedEvent({
@@ -702,7 +829,7 @@ describe('Web Push dispatcher', { concurrency: false }, () => {
     await createNotificationSchema(database);
     await addPreferenceApis(database);
     await addAdvertisedActions(database);
-    notifications = new NotificationService({ database, now: historicalFixtureTime });
+    notifications = new NotificationService({ database, now: historicalFixtureTime, publishUpdate: async () => undefined });
     await queuedEvent();
     const exhausted = dispatcher({
       sendNotification: async () => Promise.reject({ statusCode: 503, body: 'SECRET' }),

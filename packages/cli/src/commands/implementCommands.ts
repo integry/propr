@@ -6,6 +6,7 @@
  */
 
 import { Command } from "commander";
+import { identifierArgument, parseIdentifier } from "../utils/identifierArguments.js";
 import {
   implementIssue,
   getTaskStatus,
@@ -141,11 +142,12 @@ Examples:
 `);
 
   issue
-    .command("implement <issue-id>")
+    .command("implement")
+    .addArgument(identifierArgument("<issue-id>"))
     .description("Implement a GitHub issue from a plan using AI agents")
     .option("-w, --wait", "Wait for the implementation to complete")
     .option("-p, --project <project>", "Assert the issue's repository (owner/repo); the request fails if it does not match")
-    .option("-a, --agent <agent>", "Agent alias to use for implementation")
+    .option("-a, --agent <agent>", "Agent alias to use for implementation", parseIdentifier)
     .option("-m, --model <model>", "Model name to use for implementation")
     .option("--epic", "Create an Epic PR to collect all related PRs")
     .option("--auto-merge", "Enable auto-merge for the created PR")

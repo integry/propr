@@ -10,6 +10,21 @@ export type AgentTankMode = typeof AGENT_TANK_MODES[number];
 
 export const DEFAULT_AGENT_TANK_MODE: AgentTankMode = 'disabled';
 
+export const AGENT_TANK_ORIGIN_MAX_LENGTH = 2048;
+export const AGENT_TANK_ORIGIN_ERROR = 'Use an HTTP(S) origin without credentials, path, query or fragment';
+
+/** Validate the existing provider-origin format without contacting the service. */
+export function isAgentTankOrigin(value: unknown): boolean {
+  if (typeof value !== 'string' || value.length > AGENT_TANK_ORIGIN_MAX_LENGTH) return false;
+  try {
+    const url = new URL(value);
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password
+      && !url.search && !url.hash && url.pathname === '/';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Coerce an unknown persisted/requested value into a valid mode.
  *
