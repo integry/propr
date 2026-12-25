@@ -2,13 +2,13 @@
  * Review digest glue for issue and follow-up runs. Job modules load this file
  * lazily, so its @propr/core imports never enter their static module graph.
  */
-import { collectReviewDigest, db, getStateManager, getWorktreeChanges, renderReviewDigest, summarizeReviewDigest } from '@propr/core';
-import type { FileChange, RepositoryValidationResult, ReviewConfig, ReviewDigest } from '@propr/core';
+import { collectReviewDigest, collectReviewDigestChanges, db, getStateManager, renderReviewDigest, summarizeReviewDigest } from '@propr/core';
+import type { ReviewDigestChange, RepositoryValidationResult, ReviewConfig, ReviewDigest } from '@propr/core';
 import type { Logger } from 'pino';
 
 /** The run's diff from its starting commit, including committed and remaining tracked edits. */
-export function readRunChanges(worktreePath: string, diffBase: string): Promise<FileChange[]> {
-    return getWorktreeChanges(worktreePath, diffBase);
+export function readRunChanges(worktreePath: string, diffBase: string): Promise<ReviewDigestChange[]> {
+    return collectReviewDigestChanges({ worktreePath, comparisonRef: diffBase });
 }
 
 /** The `review.digest` timeline event for one run's digest. */
