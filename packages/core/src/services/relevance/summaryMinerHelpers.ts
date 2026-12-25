@@ -8,7 +8,7 @@ import { readRevisionBlobs, type RevisionTreeFile } from './summaryRevisionTree.
 import { getSummarizationMetricsSummary, getSummarizationCallHistory } from './summaryMinerMetrics.js';
 import type { SummarizationCallMetrics, SummarizationMetricsSummary } from './summaryMinerMetrics.js';
 import { aggregateDirectories } from './summaryMinerDirectories.js';
-import { isIndexingCancelled, IndexingCancelledError, updateIndexingProgress, publishProgress } from './indexingCancellation.js';
+import { isIndexingCancelled, IndexingCancelledError, throwIfIndexingCancelled, updateIndexingProgress, publishProgress } from './indexingCancellation.js';
 import { processSingleBatch, type BatchFile } from './summaryMinerBatch.js';
 import { getSummarizationBatchLimitOverride } from './summaryMinerBatchLimits.js';
 import type { SyntheticRoutingSession } from '../syntheticRoutingService.js';
@@ -207,7 +207,9 @@ export async function processBatches(options: ProcessBatchesOptions): Promise<Pr
         fallbackAgentAliasSetting: currentConfig.fallbackAgentAliasSetting,
         branch,
         routingSession,
+        checkCancelled: () => throwIfIndexingCancelled(fullName, branch),
       });
+      await throwIfIndexingCancelled(fullName, branch);
       const batchFileCount = currentBatch.length;
       const batchInputTokens = currentTokens;
       const batchOutputTokens = batchFileCount * 120; // ~120 tokens per file summary
@@ -290,7 +292,9 @@ export async function processBatches(options: ProcessBatchesOptions): Promise<Pr
       fallbackAgentAliasSetting: currentConfig.fallbackAgentAliasSetting,
       branch,
       routingSession,
+      checkCancelled: () => throwIfIndexingCancelled(fullName, branch),
     });
+    await throwIfIndexingCancelled(fullName, branch);
     const batchFileCount = currentBatch.length;
     const batchInputTokens = currentTokens;
     const batchOutputTokens = batchFileCount * 120; // ~120 tokens per file summary

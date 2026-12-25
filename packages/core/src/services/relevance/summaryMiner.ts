@@ -10,9 +10,9 @@ import {
 } from './summaryMinerHelpers.js';
 import type { ProcessBatchesResult } from './summaryMinerHelpers.js';
 import type { AggregateDirectoriesResult } from './summaryMinerDirectories.js';
-import { clearIndexingCancellation, IndexingCancelledError, initIndexingProgress, ensureIndexingProgress, clearIndexingProgress, publishIndexingStatus } from './indexingCancellation.js';
+import { clearIndexingCancellation, isIndexingCancelled, throwIfIndexingCancelled, IndexingCancelledError, initIndexingProgress, ensureIndexingProgress, clearIndexingProgress, publishIndexingStatus } from './indexingCancellation.js';
 import type { IndexingPhase } from '@propr/shared';
-import { updateRepositoryStatus, getRepositoryIndexingStatus } from './summaryMinerQueries.js';
+import { updateRepositoryStatus, getRepositoryIndexingStatus, finishRepositoryIndexing } from './summaryMinerQueries.js';
 import { filterRevisionFiles, resolveIndexingRevision, scanRevisionTree } from './summaryRevisionTree.js';
 import { discoverRepositoryIcon } from './repositoryIconDiscovery.js';
 import { deleteFileSummaries, identifyStaleFiles } from './summaryMinerStaleness.js';
@@ -122,6 +122,19 @@ async function safePublishIndexingStatus(fullName: string, branch: string, statu
   }
 }
 
+/** Final cancellation reads bracket the conditional status transition. The
+ * stop API sets the same branch to idle; never publish a stale completion. */
+async function finishActiveIndexing(
+  fullName: string, branch: string, status: 'failed' | 'completed',
+  commitInfo?: { hash?: string; message?: string; iconPath?: string | null }
+): Promise<void> {
+  await throwIfIndexingCancelled(fullName, branch);
+  const updated = await finishRepositoryIndexing(fullName, status, branch, commitInfo);
+  await throwIfIndexingCancelled(fullName, branch);
+  if (updated) await safePublishIndexingStatus(fullName, branch, status);
+  await throwIfIndexingCancelled(fullName, branch);
+}
+
 interface IndexingCompletionOptions {
   repoPath: string;
   fullName: string;
@@ -148,27 +161,26 @@ async function handleNoFilesToProcess(options: {
 }): Promise<void> {
   const { fullName, branch, currentHeadHash, currentHeadCommitMessage, iconPath, agent, modelOverride, agentAliasSetting, resolveSummarizationConfig, log } = options;
   log.info('No files need processing, all file summaries up to date');
+  await throwIfIndexingCancelled(fullName, branch);
   await ensureIndexingProgress(fullName, branch);
   const dirResult = await aggregateDirectories({ fullName, agent, log, modelOverride, agentAliasSetting, resolveSummarizationConfig, branch });
-  await clearIndexingCancellation(fullName, branch);
-  await clearIndexingProgress(fullName, branch);
+  await throwIfIndexingCancelled(fullName, branch);
 
   if (dirResult.failedBatches > 0) {
-    await updateRepositoryStatus(fullName, 'failed', branch);
-    await safePublishIndexingStatus(fullName, branch, 'failed');
+    await finishActiveIndexing(fullName, branch, 'failed');
     log.warn({ fullName, branch, ...dirResult }, 'Directory aggregation completed with failures - will retry on next scan');
-    return;
+  } else {
+    await finishActiveIndexing(fullName, branch, 'completed', { hash: currentHeadHash, message: currentHeadCommitMessage, iconPath });
   }
-
-  await updateRepositoryStatus(fullName, 'completed', branch, { hash: currentHeadHash, message: currentHeadCommitMessage, iconPath });
-  await safePublishIndexingStatus(fullName, branch, 'completed');
+  await clearIndexingProgress(fullName, branch);
+  await throwIfIndexingCancelled(fullName, branch);
+  await clearIndexingCancellation(fullName, branch);
 }
 
 async function finalizeIndexing(options: IndexingCompletionOptions): Promise<void> {
   const { repoPath, fullName, branch, currentHeadHash, currentHeadCommitMessage, iconPath, batchResult, dirFailedBatches, log } = options;
   if (batchResult.failedBatches > 0 || dirFailedBatches > 0) {
-    await updateRepositoryStatus(fullName, 'failed', branch);
-    await safePublishIndexingStatus(fullName, branch, 'failed');
+    await finishActiveIndexing(fullName, branch, 'failed');
     log.warn(
       { repoPath, fullName, branch, ...batchResult, dirFailedBatches },
       'Repository indexing completed with failures - will retry on next scan'
@@ -176,8 +188,7 @@ async function finalizeIndexing(options: IndexingCompletionOptions): Promise<voi
     return;
   }
 
-  await updateRepositoryStatus(fullName, 'completed', branch, { hash: currentHeadHash, message: currentHeadCommitMessage, iconPath });
-  await safePublishIndexingStatus(fullName, branch, 'completed');
+  await finishActiveIndexing(fullName, branch, 'completed', { hash: currentHeadHash, message: currentHeadCommitMessage, iconPath });
   log.info({ repoPath, fullName, branch, headHash: currentHeadHash, iconPath, ...batchResult }, 'Repository indexing completed successfully');
 }
 
@@ -319,6 +330,8 @@ export async function indexRepo(repoPath: string, options: IndexingOptions = {})
       });
     }
 
+    await throwIfIndexingCancelled(fullName, branch);
+
     // Phase C: Directory Aggregation (if files were processed or deleted)
     let dirFailedBatches = 0;
     if (!batchResult.stopProcessing && (batchResult.filesProcessed > 0 || filesToDelete.length > 0)) {
@@ -353,9 +366,10 @@ export async function indexRepo(repoPath: string, options: IndexingOptions = {})
       log: correlatedLogger
     });
 
-    // Clear cancellation flag and progress on successful completion
-    await clearIndexingCancellation(fullName, branch);
+    // Finish progress cleanup before clearing the stop flag.
     await clearIndexingProgress(fullName, branch);
+    await throwIfIndexingCancelled(fullName, branch);
+    await clearIndexingCancellation(fullName, branch);
 
   } catch (error) {
     await handleIndexingError(error, repoPath, options, correlatedLogger);
@@ -378,12 +392,14 @@ async function handleIndexingError(
   const repoName = options.fullName || path.basename(repoPath);
   const errorBranch = options.branch || 'HEAD';
 
-  // Always clear the cancellation flag and progress
+  // Inspect the stop flag before clearing it: an IO/model failure arriving
+  // during a stop must not turn the cancelled run into a failed queue job.
+  const cancelled = error instanceof IndexingCancelledError || await isIndexingCancelled(repoName, errorBranch);
   await clearIndexingCancellation(repoName, errorBranch);
   await clearIndexingProgress(repoName, errorBranch);
 
   // Handle user-initiated cancellation
-  if (error instanceof IndexingCancelledError) {
+  if (cancelled) {
     correlatedLogger.info({ repoPath, fullName: repoName, branch: errorBranch }, 'Repository indexing was cancelled by user');
     // Reset DB status to idle so REST queries reflect the stopped state
     await updateRepositoryStatus(repoName, 'idle', errorBranch);

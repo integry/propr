@@ -1,4 +1,6 @@
 import type { Logger } from 'pino';
+import { IndexingCancelledError, rethrowIndexingCancellation, withIndexingCancellation } from './indexingCancellation.js';
+import { SUMMARIZATION_RETRY, SUMMARIZATION_FALLBACK_RETRY } from './summaryMinerRetry.js';
 import { Agent, type AnalyzeOptions } from '../../agents/types.js';
 import { logSummarizationCall, analyzeWithProviderCost, createProviderCostTracker, trackedProviderCost, type ProviderCostTracker } from './summaryMinerMetrics.js';
 import { persistLlmLog, createLlmLogFromAnalysis } from '../../utils/llmLogger.js';
@@ -20,25 +22,6 @@ import {
 } from './summaryMinerDirectoryHelpers.js';
 
 const CHARS_PER_TOKEN_ESTIMATE = 3;
-const SUMMARIZATION_RETRY_BASE_DELAY_MS = process.env.NODE_ENV === 'test' ? 0 : 2000;
-
-const SUMMARIZATION_RETRY: RetryOptions = {
-  maxAttempts: 3,
-  baseDelay: SUMMARIZATION_RETRY_BASE_DELAY_MS,
-  maxDelay: 15000,
-  exponentialBase: 2,
-  retryableErrors: ['SUMMARIZATION_INVALID_RESPONSE'],
-};
-
-// The fallback model is given a single attempt: the requirement is to retry the
-// quota-limited batch once with the fallback, not to re-run the fallback itself.
-const SUMMARIZATION_FALLBACK_RETRY: RetryOptions = {
-  maxAttempts: 1,
-  baseDelay: SUMMARIZATION_RETRY_BASE_DELAY_MS,
-  maxDelay: 15000,
-  exponentialBase: 2,
-  retryableErrors: ['SUMMARIZATION_INVALID_RESPONSE'],
-};
 
 export type DirectoryBatchResult = DirectoryResult[] & {
   fallbackUsed: boolean;
@@ -69,6 +52,7 @@ interface ProcessDirectoryBatchOptions {
   branch: string;
   routingSession?: SyntheticRoutingSession;
   fallbackRoutingSession?: SyntheticRoutingSession;
+  checkCancelled?: () => Promise<void>;
 }
 
 class SummarizationCooldownRecordedError extends Error {
@@ -92,6 +76,7 @@ export async function processDirectoryBatch(options: ProcessDirectoryBatchOption
   const estimatedInputTokens = Math.ceil(prompt.length / CHARS_PER_TOKEN_ESTIMATE);
   const estimatedOutputTokens = directories.length * 150;
   const state = createDirectoryBatchState(options);
+  let cancellation: IndexingCancelledError | undefined;
   const fallbackRoutingSession = beginFallbackRoutingSession(
     options.fallbackAgent,
     options.fallbackModelUsed ?? options.fallbackModelOverride
@@ -102,6 +87,7 @@ export async function processDirectoryBatch(options: ProcessDirectoryBatchOption
     state.success = state.results.some(r => r.summary !== null);
     options.log.debug({ batchSize: directories.length, successCount: state.results.filter(r => r.summary).length }, 'Processed directory batch');
   } catch (error) {
+    if (error instanceof IndexingCancelledError) cancellation = error;
     if (fallbackRoutingSession?.routingMetadata && options.fallbackAgent) {
       state.routingMetadata = fallbackRoutingSession.routingMetadata;
       state.agentUsed = options.fallbackAgent;
@@ -116,6 +102,7 @@ export async function processDirectoryBatch(options: ProcessDirectoryBatchOption
 
   const durationMs = Date.now() - startTime;
   await logDirectoryBatchCall({ ...options, state, estimatedInputTokens, estimatedOutputTokens, durationMs });
+  if (cancellation) throw cancellation;
   return withFallbackMetadata(state.results, {
     fallbackUsed: state.fallbackUsed,
     stopProcessing: state.stopProcessing,
@@ -159,7 +146,7 @@ async function analyzeDirectoryBatchWithFallback(options: ProcessDirectoryBatchO
   try {
     state.results = await analyzeDirectoryBatchWithAgent({
       prompt, directories, agent, model: modelUsed ?? modelOverride, context: `directory_aggregation:${fullName}`, fullName,
-      routingSession: options.routingSession, costTracker: state.costTracker,
+      routingSession: options.routingSession, costTracker: state.costTracker, checkCancelled: options.checkCancelled,
     });
     state.routingMetadata = options.routingSession?.routingMetadata;
     const physicalModel = state.routingMetadata?.physicalModel;
@@ -171,6 +158,7 @@ async function analyzeDirectoryBatchWithFallback(options: ProcessDirectoryBatchO
       log
     );
   } catch (primaryError) {
+    await rethrowIndexingCancellation(primaryError, options.checkCancelled);
     state.routingMetadata = options.routingSession?.routingMetadata;
     const physicalModel = state.routingMetadata?.physicalModel;
     if (typeof physicalModel === 'string') state.modelLogged = physicalModel;
@@ -266,6 +254,7 @@ async function analyzeDirectoryBatchWithFallbackAgent(
       retryOptions: SUMMARIZATION_FALLBACK_RETRY,
       routingSession: fallbackRoutingSession,
       costTracker: state.costTracker,
+      checkCancelled: options.checkCancelled,
     });
     state.fallbackUsed = true;
     state.fallbackPrimaryAgentAlias = primaryAgentAlias;
@@ -296,6 +285,7 @@ async function analyzeDirectoryBatchWithFallbackAgent(
       });
     }
   } catch (fallbackError) {
+    await rethrowIndexingCancellation(fallbackError, options.checkCancelled);
     if (failureKind !== 'quota') throw fallbackError;
     await recordSummarizationCooldown({
       repository: fullName,
@@ -389,8 +379,9 @@ async function analyzeDirectoryBatchWithAgent(options: {
   retryOptions?: RetryOptions;
   routingSession?: SyntheticRoutingSession;
   costTracker?: ProviderCostTracker;
+  checkCancelled?: () => Promise<void>;
 }): Promise<DirectoryResult[]> {
-  const { prompt, directories, agent, model, context, fullName, retryOptions = SUMMARIZATION_RETRY, routingSession, costTracker } = options;
+  const { prompt, directories, agent, model, context, fullName, retryOptions = SUMMARIZATION_RETRY, routingSession, costTracker, checkCancelled } = options;
   const summariesByPath = new Map<string, string>();
   let pendingDirectories = directories;
 
@@ -408,9 +399,9 @@ async function analyzeDirectoryBatchWithAgent(options: {
         metadata: { phase: 'directory_aggregation', directoryCount: activeDirectories.length },
         suppressLlmLog: true
       };
-      const analysisResult = await analyzeWithProviderCost(costTracker, () => routingSession
+      const analysisResult = await withIndexingCancellation(checkCancelled, () => analyzeWithProviderCost(costTracker, () => routingSession
         ? routingSession.analyze(activePrompt, analyzeOptions)
-        : agent.analyze(activePrompt, analyzeOptions), !!routingSession);
+        : agent.analyze(activePrompt, analyzeOptions), !!routingSession));
       if (!analysisResult.success) {
         throw new Error(analysisResult.error || 'Directory summarization agent analysis failed');
       }

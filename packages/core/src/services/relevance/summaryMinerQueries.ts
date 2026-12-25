@@ -63,6 +63,26 @@ export async function updateRepositoryStatus(
     .merge(updateData);
 }
 
+/** Finish only a run whose repository is still indexing. A Stop Indexing
+ * request may already have set this branch to idle while the worker awaited
+ * its final cancellation check, so a terminal write must be conditional. */
+export async function finishRepositoryIndexing(
+  fullName: string,
+  status: 'completed' | 'failed',
+  branch: string,
+  commitInfo?: { hash?: string; message?: string; iconPath?: string | null }
+): Promise<boolean> {
+  const updateData: Record<string, unknown> = { indexing_status: status, updated_at: db.fn.now() };
+  if (status === 'completed') {
+    updateData.last_indexed_at = db.fn.now();
+    if (commitInfo?.hash) updateData.last_indexed_hash = commitInfo.hash;
+    if (commitInfo?.message) updateData.last_indexed_commit_message = commitInfo.message;
+    if (commitInfo?.iconPath !== undefined) updateData.icon_path = commitInfo.iconPath;
+  }
+  const updated = await db('repositories').where({ full_name: fullName, branch, indexing_status: 'indexing' }).update(updateData);
+  return updated === 1;
+}
+
 /**
  * Reads the current indexing status for a repository branch, or null when no row exists yet.
  */
