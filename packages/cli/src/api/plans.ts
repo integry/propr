@@ -23,6 +23,7 @@ export type PlanStatus =
   | "review"
   | "generating"
   | "refining"
+  | "executing"
   | "executed"
   | "approved"
   | "merged"
@@ -401,23 +402,27 @@ export async function abortPlan(
   return response.data;
 }
 
-/**
- * Response from finalizing a plan.
- */
-export interface FinalizePlanResponse {
-  success: boolean;
-  alreadyExecuted?: boolean;
-  issuesCreated: number;
-  results?: Array<{ issueNumber: number; title: string }>;
-}
+/** The current API accepts publication asynchronously; older servers (and an
+ * already-finalized no-op) can return explicit, synchronous results. */
+export type FinalizePlanResponse =
+  | { success: true; status: "executing"; message: string }
+  | {
+      success: boolean;
+      status?: Exclude<PlanStatus, "executing">;
+      message?: string;
+      alreadyExecuted?: boolean;
+      issuesCreated?: number;
+      results?: Array<{ issueNumber: number; title: string }>;
+    };
 
 /**
- * Finalizes a plan by creating GitHub issues from its plan items.
+ * Starts publishing GitHub issues from a plan. The current API returns as
+ * soon as execution is accepted, not when issue creation has completed.
  *
  * @param draftId - The unique identifier of the plan draft.
  * @param client - Optional ApiClient instance. If not provided, one will be created.
  * @param request - Optional cancellation signal and per-attempt timeout.
- * @returns A promise resolving to the finalization response.
+ * @returns A promise resolving to the accepted or explicit synchronous response.
  */
 export async function finalizePlan(
   draftId: string,
