@@ -64,7 +64,7 @@ function planManifest(plan: PublicPnpmSeedPlan): Buffer {
 
 /** Fixed output in an already-created private scratch directory. Never follow
  * a symlink or use a location writable/replaceable by a different UID. */
-async function privateArtifactDirectory(directory: string): Promise<string> {
+export async function privatePublicPnpmArtifactDirectory(directory: string): Promise<string> {
     const uid = process.geteuid?.();
     requireArtifact(uid !== undefined && path.isAbsolute(directory));
     const absolute = path.resolve(directory);
@@ -201,7 +201,7 @@ export async function createPublicPnpmSeedArtifact(directory: string, plan: Publ
     let filename: string | undefined, handle: FileHandle | undefined, created: Stats | undefined;
     try {
         signal.throwIfAborted();
-        const root = await privateArtifactDirectory(directory);
+        const root = await privatePublicPnpmArtifactDirectory(directory);
         filename = path.join(root, PUBLIC_PNPM_SEED_FILENAME);
         handle = await fs.open(filename, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
         created = await handle.stat();
@@ -305,7 +305,7 @@ export async function inspectVerifiedPublicPnpmSeedArtifact(directory: string, p
         const { digest: expectedDigest, bytes: expectedBytes } = attestation;
         const inspect = options.inspect;
         requireArtifact(SHA256.test(expectedDigest) && Number.isSafeInteger(expectedBytes) && expectedBytes > 0 && expectedBytes <= limit);
-        const root = await privateArtifactDirectory(directory);
+        const root = await privatePublicPnpmArtifactDirectory(directory);
         const filename = path.join(root, PUBLIC_PNPM_SEED_FILENAME);
         const file = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
         let verified = false;

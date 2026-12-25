@@ -20,7 +20,7 @@ if [[ -z "$node_bin" || -z "$docker_bin" || ! -x "$root/node_modules/.bin/esbuil
 work="$(mktemp -d)"
 chmod 700 "$work"
 mkdir -m 700 "$work/docker" "$work/context" "$work/fixture"
-image=''; container=''; preexisting=''
+image=''; import_image=''; container=''; preexisting=''
 fixture_id="$(basename "$work")"
 docker_local() { env -i PATH=/usr/bin:/bin HOME="$work/docker" DOCKER_CONFIG="$work/docker" DOCKER_BUILDKIT=0 "$docker_bin" --host unix:///var/run/docker.sock "$@"; }
 remove_container() {
@@ -34,7 +34,11 @@ cleanup() {
   if [[ "$image" =~ ^sha256:[0-9a-f]{64}$ && "$image" != "$base" ]] && ! grep -Fxq "$image" <<< "$preexisting"; then
     if [[ "$(docker_local image inspect --format '{{index .Config.Labels "propr.replay-fixture"}}' "$image")" == "$fixture_id" ]] && docker_local image rm "$image" >/dev/null; then echo 'Exact newly built untagged helper image removed.'; else echo 'Exact fixture image cleanup failed.' >&2; result=1; fi
   fi
-  rm -rf -- "$work"
+  if [[ -z "$import_image" && -f "$work/import-image-id" ]]; then import_image="$(cat "$work/import-image-id")"; fi
+  if [[ "$import_image" =~ ^sha256:[0-9a-f]{64}$ && "$import_image" != "$base" ]] && ! grep -Fxq "$import_image" <<< "$preexisting"; then
+    if [[ "$(docker_local image inspect --format '{{index .Config.Labels "propr.replay-fixture"}}' "$import_image")" == "$fixture_id" ]] && docker_local image rm "$import_image" >/dev/null; then echo 'Exact newly built untagged importer image removed.'; else echo 'Exact importer image cleanup failed.' >&2; result=1; fi
+  fi
+  if [[ -f "$work/fixture/retain-fixture-registry" ]]; then echo "Preserved private synthetic fixture registry for owned-volume recovery: $work" >&2; result=1; else rm -rf -- "$work"; fi
   exit "$result"
 }
 trap cleanup EXIT
@@ -76,11 +80,15 @@ run() {
   timeout --signal=TERM --kill-after=5s 180s env -i PATH=/usr/bin:/bin HOME="$work/docker" DOCKER_CONFIG="$work/docker" \
     "$docker_bin" --host unix:///var/run/docker.sock start -a -i "$container" < "$1" | head -c 1048577 > "$2"
 }
+daemon_digest="$(docker_local info --format '{{.ID}}' | tr -d '\n' | sha256sum | cut -d' ' -f1)"
 create
+helper_container="$container"
 run "$work/fixture/input.bin" "$work/fixture/output.bin"
 [[ "$(stat -c %s "$work/fixture/output.bin")" -le 1048576 ]]
 (cd "$root" && "$node_bin" --import tsx scripts/pnpm-native-helper-fixture.ts verify "$work/fixture")
+[[ "$(docker_local inspect --format '{{.State.ExitCode}}' "$container")" == 0 ]]
 remove_container
+[[ -z "$(docker_local ps -aq --filter "id=$helper_container")" ]]
 # A missing terminal byte is not accepted even if all earlier framing is valid.
 head -c -1 "$work/fixture/input.bin" > "$work/fixture/truncated.bin"
 create
@@ -88,3 +96,15 @@ if run "$work/fixture/truncated.bin" "$work/fixture/rejected.bin"; then echo 'Tr
 [[ ! -s "$work/fixture/rejected.bin" ]] && [[ "$(docker_local inspect --format '{{.State.ExitCode}}' "$container")" != 0 ]]
 remove_container
 printf 'Actual dedicated native helper accepted exact prepared fixture; truncated input refused with no output.\n'
+
+if [[ "${PROPR_PNPM_NATIVE_VOLUME_ACCEPTANCE:-}" == 1 ]]; then
+  mkdir -m 700 "$work/import-context"
+  cp -- "$script_dir/pnpm-native-importer/Dockerfile" "$work/import-context/"
+  (cd "$root" && "$root/node_modules/.bin/esbuild" scripts/pnpm-native-seed-importer.ts --bundle --platform=node --format=cjs --target=node22 --banner:js='#!/usr/local/bin/node' --outfile="$work/import-context/import-seed.cjs")
+  importer_digest="$(sha256sum "$work/import-context/import-seed.cjs" | cut -d' ' -f1)"
+  docker_local build --network none --pull=false --no-cache --force-rm --label "propr.replay-fixture=$fixture_id" --iidfile "$work/import-image-id" "$work/import-context"
+  import_image="$(cat "$work/import-image-id")"
+  [[ "$import_image" =~ ^sha256:[0-9a-f]{64}$ && "$import_image" != "$base" && "$(docker_local image inspect --format '{{.Id}}|{{.Architecture}}' "$import_image")" == "$import_image|amd64" ]]
+  printf 'Fixture importer image: %s; executable SHA256: %s\n' "$import_image" "$importer_digest"
+  (cd "$root" && "$node_bin" --import tsx scripts/pnpm-native-volume-fixture.ts "$work/fixture" "$docker_bin" "$work/docker" "$image" "$helper_digest" "$helper_container" "$daemon_digest" "$import_image" "$importer_digest")
+fi

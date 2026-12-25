@@ -58,7 +58,9 @@ interface SeedRecord {
 }
 
 type DockerCommand = (args: readonly string[]) => Promise<string>;
-type VolumeMountArgs = readonly ['--mount', string];
+export type DependencySeedVolumeMount = readonly ['--mount', string];
+type VolumeMountArgs = DependencySeedVolumeMount;
+export interface DependencySeedBuilderIdentity { readonly daemonDigest: string }
 export type DependencySeedAttachment<T> = { attached: false } | { attached: true; value: T };
 const exec = promisify(execFile);
 
@@ -201,7 +203,7 @@ export class RepositoryDependencySeedVolumes {
         return records;
     }
 
-    private async persist(record: SeedRecord): Promise<void> {
+    private async persist(record: SeedRecord, signal?: AbortSignal): Promise<void> {
         await this.checkDirectory(this.root, true);
         await this.checkDirectory(this.records, true);
         const name = path.join(this.records, `${record.scope}.json`);
@@ -212,6 +214,10 @@ export class RepositoryDependencySeedVolumes {
         try {
             try { await handle.chmod(0o600); await handle.writeFile(JSON.stringify(record)); await handle.sync(); }
             finally { await handle.close(); }
+            // Linearization point: cancellation before this atomic publication
+            // leaves the earlier unpublished record. A completed rename wins
+            // over later cancellation; consumer visibility remains gated.
+            signal?.throwIfAborted();
             await fs.rename(temporary, name);
             const directory = await fs.open(this.records, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
             try { await directory.sync(); } finally { await directory.close(); }
@@ -256,6 +262,14 @@ export class RepositoryDependencySeedVolumes {
         return !(await this.docker(['ps', '-aq', '--filter', `volume=${this.name(record)}`])).trim();
     }
 
+    /** Called under the gate only when no Docker create was issued. */
+    private async removeUncreatedReservation(record: SeedRecord): Promise<void> {
+        const owned = (await this.inventory()).find(item => item.scope === record.scope);
+        if (owned && owned.nonce === record.nonce && owned.daemon === record.daemon && owned.artifact === null) {
+            await fs.unlink(path.join(this.records, `${record.scope}.json`));
+        }
+    }
+
     /**
      * Allocate exactly one generation. Only a trusted, credential-free builder
      * may receive this write mount. It MUST enforce the byte cap before writing,
@@ -263,24 +277,41 @@ export class RepositoryDependencySeedVolumes {
      * never retain the mount. There is intentionally no runtime caller yet.
      * Failure leaves an unpublished record for conservative cleanup.
      */
-    async prepare(scope: RepositoryDependencySeedScope, build: (mount: VolumeMountArgs, maxBytes: number) => Promise<DependencySeedArtifact>): Promise<boolean> {
+    async prepare(scope: RepositoryDependencySeedScope, build: (mount: VolumeMountArgs, maxBytes: number, identity: DependencySeedBuilderIdentity) => Promise<DependencySeedArtifact>,
+        options: { signal?: AbortSignal; expectedDaemonDigest?: string } = {}): Promise<boolean> {
+        const { signal, expectedDaemonDigest } = options;
         const key = scopeKey(scope);
-        if (!key) return false;
+        if (!key || signal?.aborted) return false;
         try {
             await this.initialize();
             return await this.lifecycle.exclusive(async () => {
+                signal?.throwIfAborted();
                 const records = await this.inventory();
                 if (records.some(record => record.scope === key) || records.length >= MAX_RECORDS
                     || records.reduce((sum, record) => sum + (record.artifact?.bytes ?? MAX_SEED_BYTES), MAX_SEED_BYTES) > MAX_RESERVED_BYTES) return false;
-                const now = this.now();
-                const record: SeedRecord = { version: 1, scope: key, nonce: randomUUID(), daemon: await this.daemon(), createdAt: now, lastUsedAt: now, artifact: null };
-                await this.persist(record); // durable ownership before any Docker mutation
+                const now = this.now(), daemon = await this.daemon();
+                signal?.throwIfAborted();
+                if (expectedDaemonDigest !== undefined && expectedDaemonDigest !== daemon) return false;
+                const record: SeedRecord = { version: 1, scope: key, nonce: randomUUID(), daemon, createdAt: now, lastUsedAt: now, artifact: null };
+                await this.persist(record, signal); // durable ownership before any Docker mutation
+                if (signal?.aborted) {
+                    // The initial record is durable, but no Docker create was
+                    // issued. Under this gate remove only our exact empty
+                    // reservation instead of stranding the scope needlessly.
+                    await this.removeUncreatedReservation(record);
+                    return false;
+                }
                 const labels = Object.entries(this.labels(record)).flatMap(([name, value]) => ['--label', `${name}=${value}`]);
                 const created = (await this.docker(['volume', 'create', '--driver', 'local', ...labels, this.name(record)])).trim();
                 if (created !== this.name(record) || !await this.verified(record) || !await this.unused(record)) return false;
-                const artifact = await build(this.mount(record, false), MAX_SEED_BYTES);
+                signal?.throwIfAborted();
+                const result = await build(this.mount(record, false), MAX_SEED_BYTES, Object.freeze({ daemonDigest: record.daemon }));
+                // Snapshot the trusted producer receipt before any later await.
+                const artifact = result && Object.freeze({ digest: result.digest, bytes: result.bytes });
+                signal?.throwIfAborted();
                 if (!isArtifact(artifact) || !await this.verified(record) || !await this.unused(record)) return false;
-                await this.persist({ ...record, artifact: { digest: artifact.digest, bytes: artifact.bytes }, lastUsedAt: Math.max(record.lastUsedAt, this.now()) });
+                signal?.throwIfAborted();
+                await this.persist({ ...record, artifact, lastUsedAt: Math.max(record.lastUsedAt, this.now()) }, signal);
                 return true;
             }, GATE_WAIT_MS);
         } catch { return false; }
