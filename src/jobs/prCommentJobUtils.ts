@@ -18,7 +18,7 @@ import { buildFollowupFailureCommentBody } from './prCommentFailureComment.js';
 import { getFixEnvironmentRepairInstructions } from './environmentRepairPrompt.js';
 import { extractModelLabelToken } from './prModelLabelUtils.js';
 import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
-import { formatGitHubActor, REPOSITORY_RELATIVE_SUMMARY_PATHS, type ReasoningLevel } from '@propr/shared';
+import { formatGitHubActor, githubTaskNavigationBlock, REPOSITORY_RELATIVE_SUMMARY_PATHS, type ReasoningLevel } from '@propr/shared';
 import { releasePRProcessingLock } from './prProcessingLock.js';
 import { DISPOSABLE_CHECKOUT_CLEANUP } from './prGitOperations.js';
 import { releaseFollowupCiSuspensionsForTask } from './followupCiSuspension.js';
@@ -205,7 +205,8 @@ export function buildStartingWorkCommentBody(authorsText: string, unprocessedCom
         ? `\n\n---\n_Processing comment ID${realComments.length > 1 ? 's' : ''}: ${realComments.map(c => String(c.id) + '✓').join(', ')}_`
         : '';
     const evidenceMarker = buildWorkEvidenceMarker('started', realComments.map(comment => comment.id));
-    return `🔄 **Starting work on follow-up changes** requested by ${authorsText}\n\nI'll analyze the ${unprocessedComments.length} request${plural} and implement the necessary changes.\n\n[View Task Progress](${taskUrl})${commentIdsSuffix}${evidenceMarker ? `\n${evidenceMarker}` : ''}`;
+    const navigation = githubTaskNavigationBlock(taskUrl, 'View Task Progress');
+    return `🔄 **Starting work on follow-up changes** requested by ${authorsText}\n\nI'll analyze the ${unprocessedComments.length} request${plural} and implement the necessary changes.${navigation ? `\n\n${navigation}` : ''}${commentIdsSuffix}${evidenceMarker ? `\n${evidenceMarker}` : ''}`;
 }
 
 export interface JobErrorOptions {

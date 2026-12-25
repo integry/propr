@@ -73,6 +73,10 @@ describe('failed or invalid review comments (PR #3573, PR #3454)', () => {
             assert.match(comment, ERROR_MARKER);
         }
         assert.ok(unparsable.includes('[View Task](https://propr.example/tasks/t-1)'));
+        assert.match(unparsable, /<a href="https:\/\/propr\.example\/tasks\/t-1"><picture>/);
+        assert.match(unparsable, /alt="View in ProPR"/);
+        assert.ok(!empty.includes('<picture>'));
+        assert.ok(unparsable.indexOf('<picture>') < unparsable.indexOf('<!-- propr:ai-review'));
         assert.match(unparsable, /error="true" task="t-1"/);
     });
 
@@ -94,6 +98,8 @@ describe('failed or invalid review comments (PR #3573, PR #3454)', () => {
         assert.ok(body.includes('Posted 1 review, 1 failed:'));
         assert.ok(!body.includes('Posted 2 reviews'));
         assert.match(body, /issuecomment-2\) \(failed\)/);
+        assert.ok(body.includes('[View Task Details](https://propr.example/tasks/t-1)'));
+        assert.match(body, /alt="View in ProPR"/);
     });
 
     test('every review failing reads "Posted 0 reviews"', () => {
@@ -122,6 +128,7 @@ describe('failure comments (#3523, #3529, #3479)', () => {
         assert.ok(!body.includes('0✓'));
         assert.ok(!body.includes('Please check the logs'));
         assert.match(body, /\[View task\]\(https?:\/\/[^)]+\/tasks\?task=pr-comments-batch-1\)/);
+        assert.match(body, /alt="View task"/);
         assert.ok(!body.includes('propr:work-evidence'));
     });
 
@@ -182,6 +189,8 @@ describe('failure comments (#3523, #3529, #3479)', () => {
         assert.ok(!comment.includes('/logs/executions'));
         assert.ok(!comment.includes('Log files stored at'));
         assert.ok(comment.includes('[View task](https://propr.example/tasks/issue-3529)'));
+        assert.match(comment, /<a href="https:\/\/propr\.example\/tasks\/issue-3529"><picture>/);
+        assert.match(comment, /alt="View task"/);
     });
 
     test('a run that used tokens still reports them and their cost', async () => {

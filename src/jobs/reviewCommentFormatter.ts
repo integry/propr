@@ -12,7 +12,7 @@ import type { OmittedCoverage } from './epicCoverageOmissions.js';
  */
 
 import { getModelName, type AnalysisResult } from '@propr/core';
-import { readDotReviewExecution } from '@propr/shared';
+import { githubTaskNavigationBlock, readDotReviewExecution } from '@propr/shared';
 import { CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE, DOT_REVIEW_UNCLAIMED_MESSAGE, formatFixCommand, isClaudeLoginExpiredFailure } from '@propr/shared';
 import { stripUpstreamPageTitles } from './upstreamPageTitle.js';
 import type { ReviewAssignment } from './prReviewRunner.js';
@@ -263,9 +263,8 @@ export function buildReviewComment(
     if (options.repositoryAccess) {
         comment += `* **Repository access:** ${describeRepositoryAccess(options.repositoryAccess)}\n`;
     }
-    if (taskUrl) {
-        comment += `\n[View Task](${taskUrl})`;
-    }
+    const navigation = githubTaskNavigationBlock(taskUrl, 'View Task', 'review');
+    if (navigation) comment += `\n${navigation}`;
     comment += coverageLimitations(options.subReviewCoverage);
     if (omittedDiffFiles.length > 0) {
         comment += formatOmittedDiffFilesForComment(omittedDiffFiles, omissionReasons);
