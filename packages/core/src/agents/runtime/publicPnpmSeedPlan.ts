@@ -24,14 +24,46 @@ const UNSUPPORTED_MANIFEST_KEYS = ['pnpm', 'workspaces', 'overrides', 'resolutio
 const NPM_REGISTRY = 'https://registry.npmjs.org';
 
 type JsonObject = Record<string, unknown>;
+type DependencyField = typeof DEPENDENCY_FIELDS[number];
+export interface PublicPnpmPackageMetadata {
+    readonly engines?: Readonly<Record<string, string>>;
+    readonly cpu?: readonly string[];
+    readonly os?: readonly string[];
+    readonly libc?: readonly string[];
+    readonly hasBin?: boolean;
+    readonly requiresBuild?: boolean;
+    readonly optional?: boolean;
+}
+export interface PublicPnpmRootReference {
+    readonly field: DependencyField;
+    readonly name: string;
+    readonly specifier: string;
+    readonly version: string;
+}
+export interface PublicPnpmSnapshotReference {
+    readonly field: 'dependencies' | 'optionalDependencies';
+    readonly name: string;
+    readonly version: string;
+}
+export interface PublicPnpmSnapshot {
+    readonly key: string;
+    readonly optional?: boolean;
+    readonly references: readonly PublicPnpmSnapshotReference[];
+}
+export interface PublicPnpmReplayGraph {
+    readonly settings: Readonly<{ autoInstallPeers?: boolean; excludeLinksFromLockfile?: boolean }>;
+    readonly roots: readonly PublicPnpmRootReference[];
+    readonly snapshots: readonly PublicPnpmSnapshot[];
+}
 export interface PublicPnpmSeedPackage {
     readonly name: string;
     readonly version: string;
     readonly integrity: string;
     readonly tarball: string;
+    readonly metadata: PublicPnpmPackageMetadata;
 }
 export interface PublicPnpmSeedPlan {
-    readonly format: 'propr-public-pnpm-tarballs-v1';
+    readonly format: 'propr-public-pnpm-tarballs-v2';
     readonly repositoryId: number;
     readonly installationId: number;
     readonly baseCommit: string;
@@ -41,6 +73,7 @@ export interface PublicPnpmSeedPlan {
     readonly manager: 'pnpm';
     readonly managerVersion: string;
     readonly packages: readonly PublicPnpmSeedPackage[];
+    readonly graph: PublicPnpmReplayGraph;
 }
 export type PublicPnpmSeedPlanResult =
     | { eligible: true; plan: PublicPnpmSeedPlan }
@@ -129,6 +162,36 @@ function canonicalTarball(name: string, version: string): string {
     return `${NPM_REGISTRY}/${name}/-/${name.split('/').at(-1)}-${version}.tgz`;
 }
 
+/** Preserve only bounded, declarative platform/build metadata used by the
+ * supported lock schema. Free-form deprecation messages are not forwarded. */
+function packageMetadata(value: JsonObject): PublicPnpmPackageMetadata {
+    const metadata: { engines?: Readonly<Record<string, string>>; cpu?: readonly string[]; os?: readonly string[];
+        libc?: readonly string[]; hasBin?: boolean; requiresBuild?: boolean; optional?: boolean } = {};
+    if (value.engines !== undefined) {
+        const engines = object(value.engines, ['node', 'npm', 'pnpm']);
+        const validated: Record<string, string> = {};
+        for (const key of Object.keys(engines).sort()) {
+            const range = engines[key];
+            requireInput(typeof range === 'string' && range.length > 0 && range.length <= 128 && /^[0-9A-Za-z.*+<>=~^| -]+$/.test(range));
+            validated[key] = range;
+        }
+        metadata.engines = Object.freeze(validated);
+    }
+    for (const key of ['cpu', 'os', 'libc'] as const) {
+        if (value[key] === undefined) continue;
+        const entries = value[key];
+        requireInput(Array.isArray(entries) && entries.length <= 32 && entries.every(entry => typeof entry === 'string' && /^!?[a-z0-9][a-z0-9._-]{0,31}$/.test(entry)));
+        metadata[key] = Object.freeze([...entries]);
+    }
+    for (const key of ['hasBin', 'requiresBuild', 'optional'] as const) {
+        if (value[key] === undefined) continue;
+        requireInput(typeof value[key] === 'boolean');
+        metadata[key] = value[key];
+    }
+    if (value.deprecated !== undefined) requireInput(typeof value.deprecated === 'string');
+    return Object.freeze(metadata);
+}
+
 function parsePackages(value: unknown): Map<string, PublicPnpmSeedPackage> {
     const packages = object(value);
     const entries = Object.entries(packages);
@@ -143,7 +206,7 @@ function parsePackages(value: unknown): Map<string, PublicPnpmSeedPackage> {
         // matching SHA-512 bytes may enter the later artifact.
         const tarball = canonicalTarball(name, version);
         requireInput(exactIntegrity(resolution.integrity) && (!Object.hasOwn(resolution, 'tarball') || resolution.tarball === tarball));
-        return [key, Object.freeze({ name, version, integrity: resolution.integrity, tarball })];
+        return [key, Object.freeze({ name, version, integrity: resolution.integrity, tarball, metadata: packageMetadata(metadata) })];
     }));
 }
 
@@ -179,40 +242,51 @@ function requireReference(name: string, version: unknown, packages: Map<string, 
     return key;
 }
 
-function rootReferences(manifest: JsonObject, importerValue: unknown, packages: Map<string, PublicPnpmSeedPackage>): string[] {
+function rootReferences(manifest: JsonObject, importerValue: unknown, packages: Map<string, PublicPnpmSeedPackage>): readonly PublicPnpmRootReference[] {
     const importer = object(importerValue, DEPENDENCY_FIELDS);
-    const roots: string[] = [];
+    const roots: PublicPnpmRootReference[] = [];
     const seen = new Set<string>();
     for (const field of DEPENDENCY_FIELDS) {
         const declared = dependencyMap(manifest[field]), locked = dependencyMap(importer[field]);
         requireInput(Object.keys(declared).length === Object.keys(locked).length);
-        for (const [name, raw] of Object.entries(locked)) {
+        for (const name of Object.keys(locked).sort()) {
             requireInput(!seen.has(name) && Object.hasOwn(declared, name));
-            const entry = object(raw, ['specifier', 'version']);
-            requireInput(entry.specifier === declared[name] && validVersion(entry.version) && supportedSpecifier(entry.specifier, entry.version));
-            roots.push(requireReference(name, entry.version, packages));
+            const entry = object(locked[name], ['specifier', 'version']);
+            requireInput(typeof entry.specifier === 'string' && entry.specifier === declared[name] && validVersion(entry.version) && supportedSpecifier(entry.specifier, entry.version));
+            requireReference(name, entry.version, packages);
+            roots.push(Object.freeze({ field, name, specifier: entry.specifier, version: entry.version }));
             seen.add(name);
         }
     }
     requireInput(roots.length > 0);
-    return roots;
+    return Object.freeze(roots);
 }
 
-function requireCompleteSnapshots(value: unknown, packages: Map<string, PublicPnpmSeedPackage>, roots: string[]): void {
+function completeSnapshots(value: unknown, packages: Map<string, PublicPnpmSeedPackage>, roots: readonly PublicPnpmRootReference[]): readonly PublicPnpmSnapshot[] {
     const snapshots = object(value);
     requireInput(Object.keys(snapshots).length === packages.size);
     const edges = new Map<string, string[]>();
-    for (const [key, raw] of Object.entries(snapshots)) {
+    const graph: PublicPnpmSnapshot[] = [];
+    for (const key of Object.keys(snapshots).sort()) {
         requireInput(packages.has(key));
-        const entry = object(raw, ['dependencies', 'optionalDependencies', 'optional']);
+        const entry = object(snapshots[key], ['dependencies', 'optionalDependencies', 'optional']);
         const refs: string[] = [];
-        for (const field of ['dependencies', 'optionalDependencies']) {
-            for (const [name, version] of Object.entries(dependencyMap(entry[field]))) refs.push(requireReference(name, version, packages));
+        const references: PublicPnpmSnapshotReference[] = [];
+        for (const field of ['dependencies', 'optionalDependencies'] as const) {
+            const dependencies = dependencyMap(entry[field]);
+            for (const name of Object.keys(dependencies).sort()) {
+                const version = dependencies[name];
+                requireInput(validVersion(version));
+                refs.push(requireReference(name, version, packages));
+                references.push(Object.freeze({ field, name, version }));
+            }
         }
+        requireInput(entry.optional === undefined || typeof entry.optional === 'boolean');
+        graph.push(Object.freeze({ key, ...(entry.optional === undefined ? {} : { optional: entry.optional }), references: Object.freeze(references) }));
         edges.set(key, refs);
     }
     const seen = new Set<string>();
-    const pending = roots.slice();
+    const pending = roots.map(root => packageKey(root.name, root.version));
     while (pending.length) {
         const key = pending.pop()!;
         if (seen.has(key)) continue;
@@ -220,30 +294,40 @@ function requireCompleteSnapshots(value: unknown, packages: Map<string, PublicPn
         pending.push(...edges.get(key)!);
     }
     requireInput(seen.size === packages.size); // no missing or unrelated/unreachable packages
+    return Object.freeze(graph);
 }
 
-function planInputs(manifestBytes: Buffer, lockBytes: Buffer, managerVersion: string): { lockDigest: string; packages: readonly PublicPnpmSeedPackage[] } {
+function planInputs(manifestBytes: Buffer, lockBytes: Buffer, managerVersion: string): {
+    lockDigest: string; packages: readonly PublicPnpmSeedPackage[]; graph: PublicPnpmReplayGraph;
+} {
     const manifest = object(parseDocumentStrict(sourceText(manifestBytes), true));
     requireInput(manifest.packageManager === `pnpm@${managerVersion}` && UNSUPPORTED_MANIFEST_KEYS.every(key => !Object.hasOwn(manifest, key)));
     const lock = object(parseDocumentStrict(sourceText(lockBytes), false), ['lockfileVersion', 'settings', 'importers', 'packages', 'snapshots']);
     requireInput(lock.lockfileVersion === '9.0');
+    const settings: { autoInstallPeers?: boolean; excludeLinksFromLockfile?: boolean } = {};
     if (lock.settings !== undefined) {
-        const settings = object(lock.settings, ['autoInstallPeers', 'excludeLinksFromLockfile']);
-        requireInput(Object.values(settings).every(value => typeof value === 'boolean'));
+        const configured = object(lock.settings, ['autoInstallPeers', 'excludeLinksFromLockfile']);
+        for (const key of ['autoInstallPeers', 'excludeLinksFromLockfile'] as const) {
+            if (!Object.hasOwn(configured, key)) continue;
+            requireInput(typeof configured[key] === 'boolean');
+            settings[key] = configured[key];
+        }
     }
     const importers = object(lock.importers, ['.']);
     requireInput(Object.hasOwn(importers, '.'));
     const packages = parsePackages(lock.packages);
     const roots = rootReferences(manifest, importers['.'], packages);
-    requireCompleteSnapshots(lock.snapshots, packages, roots);
+    const snapshots = completeSnapshots(lock.snapshots, packages, roots);
     // Exact bytes, including ignored root scripts/configuration, remain in the
-    // identity without exposing them to a future producer.
-    const hash = createHash('sha256').update('propr-public-pnpm-seed-input-v1\0');
+    // identity without exposing them to a future producer. The v2 domain also
+    // invalidates old disabled v1 raw artifacts that lacked the replay graph.
+    const hash = createHash('sha256').update('propr-public-pnpm-seed-input-v2\0');
     for (const bytes of [manifestBytes, lockBytes]) {
         const length = Buffer.alloc(4); length.writeUInt32BE(bytes.length);
         hash.update(length).update(bytes);
     }
-    return { lockDigest: hash.digest('hex'), packages: Object.freeze([...packages.keys()].sort().map(key => packages.get(key)!)) };
+    return { lockDigest: hash.digest('hex'), packages: Object.freeze([...packages.keys()].sort().map(key => packages.get(key)!)),
+        graph: Object.freeze({ settings: Object.freeze(settings), roots, snapshots }) };
 }
 
 interface GitTreeEntry { path?: string; mode?: string; type?: string; sha?: string; size?: number }
@@ -336,12 +420,12 @@ export async function loadPublicPnpmSeedPlan(source: PublicPnpmSeedSource): Prom
         })).data, entry);
         const manifestBytes = await read(manifest), lockBytes = await read(lock);
         signal.throwIfAborted();
-        const { lockDigest, packages } = planInputs(manifestBytes, lockBytes, managerVersion);
+        const { lockDigest, packages, graph } = planInputs(manifestBytes, lockBytes, managerVersion);
         if (!matchesPublicRepository(await readRepository(), snapshot)) return { eligible: false, reason: 'invalid-source' };
         if (!matchesHead(await readHead())) return { eligible: false, reason: 'invalid-source' };
         signal.throwIfAborted();
-        const plan = Object.freeze({ format: 'propr-public-pnpm-tarballs-v1' as const, repositoryId, installationId,
-            baseCommit: expectedBaseCommit, lockDigest, imageDigest, credentialBoundary, manager: 'pnpm' as const, managerVersion, packages });
+        const plan = Object.freeze({ format: 'propr-public-pnpm-tarballs-v2' as const, repositoryId, installationId,
+            baseCommit: expectedBaseCommit, lockDigest, imageDigest, credentialBoundary, manager: 'pnpm' as const, managerVersion, packages, graph });
         verifiedPlans.add(plan);
         return { eligible: true, plan };
     } catch (error) {

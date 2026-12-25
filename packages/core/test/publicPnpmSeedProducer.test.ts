@@ -10,10 +10,11 @@ import { Readable } from 'node:stream';
 import https from 'node:https';
 import type { ClientRequest, IncomingMessage, IncomingHttpHeaders } from 'node:http';
 import { rootCertificates, type PeerCertificate } from 'node:tls';
-import { stringify } from 'yaml';
+import { parse, stringify } from 'yaml';
 import { loadPublicPnpmSeedPlan, type PublicPnpmSeedPlan, type PublicPnpmSeedSource } from '../src/agents/runtime/publicPnpmSeedPlan.js';
 import { createPublicPnpmSeedArtifact, discardCreatedPublicPnpmSeedArtifact, verifyPublicPnpmSeedArtifact, PUBLIC_PNPM_SEED_FILENAME, type PublicPnpmTarballSource } from '../src/agents/runtime/publicPnpmSeedArtifact.js';
 import { producePublicPnpmRegistrySeedArtifact, type PublicPnpmRegistryTransportDependencies } from '../src/agents/runtime/publicPnpmRegistryTransport.js';
+import { preparePublicPnpmReplay, networklessPnpmReplayContract, PNPM_REPLAY_PROTOCOL, PNPM_REPLAY_HELPER_PATH, PNPM_REPLAY_SEED_TARGET, type TrustedPnpmReplayHelperPin, type InspectedPnpmReplayHelper } from '../src/agents/runtime/publicPnpmSeedReplay.js';
 
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const integrity = (value: Buffer) => 'sha512-' + createHash('sha512').update(value).digest('base64');
@@ -390,7 +391,7 @@ test('aggregate budget stops before requesting another package and never leaves 
     const plan = await verifiedPlan();
     const root = await scratch(t);
     const first = tarballs.get('@scope/b@2.1.0')!;
-    const maxBytes = Buffer.byteLength('PROPR-PNPM-SEED1\n') + 4 + Buffer.byteLength(JSON.stringify(plan)) + 4 + first.length + 4 + 2;
+    const maxBytes = Buffer.byteLength('PROPR-PNPM-SEED2\n') + 4 + Buffer.byteLength(JSON.stringify(plan)) + 4 + first.length + 4 + 2;
     const fake = fakeTarballSource();
     await assert.rejects(createPublicPnpmSeedArtifact(root, plan, fake.source, { maxBytes }), /seed artifact unavailable/);
     assert.deepEqual(fake.calls.map(call => call.name), ['@scope/b']);
@@ -781,7 +782,7 @@ test('caller cancellation while DNS or body is pending aborts transport and remo
 test('aggregate producer budget prevents starting later tarballs and writer-owned rollback cannot remove another file', async t => {
     const plan = await verifiedPlan(), root = await scratch(t), fake = fakeRegistry();
     const first = tarballs.get('@scope/b@2.1.0')!;
-    const maxBytes = Buffer.byteLength('PROPR-PNPM-SEED1\n') + 4 + Buffer.byteLength(JSON.stringify(plan)) + 4 + first.length + 4 + 2;
+    const maxBytes = Buffer.byteLength('PROPR-PNPM-SEED2\n') + 4 + Buffer.byteLength(JSON.stringify(plan)) + 4 + first.length + 4 + 2;
     assert.deepEqual(await producePublicPnpmRegistrySeedArtifact(root, fixture().source, { expectedPlan: plan, maxBytes }, fake.dependencies),
         { produced: false, reason: 'artifact-unavailable' });
     assert.equal(fake.calls.length, 1);
@@ -815,4 +816,227 @@ test('DNS address values are snapshotted for the vetted dial, not re-read from m
     const result = await producePublicPnpmRegistrySeedArtifact(root, fixture().source, {}, fake.dependencies);
     assert.ok(result.produced);
     assert.ok(fake.calls.every(call => call.options.hostname === '8.8.8.8'));
+});
+
+test('v2 graph and replay blueprint retain validated root/snapshot edges and only safe declarative package metadata', async t => {
+    const plan = await verifiedPlan();
+    assert.equal(plan.format, 'propr-public-pnpm-tarballs-v2');
+    assert.ok(Object.isFrozen(plan.graph) && Object.isFrozen(plan.graph.roots) && Object.isFrozen(plan.graph.snapshots));
+    assert.deepEqual(plan.graph.roots, [{ field: 'dependencies', name: 'a', specifier: '^1.2.0', version: '1.2.3' }]);
+    assert.deepEqual(plan.graph.snapshots, [
+        { key: '@scope/b@2.1.0', references: [] },
+        { key: 'a@1.2.3', references: [{ field: 'dependencies', name: '@scope/b', version: '2.1.0' }] },
+    ]);
+    const root = await scratch(t);
+    const artifact = await createPublicPnpmSeedArtifact(root, plan, fakeTarballSource().source);
+    const prepared = await preparePublicPnpmReplay(root, plan, artifact);
+    assert.ok(prepared);
+    assert.deepEqual(JSON.parse(prepared.manifestJson), { name: 'propr-public-pnpm-replay', version: '1.0.0', private: true, packageManager: `pnpm@${version}`, dependencies: { a: '^1.2.0' } });
+    const lock = parse(prepared.lockYaml);
+    assert.equal(lock.lockfileVersion, '9.0');
+    assert.deepEqual(lock.settings, { autoInstallPeers: true, excludeLinksFromLockfile: false });
+    assert.deepEqual(lock.importers['.'].dependencies, { a: { specifier: '^1.2.0', version: '1.2.3' } });
+    assert.equal(lock.packages['@scope/b@2.1.0'].hasBin, true);
+    assert.equal(lock.packages['@scope/b@2.1.0'].resolution.tarball, 'http://127.0.0.1:17381/@scope/b/-/b-2.1.0.tgz');
+    assert.equal(lock.packages['a@1.2.3'].resolution.integrity, integrity(tarballs.get('a@1.2.3')!));
+    assert.deepEqual(lock.snapshots['a@1.2.3'], { dependencies: { '@scope/b': '2.1.0' } });
+    assert.equal(prepared.manifestJson.includes(privateMarker), false);
+    assert.equal(prepared.lockYaml.includes('registry.npmjs.org'), false);
+    assert.equal(prepared.entries, 2);
+    assert.equal(prepared.files, 2);
+    assert.equal(prepared.paths, 4, 'implicit package directories count toward bounds');
+    assert.ok(prepared.inflatedBytes >= prepared.fileBytes && prepared.fileBytes > 0);
+    assert.ok(Object.isFrozen(prepared) && Object.isFrozen(prepared.artifact));
+    assert.deepEqual(await fs.readdir(root), [PUBLIC_PNPM_SEED_FILENAME], 'preparation never extracts package files');
+    assert.equal(await preparePublicPnpmReplay(root, plan, artifact, { maxInflatedBytes: prepared.inflatedBytes - 1 }), null);
+    assert.equal(await preparePublicPnpmReplay(root, plan, artifact, { maxEntries: 1 }), null);
+    assert.equal(await preparePublicPnpmReplay(root, plan, artifact, { maxPaths: 3 }), null);
+    assert.ok(await preparePublicPnpmReplay(root, plan, artifact, { maxInflatedBytes: prepared.inflatedBytes, maxEntries: 2 }));
+});
+
+test('unsupported package/platform/build metadata fails closed before replay planning and freeform deprecation text is never forwarded', async () => {
+    for (const metadata of [{ engines: { node: 'file:../../private' } }, { cpu: ['../../bad'] }, { optional: 'true' }, { requiresBuild: 1 }, { libc: ['x', '!../'] }]) {
+        const lock = lockFixture();
+        Object.assign(lock.packages['a@1.2.3'], metadata);
+        await refused({ lock: stringify(lock) });
+    }
+    const invalidSnapshot = lockFixture();
+    Object.assign(invalidSnapshot.snapshots['a@1.2.3'], { optional: 'true' });
+    await refused({ lock: stringify(invalidSnapshot) });
+    const lock = lockFixture();
+    Object.assign(lock.packages['a@1.2.3'], { deprecated: 'not forwarded arbitrary message', engines: { node: '>=18.0.0' }, cpu: ['x64', '!arm'], requiresBuild: true });
+    const plan = await verifiedPlan({ lock: stringify(lock) });
+    const entry = plan.packages.find(pkg => pkg.name === 'a')!;
+    assert.deepEqual(entry.metadata, { engines: { node: '>=18.0.0' }, cpu: ['x64', '!arm'], requiresBuild: true });
+    assert.ok(Object.isFrozen(entry.metadata) && Object.isFrozen(entry.metadata.engines) && Object.isFrozen(entry.metadata.cpu));
+    assert.equal(JSON.stringify(plan).includes('not forwarded'), false);
+});
+
+function rawTarEntry(name: string, value: string | Buffer, options: { type?: string; link?: string; mode?: number; paddedByte?: number } = {}): Buffer {
+    const body = Buffer.from(value);
+    const header = Buffer.alloc(512);
+    header.write(name, 0, 100);
+    header.write((options.mode ?? 0o644).toString(8).padStart(7, '0') + '\0', 100);
+    header.write('0000000\0', 108);
+    header.write('0000000\0', 116);
+    header.write(body.length.toString(8).padStart(11, '0') + '\0', 124);
+    header.write('00000000000\0', 136);
+    header.fill(32, 148, 156);
+    header.write(options.type ?? '0', 156);
+    if (options.link) header.write(options.link, 157, 100);
+    header.write('ustar\0', 257);
+    header.write('00', 263);
+    header.write([...header].reduce((a, b) => a + b, 0).toString(8).padStart(6, '0') + '\0 ', 148);
+    return Buffer.concat([header, body, Buffer.alloc((512 - body.length % 512) % 512, options.paddedByte ?? 0)]);
+}
+const packageA = rawTarEntry('package/package.json', '{"name":"a","version":"1.2.3"}');
+function rawArchive(...entries: Buffer[]): Buffer {
+    return gzipSync(Buffer.concat([...entries, Buffer.alloc(1024)]));
+}
+async function replayArchiveFixture(t: { after: (callback: () => Promise<void>) => void }, bytes: Buffer) {
+    const lock = lockFixture();
+    lock.packages['a@1.2.3'].resolution.integrity = integrity(bytes);
+    const plan = await verifiedPlan({ lock: stringify(lock) });
+    const directory = await scratch(t);
+    const fallback = fakeTarballSource();
+    const source: PublicPnpmTarballSource = {
+        async open(entry, options) {
+            if (entry.name !== 'a') return fallback.source.open(entry, options);
+            assert.ok(bytes.length <= options.maxBytes);
+            return { contentLength: bytes.length, chunks: (async function* () { yield bytes; })(), close() {} };
+        },
+    };
+    const artifact = await createPublicPnpmSeedArtifact(directory, plan, source);
+    return { directory, plan, artifact };
+}
+
+test('replay rejects verified but unsafe tar paths, symlinks, hardlinks, special/PAX/GNU types, duplicates, collisions and unsafe modes', async t => {
+    const cases = [
+        rawTarEntry('package/../escape', 'x'),
+        rawTarEntry('/root/escape', 'x'),
+        rawTarEntry('other/escape', 'x'),
+        rawTarEntry('package/\\escape', 'x'),
+        rawTarEntry('package/link', '', { type: '2', link: '/root' }),
+        rawTarEntry('package/link', '', { type: '1', link: 'package/package.json' }),
+        ...['3', '4', '6', 'x', 'g', 'L', 'K', 'S'].map(type => rawTarEntry('package/special', '', { type })),
+        rawTarEntry('package/package.json', 'duplicate'),
+        rawTarEntry('package/PACKAGE.JSON', 'case collision'),
+        rawTarEntry('package/setuid', 'x', { mode: 0o4755 }),
+    ];
+    for (const extra of cases) {
+        const f = await replayArchiveFixture(t, rawArchive(packageA, extra));
+        assert.equal(await preparePublicPnpmReplay(f.directory, f.plan, f.artifact), null);
+        assert.deepEqual(await fs.readdir(f.directory), [PUBLIC_PNPM_SEED_FILENAME]);
+    }
+    for (const pair of [
+        [rawTarEntry('package/file', 'x'), rawTarEntry('package/file/child', 'x')],
+        [rawTarEntry('package/file/child', 'x'), rawTarEntry('package/file', 'x')],
+        [rawTarEntry('package/Foo/a', 'x'), rawTarEntry('package/foo/b', 'x')],
+    ]) {
+        const f = await replayArchiveFixture(t, rawArchive(packageA, ...pair));
+        assert.equal(await preparePublicPnpmReplay(f.directory, f.plan, f.artifact), null);
+    }
+});
+
+test('strict replay tar framing, checksum, padding, gzip output cap and exact package manifest identity are verified', async t => {
+    const corrupted = Buffer.from(packageA);
+    corrupted[0] ^= 1;
+    const cases = [
+        rawArchive(corrupted),
+        rawArchive(rawTarEntry('package/package.json', '{"name":"other","version":"1.2.3"}')),
+        rawArchive(rawTarEntry('package/package.json', '{"name":"a","version":"2.0.0"}')),
+        rawArchive(rawTarEntry('package/package.json', '{"name":"first","name":"a","version":"1.2.3"}')),
+        rawArchive(rawTarEntry('package/index.js', 'no manifest')),
+        rawArchive(packageA, rawTarEntry('package/padding', 'x', { paddedByte: 1 })),
+        gzipSync(Buffer.concat([packageA, Buffer.alloc(512)])),
+        gzipSync(Buffer.concat([packageA, Buffer.alloc(1024), packageA, Buffer.alloc(1024)])),
+        gzipSync(Buffer.concat([packageA, Buffer.alloc(1025)])),
+    ];
+    for (const bytes of cases) {
+        const f = await replayArchiveFixture(t, bytes);
+        assert.equal(await preparePublicPnpmReplay(f.directory, f.plan, f.artifact), null);
+    }
+    const heavy = await replayArchiveFixture(t, rawArchive(packageA, rawTarEntry('package/big', Buffer.alloc(256 * 1024))));
+    assert.equal(await preparePublicPnpmReplay(heavy.directory, heavy.plan, heavy.artifact, { maxInflatedBytes: 32 * 1024 }), null);
+});
+
+test('safe package directories and regular descendants are inspected but never extracted', async t => {
+    const f = await replayArchiveFixture(t, rawArchive(rawTarEntry('package/', '', { type: '5' }), packageA,
+        rawTarEntry('package/dist/', '', { type: '5' }), rawTarEntry('package/dist/index.js', 'safe synthetic code')));
+    const prepared = await preparePublicPnpmReplay(f.directory, f.plan, f.artifact);
+    assert.ok(prepared);
+    assert.equal(prepared.entries, 5);
+    assert.equal(prepared.files, 3);
+    assert.equal(prepared.paths, 6);
+    assert.deepEqual(await fs.readdir(f.directory), [PUBLIC_PNPM_SEED_FILENAME]);
+});
+
+test('tampered or forged replay artifacts never acquire preparation/launch authority; cancellation retains original raw artifact only', async t => {
+    const plan = await verifiedPlan();
+    const root = await scratch(t);
+    const artifact = await createPublicPnpmSeedArtifact(root, plan, fakeTarballSource().source);
+    assert.equal(await preparePublicPnpmReplay(root, { ...plan }, artifact), null);
+    assert.equal(await preparePublicPnpmReplay(root, plan, { ...artifact, digest: hash('other') }), null);
+    const controller = new AbortController();
+    controller.abort();
+    assert.equal(await preparePublicPnpmReplay(root, plan, artifact, { signal: controller.signal }), null);
+    assert.deepEqual(await fs.readdir(root), [PUBLIC_PNPM_SEED_FILENAME]);
+    const file = path.join(root, PUBLIC_PNPM_SEED_FILENAME), bytes = await fs.readFile(file);
+    const tampered = Buffer.from(bytes);
+    tampered[tampered.length - 1] ^= 1;
+    await fs.writeFile(file, tampered);
+    assert.equal(await preparePublicPnpmReplay(root, plan, { digest: hash(tampered), bytes: tampered.length }), null);
+});
+
+test('networkless launch contract requires the exact trusted local helper/target/tool pin and acceptance, refuses arbitrary runtime/command or forged preparation', async t => {
+    const plan = await verifiedPlan();
+    const root = await scratch(t);
+    const artifact = await createPublicPnpmSeedArtifact(root, plan, fakeTarballSource().source);
+    const prepared = await preparePublicPnpmReplay(root, plan, artifact);
+    assert.ok(prepared);
+    const pin: TrustedPnpmReplayHelperPin = { protocol: PNPM_REPLAY_PROTOCOL, helperImageDigest: hash('synthetic pinned helper'),
+        helperExecutableDigest: hash('synthetic reviewed helper executable'), toolIntegrity: 'sha512-8N2oWA8O6UgcXHmh2Se5Fk8sR46QmSrSaLuyRlpzaYQ5HWMz0sMnkTV4soBK8zR0ylVLopwEqLEwYKcXZ1rjrA==',
+        managerVersion: version, runtimeImageDigest: plan.imageDigest };
+    const observed: InspectedPnpmReplayHelper = { ...pin, localCached: true, nativeReplayAcceptanceVerified: true, strictResourceLimitsSupported: true };
+    assert.equal(networklessPnpmReplayContract(prepared), null);
+    assert.equal(networklessPnpmReplayContract(prepared, pin), null);
+    assert.equal(networklessPnpmReplayContract({ ...prepared }, pin, observed), null);
+    for (const change of [{ helperImageDigest: hash('different') }, { helperExecutableDigest: hash('different') }, { managerVersion: '10.12.2' },
+        { runtimeImageDigest: hash('different') }, { toolIntegrity: integrity(Buffer.from('different')) }]) {
+        assert.equal(networklessPnpmReplayContract(prepared, pin, { ...observed, ...change }), null);
+    }
+    for (const field of ['localCached', 'nativeReplayAcceptanceVerified', 'strictResourceLimitsSupported'] as const) {
+        assert.equal(networklessPnpmReplayContract(prepared, pin, { ...observed, [field]: false } as unknown as InspectedPnpmReplayHelper), null);
+    }
+    const contract = networklessPnpmReplayContract(prepared, pin, observed);
+    assert.ok(contract);
+    assert.equal(contract.image, `sha256:${pin.helperImageDigest}`);
+    const args = contract.fixedCreateOptions;
+    assert.equal(args[args.indexOf('--network') + 1], 'none');
+    assert.equal(args[args.indexOf('--user') + 1], '1000:1000');
+    assert.equal(args[args.indexOf('--cap-drop') + 1], 'ALL');
+    assert.ok(args.includes('--read-only') && args.includes('--pull=never') && args.includes('no-new-privileges'));
+    assert.ok(!args.includes('--mount') && !args.includes('-v') && !args.includes('--privileged') && !args.includes('-e'));
+    assert.equal(contract.fixedEntrypointArgs[0], '-i');
+    assert.equal(contract.fixedEntrypointArgs.at(-2), PNPM_REPLAY_HELPER_PATH);
+    assert.ok(contract.fixedEntrypointArgs.includes('npm_config_ignore_scripts=true'));
+    assert.equal(contract.seedTarget, PNPM_REPLAY_SEED_TARGET);
+    assert.equal(contract.requiresVerifiedManagedVolume, true);
+    assert.equal(contract.requiresPhysicalAdmission, true);
+    assert.equal(contract.maxNativeStoreBytes, 512 * 1024 * 1024);
+    assert.ok(Object.isFrozen(contract) && Object.isFrozen(contract.fixedCreateOptions));
+});
+
+test('regular USTAR entries cannot hide device numbers or private extension bytes behind a valid checksum', async t => {
+    const rewritten = (offset: number, bytes: Buffer) => {
+        const entry = Buffer.from(packageA);
+        bytes.copy(entry, offset);
+        entry.fill(32, 148, 156);
+        entry.write([...entry.subarray(0, 512)].reduce((a, b) => a + b, 0).toString(8).padStart(6, '0') + '\0 ', 148);
+        return entry;
+    };
+    for (const entry of [rewritten(329, Buffer.from('0000001\0')), rewritten(500, Buffer.from('X'))]) {
+        const f = await replayArchiveFixture(t, rawArchive(entry));
+        assert.equal(await preparePublicPnpmReplay(f.directory, f.plan, f.artifact), null);
+    }
 });
