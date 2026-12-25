@@ -122,6 +122,12 @@ function mutationHash(operation: string, payload: Record<string, unknown>): stri
 
 class IdempotencyConflictError extends Error {}
 
+interface GoalMutationReceipt {
+  state?: string;
+  delivered_generation?: number | null;
+  delivered_claim?: string | null;
+}
+
 async function resolveGoalTitle(
   generateTitle: typeof generateGoalTitle,
   options: Parameters<typeof generateGoalTitle>[0],
@@ -141,7 +147,7 @@ async function existingMutation(
   key: string,
   operation: string,
   payloadHash: string,
-): Promise<{ state?: string } | null> {
+): Promise<GoalMutationReceipt | null> {
   const createUse = await db('goals').where({ owner_id: row.owner_id, create_idempotency_key: key }).first('goal_id');
   if (createUse) {
     throw new IdempotencyConflictError('Idempotency-Key was already used for a different goal, operation, or payload');
@@ -184,7 +190,7 @@ async function applyControlMutation(
   res: Response,
   { row, key, operation, payloadHash, resumeMessage }: ControlMutationRequest,
   apply: (trx: Knex.Transaction, current: GoalRow, inserted: boolean) => Promise<ControlMutationDecision>,
-): Promise<{ row: GoalRow; replay: boolean } | null> {
+): Promise<{ row: GoalRow; replay: boolean; receipt: GoalMutationReceipt } | null> {
   try {
     return await db.transaction(async trx => {
       const inputId = randomUUID();
@@ -195,6 +201,9 @@ async function applyControlMutation(
         kind: pending ? 'resume' : 'control', message: resumeMessage ?? '',
         state: pending ? 'pending' : 'delivered', created_at: trx.fn.now(),
         ...(!pending ? { delivered_at: trx.fn.now() } : {}),
+        // An API-delivered model request can finish a confirmed boundary on
+        // retry, but only on the exact run for which it committed the change.
+        ...(operation === 'goal.model' ? { delivered_generation: row.run_generation, delivered_claim: row.run_claim } : {}),
       }).onConflict(['owner_id', 'idempotency_key']).ignore().returning('input_id');
       const inserted = rows.length === 1;
       // A checkpoint is a separate table, so its collision would otherwise be
@@ -203,14 +212,15 @@ async function applyControlMutation(
       if (await trx('goal_checkpoints').where({ owner_id: row.owner_id, idempotency_key: key }).first('checkpoint_id')) {
         throw new IdempotencyConflictError('Idempotency-Key was already used for a different goal, operation, or payload');
       }
-      if (!await existingMutation(trx, row, key, operation, payloadHash)) throw new Error('Goal control receipt missing');
+      const receipt = await existingMutation(trx, row, key, operation, payloadHash);
+      if (!receipt) throw new Error('Goal control receipt missing');
       const current = await trx<GoalRow>('goals').where({ goal_id: row.goal_id, owner_id: row.owner_id }).first();
       if (!current) throw new GoalControlStateConflict('Goal state changed before the request could be claimed');
       const replay = await apply(trx, current, inserted) === 'replay';
       // Preserve the existing no-op cancellation response for an already
       // terminal cancelled goal: it did not consume a new idempotency key.
       if (replay && inserted) await trx('goal_inputs').where({ input_id: inputId }).delete();
-      return { row: current, replay };
+      return { row: current, replay, receipt };
     });
   } catch (error) {
     if (error instanceof IdempotencyConflictError || error instanceof GoalControlStateConflict) {
@@ -970,18 +980,21 @@ export function createGoalRoutes(deps: GoalRoutesDeps) {
     return 'inserted';
   }
 
-  async function beginPausedContinuation(row: GoalRow): Promise<boolean> {
+  async function beginPausedContinuation(row: GoalRow, modelReplay?: string): Promise<boolean> {
     const generation = row.run_generation + 1;
     const claimId = randomUUID();
     const completedPauseMs = row.paused_at ? Math.max(0, Date.now() - new Date(row.paused_at).getTime()) : 0;
-    const changed = await deps.db('goals')
+    const transition = deps.db('goals')
       .where({
         goal_id: row.goal_id, owner_id: row.owner_id, run_generation: row.run_generation,
         run_claim: row.run_claim, desired_state: 'paused',
       })
       .whereNull('result_state')
-      .whereNotNull('pause_confirmed_at')
-      .update({
+      .whereNotNull('pause_confirmed_at');
+    if (modelReplay !== undefined) transition.where({
+      requested_model: modelReplay, control_generation: row.control_generation, resume_requested: true,
+    });
+    const changed = await transition.update({
         desired_state: 'running', paused_at: null,
         paused_ms: Number(row.paused_ms || 0) + completedPauseMs,
         run_generation: generation, run_claim: claimId, claimed_at: null,
@@ -1191,6 +1204,22 @@ export function createGoalRoutes(deps: GoalRoutesDeps) {
     res.status(204).send();
   };
 
+  /** A model control may have committed before the provider stop failed. Once
+   * that same run confirms the requested pause, a replay can finish its
+   * continuation without reapplying the control or stopping the provider again. */
+  async function respondToModelReplay(res: Response, row: GoalRow, model: unknown, receipt: GoalMutationReceipt): Promise<void> {
+    const current = await deps.db<GoalRow>('goals').where({ goal_id: row.goal_id, owner_id: row.owner_id }).first();
+    if (!current) return void res.status(404).json({ error: 'Goal not found' });
+    const matchingRun = receipt.delivered_generation === current.run_generation && receipt.delivered_claim === current.run_claim;
+    const ready = current.desired_state === 'paused' && !current.result_state && current.pause_confirmed_at && current.resume_requested;
+    const continued = matchingRun && ready && typeof model === 'string' && current.requested_model === model
+      && await beginPausedContinuation(current, model);
+    const updated = await deps.db<GoalRow>('goals').where({ goal_id: row.goal_id, owner_id: row.owner_id }).first();
+    if (!updated) return void res.status(404).json({ error: 'Goal not found' });
+    if (continued) await respondWithGoalTransition(res, current, updated);
+    else res.json({ goal: await serializeGoal(deps.db, deps.redisClient, updated) });
+  }
+
   // eslint-disable-next-line complexity -- model changes coordinate persisted state, provider stop semantics, and idempotency
   const requestModel = async (req: Request, res: Response) => {
     const row = await findOwnedGoal(deps.db, req, res);
@@ -1202,9 +1231,8 @@ export function createGoalRoutes(deps: GoalRoutesDeps) {
     const operation = 'goal.model';
     const payloadHash = mutationHash(operation, { goalId: row.goal_id, model });
     try {
-      if (await existingMutation(deps.db, row, key, operation, payloadHash)) {
-        return void res.json({ goal: await serializeGoal(deps.db, deps.redisClient, row) });
-      }
+      const existing = await existingMutation(deps.db, row, key, operation, payloadHash);
+      if (existing) return await respondToModelReplay(res, row, model, existing);
     } catch (error) {
       if (error instanceof IdempotencyConflictError) return void res.status(409).json({ error: error.message });
       throw error;
@@ -1237,7 +1265,7 @@ export function createGoalRoutes(deps: GoalRoutesDeps) {
     });
     if (!admission) return;
     const current = admission.row;
-    if (admission.replay) return void res.json({ goal: await serializeGoal(deps.db, deps.redisClient, current) });
+    if (admission.replay) return await respondToModelReplay(res, current, model, admission.receipt);
     if (current.desired_state === 'running' && await canStopClaimedStep(current)) {
       await stop(current.current_task_id, {
         redisClient: deps.redisClient, requestedBy: req.user!.username,

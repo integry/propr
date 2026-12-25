@@ -135,6 +135,64 @@ for (const agentType of ['codex', 'opencode'] as const) {
   });
 }
 
+for (const raced of [false, true]) {
+  test(`a ${raced ? 'raced' : 'matching'} model receipt finishes a confirmed boundary after a stop failure, not a later run`, { timeout: 10_000 }, async t => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const f = await fixture(t, { stop: async () => { throw new Error('test model stop unavailable'); } });
+    const registry = AgentRegistry.getInstance();
+    let validations = 0;
+    t.mock.method(registry, 'ensureInitialized', async () => {
+      if (raced && ++validations === 1) { entered.resolve(); await release.promise; }
+    });
+    t.mock.method(registry, 'getAgentById', () => ({ config: { id: 'agent-1', alias: 'opencode', type: 'opencode',
+      supportedModels: ['gpt-5.6', 'gpt-5.6-fast'] } } as never));
+    await f.database('goals').insert({ ...goal, goal_id: 'goal-1', current_task_id: 'goal-task-1' });
+    const modelRequest = () => request('model-retry', 'goal-1', 'owner-1', { model: 'gpt-5.6-fast' });
+    const retry = response();
+    // In the raced case the retrier already passed the initial key lookup and
+    // is waiting on model validation before the winner inserts the receipt.
+    const waiting = raced ? f.routes.requestModel(modelRequest(), retry.res) : undefined;
+    try {
+      if (waiting) await Promise.race([entered.promise, waiting]);
+      await assert.rejects(f.routes.requestModel(modelRequest(), response().res), /test model stop unavailable/);
+      const [receipt] = await receipts(f.database);
+      assert.deepEqual([receipt.kind, receipt.state, receipt.delivered_generation, receipt.delivered_claim], ['control', 'delivered', 2, 'claim-2']);
+      const paused = await current(f.database);
+      assert.equal(paused.desired_state, 'paused');
+      assert.equal(Boolean(paused.resume_requested), true);
+      assert.equal(paused.pause_confirmed_at, null);
+      assert.equal(paused.control_generation, 1);
+      await f.database('goals').where({ goal_id: 'goal-1' }).update({ pause_confirmed_at: '2026-12-01T10:01:00Z' });
+      if (waiting) { release.resolve(); await waiting; }
+      else await f.routes.requestModel(modelRequest(), retry.res);
+      assert.equal(retry.state.status, 200);
+      const resumed = await current(f.database);
+      assert.equal(resumed.desired_state, 'running');
+      assert.equal(resumed.run_generation, 3);
+      assert.equal(resumed.control_generation, 1, 'replay must not submit another model control');
+      assert.equal(Boolean(resumed.resume_requested), false);
+      assert.equal((await receipts(f.database)).length, 1);
+      assert.deepEqual(f.queued, ['goal-goal-1-3']);
+      assert.deepEqual(f.stopped, [{ task: 'goal-task-1', reason: 'goal_control_boundary' }]);
+      // A later run may have another confirmed resume boundary for the same
+      // model. The old model receipt does not authorize work on that run.
+      await f.database('goals').where({ goal_id: 'goal-1' }).update({
+        desired_state: 'paused', resume_requested: true, pause_confirmed_at: '2026-12-01T10:02:00Z',
+      });
+      const stale = response();
+      await f.routes.requestModel(modelRequest(), stale.res);
+      assert.equal(stale.state.status, 200);
+      const later = await current(f.database);
+      assert.equal(later.desired_state, 'paused');
+      assert.equal(later.run_generation, 3);
+      assert.equal(later.control_generation, 1);
+      assert.deepEqual(f.queued, ['goal-goal-1-3']);
+      assert.equal(f.stopped.length, 1);
+    } finally { release.resolve(); await waiting; }
+  });
+}
+
 test('a rejected goal control does not consume the key; a committed cancel retries stop without creating another receipt', async t => {
   let fail = true;
   const f = await fixture(t, { stop: async () => { if (fail) { fail = false; throw new Error('test stop unavailable'); } } });
