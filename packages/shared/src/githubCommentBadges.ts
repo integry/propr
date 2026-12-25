@@ -23,7 +23,15 @@ export function githubTaskNavigation(taskUrl: string | undefined, label: TaskLin
     let url: URL;
     try { url = new URL(taskUrl); } catch { return null; }
     if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return null;
-    const taskPath = /\/tasks\/[^/]+$/u.test(url.pathname) && !url.pathname.endsWith('/tasks/new');
+    const pathMatch = /\/tasks\/([^/]+)$/u.exec(url.pathname);
+    let taskPath = false;
+    if (pathMatch) {
+        // React Router matches the reserved creation route case-insensitively
+        // after decoding path segments, so treat every equivalent URL as an
+        // action route, not a read-only task detail.
+        try { taskPath = decodeURIComponent(pathMatch[1]).toLowerCase() !== 'new'; }
+        catch { return null; }
+    }
     const taskQuery = /\/tasks\/?$/u.test(url.pathname) && Boolean(url.searchParams.get('task'));
     if (!taskPath && !taskQuery) return null;
 

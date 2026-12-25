@@ -33,7 +33,7 @@ test('review and task badges have static assets, accessible names, dark mode and
 });
 
 test('non-task and unsafe URLs emit neither badge nor misleading fallback', () => {
-    for (const url of [undefined, '', '//propr.example/tasks/1', 'javascript:alert(1)', 'data:text/html,hi', 'https://user:pass@propr.example/tasks/1', 'https://propr.example/undo?id=1', 'https://propr.example/tasks/new', 'https://propr.example/tasks?task=', 'https://propr.example/tasks/1" onclick="alert(1)', 'https://propr.example/tasks/1\n', 'https://propr.example\\tasks\\1']) {
+    for (const url of [undefined, '', '//propr.example/tasks/1', 'javascript:alert(1)', 'data:text/html,hi', 'https://user:pass@propr.example/tasks/1', 'https://propr.example/undo?id=1', 'https://propr.example/tasks/new', 'https://propr.example/tasks/NEW', 'https://propr.example/tasks/%6Eew', 'https://propr.example/tasks/%4E%45%57?task=fixture', 'https://propr.example/tasks/%ZZ', 'https://propr.example/tasks/%C0%AF', 'https://propr.example/tasks?task=', 'https://propr.example/tasks/1" onclick="alert(1)', 'https://propr.example/tasks/1\n', 'https://propr.example\\tasks\\1']) {
         assert.equal(githubTaskNavigation(url, 'View Task'), null, String(url));
         assert.equal(githubTaskNavigationBlock(url, 'View Task'), '', String(url));
     }
