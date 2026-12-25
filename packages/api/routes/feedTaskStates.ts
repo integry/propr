@@ -71,9 +71,10 @@ async function readGroupStates(db: Knex, repository: string, group: FeedIdentity
     const issueNumber = issue(anchor);
     const planQuery = db('plan_issues').where({ task_id: headId, issue_number: issueNumber });
     whereRepositoryMatches(planQuery, 'repository', repository);
-    const planIssue = issueNumber === null ? null : await planQuery.orderBy('id', 'asc').first('status');
+    const planStatuses = issueNumber === null ? [] : await planQuery.distinct('status').limit(2);
+    const planIssueStatus = planStatuses.length === 1 && typeof planStatuses[0].status === 'string' ? planStatuses[0].status : null;
     states.push({ anchorId: String(anchor.task_id), repository, headId, status: String(history.state),
-      prNumber, issueNumber, merged, planIssueStatus: typeof planIssue?.status === 'string' ? planIssue.status : null,
+      prNumber, issueNumber, merged, planIssueStatus,
       reviewOutcome: history.state === 'completed' ? recordedReviewOutcome(history.metadata) : null });
   }
   return states;

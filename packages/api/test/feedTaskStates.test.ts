@@ -25,6 +25,8 @@ test('Feed state batch selects the current exact repository task group with no p
     assert.equal(state.headId, 'new'); assert.equal(state.status, 'completed'); assert.equal(state.prNumber, 9); assert.equal(state.merged, false);
     assert.equal(state.planIssueStatus, 'closed');
   }
+  await db('plan_issues').insert({ task_id: 'new', repository: 'demo/project', issue_number: 7, status: 'processing' });
+  assert.equal((await getFeedTaskStates(db, 'demo/project', ['old'])).states[0].planIssueStatus, null, 'disagreeing linked issue rows are unknown');
   await db('notification_pull_request_state').insert({ repository: 'demo/project', pr_number: 9, merged_at: '2026-12-25T11:00:00.000Z' });
   assert.equal((await getFeedTaskStates(db, 'demo/project', ['old'])).states[0].merged, true);
   await assert.rejects(() => getFeedTaskStates(db, 'all', ['old']));
