@@ -4,6 +4,7 @@ import { parseStreamJsonOutput, UsageLimitError } from '../packages/core/src/cla
 import knex from 'knex';
 import { up as createRoutingCursors } from '../packages/core/src/db/migrations/20260830000000_create_synthetic_routing_cursors.js';
 import { SyntheticRoutingService, SyntheticPoolExhaustedError, usageLimitRetry } from '../packages/core/src/services/syntheticRoutingService.js';
+import { assessSubscriptionWindows } from '../packages/core/src/services/syntheticSubscriptionReadiness.js';
 import { isQuotaExhaustionError, isDefaultRetryableError } from '../packages/core/src/utils/retryHandler.js';
 import type { Agent, AgentExecutionResult } from '../packages/core/src/agents/types.js';
 import type { SyntheticAgentConfig } from '@propr/shared';
@@ -288,4 +289,19 @@ test('genuine wrapped and parenthetical direct provider limit messages retain th
         "Agent execution failed: You've hit your usage limit. Execution aborted by user",
         'Synthetic pool exhausted for \'fixture:smart\': codex:gpt (You have reached your usage limit)',
     ]) assert.equal(usageLimitRetry(new Error(message), true), undefined, message);
+});
+
+
+test('measured configured windows retry after the latest reliable exceeded reset for each member', t => {
+    t.mock.method(Date, 'now', () => clock);
+    const session = new Date(clock + 40 * 60_000), weekly = new Date(clock + 86400_000);
+    const sample = { directAgentAlias: 'custom-primary', capturedAt: new Date(clock), sessionPercent: 80, weeklyPercent: 95,
+        sessionResetsAt: session, weeklyResetsAt: weekly };
+    const limits = { sessionMaxPercent: 75, weeklyMaxPercent: 90 };
+    assert.deepEqual(assessSubscriptionWindows({ weeklyMaxPercent: 90 }, sample), { refusal: 'weekly usage cap reached', quota: { resetTimestamp: weekly.getTime()/1000 } });
+    assert.deepEqual(assessSubscriptionWindows(limits, sample), { refusal: 'session usage cap reached', quota: { resetTimestamp: weekly.getTime()/1000 } });
+    assert.deepEqual(assessSubscriptionWindows(limits, { ...sample, weeklyPercent: 5 }), { refusal: 'session usage cap reached', quota: { resetTimestamp: session.getTime()/1000 } });
+    for (const changes of [{ weeklyPercent: undefined }, { weeklyResetsAt: undefined }, { weeklyResetsAt: new Date(NaN) }, { weeklyResetsAt: new Date(clock - 60_000) }]) {
+        assert.deepEqual(assessSubscriptionWindows(limits, { ...sample, ...changes }), { refusal: 'session usage cap reached', quota: { resetTimestamp: undefined } });
+    }
 });

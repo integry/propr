@@ -19,6 +19,8 @@ export interface SyntheticUsageSnapshot {
   weeklyPercent?: number;
   /** When the session window resets, from the countdown Agent Tank reported at `capturedAt`. */
   sessionResetsAt?: Date;
+  /** When the measured account-wide weekly window resets. */
+  weeklyResetsAt?: Date;
 }
 
 export type SubscriptionTelemetryState = 'fresh' | 'stale' | 'unknown' | 'error' | 'disabled' | 'wrong_account';

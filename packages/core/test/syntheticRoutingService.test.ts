@@ -301,7 +301,11 @@ describe('SyntheticRoutingService', () => {
     ] })!;
     assert.equal((await select({ sessionMaxPercent: 1, weeklyMaxPercent: 11 })).physicalAgent, codex);
     assert.equal((await provider.getSnapshot(codex.config.alias))?.sessionResetsAt?.getTime(), +now + 3600_000);
-    status.windows = status.windows?.slice(0, 1);
+    status = { ...captured, usage: { weekly: { percentUsed: 80, resetsInSeconds: 86400 } } };
+    assert.equal((await provider.getSnapshot(codex.config.alias))?.weeklyResetsAt?.getTime(), +now + 86_400_000);
+    status = parseAgentTankStatus({ id: codex.config.alias, provider: 'codex', last_updated: now.toISOString(), windows: [
+      { type: 'five_hour', model: 'gpt-only', used_percent: 100 },
+    ] })!;
     await assert.rejects(select({ sessionMaxPercent: 80 }), /session usage is unavailable/);
     status = { ...captured, usage: { weekly: { percentUsed: 0 }, fiveHour: { percentUsed: -1 } } };
     assert.equal((await select({ weeklyMaxPercent: 1 })).physicalAgent, codex);

@@ -26,12 +26,19 @@ export async function inspectSubscriptionLimits(
   return exactModel && 'headroom' in usage ? { ...usage, accountScope: snapshot.accountScope } : usage;
 }
 
+function futureResetTimestamp(reset: Date | undefined, now: number): number | undefined {
+  const seconds = reset instanceof Date ? Math.floor(reset.getTime() / 1000) : NaN;
+  return Number.isFinite(seconds) && seconds > now ? seconds : undefined;
+}
+
 export function assessSubscriptionWindows(limits: SyntheticUsageLimits, snapshot: SyntheticUsageSnapshot): UsageAdmission {
   const headrooms: number[] = [];
-  let missing: string | undefined;
-  for (const [window, max, percent] of [
-    ['session', limits.sessionMaxPercent, snapshot.sessionPercent],
-    ['weekly', limits.weeklyMaxPercent, snapshot.weeklyPercent],
+  let missing: string | undefined, refusal: string | undefined;
+  const resets: Array<number | undefined> = [];
+  const now = Math.floor(Date.now() / 1000);
+  for (const [window, max, percent, reset] of [
+    ['session', limits.sessionMaxPercent, snapshot.sessionPercent, snapshot.sessionResetsAt],
+    ['weekly', limits.weeklyMaxPercent, snapshot.weeklyPercent, snapshot.weeklyResetsAt],
   ] as const) {
     if (max === undefined) continue;
     if (percent === undefined) {
@@ -39,18 +46,20 @@ export function assessSubscriptionWindows(limits: SyntheticUsageLimits, snapshot
       continue;
     }
     if (percent >= max) {
-      const sessionOnly = window === 'session' && (limits.weeklyMaxPercent === undefined || (snapshot.weeklyPercent !== undefined && snapshot.weeklyPercent < limits.weeklyMaxPercent));
-      const reset = sessionOnly ? snapshot.sessionResetsAt?.getTime() : undefined;
-      // A fresh sample that still exceeds the cap after its advertised reset
-      // is evidence of a refusal, not of a future reset. Use the bounded retry
-      // fallback rather than repeatedly scheduling immediately on a stale clock.
-      const resetTimestamp = reset !== undefined && Number.isFinite(reset) && Math.floor(reset / 1000) > Math.floor(Date.now() / 1000)
-        ? Math.floor(reset / 1000) : undefined;
-      return { refusal: window + ' usage cap reached', quota: { resetTimestamp } };
+      refusal ??= window + ' usage cap reached';
+      resets.push(futureResetTimestamp(reset, now));
+      continue;
     }
     headrooms.push((max - percent) / max);
   }
-  // One measured refusal is decisive even if another window is missing.
+  // One measured refusal is decisive even if another window is missing. A
+  // member is ready only after *all* its exceeded windows reset; when a
+  // required observation/reset is missing or elapsed, use the hourly fallback.
+  if (refusal) {
+    const known = resets.filter((reset): reset is number => reset !== undefined);
+    const resetTimestamp = !missing && known.length === resets.length ? Math.max(...known) : undefined;
+    return { refusal, quota: { resetTimestamp } };
+  }
   if (missing) return { refusal: missing + ' usage is unavailable', state: 'unknown' };
   return { headroom: Math.min(...headrooms) };
 }
