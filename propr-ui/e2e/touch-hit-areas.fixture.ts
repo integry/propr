@@ -90,7 +90,7 @@ export async function stubApi(page: Page, responses: Responses, label: string) {
   await page.route('**/api/**', route => {
     const pathname = new URL(route.request().url()).pathname;
     return route.fulfill(pathname in responses
-      ? { json: responses[pathname] }
+      ? { json: responses[pathname], ...(pathname === '/api/config/repos' ? { headers: { 'X-ProPR-Config-Revision': 'fixture-read' } } : {}) }
       : { status: 503, json: { error: `Unavailable in the ${label} fixture` } });
   });
 }
