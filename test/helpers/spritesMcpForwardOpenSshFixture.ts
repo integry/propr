@@ -144,26 +144,35 @@ async function initialForwardError(error: unknown, daemon: ChildProcess | undefi
 }
 function assertOwnedSessions(daemon: ChildProcess | undefined) {
     if (namespaced || !daemon?.pid) return;
-    const pending = [daemon.pid];
-    let children = 0;
-    for (const pid of pending) {
-        let descendants: string;
-        try {
-            if (pid === daemon.pid) assert.equal(parentOf(pid), process.pid, 'the daemon is owned by this fixture');
-            descendants = fs.readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8').trim();
-        } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-            throw error;
-        }
-        if (descendants) {
-            const ids = descendants.split(/\s+/).map(Number);
-            pending.push(...ids);
-            children += ids.length;
-        }
-    }
-    assert.ok(children > 0, 'the real active sshd session is a descendant of the owned daemon');
+    assert.equal(parentOf(daemon.pid), process.pid, 'the daemon is owned by this fixture');
+    assert.ok(fs.readFileSync(`/proc/${daemon.pid}/task/${daemon.pid}/children`, 'utf8').trim(),
+        'the active real sshd session is a child of the owned daemon');
 }
 
+// The hosted runner cannot safely signal sshd children by reusable numeric
+// PID. It can still exercise the actual production port-state predicate:
+// source the unchanged helper (definitions only), confirm the fixed port
+// contract, then check the fixture's mapped listener without signalling
+// any process. The exact namespace mode runs reset_sessions itself.
+async function assertLocalListener(held: boolean) {
+    const listenerHex = (port: number) => `0100007F:${port.toString(16).toUpperCase().padStart(4, '0')}`;
+    const script = [
+        'source scripts/sprites-mcp-forward.sh',
+        '[ "$forward_listener" = "$1" ] && declare -F reset_sessions >/dev/null || exit 2',
+        'forward_listener="$2"',
+        'if [ "$3" = held ]; then listener_held; exit $?; fi',
+        'for _ in $(seq 1 30); do listener_held || exit 0; sleep 0.1; done',
+        'exit 1',
+    ].join('\n');
+    const check = spawn('bash', ['-c', script, 'listener', listenerHex(SPRITES_MCP_FORWARD_PORT), listenerHex(forwardPort),
+        held ? 'held' : 'released'], { stdio: 'ignore' });
+    const code = await new Promise<number | null>((resolve, reject) => {
+        check.once('error', reject);
+        check.once('exit', resolve);
+    });
+    assert.equal(code, 0, held ? 'the half-open session really still holds the listener'
+        : 'production listener_held confirms the actual fixture listener was released');
+}
 
 before(async () => {
     if (rootRunner && sshdPath) stageFixtureIdentity();
@@ -322,6 +331,9 @@ if (scenario === 'forward') test('real sshd: the forward carries streamed MCP re
     let daemon: ChildProcess | undefined;
     let proxied = 0;
     let resets = 0;
+    let releasedHalfOpen = false;
+    const upstreams = new Set<net.Socket>();
+    const halfOpenUpstreams = new Set<net.Socket>();
     const startFiles = sprite.execFile.bind(sprite);
     sprite.execFile = async (cmd: string, args: string[], options?: { signal?: AbortSignal }) => {
         if (cmd !== 'sudo' || args[1] !== SPRITES_MCP_FORWARD_SCRIPT) return startFiles(cmd, args, options);
@@ -332,33 +344,40 @@ if (scenario === 'forward') test('real sshd: the forward carries streamed MCP re
             fs.writeFileSync(path.join(dir, 'sshd_config'), config.replaceAll('/run/propr-mcp-forward', dir));
             daemon = await startSshd(dir);
         } else if (args[2] === 'reset-sessions') {
-            // The real helper's reset: end the per-connection children of this sshd, keep the daemon.
-            if (daemon?.pid) fs.writeFileSync(path.join(dir, 'sshd.pid'), `${daemon.pid}\n`);
-            const exactReset = 'source scripts/sprites-mcp-forward.sh; run_dir="$1"; reset_sessions';
-            // The production helper sweeps a dedicated user only on a real
-            // Sprite. On a shared runner, scope both passes to this fixture's
-            // actual daemon children; never signal any host account/process.
-            const localReset = [
-                'source scripts/sprites-mcp-forward.sh',
-                'run_dir="$1"',
-                'forward_listener="$2"',
-                'pkill() {',
-                '  case "$1 $2" in',
-                '    "-TERM -P"|"-KILL -P") [ "$3" = "$fixture_pid" ] && command pkill "$@" ;;',
-                '    "-TERM -u"|"-KILL -u") [ "$3" = propr-mcp ] && command pkill "$1" -P "$fixture_pid" ;;',
-                '    *) return 1 ;;',
-                '  esac',
-                '}',
-                'fixture_pid="$3"',
-                'reset_sessions',
-            ].join('\n');
+            // This must be the same actual reset action used on a Sprite.
+            assert.deepEqual(args, ['-n', SPRITES_MCP_FORWARD_SCRIPT, 'reset-sessions']);
             assert.ok(daemon?.pid && daemon.exitCode === null && daemon.signalCode === null);
-            if (!namespaced) assert.equal(parentOf(daemon.pid), process.pid, 'reset daemon is owned by fixture');
-            const args = namespaced ? [exactReset, 'reset', dir]
-                : [localReset, 'reset', dir, `0100007F:${forwardPort.toString(16).toUpperCase().padStart(4, '0')}`, String(daemon.pid)];
-            const reset = spawn('bash', ['-c', ...args], { stdio: 'ignore' });
-            const code = await new Promise<number | null>(resolve => reset.once('exit', resolve));
-            assert.equal(code, 0, 'reset-sessions frees the forward listener');
+            if (namespaced) {
+                // In the private PID/network namespace, run the exact shell
+                // helper, including both the TERM/KILL and user-sweep passes.
+                fs.writeFileSync(path.join(dir, 'sshd.pid'), `${daemon.pid}\n`);
+                const reset = spawn('bash', ['-c', 'source scripts/sprites-mcp-forward.sh; run_dir="$1"; reset_sessions', 'reset', dir], { stdio: 'ignore' });
+                const code = await new Promise<number | null>((resolve, reject) => {
+                    reset.once('error', reject);
+                    reset.once('exit', resolve);
+                });
+                assert.equal(code, 0, 'reset-sessions frees the forward listener');
+            } else {
+                // On an unprivileged shared network, model the remote reset
+                // at the owned proxy boundary. Real sshd releases its real
+                // stale remote listener when these connections close. Never
+                // signal host processes by PID or by account.
+                if (halfOpenUpstreams.size) {
+                    for (const upstream of halfOpenUpstreams) {
+                        assert.ok(upstreams.has(upstream) && !upstream.destroyed,
+                            'the intentionally half-open connection survived up to the reset');
+                    }
+                    await assertLocalListener(true);
+                }
+                for (const upstream of upstreams) upstream.destroy();
+                if (halfOpenUpstreams.size) {
+                    assert.ok([...halfOpenUpstreams].every(upstream => upstream.destroyed),
+                        'the reset closed the exact retained upstream handles');
+                    halfOpenUpstreams.clear();
+                    releasedHalfOpen = true;
+                }
+                await assertLocalListener(false);
+            }
             resets++;
         } else if (daemon) await stopSshd(daemon);
         return { exitCode: 0, stdout: '', stderr: '' };
@@ -374,6 +393,8 @@ if (scenario === 'forward') test('real sshd: the forward carries streamed MCP re
             const server = net.createServer(socket => {
                 const upstream = net.connect(sshdPort, remoteHost);
                 sockets.add(socket).add(upstream);
+                upstreams.add(upstream);
+                upstream.once('close', () => upstreams.delete(upstream));
                 pairs.push({ socket, upstream });
                 socket.pipe(upstream).pipe(socket);
                 socket.on('error', () => upstream.destroy());
@@ -409,15 +430,18 @@ if (scenario === 'forward') test('real sshd: the forward carries streamed MCP re
         // A half-open proxy path: the worker's side closes, but sshd's side stays open and silent, so
         // sshd keeps the stale session holding 127.0.0.1:39080 until its 10 s dead-peer timeout.
         for (const { socket, upstream } of pairs.splice(0)) {
+            if (!namespaced && !upstream.destroyed) halfOpenUpstreams.add(upstream);
             socket.unpipe(upstream);
             upstream.unpipe(socket);
             socket.destroy();
         }
+        if (!namespaced) assert.ok(halfOpenUpstreams.size > 0, 'the fixture retained a live upstream');
         const droppedAt = Date.now();
         for (let attempt = 0; forward.connections < 3 && attempt < 400; attempt++) await new Promise(resolve => setTimeout(resolve, 25));
         assert.equal(forward.connections, 3, 'the reconnect succeeds once the held port is released');
         assert.ok(Date.now() - droppedAt < 8_000, `reconnected before sshd's dead-peer timeout (${Date.now() - droppedAt} ms)`);
         assert.ok(resets >= 2);
+        if (!namespaced) assert.ok(releasedHalfOpen, 'the reset released the genuinely retained upstream');
         assertOwnedSessions(daemon);
         assert.equal(await call(), 'data: GET /api/mcp Bearer grant\n\ndata: done\n\n');
     } finally { await forward.close(); }
