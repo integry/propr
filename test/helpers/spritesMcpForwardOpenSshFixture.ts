@@ -21,35 +21,15 @@ import {
 import { fixtureUid, fixtureGid, rootRunner, unprivileged } from './unprivilegedFixture.js';
 import { FakeSprite } from './fakeSprites.ts';
 
-const [scenario, sshdPath, parentNetwork, parentPid] = process.argv.slice(2);
+const [scenario, sshdPath, parentNetwork, parentPid, root] = process.argv.slice(2);
 assert.ok(scenario === 'security' || scenario === 'forward', 'select a real OpenSSH fixture scenario');
-assert.ok(sshdPath && parentNetwork && parentPid, 'launch through the isolated OpenSSH fixture');
+assert.ok(sshdPath && parentNetwork && parentPid && root, 'launch through the isolated OpenSSH fixture');
 assert.notEqual(fs.readlinkSync('/proc/self/ns/net'), parentNetwork, 'the fixture must run in a private network namespace');
 assert.notEqual(fs.readlinkSync('/proc/self/ns/pid'), parentPid, 'the fixture must run in a private PID namespace');
 assert.equal(fs.readlinkSync('/proc/1/ns/pid'), fs.readlinkSync('/proc/self/ns/pid'), 'the fixture must have its own /proc');
+assert.ok(path.isAbsolute(root) && fs.lstatSync(root).isDirectory(), 'the parent must provide a scratch directory');
 // PermitRootLogin stays off, including on self-hosted root runners.
 const me = rootRunner ? 'nobody' : os.userInfo().username;
-// StrictModes checks every ancestor of authorized_keys, not just the two
-// directories we create. Keep /run when safe; a group-writable /run (0775)
-// rejects even the correct key. Never chmod a runner directory or follow links.
-function fixtureParent(): string {
-    if (!rootRunner || !sshdPath) return os.homedir();
-    const safeDir = (dir: string) => {
-        const info = fs.lstatSync(dir, { throwIfNoEntry: false });
-        // The unprivileged daemon must also be able to traverse the path.
-        return info?.isDirectory() && info.uid === 0 && (info.mode & 0o022) === 0 && (info.mode & 0o001) !== 0;
-    };
-    if (safeDir('/')) {
-        if (safeDir('/run')) return '/run';
-        if (safeDir('/var') && safeDir('/var/cache')) {
-            process.stderr.write('sshd fixture: /run unsuitable for StrictModes; staging under /var/cache\n');
-            return '/var/cache';
-        }
-    }
-    throw new Error('sshd fixture: neither /run nor /var/cache has a safe root-owned path for StrictModes');
-}
-const root = fs.mkdtempSync(path.join(fixtureParent(), '.propr-mcp-sshd-'));
-if (rootRunner && sshdPath) fs.chmodSync(root, 0o711);
 // Linux OpenSSH checks the login account even with AuthenticationMethods
 // publickey. A system nobody account may be locked on the runner. Give only
 // these fixture processes an isolated NSS files view, without changing any
@@ -101,7 +81,6 @@ after(() => {
     for (const daemon of daemons) daemon.kill('SIGKILL');
     api?.closeAllConnections();
     api?.close();
-    fs.rmSync(root, { recursive: true, force: true });
 });
 
 // Only report fixed categories. A normal negative-control login also produces
