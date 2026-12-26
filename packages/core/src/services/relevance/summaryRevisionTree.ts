@@ -43,15 +43,16 @@ export interface IndexingRevision { hash: string; commitMessage: string }
 export async function resolveIndexingRevision(repoPath: string, branch: string): Promise<IndexingRevision> {
   let hash: string;
   try {
-    const ref = `refs/remotes/origin/${branch}`;
+    let ref = `refs/remotes/origin/${branch}`;
     if (branch === 'HEAD') {
       const rawTarget = await readLocalGit(repoPath, ['symbolic-ref', ref], MAX_METADATA_BYTES);
       if (!isUtf8(rawTarget)) throw new Error('Invalid tracked default branch encoding');
       const target = rawTarget.toString('utf8').replace(/\r?\n$/, '');
       if (!target.startsWith('refs/remotes/origin/') || target === ref) throw new Error('Invalid tracked default branch');
       await readLocalGit(repoPath, ['check-ref-format', target], MAX_METADATA_BYTES);
-      // Resolve the original verified alias, not a normalized copy of its name.
-      // Never strip Unicode whitespace or otherwise rewrite Git ref names.
+      // Resolve the exact validated target, not a mutable alias that can move
+      // between validation and lookup. UTF-8 decoding above is lossless.
+      ref = target;
     }
     hash = (await readLocalGit(repoPath, ['show-ref', '--verify', '--hash', ref], MAX_METADATA_BYTES)).toString('ascii').trim();
   } catch (error) {

@@ -200,6 +200,42 @@ test('immutable tree filtering and exact batch byte count reject mismatched synt
 });
 
 
+
+test('default revision lookup cannot switch to an untracked local branch after target validation', { skip: process.platform === 'win32' }, async () => {
+  const raceRepo = path.join(root, 'race-repo');
+  const wrapperDir = path.join(root, 'race-bin');
+  await git(root, 'init', '-b', 'main', raceRepo);
+  await git(raceRepo, 'commit', '--allow-empty', '-m', 'Tracked fixture');
+  const tracked = await git(raceRepo, 'rev-parse', 'HEAD');
+  await git(raceRepo, 'update-ref', 'refs/remotes/origin/main', tracked);
+  await git(raceRepo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  await git(raceRepo, 'commit', '--allow-empty', '-m', 'Untracked local fixture');
+  assert.notEqual(await git(raceRepo, 'rev-parse', 'HEAD'), tracked);
+  await fs.mkdir(wrapperDir);
+  // A local Git shim changes the alias precisely while its old target is
+  // validated. Every object and ref is disposable; no remote is configured.
+  await fs.writeFile(path.join(wrapperDir, 'git'), [
+    '#!/bin/sh',
+    'PATH=${PATH#*:}; export PATH',
+    'for arg in "$@"; do',
+    '  if [ "$arg" = check-ref-format ]; then',
+    '    git symbolic-ref refs/remotes/origin/HEAD refs/heads/main',
+    '    break',
+    '  fi',
+    'done',
+    'exec git "$@"',
+    '',
+  ].join('\n'), { mode: 0o700 });
+  const originalPath = process.env.PATH;
+  try {
+    process.env.PATH = wrapperDir + path.delimiter + originalPath;
+    assert.equal((await resolveIndexingRevision(raceRepo, 'HEAD')).hash, tracked);
+    assert.equal(await git(raceRepo, 'symbolic-ref', 'refs/remotes/origin/HEAD'), 'refs/heads/main');
+  } finally {
+    process.env.PATH = originalPath;
+  }
+});
+
 test('an empty commit subject clears the previous subject while retaining pinned content', async () => {
   await fs.writeFile(path.join(writer, 'src/common.ts'), 'empty-subject content\n');
   await git(writer, 'commit', '--allow-empty-message', '-am', '');
