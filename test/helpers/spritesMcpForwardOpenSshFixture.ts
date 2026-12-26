@@ -130,18 +130,26 @@ let api: http.Server;
 let apiPort = 0;
 const daemons = new Set<ChildProcess>();
 const daemonLogs = new WeakMap<ChildProcess, () => string>();
+async function freshInitialCollision(readLog: () => string, offset: number): Promise<string | undefined> {
+    const collision = `bind [127.0.0.1]:${forwardPort}: Address already in use`;
+    const deadline = Date.now() + 2_000;
+    do {
+        const log = readLog().slice(offset);
+        if (log.includes(collision)) return log;
+        await new Promise(resolve => setTimeout(resolve, 20));
+    } while (Date.now() < deadline);
+}
 async function initialForwardError(error: unknown, daemon: ChildProcess | undefined, logOffset = 0): Promise<unknown> {
     if (!namespaced && daemon) {
         // Only a real sshd listener-bind diagnostic justifies a fresh port
         // attempt. Other authentication, policy or reconnect errors fail.
-        await new Promise(resolve => setTimeout(resolve, 20));
-        const log = (daemonLogs.get(daemon)?.() ?? '').slice(logOffset);
-        if (log.includes(`bind [127.0.0.1]:${forwardPort}: Address already in use`)) {
-            return new FixtureInitialBindCollision(log);
-        }
+        const readLog = daemonLogs.get(daemon);
+        const collision = readLog && await freshInitialCollision(readLog, logOffset);
+        if (collision) return new FixtureInitialBindCollision(collision);
     }
     return error;
 }
+
 /** An SSH request failure is not proof of policy denial: sshd may allow the
  * request and fail only when a peer happens to occupy its listener. Require
  * the exact requested endpoint's fresh server-side policy diagnostic. */
@@ -227,8 +235,10 @@ function authDiagnostic(log: string): string | undefined {
     return undefined;
 }
 
-/** Start sshd from a run directory holding the files the forward uploads. */
-async function startSshd(dir: string): Promise<ChildProcess> {
+/** Prepare and validate the uploaded config, without releasing a port or
+ * starting a daemon. Negative controls can exercise this exact preflight
+ * safely, even if an assertion regresses. */
+function prepareSshdConfig(dir: string): string[] {
     const configPath = path.join(dir, 'sshd_config');
     fs.writeFileSync(configPath, remapEndpoints(dir, fs.readFileSync(configPath, 'utf8')).replace(`AllowUsers ${SPRITES_MCP_FORWARD_USER}`, `AllowUsers ${me}`));
     fs.chmodSync(path.join(dir, 'host_key'), 0o600);
@@ -246,11 +256,29 @@ async function startSshd(dir: string): Promise<ChildProcess> {
     if (!namespaced) {
         // Even a broken PermitListen policy must never make the real wildcard
         // negative control bind a non-loopback listener on the shared runner.
-        const effective = spawnSync(...sshdCommand('-T', ...configArgs), { encoding: 'utf8' });
-        assert.equal(effective.status, 0, effective.stderr);
-        assert.deepEqual(effective.stdout.split('\n').filter(line => line.startsWith('gatewayports ')), ['gatewayports no'],
-            'host fixture requires effective GatewayPorts no before starting sshd');
+        // Plain -T does not evaluate Match clauses. Check the actual login,
+        // peer and local listener, with both loopback host spellings. Refuse
+        // UseDNS so a DNS-dependent Match cannot evade this fixed context.
+        for (const host of ['127.0.0.1', 'localhost']) {
+            const connection = `user=${me},host=${host},addr=127.0.0.1,laddr=127.0.0.1,lport=${sshdPort}`;
+            const effective = spawnSync(...sshdCommand('-T', ...configArgs, '-C', connection), { encoding: 'utf8' });
+            assert.equal(effective.status, 0, effective.stderr);
+            const lines = effective.stdout.split('\n');
+            assert.deepEqual(lines.filter(line => line.startsWith('gatewayports ')), ['gatewayports no'],
+                'host fixture requires effective GatewayPorts no before starting sshd');
+            assert.deepEqual(lines.filter(line => line.startsWith('usedns ')), ['usedns no'],
+                'host fixture requires effective UseDNS no before starting sshd');
+            assert.deepEqual(lines.filter(line => line.startsWith('listenaddress ')), [`listenaddress 127.0.0.1:${sshdPort}`],
+                'host fixture requires exactly its reserved loopback ListenAddress before starting sshd');
+        }
     }
+    return configArgs;
+}
+
+/** Start sshd from a run directory holding the files the forward uploads. */
+async function startSshd(dir: string): Promise<ChildProcess> {
+    const debug = process.env.PROPR_TEST_SSHD_DEBUG;
+    const configArgs = prepareSshdConfig(dir);
     // -d exits after one connection, so the first rejected key would end the test.
     await releasePort(sshdPort);
     const daemon = spawn(...sshdCommand('-D', '-e', ...configArgs), { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -307,6 +335,46 @@ if (scenario === 'security') test('real sshd: loopback only, key only, and nothi
     fs.writeFileSync(path.join(dir, 'host_key'), host.private);
     fs.writeFileSync(path.join(dir, 'authorized_keys'), spritesMcpAuthorizedKey(key.public));
     fs.writeFileSync(path.join(dir, 'sshd_config'), spritesMcpSshdConfig(dir));
+    if (!namespaced) {
+        // Real sshd's extended test mode only: none of these intentionally
+        // unsafe synthetic configs can ever be started by the negative test.
+        // A Match override is invisible to plain -T and an additional
+        // ListenAddress can coexist with the expected remapped address.
+        // The socket reply can precede stderr under load. A delayed fresh
+        // collision must be recognized, but an older identical diagnostic
+        // or a new diagnostic for another port must never cause a retry.
+        let syntheticLog = `stale bind [127.0.0.1]:${forwardPort}: Address already in use\n`;
+        const logOffset = syntheticLog.length;
+        syntheticLog += `bind [127.0.0.1]:${deniedPort}: Address already in use\n`;
+        const delayed = setTimeout(() => {
+            syntheticLog += `fresh bind [127.0.0.1]:${forwardPort}: Address already in use\n`;
+        }, 80);
+        try {
+            const fresh = await freshInitialCollision(() => syntheticLog, logOffset);
+            assert.ok(fresh?.includes('fresh bind') && !fresh.includes('stale bind'), 'waited for the delayed exact diagnostic');
+        } finally { clearTimeout(delayed); }
+        const unrelatedOffset = syntheticLog.length;
+        syntheticLog += `bind [127.0.0.1]:${deniedPort}: Address already in use\n`;
+        assert.equal(await freshInitialCollision(() => syntheticLog, unrelatedOffset), undefined,
+            'old or other-port diagnostics never authorize collision retries');
+
+        const rejectedConfigs = [
+            ['match-user', `Match User ${me}\n    GatewayPorts yes\n`, /effective GatewayPorts no/],
+            ['match-local-port', `Match LocalPort ${sshdPort}\n    GatewayPorts clientspecified\n`, /effective GatewayPorts no/],
+            ['match-local-host', 'Match Host localhost\n    GatewayPorts yes\n', /effective GatewayPorts no/],
+            ['extra-listener', `ListenAddress 0.0.0.0:${sshdPort}\n`, /exactly its reserved loopback ListenAddress/],
+            ['dns-context', 'UseDNS yes\n', /effective UseDNS no/],
+        ] as const;
+        for (const [name, extra, message] of rejectedConfigs) {
+            const invalidDir = runDir(name);
+            fs.writeFileSync(path.join(invalidDir, 'host_key'), host.private);
+            fs.writeFileSync(path.join(invalidDir, 'authorized_keys'), spritesMcpAuthorizedKey(key.public));
+            fs.writeFileSync(path.join(invalidDir, 'sshd_config'), spritesMcpSshdConfig(invalidDir) + extra);
+            assert.throws(() => prepareSshdConfig(invalidDir), message);
+            assert.ok(reservations.get(sshdPort)?.listening, 'unsafe preflight never releases its reservation');
+            assert.equal(daemons.size, 0, 'unsafe preflight never starts a daemon');
+        }
+    }
     const daemon = await startSshd(dir);
     try {
         // Bound to loopback: no other local address reaches it.
