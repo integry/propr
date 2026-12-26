@@ -4,8 +4,16 @@ export const DEFAULT_BRANCH_SELECTOR = ':default';
 
 // Preserve legal Unicode whitespace in Git refs. Only ASCII padding at the
 // form/CLI boundary retains its existing shorthand for an unspecified branch.
+function isAsciiBranchPadding(code: number): boolean {
+  return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+}
+
 export function trimGitBranchInput(value: string): string {
-  return value.replace(/^[ \t\n\v\f\r]+|[ \t\n\v\f\r]+$/g, '');
+  let start = 0;
+  let end = value.length;
+  while (start < end && isAsciiBranchPadding(value.charCodeAt(start))) start++;
+  while (start < end && isAsciiBranchPadding(value.charCodeAt(end - 1))) end--;
+  return value.slice(start, end);
 }
 
 interface BranchEntry { name: string; baseBranch?: string }
