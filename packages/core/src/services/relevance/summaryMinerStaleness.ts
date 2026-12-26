@@ -1,3 +1,4 @@
+import { escapeLikePattern } from '@propr/shared';
 import type { Logger } from 'pino';
 import { db } from '../../db/connection.js';
 import type { GitFileInfo } from './summaryFileFilter.js';
@@ -7,18 +8,18 @@ interface IdentifyStaleFilesOptions {
   fullReindex?: boolean;
 }
 
-export async function identifyStaleFiles(
+export async function identifyStaleFiles<T extends GitFileInfo>(
   fullName: string,
-  gitFiles: GitFileInfo[],
+  gitFiles: T[],
   log: Logger,
   options: IdentifyStaleFilesOptions
 ): Promise<{
-  filesToProcess: GitFileInfo[];
+  filesToProcess: T[];
   filesToDelete: string[];
 }> {
   const { branch, fullReindex } = options;
   const existingSummaries = await db('file_summaries')
-    .where('path', 'like', `${fullName}/%`)
+    .whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(fullName)}/%`, '\\'])
     .andWhere({ branch })
     .select('path', 'commit_hash');
 

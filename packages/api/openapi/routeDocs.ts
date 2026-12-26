@@ -1,3 +1,6 @@
+import { IMAGE_BUILD_ROUTE_DOCS } from './routeDocsImageBuild.js';
+import { IMAGE_ARTIFACT_ROUTE_DOCS } from './routeDocsImageArtifact.js';
+import { IMAGE_SOURCE_ROUTE_DOCS } from './routeDocsImageSource.js';
 import { AGENT_RUNTIME_ROUTE_DOCS } from './routeDocsAgentRuntime.js';
 import { ADMIN_ROUTE_DOCS } from './routeDocsAdmin.js';
 import { GOAL_ROUTE_DOCS } from './routeDocsGoals.js';
@@ -26,6 +29,9 @@ import type { RouteDoc } from './types.js';
 export const ROUTE_DOCS: Readonly<Record<string, RouteDoc>> = {
   ...ADMIN_ROUTE_DOCS,
   ...AGENT_RUNTIME_ROUTE_DOCS,
+  ...IMAGE_SOURCE_ROUTE_DOCS,
+  ...IMAGE_ARTIFACT_ROUTE_DOCS,
+  ...IMAGE_BUILD_ROUTE_DOCS,
   ...GOAL_ROUTE_DOCS,
   ...STATS_ROUTE_DOCS,
   ...SYSTEM_ROUTE_DOCS,

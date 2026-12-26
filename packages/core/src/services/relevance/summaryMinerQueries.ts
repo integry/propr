@@ -1,3 +1,4 @@
+import { escapeLikePattern } from '@propr/shared';
 import { db } from '../../db/connection.js';
 
 // Inline type definitions to avoid circular dependency with summaryMiner.ts
@@ -42,8 +43,8 @@ export async function updateRepositoryStatus(
     if (lastIndexedHash) {
       updateData.last_indexed_hash = lastIndexedHash;
     }
-    if (lastIndexedCommitMessage) {
-      updateData.last_indexed_commit_message = lastIndexedCommitMessage;
+    if (lastIndexedCommitMessage !== undefined) {
+      updateData.last_indexed_commit_message = lastIndexedCommitMessage || null;
     }
   }
 
@@ -98,7 +99,7 @@ export async function getDirectorySummary(dirPath: string, branch: string = 'HEA
  */
 export async function getRepositorySummaries(fullName: string, branch: string = 'HEAD'): Promise<FileSummaryResult[]> {
   return db('file_summaries')
-    .where('path', 'like', `${fullName}/%`)
+    .whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(fullName)}/%`, '\\'])
     .andWhere({ branch })
     .orderBy('path');
 }
@@ -108,13 +109,13 @@ export async function getRepositorySummaries(fullName: string, branch: string = 
  */
 export async function clearRepositorySummaries(fullName: string, branch: string = 'HEAD'): Promise<void> {
   await db('file_summaries')
-    .where('path', 'like', `${fullName}/%`)
+    .whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(fullName)}/%`, '\\'])
     .andWhere({ branch })
     .delete();
 
   await db('directory_summaries')
     .where(function() {
-      this.where('path', 'like', `${fullName}/%`).orWhere('path', fullName);
+      this.whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(fullName)}/%`, '\\']).orWhere('path', fullName);
     })
     .andWhere({ branch })
     .delete();

@@ -189,6 +189,10 @@ function AgentRuntimeLabel({ runtime }: { runtime?: string }) {
   </p>;
 }
 
+function disclosureLabel(agent: AgentConfig, expanded: boolean) {
+  return `${expanded ? 'Collapse' : 'Expand'} ${agent.alias} ${agent.type === 'dot' ? 'configuration and models' : 'models'}`;
+}
+
 const AgentCard: React.FC<AgentCardProps> = (props) => {
   const {
     agent, executionRuntime, onLogin, onToggle, onSelectModel, readOnly = false,
@@ -293,7 +297,7 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
           onClick={() => setExpanded(current => !current)}
           aria-expanded={expanded}
           aria-controls={modelsId}
-          aria-label={`${expanded ? 'Collapse' : 'Expand'} ${agent.alias} models`}
+          aria-label={disclosureLabel(agent, expanded)}
           className="coding-agent-name flex min-h-8 min-w-0 items-center gap-2 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
         >
           {expanded
@@ -368,12 +372,14 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
         </div>
       </div>
 
-      <AgentCardHealth agent={agent} health={health} onLogin={onLogin} onRecheck={recheckHealth}
-        readOnly={readOnly} modelActions={modelActions} />
+      {agent.type !== 'dot' && <AgentCardHealth agent={agent} health={health} onLogin={onLogin} onRecheck={recheckHealth}
+        readOnly={readOnly} modelActions={modelActions} />}
       {agent.type !== 'dot' && <AgentRuntimeLabel runtime={executionRuntime} />}
       {agent.type !== 'dot' && agent.enabled && <AgentCliVersionStatus state={cliVersionState} becameReady={cliVersionBecameReady} />}
 
       <div id={modelsId} hidden={!expanded} className="mt-2">
+        {agent.type === 'dot' && <AgentCardHealth agent={agent} health={health} onLogin={onLogin} onRecheck={recheckHealth}
+          readOnly={readOnly} modelActions={modelActions} />}
         {currentModels.filter(id => !unavailableModels.includes(id)).map(renderModelRow)}
         {unavailableModels.length > 0 && (
           <details className="mt-2">

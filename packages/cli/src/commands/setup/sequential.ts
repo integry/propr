@@ -23,7 +23,7 @@ import { createGithubApp, hasGithubAppCredentials, openGithubAppBrowser } from "
  */
 
 import { createInterface } from "node:readline/promises";
-import { DEFAULT_PROPR_GH_RELAY_URL, githubAppPublicUrl, type GithubAuthMode } from "@propr/shared";
+import { DEFAULT_PROPR_GH_RELAY_URL, githubAppPublicUrl, trimGitBranchInput, type GithubAuthMode } from "@propr/shared";
 import type { AuthorizedInstallation } from "../../api/relay.js";
 import {
   INTAKE_DOCS_URL,
@@ -516,7 +516,7 @@ export function buildSequentialPrompts(io: SequentialIo, paint: Paint = makePain
       if (!add) return null;
       const fullName = (await promptInput(io, paint, { title: "Repository (owner/repo)", defaultValue: "" })).trim();
       if (!fullName) return null;
-      const baseBranch = (await promptInput(io, paint, { title: "Base branch (optional, blank for the default)", defaultValue: "" })).trim();
+      const baseBranch = trimGitBranchInput(await promptInput(io, paint, { title: "Base branch (optional, blank for the default)", defaultValue: "" }));
       return { fullName, baseBranch: baseBranch || undefined };
     },
 

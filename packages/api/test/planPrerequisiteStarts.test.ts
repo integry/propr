@@ -695,12 +695,21 @@ const stubGenerate: core.DeferredPlanGenerator = async ({ draftId }) => {
   deferredGenerations++;
   await database('task_drafts').where({ draft_id: draftId, status: 'generating' }).update({ plan_json: JSON.stringify(FOLLOW_UP_ITEMS), status: 'review' });
 };
-/** The stubbed publication (GitHub): issues 30 and 40, as executeDraft records them. */
-const stubPublish: core.DeferredPlanPublisher = async draftId => {
-  await database('plan_issues').insert([30, 40].map(issue_number => ({ draft_id: draftId, repository, issue_number, status: 'pending' })));
-  await database('task_drafts').where({ draft_id: draftId }).update({ status: 'executed',
-    plan_json: JSON.stringify(FOLLOW_UP_ITEMS.map((item, index) => ({ ...item, issue_number: [30, 40][index] }))) });
-  return { success: true, results: [{ number: 30 }, { number: 40 }] };
+/** Stub only the publication I/O; commit the exact claim receipt as executeDraft does. */
+const stubPublish: core.DeferredPlanPublisher = async (draftId, userId, correlationId, claim) => {
+  const { assertDeferredPublicationClaim, parseContextConfig } = await import('../../core/src/services/taskExecutionPublication.js');
+  const { buildExecutionContextConfig } = await import('../../core/src/services/taskExecutionService.js');
+  assert.equal(claim.deferred.runId, correlationId);
+  const results = [30, 40].map((number, index) => ({ number, title: FOLLOW_UP_ITEMS[index].title, url: `https://github.com/${repository}/issues/${number}` }));
+  await database.transaction(async trx => {
+    const draft = await assertDeferredPublicationClaim(trx, draftId, userId, claim);
+    const config = buildExecutionContextConfig(parseContextConfig(draft.context_config), results, []);
+    await trx('plan_issues').insert(results.map(({ number: issue_number }) => ({ draft_id: draftId, repository, issue_number, status: 'pending' })));
+    await trx('task_drafts').where({ draft_id: draftId }).update({ status: 'executed',
+      plan_json: JSON.stringify(FOLLOW_UP_ITEMS.map((item, index) => ({ ...item, issue_number: results[index].number }))),
+      context_config: JSON.stringify({ ...config, deferredPublicationReceipt: { ...claim.deferred } }) });
+  });
+  return { success: true, results };
 };
 
 async function insertFollowUpPlan(): Promise<void> {
@@ -732,6 +741,12 @@ test('generate_and_start through MCP: when the prerequisite lands the plan is ge
   assert.equal(plan.onPrerequisitesLanded, 'generate_and_start');
   assert.equal((plan.deferredGeneration as { step: string }).step, 'done', 'the start ran');
   assert.equal(plan.waitingStart, null);
+  const completed = JSON.parse((await database('task_drafts').where({ draft_id: planD }).first()).context_config);
+  assert.deepEqual(completed.deferredPublicationReceipt, {
+    runId: completed.deferredGeneration.runId, publishingAt: completed.deferredGeneration.publishingAt,
+  });
+  assert.deepEqual(completed.executionResults.map((result: { number: number }) => result.number), [30, 40]);
+  assert.equal(typeof completed.executedAt, 'string');
   const events = await database('repository_events').where({ domain: 'plan', plan_id: planD }).orderBy('seq').select('type');
   assert.deepEqual(events.map(event => event.type), ['generation_started', 'generated']);
   // The recovery sweep generates, publishes and starts nothing more.
@@ -799,8 +814,8 @@ for (const epicAdvanceOn of ['merged', 'terminal'] as const) {
     core.setPlanStartRunner(restRunner);
     await insertFollowUpPlan();
     // The published issues carry the model they were planned with (no instance default model in this test).
-    core.setDeferredGenerationDependencies({ publish: async (draftId, userId, correlationId) => {
-      const result = await stubPublish(draftId, userId, correlationId);
+    core.setDeferredGenerationDependencies({ publish: async (draftId, userId, correlationId, claim) => {
+      const result = await stubPublish(draftId, userId, correlationId, claim);
       await database('plan_issues').where({ draft_id: draftId }).update(models[0]);
       return result;
     } });

@@ -2,6 +2,7 @@
  * Input validation helpers for the repository retrieval service.
  */
 
+import { trimGitBranchInput } from '@propr/shared';
 import { RepositoryRetrievalError, type RepositorySearchPagination } from './repositoryRetrievalTypes.js';
 
 export function parseRepository(repository: string): { owner: string; repoName: string } {
@@ -63,12 +64,13 @@ export function normalizePathPrefix(prefix: string | undefined): string | null {
 /**
  * Rejects option injection, revision syntax and names git itself refuses as
  * ref names (mirroring `git check-ref-format --allow-onelevel`), so a malformed
- * name is reported as invalid instead of failing inside `git fetch`.
+ * name is reported as invalid instead of failing inside `git fetch`. Unicode
+ * whitespace is legal in Git refs; only ASCII space and controls are forbidden.
  */
 const hasControlCharacter = (value: string) => Array.from(value).some(char => char.charCodeAt(0) < 0x20 || char.charCodeAt(0) === 0x7f);
 
 export function assertSafeRef(ref: string): string {
-  if (!ref || ref.startsWith('-') || ref === '@' || hasControlCharacter(ref) || /[\s\\]|\.\.|[~^:?*[]|@\{|\/\/|^\/|\/$|\.$/.test(ref)
+  if (!ref || ref.startsWith('-') || ref === '@' || hasControlCharacter(ref) || /[ \\]|\.\.|[~^:?*[]|@\{|\/\/|^\/|\/$|\.$/.test(ref)
     || ref.split('/').some(component => component.startsWith('.') || component.endsWith('.lock'))) {
     throw new RepositoryRetrievalError(`Invalid ref "${ref}"`, 400, 'invalid_ref');
   }
@@ -89,6 +91,15 @@ export function isFullCommitSha(ref: string): boolean {
 export function normalizeCommitSha(ref: string): string {
   const lower = ref.toLowerCase();
   return lower !== ref && isFullCommitSha(lower) ? lower : ref;
+}
+
+/** Normalize only ASCII form padding; legal Unicode ref bytes are significant. */
+export function normalizeRetrievalRef(ref: string): string {
+  return normalizeCommitSha(assertSafeRef(trimGitBranchInput(ref)));
+}
+
+export function normalizeRetrievalIndexBranch(branch?: string): string {
+  return trimGitBranchInput(branch ?? '') || 'HEAD';
 }
 
 /** A ref name on origin and the local ref an explicit fetch stores it under. */

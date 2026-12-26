@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { truncateAtWord } from '../src/text.js';
+import { cappedText, truncateAtWord } from '../src/text.js';
 
 test('truncateAtWord leaves text within the limit untouched', () => {
   assert.equal(truncateAtWord('Short title', 100), 'Short title');
@@ -26,4 +26,28 @@ test('truncateAtWord never returns more than max characters', () => {
     assert.ok(truncateAtWord('word '.repeat(60), max).length <= max);
   }
   assert.equal(truncateAtWord('Unbroken-identifier-that-is-long', 10), 'Unbroken…');
+});
+
+test('truncateAtWord keeps the UTF-16 cap without splitting a supplementary character', () => {
+  const prefix = '修正修正';
+  const text = `${prefix}🙂内容`;
+  assert.equal(truncateAtWord(text, 5), `${prefix}…`);
+  assert.equal(truncateAtWord(text, 6), `${prefix}…`);
+  assert.equal(truncateAtWord(text, 7), `${prefix}🙂…`);
+  assert.equal(truncateAtWord('🙂more', 2), '…');
+  assert.equal(truncateAtWord('🙂more', 3), '🙂…');
+  assert.equal(truncateAtWord('作業 🙂 続き', 4), '作業…');
+  assert.equal(truncateAtWord('作業🙂', 4), '作業🙂');
+});
+
+
+test('cappedText counts UTF-16 units from either end and keeps whole supplementary characters', () => {
+  const text = 'a🙂b';
+  assert.equal(cappedText(text, 0), '');
+  assert.equal(cappedText(text, 2), 'a');
+  assert.equal(cappedText(text, 3), 'a🙂');
+  assert.equal(cappedText(text, 2, 'tail'), 'b');
+  assert.equal(cappedText(text, 3, 'tail'), '🙂b');
+  assert.equal(cappedText(text, 4), text);
+  assert.equal(cappedText(text, 4, 'tail'), text);
 });

@@ -6,7 +6,7 @@
 import { assignPlanItemIds, duplicatePlanItemIdErrors, preparePlanItemsFromModel, validatePlanItemGraph } from '@propr/shared';
 import { loadPlannerTextSources } from './planning/plannerTextSources.js';
 import { db } from '../db/connection.js';
-import { loadFileSummaries } from './relevance/contextBuilder.js';
+import { loadSummaryContextRows, summaryFallbackNotice } from './relevance/contextBuilder.js';
 import logger from '../utils/logger.js';
 import { PathValidationService } from './pathValidationService.js';
 import type { Knex } from 'knex';
@@ -268,13 +268,11 @@ async function generateRepositoryContext(options: GeneratePlanOptions & {
   });
   correlatedLogger.info({ fileCount: relevantFilePaths.length, compress: config.compress, estimatedDurationMs: estimatedContextDuration }, 'Generating context');
 
-  // Load and prepare file summaries
-  const allSummaries = await loadFileSummaries();
-  const repoPrefix = draft.repository + '/';
-  const repoSummaries = allSummaries.filter(s => s.path.startsWith(repoPrefix)).map(s => ({ ...s, path: s.path.slice(repoPrefix.length) }));
-  const summaryMap = new Map(repoSummaries.map(s => [s.path, s.summary]));
+  // Resolve once for both candidate enrichment and the smart context (including retries).
+  const summarySnapshot = await loadSummaryContextRows({ repoName: draft.repository, branch: config.baseBranch });
+  const summaryMap = new Map(summarySnapshot.fileSummaries.map(s => [s.path, s.summary]));
   const candidateSummaries = relevantFilePaths.map(p => { const summary = summaryMap.get(p); return summary ? { path: p, summary } : null; }).filter((item): item is { path: string; summary: string } => item !== null);
-  const fullSummaryText = candidateSummaries.map(s => `FILE ${s.path}: ${s.summary}`).join('\n');
+  const fullSummaryText = (candidateSummaries.length ? summaryFallbackNotice(summarySnapshot) : '') + candidateSummaries.map(s => `FILE ${s.path}: ${s.summary}`).join('\n');
 
   // Calculate token budgets
   const budgets = calculateTokenBudgets({
@@ -284,7 +282,7 @@ async function generateRepositoryContext(options: GeneratePlanOptions & {
 
   // Generate context with retry logic
   const { fullContext, contextResult } = await generateContextWithRetry({
-    worktreePath, config, relevantFilePaths, candidateSummaries, budgets, base64Images, textSourceSection,
+    worktreePath, config, relevantFilePaths, candidateSummaries, summarySnapshot, budgets, base64Images, textSourceSection,
     draft, draftId, runId, githubToken, correlationId, generationModel, contextModel, correlatedLogger
   });
 
