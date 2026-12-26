@@ -262,6 +262,7 @@ export async function handleUsageLimitError(
 }
 
 function categorizeError(errorMessage: string | undefined): string {
+    if (isSyntheticPoolFailureMessage(errorMessage)) return 'synthetic_pool_exhausted';
     if (errorMessage?.includes('<!DOCTYPE html>') || errorMessage?.includes('Unicorn')) return 'github_server_error';
     if (errorMessage?.includes('authentication')) return 'auth_error';
     if (errorMessage?.includes('network')) return 'network_error';
@@ -394,8 +395,9 @@ async function postErrorComment(issueRef: IssueJobData, error: Error, options: P
         const retryNotice = error.name === 'RepositoryRepairRequiredError'
             ? 'Automatic retries stopped. Repair the repository cache, then request processing again.'
             : dispatchManaged ? 'A new attempt will not start until this execution is confirmed stopped.'
-                : 'The system will automatically retry this task. If the issue persists, please contact support.';
-        const errorMessage = `❌ **Failed to process this issue**\n\n**Error Category:** ${errorCategory.replaceAll('_', ' ')}\n**Error Message:** ${sanitizedMessage}\n\n${dispatchManaged ? '' : categoryHints[errorCategory] || ''}**Processing Stage:** ${claudeResult ? 'Post-processing (after AI analysis)' : 'Pre-processing (before AI analysis)'}\n${worktreeInfo ? `**Branch:** ${worktreeInfo.branchName}\n` : ''}\n<details><summary>Technical Details</summary>\n\n\`\`\`\n${sanitizedStack}\n\`\`\`\n</details>${replacementSection}\n\n---\n*${retryNotice}*`;
+                : errorCategory === 'synthetic_pool_exhausted' ? 'Check the individual member failures before requesting another attempt.'
+                    : 'The system will automatically retry this task. If the issue persists, please contact support.';
+        const errorMessage = `❌ **Failed to process this issue**\n\n**Error Category:** ${errorCategory.replaceAll('_', ' ')}\n**Error Message:** ${sanitizedMessage}\n\n${dispatchManaged ? '' : categoryHints[errorCategory] || ''}**Processing Stage:** ${errorCategory === 'synthetic_pool_exhausted' ? 'Agent routing or execution' : claudeResult ? 'Post-processing (after AI analysis)' : 'Pre-processing (before AI analysis)'}\n${worktreeInfo ? `**Branch:** ${worktreeInfo.branchName}\n` : ''}\n<details><summary>Technical Details</summary>\n\n\`\`\`\n${sanitizedStack}\n\`\`\`\n</details>${replacementSection}\n\n---\n*${retryNotice}*`;
         if (error.name === 'RepositoryRepairRequiredError') {
             await publishRepeatedNotice(octokit, { owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number }, {
                 kind: 'repository-repair-required', scope: 'issue', fingerprint: 'repository-repair-required', body: errorMessage,

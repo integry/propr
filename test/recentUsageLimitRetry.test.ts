@@ -23,13 +23,16 @@ mock.module('@propr/core', { namedExports: {
     },
 } });
 mock.module('../src/jobs/prContributionDiscussion.js', { namedExports: { loadOriginalContributionDiscussion: async () => undefined } });
+mock.module('../src/jobs/providerReplacement.js', { namedExports: {
+    isAgentExecutionFailure: () => false, prepareProviderReplacement: async () => '', completeProviderReplacement: async () => {},
+} });
 after(() => core.closeConnection());
 
 const previousBuffer = process.env.REQUEUE_BUFFER_MS;
 const previousJitter = process.env.REQUEUE_JITTER_MS;
 process.env.REQUEUE_BUFFER_MS = '300000';
 process.env.REQUEUE_JITTER_MS = '120000';
-const { handleUsageLimitError } = await import('../src/jobs/errorHandlers.js');
+const { handleUsageLimitError, handleGenericError } = await import('../src/jobs/errorHandlers.js');
 const { handleJobError } = await import('../src/jobs/prCommentJobUtils.js');
 after(() => {
     if (previousBuffer === undefined) delete process.env.REQUEUE_BUFFER_MS;
@@ -304,4 +307,23 @@ test('measured configured windows retry after the latest reliable exceeded reset
     for (const changes of [{ weeklyPercent: undefined }, { weeklyResetsAt: undefined }, { weeklyResetsAt: new Date(NaN) }, { weeklyResetsAt: new Date(clock - 60_000) }]) {
         assert.deepEqual(assessSubscriptionWindows(limits, { ...sample, ...changes }), { refusal: 'session usage cap reached', quota: { resetTimestamp: undefined } });
     }
+});
+
+
+test('issue-job mixed pool report does not advertise GitHub token repair or promise automatic retry', async () => {
+    const error = await exhaustedPool([{ error: codexLimitText }, new Error('Provider authentication failed: OAuth session expired')]);
+    const comments: string[] = [], failures: string[] = [];
+    await handleGenericError(error, { id: 'issue-source' } as never, ref as never, {
+        octokit: { request: async (endpoint: string, value: { body?: string }) => {
+            if (endpoint.startsWith('POST') && value.body) comments.push(value.body);
+            return { data: [] };
+        } }, correlatedLogger: logger, stateManager: { ...stateManager,
+            markTaskFailed: async (_id: string, _error: Error, options: { errorCategory: string }) => failures.push(options.errorCategory),
+        }, taskId: 'issue-task', AI_PROCESSING_TAG: 'AI-processing', claudeResult: null, worktreeInfo: undefined,
+    } as never);
+    assert.deepEqual(failures, ['synthetic_pool_exhausted']);
+    assert.equal(comments.length, 1);
+    assert.match(comments[0], /Provider authentication failed: OAuth session expired/);
+    assert.match(comments[0], /Agent routing or execution/);
+    assert.doesNotMatch(comments[0], /GitHub token|automatically retry/i);
 });
