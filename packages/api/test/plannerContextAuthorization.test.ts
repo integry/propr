@@ -41,6 +41,7 @@ async function createPlannerDatabase(contextRepositories: string[]): Promise<Kne
     table.text('generation_trace');
     table.timestamp('updated_at');
   });
+  await database.schema.createTable('plan_issues', table => { table.increments('id'); table.text('draft_id'); });
   await database('task_drafts').insert({
     draft_id: 'draft-1',
     user_id: 'user-1',

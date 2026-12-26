@@ -84,6 +84,8 @@ export interface DeferredMarker {
      * the publication lease is one whose process stopped: the recovery sweep reconciles what it published.
      */
     publishingAt?: string;
+    /** A publish-stopped marker written after the callback returned or its committed result was reconciled. */
+    publicationStopped?: true;
     /** For `start_requested` and after: when the start was stored (it names the start's refusal, if any). */
     requestedAt?: string;
     /**
@@ -104,6 +106,9 @@ export interface DeferredPendingEvent {
 /** The context_config key of the setting, of the marker and of the requester. */
 export const SETTING_KEY = 'onPrerequisitesLanded';
 export const MARKER_KEY = 'deferredGeneration';
+/** Exact publication claim whose terminal execution results were committed atomically. */
+export const PUBLICATION_RECEIPT_KEY = 'deferredPublicationReceipt';
+export type DeferredPublicationReceipt = Required<Pick<DeferredMarker, 'runId' | 'publishingAt'>>;
 export const REQUESTER_KEY = 'deferredStartRequestedBy';
 
 export type Config = Record<string, unknown>;

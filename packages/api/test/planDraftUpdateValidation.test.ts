@@ -20,12 +20,13 @@ async function setup(t: TestContext) {
   const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
   t.after(() => db.destroy());
   await db.migrate.latest({ directory: fileURLToPath(new URL('../../core/src/db/migrations/', import.meta.url)) });
-  await db('task_drafts').insert({
-    draft_id: draftId, user_id: ownerId, repository: 'acme/repo', status: 'draft', name: 'Initial plan',
+  const seed = (id: string) => db('task_drafts').insert({
+    draft_id: id, user_id: ownerId, repository: 'acme/repo', status: 'draft', name: 'Initial plan',
     initial_prompt: 'Initial prompt', updated_at: '2021-01-01T00:00:00.000Z',
     plan_json: JSON.stringify([{ id: 'initial', title: 'Initial', body: 'Initial body', implementation: 'Initial steps' }]),
   });
-  const row = () => db('task_drafts').where({ draft_id: draftId }).first();
+  await seed(draftId);
+  const row = (id = draftId) => db('task_drafts').where({ draft_id: id }).first();
   const routes = createPlannerRoutes({ db, repositoryScope: unscopedRepositoryResolver });
   const update = async (body: Record<string, unknown>, userId: string | null = ownerId, id = draftId) => {
     const response = { statusCode: 200, body: {} as Record<string, unknown> };
@@ -36,7 +37,7 @@ async function setup(t: TestContext) {
     await routes.updateDraft({ params: { id }, ...(userId !== null && { user: { id: userId } }), body } as never, res as never);
     return response;
   };
-  return { row, update };
+  return { row, update, seed };
 }
 
 const otherEdits = {
@@ -75,14 +76,19 @@ test('draft update rejects wrong non-null name and initial_prompt types atomical
 });
 
 test('all known statuses, exact string text, nullable metadata and omitted fields retain their existing semantics', async t => {
-  const { row, update } = await setup(t);
-  for (const status of documentedStatuses) {
-    assert.equal((await update({ status })).statusCode, 200);
-    const stored = await row();
+  const { row, update, seed } = await setup(t);
+  // Validate each enum value on a separately seeded idle draft, not by changing
+  // a previous test's executing publication into a different status.
+  for (const [index, status] of documentedStatuses.entries()) {
+    const id = `30000000-0000-4000-8000-${String(100 + index).padStart(12, '0')}`;
+    await seed(id);
+    assert.equal((await update({ status }, ownerId, id)).statusCode, 200);
+    const stored = await row(id);
     assert.equal(stored.status, status);
     assert.equal(stored.name, 'Initial plan');
     assert.equal(stored.initial_prompt, 'Initial prompt');
   }
+  assert.equal((await update({ status: 'failed' })).statusCode, 200);
   const text = { name: '  Plan 🧪  ', initial_prompt: '  Prompt\nwith exact whitespace\n' };
   assert.equal((await update(text)).statusCode, 200);
   assert.equal((await row()).name, text.name);
