@@ -26,7 +26,7 @@ import { configureGitRemoteAuthentication, configureGitAuthentication, setupAuth
 import { commitChanges } from './commitOperations.js';
 import { detectDefaultBranch, getRepoConfigKey, listRepositoryBranchConfigurations } from './branchConfig.js';
 import { ensureSeedCommitIfEmpty, listRemoteRefs } from './seedCommit.js';
-import { fetchLatestChanges, FetchLatestChangesOptions, FetchLatestChangesResult } from './fetchOperations.js';
+import { fetchDefaultAfterMissingConfiguredBranch, fetchLatestChanges, FetchLatestChangesOptions, FetchLatestChangesResult } from './fetchOperations.js';
 import { createHooklessGit } from './hooklessGit.js';
 export { cleanupClosedPullRequestBranch } from './closedPullRequestBranch.js';
 import { GitLockRetryOptions, isGitLockContentionError, withGitLockRetry } from './configLock.js';
@@ -128,10 +128,16 @@ async function updateExistingRepo({ localRepoPath, opts }: UpdateExistingRepoPar
             if (!await git.checkIsRepo()) throw new Error('Directory exists but is not a valid git repository');
             await configureGcWorktreePrune(git);
             await setupAuthenticatedRemote(git, repoUrl, authToken, lockRetry);
-            await fetchWithObjectRecovery(git, () => withGitLockRetry('fetching origin', () => git.fetch(['origin', '--prune']), lockRetry),
-                baseBranch === 'HEAD' ? undefined : baseBranch, authToken);
+            let advertisedDefault: string | undefined;
+            try {
+                await fetchWithObjectRecovery(git, () => withGitLockRetry('fetching origin', () => git.fetch(['origin', '--prune']), lockRetry),
+                    baseBranch === 'HEAD' ? undefined : baseBranch, authToken);
+            } catch (error) {
+                if (baseBranch && baseBranch !== 'HEAD') throw error;
+                advertisedDefault = await withGitLockRetry('fetching advertised default', () => fetchDefaultAfterMissingConfiguredBranch(git, error, authToken), lockRetry);
+            }
             refreshed = true;
-            await finishExistingRepoRefresh(git, { localRepoPath, opts });
+            await finishExistingRepoRefresh(git, { localRepoPath, opts }, advertisedDefault);
         });
     } catch (gitError) {
         if (refreshed || gitError instanceof RepositoryRepairRequiredError || gitError instanceof RepositoryPreparationBusyError) throw gitError;
@@ -152,7 +158,7 @@ async function updateExistingRepo({ localRepoPath, opts }: UpdateExistingRepoPar
     }
 }
 
-async function finishExistingRepoRefresh(git: SimpleGit, { localRepoPath, opts }: UpdateExistingRepoParams): Promise<void> {
+async function finishExistingRepoRefresh(git: SimpleGit, { localRepoPath, opts }: UpdateExistingRepoParams, advertisedDefault?: string): Promise<void> {
     const { repoUrl, owner, repoName, authToken, baseBranch } = opts;
     // Treat 'HEAD' as unspecified - use default branch detection
     const effectiveBranch = baseBranch && baseBranch !== 'HEAD' ? baseBranch : undefined;
@@ -160,7 +166,7 @@ async function finishExistingRepoRefresh(git: SimpleGit, { localRepoPath, opts }
     const wasEmpty = await ensureSeedCommitIfEmpty(git, { localRepoPath, owner, repoName, defaultBranch: targetBranch, authToken, repoUrl });
 
     if (!wasEmpty) {
-        if (!effectiveBranch) targetBranch = await detectDefaultBranch(git, owner, repoName);
+        if (!effectiveBranch) targetBranch = advertisedDefault ?? await detectDefaultBranch(git, owner, repoName);
         try {
             if (effectiveBranch) await checkoutRequestedBranch(git, effectiveBranch);
             else await git.checkout([targetBranch, '--']);

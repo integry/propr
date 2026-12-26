@@ -29,7 +29,7 @@ after(async () => {
 });
 const execGit = promisify(execFile);
 async function git(cwd: string, ...args: string[]): Promise<string> {
-  return (await execGit('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd })).stdout.trim();
+  return (await execGit('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd })).stdout.replace(/\r?\n$/, '');
 }
 await git(root, 'init', '--bare', '-b', 'main', remote);
 await git(root, 'init', '-b', 'main', writer);
@@ -98,4 +98,73 @@ test('transient default tracking refreshes moved commits and does not poison ord
   assert.equal((await resolveIndexingRevision(shared, 'HEAD')).hash, release);
   assert.equal((await fetch('main')).success, false, 'deleted branches cannot be indexed using stale transient refs');
   assert.equal(await git(shared, 'config', '--get-all', 'remote.origin.fetch'), initialRefspec);
+});
+
+
+test('Unicode whitespace in default refs is significant, even with a similarly named branch', async () => {
+  // Recreate main after the preceding deletion and create distinct valid Git
+  // refs with trailing NBSP and internal U+2028 (neither is a Git delimiter).
+  await git(writer, 'push', `file://${remote}`, 'main');
+  await git(remote, 'symbolic-ref', 'HEAD', 'refs/heads/main');
+  assert.equal((await fetch()).success, true);
+  const plainMain = await git(writer, 'rev-parse', 'main');
+  for (const name of ['main\u00a0', 'main\u2028inside']) {
+    await git(writer, 'checkout', '-b', name, 'main');
+    await fs.writeFile(path.join(writer, 'notes'), name);
+    await git(writer, 'commit', '-am', `Exact ${name}`);
+    const exact = await git(writer, 'rev-parse', 'HEAD');
+    assert.notEqual(exact, plainMain);
+    await git(writer, 'push', `file://${remote}`, `refs/heads/${name}`);
+    await git(remote, 'symbolic-ref', 'HEAD', `refs/heads/${name}`);
+    // Independently reproduce the old resolver's wrong-branch result, before
+    // exercising the distinct ls-remote parser.
+    const tracking = `refs/remotes/origin/${name}`;
+    await git(shared, 'fetch', 'origin', `+refs/heads/${name}:${tracking}`);
+    await git(shared, 'symbolic-ref', 'refs/remotes/origin/HEAD', tracking);
+    assert.equal((await resolveIndexingRevision(shared, 'HEAD')).hash, exact);
+    await git(shared, 'checkout', '-b', name, '--no-track', tracking);
+    const outcome = await fetch();
+    assert.equal(outcome.success, true, outcome.error);
+    assert.equal(await git(shared, 'symbolic-ref', 'refs/remotes/origin/HEAD'), `refs/remotes/origin/${name}`);
+    assert.equal((await resolveIndexingRevision(shared, 'HEAD')).hash, exact);
+    assert.equal((await resolveIndexingRevision(shared, name)).hash, exact);
+    assert.equal((await resolveIndexingRevision(shared, 'main')).hash, plainMain);
+    assert.equal(await git(shared, 'rev-parse', 'HEAD'), exact, 'reset preserves the checked-out exact branch');
+
+    // Exercise local resolution independently of the remote parser: a deleted
+    // exact symbolic target must fail, not fall back to the similarly named ref.
+    await git(shared, 'update-ref', '-d', `refs/remotes/origin/${name}`);
+    await assert.rejects(resolveIndexingRevision(shared, 'HEAD'));
+    await git(remote, 'symbolic-ref', 'HEAD', 'refs/heads/main');
+    await git(writer, 'push', `file://${remote}`, '--delete', name);
+    assert.equal((await fetch()).success, true);
+    assert.equal((await resolveIndexingRevision(shared, 'HEAD')).hash, plainMain);
+  }
+  assert.equal(await git(shared, 'config', '--get-all', 'remote.origin.fetch'), initialRefspec);
+});
+
+test('renaming and deleting the originally cloned branch does not block the new default', async () => {
+  // The clone still has a configured release-only fetch. Move remote HEAD to
+  // a healthy main, then delete release itself (not just a transient branch).
+  await git(remote, 'symbolic-ref', 'HEAD', 'refs/heads/main');
+  await git(writer, 'push', `file://${remote}`, '--delete', 'release');
+  await assert.rejects(git(shared, 'fetch', 'origin', '--prune'), /couldn't find remote ref refs\/heads\/release/);
+  const plainMain = await git(writer, 'rev-parse', 'main');
+  const { ensureRepoCloned } = await import('../packages/core/src/git/repoManager.js');
+  assert.equal(await ensureRepoCloned({ repoUrl: `https://github.com/${owner}/${repoName}.git`, owner, repoName,
+    authToken: 'unused-fixture-token', baseBranch: 'HEAD' }), shared);
+  const outcome = await fetch('HEAD');
+  assert.equal(outcome.success, true, outcome.error);
+  assert.equal((await resolveIndexingRevision(shared, 'HEAD')).hash, plainMain);
+  assert.equal(await git(shared, 'config', '--get-all', 'remote.origin.fetch'), initialRefspec);
+  await git(shared, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/heads/release');
+  await assert.rejects(resolveIndexingRevision(shared, 'HEAD'), 'a local-branch alias is not a tracked default');
+  await git(shared, 'update-ref', '--no-deref', 'refs/remotes/origin/HEAD', plainMain);
+  await assert.rejects(resolveIndexingRevision(shared, 'HEAD'), 'a direct ref is not an advertised symbolic default');
+  assert.equal((await fetch('HEAD')).success, true);
+  assert.equal((await resolveIndexingRevision(shared, 'HEAD')).hash, plainMain);
+  assert.equal((await fetch('release')).success, false, 'a stale explicit branch must never succeed');
+
+  await git(remote, 'symbolic-ref', 'HEAD', 'refs/heads/no-default');
+  assert.equal((await fetch('HEAD')).success, false, 'no advertised default means no indexing');
 });
