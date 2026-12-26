@@ -98,6 +98,43 @@ test('exact branch selection uses only its file and directory summaries; default
   assert.ok(!defaultContext.context.includes('Release ordinary'));
 });
 
+test('summary context and scoring keep exact nonempty Unicode branches distinct from similarly named indexes', async () => {
+  const repoName = 'fixture/exact_context';
+  const branch = 'main\u00a0';
+  await file(repoName, 'HEAD', 'src/common.ts', 'Default summary.');
+  await file(repoName, 'main', 'src/common.ts', 'Plain branch summary.');
+  await file(repoName, branch, 'src/common.ts', 'Unicode branch summary.');
+  await dir(repoName, branch, 'src', 'Unicode directory summary.');
+  const snapshot = await loadSummaryContextRows({ repoName, branch });
+  assert.equal(snapshot.requestedBranch, branch);
+  assert.equal(snapshot.summaryBranch, branch);
+  assert.equal(summaryFallbackNotice(snapshot), '');
+  const context = await buildSummaryContext({ repoName, branch, summarySnapshot: snapshot });
+  assert.equal(context.requestedBranch, branch);
+  assert.equal(context.summaryBranch, branch);
+  assert.ok(context.context.includes('Unicode branch summary.'));
+  assert.ok(context.context.includes('Unicode directory summary.'));
+  assert.ok(!context.context.includes('Plain branch summary.'));
+  assert.ok(!context.context.includes('Default summary.'));
+  await assert.rejects(buildSummaryContext({ repoName, branch: 'main', summarySnapshot: snapshot }), /snapshot does not match/);
+  for (const absent of [undefined, '']) {
+    assert.equal((await buildSummaryContext({ repoName, branch: absent })).summaryBranch, 'HEAD');
+  }
+  const missing = await buildSummaryContext({ repoName, branch: 'main\u2028' });
+  assert.equal(missing.requestedBranch, 'main\u2028');
+  assert.equal(missing.summaryBranch, 'HEAD');
+  assert.match(missing.context, /Note: summaries are from indexed branch "HEAD"/);
+
+  const delivered: string[] = [];
+  const fake = { config: { alias: 'fixture', defaultModel: 'fixture' }, analyze: async (prompt: string) => {
+    delivered.push(prompt);
+    return { success: true, response: JSON.stringify({ files: [{ path: 'src/common.ts', score: 0.9 }] }), modelUsed: 'fixture' };
+  } };
+  await scoreSemanticRelevance('Ordinary question', { agent: fake as never, repoName, branch, modelId: 'fixture' });
+  assert.ok(delivered.some(prompt => prompt.includes('Unicode branch summary.')));
+  assert.ok(delivered.every(prompt => !prompt.includes('Plain branch summary.') && !prompt.includes('Default summary.') && !prompt.includes('summaries are from indexed branch')));
+});
+
 test('a requested branch with only one summary kind never fills missing kinds from fallback', async () => {
   const files = await buildSummaryContext({ repoName: repository, branch: 'file-only' });
   assert.equal(files.summaryBranch, 'file-only');
