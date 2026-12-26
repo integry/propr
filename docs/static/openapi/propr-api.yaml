@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 427
-    documented: 185
+    total: 431
+    documented: 189
     undocumented: 242
 servers:
   - url: "{origin}"
@@ -2891,6 +2891,49 @@ paths:
       x-propr-permission: instance.manage_runtime
       x-undocumented: true
       x-legacy-error: true
+  /api/agent-runtime/repository-image-controller:
+    post:
+      operationId: repositoryImageControllerCommand
+      summary: Apply an authenticated controller command
+      description: Requires an Ed25519 signature on the canonical command, including endpoint, method, instance scope, nonce and timestamp. No browser/bearer/MCP credential is accepted instead. Claims return only approved recipe bytes and immutable binding. ACK and completion require the exact unexpired lease. No actual builder is provided.
+      tags:
+        - Agents
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RepositoryImageControllerInput"
+      responses:
+        "200":
+          description: Claim (or no work), ACK, completion receipt status or terminal failure.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepositoryImageControllerOutput"
+        "403":
+          description: Invalid signature or demo mode.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: Stale, replayed or foreign command.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: Trusted controller unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: controllerSignature
+      x-legacy-error: true
   /api/agent-runtime/repository-image-sources/{id}:
     get:
       operationId: inspectRepositoryImageSource
@@ -2945,7 +2988,7 @@ paths:
       operationId: readRepositoryImageArtifactDecision
       summary: Read the historical artifact decision generation
       description: |-
-        Requires a durable instance administrator browser session. Accepts only independently signed controller receipts under the operator-pinned trust policy; does not establish image availability or enable an image to run.
+        Requires a durable instance administrator browser session. Accepts only independently signed controller receipts under the operator-pinned trust policy; does not establish image availability or enable an image to run. Once a monitored entry has queued controller work, only its exact completed current build receipt is admissible; no pre-prepared fallback.
 
         Requires the `instance.manage_runtime` instance permission.
       tags:
@@ -2977,7 +3020,7 @@ paths:
       operationId: decideRepositoryImageArtifact
       summary: Accept or revoke a separately attested immutable artifact
       description: |-
-        Requires a durable instance administrator browser session. Accepts only independently signed controller receipts under the operator-pinned trust policy; does not establish image availability or enable an image to run.
+        Requires a durable instance administrator browser session. Accepts only independently signed controller receipts under the operator-pinned trust policy; does not establish image availability or enable an image to run. Once a monitored entry has queued controller work, only its exact completed current build receipt is admissible; no pre-prepared fallback.
 
         Requires the `instance.manage_runtime` instance permission.
       tags:
@@ -3024,6 +3067,128 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: browserSession
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/agent-runtime/repository-image-sources/{id}/build:
+    get:
+      operationId: readRepositoryImageBuild
+      summary: Read the latest durable build handoff status
+      description: |-
+        Durable runtime administrator browser session only. Handoff to a separately trusted controller, never a local build or launch.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Exact monitored repository ID.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Build handoff status, without source bytes or lease identity.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepositoryImageBuildRequestStatus"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: browserSession
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+    post:
+      operationId: decideRepositoryImageBuild
+      summary: Queue an exactly source-approved build handoff or cancel it
+      description: |-
+        Durable runtime administrator browser session only. Handoff to a separately trusted controller, never a local build or launch.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Exact monitored repository ID.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RepositoryImageBuildRequestInput"
+      responses:
+        "200":
+          description: Queued/cancelled request status.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepositoryImageBuildRequestStatus"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "409":
+          description: Stale or changed authorization.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: No usable trusted controller.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: browserSession
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/agent-runtime/repository-image-sources/{id}/build/{buildId}/receipt:
+    get:
+      operationId: readRepositoryImageBuildReceipt
+      summary: Read a completed, currently valid signed receipt
+      description: |-
+        Durable runtime administrator browser session only. Handoff to a separately trusted controller, never a local build or launch.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Exact monitored repository ID.
+          schema:
+            type: string
+        - name: buildId
+          in: path
+          required: true
+          description: Completed build ID.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Receipt only; independent output approval remains required.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepositoryImageBuildReceipt"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: browserSession
@@ -23096,6 +23261,11 @@ components:
             outputImageId:
               type: string
               pattern: ^sha256:[0-9a-f]{64}$
+            buildId:
+              description: Required for a monitored entry with any controller handoff history.
+              type: string
+              format: uuid
+              pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
             receipt:
               type: object
               properties:
@@ -23271,6 +23441,630 @@ components:
           required:
             - action
             - expectedGeneration
+          additionalProperties: false
+    RepositoryImageBuildReceipt:
+      type: object
+      properties:
+        receipt:
+          type: object
+          properties:
+            payload:
+              type: object
+              properties:
+                version:
+                  type: number
+                  const: 1
+                instanceScope:
+                  type: string
+                  format: uuid
+                  pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                runner:
+                  type: string
+                  const: docker
+                platform:
+                  type: string
+                  enum:
+                    - linux/amd64
+                    - linux/arm64
+                baseManifestDigest:
+                  type: string
+                  pattern: ^sha256:[0-9a-f]{64}$
+                baseImageId:
+                  type: string
+                  pattern: ^sha256:[0-9a-f]{64}$
+                builderPolicyDigest:
+                  type: string
+                  pattern: ^sha256:[0-9a-f]{64}$
+                monitoredRepositoryId:
+                  type: string
+                  pattern: ^[a-zA-Z0-9_-]{1,128}$
+                repositoryId:
+                  type: string
+                  pattern: ^[1-9][0-9]{0,15}$
+                repositoryNodeId:
+                  type: string
+                  minLength: 1
+                  maxLength: 512
+                installationId:
+                  type: string
+                  pattern: ^[1-9][0-9]{0,15}$
+                baseBranch:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                sourceGeneration:
+                  type: integer
+                  minimum: 1
+                  maximum: 9007199254740990
+                artifactGenerationFence:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740990
+                sourceKey:
+                  type: string
+                  pattern: ^[0-9a-f]{64}$
+                sourceDigest:
+                  type: string
+                  pattern: ^[0-9a-f]{64}$
+                approvedCommit:
+                  type: string
+                  pattern: ^[0-9a-f]{40}$
+                approvedTree:
+                  type: string
+                  pattern: ^[0-9a-f]{40}$
+                approvedBlob:
+                  type: string
+                  pattern: ^[0-9a-f]{40}$
+                context:
+                  type: string
+                  const: dockerfile-only
+                contextDigest:
+                  type: string
+                  pattern: ^[0-9a-f]{64}$
+                artifactManifestDigest:
+                  type: string
+                  pattern: ^sha256:[0-9a-f]{64}$
+                artifactImageId:
+                  type: string
+                  pattern: ^sha256:[0-9a-f]{64}$
+              required:
+                - version
+                - instanceScope
+                - runner
+                - platform
+                - baseManifestDigest
+                - baseImageId
+                - builderPolicyDigest
+                - monitoredRepositoryId
+                - repositoryId
+                - repositoryNodeId
+                - installationId
+                - baseBranch
+                - sourceGeneration
+                - artifactGenerationFence
+                - sourceKey
+                - sourceDigest
+                - approvedCommit
+                - approvedTree
+                - approvedBlob
+                - context
+                - contextDigest
+                - artifactManifestDigest
+                - artifactImageId
+              additionalProperties: false
+            signature:
+              type: string
+              pattern: ^[A-Za-z0-9+/]{86}==$
+          required:
+            - payload
+            - signature
+          additionalProperties: false
+        authorizesBuildOrLaunch:
+          type: boolean
+          const: false
+      required:
+        - receipt
+        - authorizesBuildOrLaunch
+      additionalProperties: false
+    RepositoryImageBuildRequestInput:
+      oneOf:
+        - type: object
+          properties:
+            action:
+              type: string
+              const: queue
+            sourceGeneration:
+              type: integer
+              minimum: 1
+              maximum: 9007199254740990
+            sourceKey:
+              type: string
+              pattern: ^[0-9a-f]{64}$
+            artifactGeneration:
+              type: integer
+              minimum: 0
+              maximum: 9007199254740990
+          required:
+            - action
+            - sourceGeneration
+            - sourceKey
+            - artifactGeneration
+          additionalProperties: false
+        - type: object
+          properties:
+            action:
+              type: string
+              const: cancel
+            buildId:
+              type: string
+              format: uuid
+              pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+          required:
+            - action
+            - buildId
+          additionalProperties: false
+    RepositoryImageBuildRequestStatus:
+      type: object
+      properties:
+        build:
+          anyOf:
+            - type: object
+              properties:
+                buildId:
+                  type: string
+                  format: uuid
+                  pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                state:
+                  type: string
+                  enum:
+                    - queued
+                    - claimed
+                    - acked
+                    - completed
+                    - failed
+                    - cancelled
+                    - expired
+                createdAtMs:
+                  type: number
+                deadlineAtMs:
+                  type: number
+                authorizesBuildOrLaunch:
+                  type: boolean
+                  const: false
+              required:
+                - buildId
+                - state
+                - createdAtMs
+                - deadlineAtMs
+                - authorizesBuildOrLaunch
+              additionalProperties: false
+            - type: "null"
+      required:
+        - build
+      additionalProperties: false
+    RepositoryImageControllerInput:
+      type: object
+      properties:
+        instanceScope:
+          type: string
+          format: uuid
+          pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+        nonce:
+          type: string
+          format: uuid
+          pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+        sentAtMs:
+          type: integer
+          exclusiveMinimum: 0
+        command:
+          oneOf:
+            - type: object
+              properties:
+                action:
+                  type: string
+                  const: claim
+              required:
+                - action
+              additionalProperties: false
+            - type: object
+              properties:
+                action:
+                  type: string
+                  const: ack
+                buildId:
+                  type: string
+                  format: uuid
+                  pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                leaseId:
+                  type: string
+                  format: uuid
+                  pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+              required:
+                - action
+                - buildId
+                - leaseId
+              additionalProperties: false
+            - type: object
+              properties:
+                action:
+                  type: string
+                  const: fail
+                buildId:
+                  type: string
+                  format: uuid
+                  pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                leaseId:
+                  type: string
+                  format: uuid
+                  pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+              required:
+                - action
+                - buildId
+                - leaseId
+              additionalProperties: false
+            - type: object
+              properties:
+                action:
+                  type: string
+                  const: complete
+                buildId:
+                  type: string
+                  format: uuid
+                  pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                leaseId:
+                  type: string
+                  format: uuid
+                  pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                receipt:
+                  type: object
+                  properties:
+                    payload:
+                      type: object
+                      properties:
+                        version:
+                          type: number
+                          const: 1
+                        instanceScope:
+                          type: string
+                          format: uuid
+                          pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                        runner:
+                          type: string
+                          const: docker
+                        platform:
+                          type: string
+                          enum:
+                            - linux/amd64
+                            - linux/arm64
+                        baseManifestDigest:
+                          type: string
+                          pattern: ^sha256:[0-9a-f]{64}$
+                        baseImageId:
+                          type: string
+                          pattern: ^sha256:[0-9a-f]{64}$
+                        builderPolicyDigest:
+                          type: string
+                          pattern: ^sha256:[0-9a-f]{64}$
+                        monitoredRepositoryId:
+                          type: string
+                          pattern: ^[a-zA-Z0-9_-]{1,128}$
+                        repositoryId:
+                          type: string
+                          pattern: ^[1-9][0-9]{0,15}$
+                        repositoryNodeId:
+                          type: string
+                          minLength: 1
+                          maxLength: 512
+                        installationId:
+                          type: string
+                          pattern: ^[1-9][0-9]{0,15}$
+                        baseBranch:
+                          type: string
+                          minLength: 1
+                          maxLength: 255
+                        sourceGeneration:
+                          type: integer
+                          minimum: 1
+                          maximum: 9007199254740990
+                        artifactGenerationFence:
+                          type: integer
+                          minimum: 0
+                          maximum: 9007199254740990
+                        sourceKey:
+                          type: string
+                          pattern: ^[0-9a-f]{64}$
+                        sourceDigest:
+                          type: string
+                          pattern: ^[0-9a-f]{64}$
+                        approvedCommit:
+                          type: string
+                          pattern: ^[0-9a-f]{40}$
+                        approvedTree:
+                          type: string
+                          pattern: ^[0-9a-f]{40}$
+                        approvedBlob:
+                          type: string
+                          pattern: ^[0-9a-f]{40}$
+                        context:
+                          type: string
+                          const: dockerfile-only
+                        contextDigest:
+                          type: string
+                          pattern: ^[0-9a-f]{64}$
+                        artifactManifestDigest:
+                          type: string
+                          pattern: ^sha256:[0-9a-f]{64}$
+                        artifactImageId:
+                          type: string
+                          pattern: ^sha256:[0-9a-f]{64}$
+                      required:
+                        - version
+                        - instanceScope
+                        - runner
+                        - platform
+                        - baseManifestDigest
+                        - baseImageId
+                        - builderPolicyDigest
+                        - monitoredRepositoryId
+                        - repositoryId
+                        - repositoryNodeId
+                        - installationId
+                        - baseBranch
+                        - sourceGeneration
+                        - artifactGenerationFence
+                        - sourceKey
+                        - sourceDigest
+                        - approvedCommit
+                        - approvedTree
+                        - approvedBlob
+                        - context
+                        - contextDigest
+                        - artifactManifestDigest
+                        - artifactImageId
+                      additionalProperties: false
+                    signature:
+                      type: string
+                      pattern: ^[A-Za-z0-9+/]{86}==$
+                  required:
+                    - payload
+                    - signature
+                  additionalProperties: false
+                proof:
+                  type: object
+                  properties:
+                    base:
+                      type: object
+                      properties:
+                        manifestBase64:
+                          type: string
+                          minLength: 1
+                          maxLength: 174764
+                          pattern: ^[A-Za-z0-9+/]+={0,2}$
+                        configBase64:
+                          type: string
+                          minLength: 1
+                          maxLength: 174764
+                          pattern: ^[A-Za-z0-9+/]+={0,2}$
+                      required:
+                        - manifestBase64
+                        - configBase64
+                      additionalProperties: false
+                    output:
+                      type: object
+                      properties:
+                        manifestBase64:
+                          type: string
+                          minLength: 1
+                          maxLength: 174764
+                          pattern: ^[A-Za-z0-9+/]+={0,2}$
+                        configBase64:
+                          type: string
+                          minLength: 1
+                          maxLength: 174764
+                          pattern: ^[A-Za-z0-9+/]+={0,2}$
+                      required:
+                        - manifestBase64
+                        - configBase64
+                      additionalProperties: false
+                  required:
+                    - base
+                    - output
+                  additionalProperties: false
+              required:
+                - action
+                - buildId
+                - leaseId
+                - receipt
+                - proof
+              additionalProperties: false
+        signature:
+          type: string
+          pattern: ^[A-Za-z0-9+/]{86}==$
+      required:
+        - instanceScope
+        - nonce
+        - sentAtMs
+        - command
+        - signature
+      additionalProperties: false
+    RepositoryImageControllerOutput:
+      anyOf:
+        - type: object
+          properties:
+            build:
+              anyOf:
+                - type: object
+                  properties:
+                    buildId:
+                      type: string
+                      format: uuid
+                      pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                    leaseId:
+                      type: string
+                      format: uuid
+                      pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                    ackDeadlineMs:
+                      type: number
+                    recipeBase64:
+                      type: string
+                      maxLength: 87384
+                    binding:
+                      type: object
+                      properties:
+                        approved:
+                          type: object
+                          properties:
+                            repositoryId:
+                              type: string
+                            repositoryNodeId:
+                              type: string
+                            installationId:
+                              type: string
+                            baseBranch:
+                              type: string
+                            monitoredRepositoryId:
+                              type: string
+                            repository:
+                              type: string
+                            path:
+                              type: string
+                              const: .propr/Dockerfile
+                            commit:
+                              type: string
+                            tree:
+                              type: string
+                            blob:
+                              type: string
+                            sourceDigest:
+                              type: string
+                            sourceKey:
+                              type: string
+                            reviewUrl:
+                              type: string
+                          required:
+                            - repositoryId
+                            - repositoryNodeId
+                            - installationId
+                            - baseBranch
+                            - monitoredRepositoryId
+                            - repository
+                            - path
+                            - commit
+                            - tree
+                            - blob
+                            - sourceDigest
+                            - sourceKey
+                            - reviewUrl
+                          additionalProperties: false
+                        monitorName:
+                          type: string
+                        configuredBranch:
+                          type:
+                            - string
+                            - "null"
+                        sourceGeneration:
+                          type: number
+                        artifactGeneration:
+                          type: number
+                        trust:
+                          type: object
+                          properties:
+                            instanceScope:
+                              type: string
+                              format: uuid
+                              pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                            runner:
+                              type: string
+                              const: docker
+                            platform:
+                              type: string
+                              enum:
+                                - linux/amd64
+                                - linux/arm64
+                            baseManifestDigest:
+                              type: string
+                              pattern: ^sha256:[0-9a-f]{64}$
+                            baseImageId:
+                              type: string
+                              pattern: ^sha256:[0-9a-f]{64}$
+                            builderPolicyDigest:
+                              type: string
+                              pattern: ^sha256:[0-9a-f]{64}$
+                          required:
+                            - instanceScope
+                            - runner
+                            - platform
+                            - baseManifestDigest
+                            - baseImageId
+                            - builderPolicyDigest
+                          additionalProperties: false
+                        fingerprint:
+                          type: string
+                      required:
+                        - approved
+                        - monitorName
+                        - configuredBranch
+                        - sourceGeneration
+                        - artifactGeneration
+                        - trust
+                        - fingerprint
+                      additionalProperties: false
+                  required:
+                    - buildId
+                    - leaseId
+                    - ackDeadlineMs
+                    - recipeBase64
+                    - binding
+                  additionalProperties: false
+                - type: "null"
+          required:
+            - build
+          additionalProperties: false
+        - type: object
+          properties:
+            buildId:
+              type: string
+              format: uuid
+              pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+            state:
+              type: string
+              const: acked
+            deadlineAtMs:
+              type: number
+          required:
+            - buildId
+            - state
+            - deadlineAtMs
+          additionalProperties: false
+        - type: object
+          properties:
+            buildId:
+              type: string
+              format: uuid
+              pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+            state:
+              type: string
+              enum:
+                - queued
+                - claimed
+                - acked
+                - completed
+                - failed
+                - cancelled
+                - expired
+            createdAtMs:
+              type: number
+            deadlineAtMs:
+              type: number
+            authorizesBuildOrLaunch:
+              type: boolean
+              const: false
+          required:
+            - buildId
+            - state
+            - createdAtMs
+            - deadlineAtMs
+            - authorizesBuildOrLaunch
           additionalProperties: false
     RepositoryImageSourceDecision:
       type: object
