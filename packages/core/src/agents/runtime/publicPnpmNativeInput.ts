@@ -16,53 +16,11 @@ const MAX_TOTAL_ENTRIES = 100_000;
 const MAX_TOTAL_PATHS = 100_000;
 const RAW_MAGIC = Buffer.from('PROPR-PNPM-SEED2\n');
 
-export function requireNative(condition: unknown): asserts condition {
-    if (!condition) throw new Error('Unsupported or invalid native pnpm replay');
-}
-class ExactInput {
-    private chunk: Buffer = Buffer.alloc(0);
-    private offset = 0;
-    private done = false;
-    private fetched = 0;
-    private readonly iterator: AsyncIterator<Uint8Array>;
-    constructor(input: AsyncIterable<Uint8Array>, private readonly signal: AbortSignal) { this.iterator = input[Symbol.asyncIterator](); }
-    private async fill(): Promise<boolean> {
-        this.signal.throwIfAborted();
-        while (this.offset === this.chunk.length && !this.done) {
-            const pending = this.iterator.next();
-            const next = await new Promise<IteratorResult<Uint8Array>>((resolve, reject) => {
-                const abort = () => reject(new Error('Native replay input cancelled'));
-                this.signal.addEventListener('abort', abort, { once: true });
-                void Promise.resolve(pending).then(resolve, reject).finally(() => this.signal.removeEventListener('abort', abort));
-                if (this.signal.aborted) abort();
-            });
-            this.signal.throwIfAborted();
-            if (next.done) { this.done = true; break; }
-            // stdin is bounded by the worker's fixed-size transport; decline
-            // pathological tiny empty chunks or an oversized arbitrary frame.
-            requireNative(next.value instanceof Uint8Array && next.value.byteLength <= MAX_TARBALL && ++this.fetched <= 1_000_000);
-            this.chunk = Buffer.from(next.value);
-            this.offset = 0;
-        }
-        return this.offset < this.chunk.length;
-    }
-    async read(size: number): Promise<Buffer> {
-        requireNative(Number.isSafeInteger(size) && size > 0 && size <= MAX_TARBALL);
-        const bytes = Buffer.allocUnsafe(size);
-        let written = 0;
-        while (written < size) {
-            requireNative(await this.fill());
-            const length = Math.min(size - written, this.chunk.length - this.offset);
-            this.chunk.copy(bytes, written, this.offset, this.offset + length);
-            this.offset += length;
-            written += length;
-        }
-        return bytes;
-    }
-    async end(): Promise<boolean> { return !await this.fill(); }
-}
+import { ExactNativeInput, requireNative } from './publicPnpmNativeFraming.js';
+export { requireNative } from './publicPnpmNativeFraming.js';
+
 export interface ReplayFileIdentity { readonly integrity: string; readonly bytes: number; readonly executable: boolean; readonly archiveMode: number }
-export interface NativeReplayPackage { readonly pathname: string; readonly filename: string; readonly bytes: number;
+export interface NativeReplayPackage { readonly pathname: string; readonly filename: string; readonly bytes: number; readonly requiresBuild: boolean;
     readonly files: readonly Readonly<{ path: string; identity: ReplayFileIdentity }>[] }
 export interface NativeReplayInput {
     readonly plan: PublicPnpmSeedPlan;
@@ -79,7 +37,7 @@ export function isVerifiedNativeReplayInput(input: NativeReplayInput): boolean {
  * On failure remove only the fresh tarball directory made by this invocation.
  */
 export async function readPublicPnpmNativeInput(input: AsyncIterable<Uint8Array>, scratch: string, signal: AbortSignal): Promise<NativeReplayInput> {
-    const reader = new ExactInput(input, signal);
+    const reader = new ExactNativeInput(input, signal);
     requireNative((await reader.read(PNPM_NATIVE_INPUT_MAGIC.length)).equals(Buffer.from(PNPM_NATIVE_INPUT_MAGIC)));
     const length = (await reader.read(4)).readUInt32BE();
     requireNative(length > 0 && length <= 512);
@@ -131,7 +89,7 @@ export async function readPublicPnpmNativeInput(input: AsyncIterable<Uint8Array>
             signal.throwIfAborted();
             const filename = path.join(directory, `${index}.tgz`);
             await writeFile(filename, tarball, { flag: 'wx', mode: 0o600 });
-            packages.push(Object.freeze({ pathname: new URL(entry.tarball).pathname, filename, bytes: size, files: Object.freeze([...files].map(([path, identity]) => Object.freeze({ path, identity }))) }));
+            packages.push(Object.freeze({ pathname: new URL(entry.tarball).pathname, filename, bytes: size, requiresBuild: inspected.requiresBuild, files: Object.freeze([...files].map(([path, identity]) => Object.freeze({ path, identity }))) }));
         }
         requireNative(consumed === bytes && hash.digest('hex') === digest && await reader.end());
         signal.throwIfAborted();

@@ -24,8 +24,10 @@ async function fixture(t: { after: (callback: () => Promise<void>) => void }) {
     let daemon = 'test-daemon-one';
     let now = 1_800_000_000_000;
     let fail = false;
+    let beforeCommand: ((args: readonly string[]) => void) | undefined;
     const docker = async (args: readonly string[]): Promise<string> => {
         calls.push([...args]);
+        beforeCommand?.(args);
         if (fail) throw new Error('inaccessible fake daemon');
         if (args[0] === 'info') return daemon;
         if (args[0] === 'ps') return attached.has(args[3].slice('volume='.length)) ? 'container-id' : '';
@@ -58,7 +60,7 @@ async function fixture(t: { after: (callback: () => Promise<void>) => void }) {
     const manager = (instance = 'instance-a') => new RepositoryDependencySeedVolumes(instance, docker, { controlRoot, now: () => now });
     const records = path.join(controlRoot, 'repository-dependency-seeds', hash('instance-a'), 'records');
     return { manager, volumes, attached, calls, records, advance: (delta: number) => { now += delta; }, changeDaemon: () => { daemon = 'test-daemon-two'; },
-        fail: () => { fail = true; }, recover: () => { fail = false; } };
+        fail: () => { fail = true; }, recover: () => { fail = false; }, before: (callback?: (args: readonly string[]) => void) => { beforeCommand = callback; } };
 }
 
 test('creates a registered generation and exposes only fixed write and read-only no-copy mount contracts', async t => {
@@ -389,3 +391,42 @@ for (const malformed of [false, true]) {
         else await assert.rejects(fs.stat(gate), { code: 'ENOENT' });
     });
 }
+
+
+test('expected daemon mismatch refuses allocation and cancellation during post-builder inspection keeps generation unpublished', async t => {
+    const f = await fixture(t), manager = f.manager(), controller = new AbortController();
+    assert.equal(await manager.prepare(scope, async () => assert.fail('wrong daemon builder'), { expectedDaemonDigest: hash('other') }), false);
+    assert.equal(f.volumes.size, 0);
+    assert.equal(await manager.prepare(scope, async (_mount, _cap, identity) => {
+        assert.equal(identity.daemonDigest, hash('test-daemon-one'));
+        f.before(args => { if (args[0] === 'info') controller.abort(); });
+        return artifact;
+    }, { signal: controller.signal, expectedDaemonDigest: hash('test-daemon-one') }), false);
+    f.before();
+    assert.equal(f.volumes.size, 1);
+    assert.deepEqual(await manager.withSeed(scope, async () => assert.fail('cancelled seed published')), { attached: false });
+    f.advance(days(8)); assert.equal(await manager.cleanupExpired(), 1);
+});
+
+test('producer receipt snapshots immutable digest and size before awaited post-builder ownership verification', async t => {
+    const f = await fixture(t), manager = f.manager();
+    const mutable = { ...artifact };
+    assert.equal(await manager.prepare(scope, async () => {
+        f.before(args => { if (args[0] === 'info') { mutable.digest = hash('mutated'); mutable.bytes = 500; } });
+        return mutable;
+    }), true);
+    f.before();
+    assert.deepEqual(await manager.withSeed(scope, async (_mount, attested) => attested), { attached: true, value: artifact });
+});
+
+
+test('cancellation after durable initial record but before any Docker create removes only its empty reservation', async t => {
+    const f = await fixture(t), manager = f.manager(), controller = new AbortController();
+    const original = fs.rename;
+    fs.rename = async (from, to) => { await original(from, to); if (String(to).startsWith(f.records)) controller.abort(); };
+    try {
+        assert.equal(await manager.prepare(scope, async () => assert.fail('cancelled before create'), { signal: controller.signal }), false);
+    } finally { fs.rename = original; }
+    assert.equal(f.volumes.size, 0); assert.deepEqual(await fs.readdir(f.records), []);
+    assert.ok(!f.calls.some(args => args[0] === 'volume' && args[1] === 'create'));
+});

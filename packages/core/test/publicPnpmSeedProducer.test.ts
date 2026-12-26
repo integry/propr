@@ -19,6 +19,11 @@ import { preparePublicPnpmReplay, publicPnpmNativeInputHeader, networklessPnpmRe
 import { parsePublicPnpmSeedReplayPlan } from '../src/agents/runtime/publicPnpmNativePlan.js';
 import { readPublicPnpmNativeInput, type NativeReplayInput } from '../src/agents/runtime/publicPnpmNativeInput.js';
 import { inspectPublicPnpmNativeStore, emitPublicPnpmNativeStore } from '../src/agents/runtime/publicPnpmNativeStore.js';
+import { receivePublicPnpmNativeSeed, discardReceivedNativeSeed, readReceivedNativeSeed, type NativeHelperCompletion } from '../src/agents/runtime/publicPnpmNativeReceiver.js';
+import { importNativeSeedStream, nativeSeedImportHeader, NATIVE_SEED_IMPORT_PROTOCOL } from '../src/agents/runtime/publicPnpmNativeImporter.js';
+import { NATIVE_SEED_BUNDLE_FILENAME, MAX_NATIVE_SEED_BUNDLE_BYTES } from '../src/agents/runtime/publicPnpmNativeBundleFile.js';
+import { prepareReceivedNativeSeedVolume } from '../src/agents/runtime/publicPnpmNativeVolumeImport.js';
+import { RepositoryDependencySeedVolumes } from '../src/agents/runtime/repositoryDependencySeedVolumes.js';
 
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const integrity = (value: Buffer) => 'sha512-' + createHash('sha512').update(value).digest('base64');
@@ -1091,7 +1096,7 @@ async function nativeInputFixture(t: { after: (callback: () => Promise<void>) =>
     const raw = await fs.readFile(path.join(root, PUBLIC_PNPM_SEED_FILENAME));
     const framed = Buffer.concat([header, raw]);
     assert.ok(framed.equals(framedNativeInput(raw)));
-    return { plan, root, raw, framed, artifact };
+    return { plan, root, raw, framed, artifact, prepared };
 }
 
 test('helper canonical serialized plan validates exact supported graph but never grants authenticated source brand', async () => {
@@ -1173,9 +1178,9 @@ async function mockNativeStore(t: { after: (callback: () => Promise<void>) => vo
         contentNames.push(await put(`v10/files/${digest.slice(0, 2)}/${digest.slice(2)}`, val));
         const archive = Buffer.from(pkg.integrity.slice(7), 'base64').toString('hex').slice(0, 64);
         indexNames.push(await put(`v10/index/${archive.slice(0, 2)}/${archive.slice(2)}-${pkg.name.replace('/', '+')}@${pkg.version}.json`,
-            JSON.stringify({ name: pkg.name, version: pkg.version, requiresBuild: true, files: { 'package.json': { checkedAt: 123, integrity: file.integrity, mode: 0o644, size: file.bytes } } })));
+            JSON.stringify({ name: pkg.name, version: pkg.version, requiresBuild: true, files: { 'package.json': { checkedAt: Date.now(), integrity: file.integrity, mode: 0o644, size: file.bytes } } })));
     }
-    return { input, store, contentNames, indexNames };
+    return { input, store, contentNames, indexNames, fixture };
 }
 
 test('native store emits only verified exact package member and index bytes, with bounded receipt and no forged output authority', async t => {
@@ -1224,4 +1229,253 @@ test('native store rejects changed, incomplete, unreferenced and linked data plu
     await fs.writeFile(f.contentNames[0], Buffer.alloc(original.length));
     const sink = new Writable({ write(_bytes, _encoding, done) { done(); } });
     await assert.rejects(emitPublicPnpmNativeStore(f.store, receipt, sink, signal));
+});
+
+
+async function receiverFixture(t: { after: (callback: () => Promise<void>) => void }) {
+    const f = await mockNativeStore(t), signal = new AbortController().signal;
+    const receipt = await inspectPublicPnpmNativeStore(f.store, f.input, signal);
+    const chunks: Buffer[] = [];
+    await emitPublicPnpmNativeStore(f.store, receipt, new Writable({ write(bytes: Buffer, _encoding, done) { chunks.push(Buffer.from(bytes)); done(); } }), signal);
+    const output = Buffer.concat(chunks);
+    const pin: TrustedPnpmReplayHelperPin = { protocol: PNPM_REPLAY_PROTOCOL, helperImageDigest: hash('exact synthetic helper image'), helperExecutableDigest: hash('exact helper'),
+        toolIntegrity: 'sha512-8N2oWA8O6UgcXHmh2Se5Fk8sR46QmSrSaLuyRlpzaYQ5HWMz0sMnkTV4soBK8zR0ylVLopwEqLEwYKcXZ1rjrA==', managerVersion: version, runtimeImageDigest: f.fixture.plan.imageDigest };
+    const contract = networklessPnpmReplayContract(f.fixture.prepared, pin, { ...pin, localCached: true, nativeReplayAcceptanceVerified: true, strictResourceLimitsSupported: true });
+    assert.ok(contract);
+    const completion: NativeHelperCompletion = { protocol: PNPM_REPLAY_PROTOCOL, image: contract.image, executableDigest: contract.helperExecutableDigest,
+        containerId: hash('native helper container'), daemonDigest: hash('fake-seed-daemon'), exitCode: 0, removed: true };
+    const receive = (scratch: string, wire = output, done = completion, options = {}) => receivePublicPnpmNativeSeed(contract, { raw: f.fixture.root, scratch }, { output: Readable.from([wire]), completion: Promise.resolve(done) }, options);
+    return { contract, completion, output, receive, raw: f.fixture.root };
+}
+function changeNativeOutput(output: Buffer, change: (receipt: { protocol: string; artifact: { digest: string; bytes: number }; managerVersion: string; files: Array<{ path: string; bytes: number; sha256: string; mode: number }> }, frames: Buffer[]) => void): Buffer {
+    const start = PNPM_NATIVE_STORE_MAGIC.length + 4, length = output.readUInt32BE(PNPM_NATIVE_STORE_MAGIC.length);
+    const receipt = JSON.parse(output.subarray(start, start + length).toString('utf8'));
+    let next = start + length;
+    const frames = receipt.files.map((file: { bytes: number }) => { const data = Buffer.from(output.subarray(next, next + file.bytes)); next += file.bytes; return data; });
+    change(receipt, frames);
+    const header = Buffer.from(JSON.stringify(receipt)), size = Buffer.alloc(4); size.writeUInt32BE(header.length);
+    return Buffer.concat([Buffer.from(PNPM_NATIVE_STORE_MAGIC), size, header, ...frames]);
+}
+async function collect(input: AsyncIterable<Uint8Array>): Promise<Buffer> {
+    const result: Buffer[] = [];
+    for await (const bytes of input) result.push(Buffer.from(bytes));
+    return Buffer.concat(result);
+}
+
+test('controller receiver independently attests exact complete helper output and source scope; private one-file bundle has verified bytes', async t => {
+    const f = await receiverFixture(t), temp = await scratch(t);
+    const seed = await f.receive(temp); assert.ok(seed);
+    assert.equal(seed.artifact.digest, hash(f.output)); assert.equal(seed.artifact.bytes, f.output.length);
+    assert.deepEqual(seed.rawArtifact, f.contract.prepared.artifact);
+    assert.equal(seed.scope.repositoryId, f.contract.prepared.plan.repositoryId); assert.equal(seed.scope.credentialBoundary, f.contract.prepared.plan.credentialBoundary);
+    assert.equal(seed.daemonDigest, f.completion.daemonDigest);
+    assert.deepEqual(await fs.readdir(temp), [NATIVE_SEED_BUNDLE_FILENAME]);
+    assert.equal((await fs.stat(path.join(temp, NATIVE_SEED_BUNDLE_FILENAME))).mode & 0o777, 0o400);
+    assert.deepEqual(await collect(readReceivedNativeSeed(seed, new AbortController().signal)), f.output);
+    assert.throws(() => readReceivedNativeSeed({ ...seed }, new AbortController().signal));
+    await discardReceivedNativeSeed(seed); assert.deepEqual(await fs.readdir(temp), []);
+    assert.throws(() => readReceivedNativeSeed(seed, new AbortController().signal));
+});
+
+test('controller independently rejects forged archive identities even if helper repairs per-file SHA256, changed index/path, incomplete/extra frames or unsuccessful cleanup', async t => {
+    const f = await receiverFixture(t);
+    const contentChanged = changeNativeOutput(f.output, (receipt, frames) => {
+        const i = receipt.files.findIndex(file => file.path.startsWith('v10/files/'));
+        frames[i][0] ^= 1; receipt.files[i].sha256 = hash(frames[i]); // self-consistent malicious helper, wrong raw member SHA512
+    });
+    const indexChanged = changeNativeOutput(f.output, (receipt, frames) => {
+        const i = receipt.files.findIndex(file => file.path.startsWith('v10/index/'));
+        const index = JSON.parse(frames[i].toString('utf8')); index.files['package.json'].mode = 0o4644;
+        frames[i] = Buffer.from(JSON.stringify(index)); receipt.files[i].bytes = frames[i].length; receipt.files[i].sha256 = hash(frames[i]);
+    });
+    const bad = [contentChanged, indexChanged, f.output.subarray(0, -1), Buffer.concat([f.output, Buffer.from('extra')]),
+        changeNativeOutput(f.output, receipt => { receipt.artifact.digest = hash('wrong raw artifact'); }),
+        changeNativeOutput(f.output, receipt => { receipt.files[0].path = '../other'; }),
+        changeNativeOutput(f.output, receipt => { receipt.files[1].path = receipt.files[0].path; }),
+        changeNativeOutput(f.output, receipt => { receipt.files[0].mode = 0o4777; }),
+        changeNativeOutput(f.output, (receipt, frames) => { receipt.files.pop(); frames.pop(); })];
+    for (const wire of bad) {
+        const temp = await scratch(t); assert.equal(await f.receive(temp, wire), null); assert.deepEqual(await fs.readdir(temp), []);
+    }
+    for (const done of [{ ...f.completion, exitCode: 1 }, { ...f.completion, removed: false }, { ...f.completion, image: `sha256:${hash('different image')}` }]) {
+        const temp = await scratch(t); assert.equal(await f.receive(temp, f.output, done), null); assert.deepEqual(await fs.readdir(temp), []);
+    }
+    const temp = await scratch(t); assert.equal(await f.receive(temp, f.output, f.completion, { maxBytes: f.output.length - 1 }), null);
+    assert.deepEqual(await fs.readdir(temp), []);
+    assert.equal(await receivePublicPnpmNativeSeed({ ...f.contract }, { raw: f.raw, scratch: temp }, { output: Readable.from([f.output]), completion: Promise.resolve(f.completion) }), null);
+});
+
+test('receiver cancellation waiting on trusted helper cleanup and preexisting destination preserve only owned state', async t => {
+    const f = await receiverFixture(t), temp = await scratch(t);
+    const controller = new AbortController();
+    async function* output() { yield f.output; setTimeout(() => controller.abort(), 20); }
+    const pending = receivePublicPnpmNativeSeed(f.contract, { raw: f.raw, scratch: temp }, { output: output(), completion: new Promise(() => {}) }, { signal: controller.signal });
+    assert.equal(await pending, null); assert.deepEqual(await fs.readdir(temp), []);
+    const existing = path.join(temp, NATIVE_SEED_BUNDLE_FILENAME); await fs.writeFile(existing, 'original', { flag: 'wx', mode: 0o600 });
+    assert.equal(await f.receive(temp), null); assert.equal(await fs.readFile(existing, 'utf8'), 'original');
+});
+
+test('trusted importer persists only the exact opaque verified bundle; trailing/truncated/mismatched bytes never leave a file', async t => {
+    const f = await receiverFixture(t), temp = await scratch(t), volume = await scratch(t);
+    const seed = await f.receive(temp); assert.ok(seed);
+    const signal = new AbortController().signal;
+    const header = nativeSeedImportHeader(seed.artifact, MAX_NATIVE_SEED_BUNDLE_BYTES);
+    const receipt = await importNativeSeedStream(Readable.from([header, f.output]), volume, signal);
+    assert.deepEqual(receipt, { protocol: NATIVE_SEED_IMPORT_PROTOCOL, artifact: seed.artifact });
+    const file = path.join(volume, NATIVE_SEED_BUNDLE_FILENAME);
+    assert.equal((await fs.stat(file)).mode & 0o777, 0o444);
+    assert.deepEqual(await fs.readFile(file), f.output);
+    assert.equal((await fs.readdir(volume)).length, 1);
+    const tampered = Buffer.from(f.output); tampered[tampered.length - 1] ^= 1;
+    for (const invalid of [f.output.subarray(0, -1), tampered, Buffer.concat([f.output, Buffer.from('extra')])]) {
+        const rejected = await scratch(t); await assert.rejects(importNativeSeedStream(Readable.from([header, invalid]), rejected, signal)); assert.deepEqual(await fs.readdir(rejected), []);
+    }
+    await assert.rejects(importNativeSeedStream(Readable.from([header, f.output]), volume, signal));
+    assert.deepEqual(await fs.readFile(file), f.output);
+});
+
+async function managerFixture(t: { after: (callback: () => Promise<void>) => void }, daemon = 'fake-seed-daemon') {
+    const controlRoot = await scratch(t), records = new Map<string, { Name: string; Driver: string; Scope: string; Labels: Record<string, string>; Options: null }>();
+    let now = 1_800_000_000_000;
+    const docker = async (args: readonly string[]) => {
+        if (args[0] === 'info') return daemon;
+        if (args[0] === 'ps') return '';
+        const name = args.at(-1)!;
+        assert.equal(args[0], 'volume');
+        if (args[1] === 'create') {
+            const labels: Record<string, string> = {};
+            for (let i = 4; i < args.length - 1; i += 2) { assert.equal(args[i], '--label'); const [key, value] = args[i + 1].split('='); labels[key] = value; }
+            records.set(name, { Name: name, Driver: 'local', Scope: 'local', Labels: labels, Options: null }); return name;
+        }
+        if (args[1] === 'inspect') { const record = records.get(name); assert.ok(record); return JSON.stringify([record]); }
+        if (args[1] === 'rm') { assert.equal(args.length, 3); records.delete(name); return name; }
+        throw new Error('unexpected fixture operation');
+    };
+    return { manager: new RepositoryDependencySeedVolumes('receiver-import-fixture', docker, { controlRoot, now: () => now }), records, advance: () => { now += 8 * 24 * 60 * 60_000; } };
+}
+const importPin = { protocol: NATIVE_SEED_IMPORT_PROTOCOL, imageDigest: hash('fixture importer image'), executableDigest: hash('fixture importer executable') } as const;
+const importInspection = { ...importPin, localCached: true, nativeImportAcceptanceVerified: true, strictResourceLimitsSupported: true } as const;
+
+test('verified receiver imports through exact lifecycle-owned mount and registers only after returned checked import receipt', async t => {
+    const f = await receiverFixture(t), temp = await scratch(t), volume = await scratch(t), managed = await managerFixture(t);
+    const seed = await f.receive(temp); assert.ok(seed);
+    const success = await prepareReceivedNativeSeedVolume(managed.manager, seed, { expected: importPin, observed: importInspection,
+        async run(launch, input, signal) {
+            const name = [...managed.records.keys()][0];
+            assert.deepEqual(launch.mount, ['--mount', `type=volume,source=${name},target=/opt/propr/dependency-cache-builder,volume-nocopy`]);
+            assert.ok(launch.createOptions.includes('none') && launch.createOptions.includes('--read-only') && !launch.createOptions.includes('--privileged') && !launch.createOptions.includes('--mount'));
+            assert.equal(launch.daemonDigest, seed.daemonDigest);
+            const receipt = await importNativeSeedStream(input, volume, signal);
+            return { image: launch.image, executableDigest: launch.executableDigest, daemonDigest: launch.daemonDigest, containerId: hash('fixture importer container'),
+                exitCode: 0, removed: true, stdout: Buffer.from(JSON.stringify(receipt) + '\n') };
+        },
+    });
+    assert.equal(success, true); assert.equal(managed.records.size, 1);
+    assert.deepEqual(await managed.manager.withSeed(seed.scope, async (mount, artifact) => {
+        assert.ok(mount[1].endsWith('volume-nocopy,readonly')); assert.deepEqual(artifact, seed.artifact);
+        assert.deepEqual(await fs.readFile(path.join(volume, NATIVE_SEED_BUNDLE_FILENAME)), f.output); return true;
+    }), { attached: true, value: true });
+    managed.advance(); assert.equal(await managed.manager.cleanupExpired(), 1); assert.equal(managed.records.size, 0);
+});
+
+test('lifecycle refuses wrong daemon before allocation, importer that skips stream or removal, and cancellation before publication', async t => {
+    const f = await receiverFixture(t), temp = await scratch(t);
+    const seed = await f.receive(temp); assert.ok(seed);
+    const different = await managerFixture(t, 'different-daemon');
+    assert.equal(await prepareReceivedNativeSeedVolume(different.manager, seed, { expected: importPin, observed: importInspection, async run() { assert.fail('wrong daemon must never allocate or launch'); } }), false);
+    assert.equal(different.records.size, 0);
+    for (const kind of ['skip stream', 'not removed', 'bad receipt', 'cancel'] as const) {
+        const managed = await managerFixture(t), volume = await scratch(t), controller = new AbortController();
+        const result = await prepareReceivedNativeSeedVolume(managed.manager, seed, { expected: importPin, observed: importInspection,
+            async run(launch, input, signal) {
+                const receipt = kind === 'skip stream' ? { protocol: NATIVE_SEED_IMPORT_PROTOCOL, artifact: launch.expectedArtifact } : await importNativeSeedStream(input, volume, signal);
+                if (kind === 'cancel') controller.abort();
+                return { image: launch.image, executableDigest: launch.executableDigest, daemonDigest: launch.daemonDigest, containerId: hash('fixture importer'), exitCode: 0,
+                    removed: kind !== 'not removed', stdout: Buffer.from(JSON.stringify(kind === 'bad receipt' ? { ...receipt, artifact: { ...receipt.artifact, bytes: 42 } } : receipt) + '\n') };
+            },
+        }, controller.signal);
+        assert.equal(result, false); assert.deepEqual(await managed.manager.withSeed(seed.scope, async () => assert.fail('unpublished')), { attached: false });
+        assert.equal(managed.records.size, 1);
+    }
+});
+
+test('changed receiver file cannot be streamed into a managed import or publish a replacement bundle', async t => {
+    const f = await receiverFixture(t), temp = await scratch(t), volume = await scratch(t), managed = await managerFixture(t);
+    const seed = await f.receive(temp); assert.ok(seed);
+    const fixed = path.join(temp, NATIVE_SEED_BUNDLE_FILENAME); await fs.unlink(fixed); await fs.writeFile(fixed, 'replacement', { mode: 0o400 });
+    assert.equal(await prepareReceivedNativeSeedVolume(managed.manager, seed, { expected: importPin, observed: importInspection,
+        async run(_launch, input, signal) { await importNativeSeedStream(input, volume, signal); assert.fail('replacement must fail'); },
+    }), false);
+    assert.deepEqual(await managed.manager.withSeed(seed.scope, async () => assert.fail('replacement published')), { attached: false });
+    assert.deepEqual(await fs.readdir(volume), []);
+    await discardReceivedNativeSeed(seed); assert.equal(await fs.readFile(fixed, 'utf8'), 'replacement');
+});
+
+
+test('pinned pnpm requiresBuild is derived from strict manifest lifecycle strings and indexed regular hook/binding members only', async t => {
+    const manifest = (scripts?: unknown) => JSON.stringify({ name: 'a', version: '1.2.3', ...(scripts === undefined ? {} : { scripts }) });
+    const examples: Array<{ manifest: string; extras?: Buffer[]; expected: boolean }> = [
+        { manifest: manifest(), expected: false },
+        { manifest: manifest(null), expected: false },
+        { manifest: manifest({ preinstall: '', install: '', postinstall: '', test: 'ordinary test' }), expected: false },
+        { manifest: manifest({ preinstall: 'harmless fixture' }), expected: true },
+        { manifest: manifest({ install: ' ' }), expected: true },
+        { manifest: manifest({ postinstall: 'harmless fixture' }), expected: true },
+        { manifest: manifest(), extras: [rawTarEntry('package/binding.gyp', '{}')], expected: true },
+        { manifest: manifest(), extras: [rawTarEntry('package/.hooks/run', 'harmless fixture')], expected: true },
+        { manifest: manifest(), extras: [rawTarEntry('package/.hooks/', '', { type: '5' }), rawTarEntry('package/nested/binding.gyp', '{}')], expected: false },
+    ];
+    for (const example of examples) {
+        const f = await replayArchiveFixture(t, rawArchive(rawTarEntry('package/package.json', example.manifest), ...(example.extras ?? [])));
+        assert.ok(await preparePublicPnpmReplay(f.directory, f.plan, f.artifact));
+        const raw = await fs.readFile(path.join(f.directory, PUBLIC_PNPM_SEED_FILENAME));
+        const input = await readPublicPnpmNativeInput(Readable.from([framedNativeInput(raw, f.artifact)]), await scratch(t), new AbortController().signal);
+        assert.equal(input.packages[input.plan.packages.findIndex(pkg => pkg.name === 'a')].requiresBuild, example.expected);
+    }
+    for (const scripts of [[], 'script', true, { postinstall: 42 }, { preinstall: ['command'] }, { test: null }]) {
+        const f = await replayArchiveFixture(t, rawArchive(rawTarEntry('package/package.json', manifest(scripts))));
+        assert.equal(await preparePublicPnpmReplay(f.directory, f.plan, f.artifact), null, 'nonstandard script shape must decline');
+    }
+});
+
+test('independent receiver refuses false/missing requiresBuild and implausible checkedAt even with repaired helper SHA256 receipt', async t => {
+    const f = await receiverFixture(t);
+    for (const mutate of [
+        (index: Record<string, unknown>) => { index.requiresBuild = false; },
+        (index: Record<string, unknown>) => { delete index.requiresBuild; },
+        ...[0, Date.now() - 3_600_000, Date.now() + 3_600_000, Date.now() + 0.5].map(checkedAt => (index: Record<string, unknown>) => {
+            (index.files as Record<string, { checkedAt: number }>)['package.json'].checkedAt = checkedAt;
+        }),
+    ]) {
+        const wire = changeNativeOutput(f.output, (receipt, frames) => {
+            const i = receipt.files.findIndex(file => file.path.startsWith('v10/index/'));
+            const index = JSON.parse(frames[i].toString('utf8')); assert.equal(index.requiresBuild, true);
+            mutate(index); frames[i] = Buffer.from(JSON.stringify(index)); receipt.files[i].bytes = frames[i].length; receipt.files[i].sha256 = hash(frames[i]);
+        });
+        const temp = await scratch(t); assert.equal(await f.receive(temp, wire), null); assert.deepEqual(await fs.readdir(temp), []);
+    }
+});
+
+test('bounded importer result is snapshotted before awaiting stream cleanup; late stdout/exit mutation cannot authorize or revoke it', async t => {
+    const f = await receiverFixture(t), temp = await scratch(t), seed = await f.receive(temp); assert.ok(seed);
+    for (const valid of [true, false]) {
+        const managed = await managerFixture(t), volume = await scratch(t);
+        let mutated = false;
+        const result = await prepareReceivedNativeSeedVolume(managed.manager, seed, { expected: importPin, observed: importInspection,
+            async run(launch, input, signal) {
+                const receipt = await importNativeSeedStream(input, volume, signal);
+                const good = Buffer.from(JSON.stringify(receipt) + '\n');
+                const stdout = Buffer.from(good); if (!valid) stdout[0] ^= 1;
+                const outcome = { image: launch.image, executableDigest: launch.executableDigest, daemonDigest: launch.daemonDigest, containerId: hash('fixture importer'),
+                    exitCode: valid ? 0 : 1, removed: valid, stdout };
+                queueMicrotask(() => queueMicrotask(() => { // after the run result, during awaited cleanup
+                    mutated = true; outcome.exitCode = valid ? 1 : 0; outcome.removed = !valid;
+                    if (valid) stdout[0] ^= 1; else good.copy(stdout);
+                }));
+                return outcome;
+            },
+        });
+        assert.equal(mutated, true); assert.equal(result, valid);
+        assert.equal((await managed.manager.withSeed(seed.scope, async () => true)).attached, valid);
+    }
 });

@@ -149,9 +149,13 @@ export interface InspectedPnpmReplayHelper extends TrustedPnpmReplayHelperPin {
     readonly strictResourceLimitsSupported: true;
 }
 
+const verifiedNativeContracts = new WeakSet<NetworklessPnpmReplayContract>();
+export function isVerifiedNativeReplayContract(contract: NetworklessPnpmReplayContract): boolean { return verifiedNativeContracts.has(contract); }
+
 export interface NetworklessPnpmReplayContract {
     readonly protocol: typeof PNPM_REPLAY_PROTOCOL;
     readonly image: string;
+    readonly helperExecutableDigest: string;
     readonly fixedCreateOptions: readonly string[];
     readonly fixedEntrypointArgs: readonly string[];
     readonly seedTarget: typeof PNPM_REPLAY_SEED_TARGET;
@@ -228,8 +232,10 @@ export function networklessPnpmReplayContract(prepared: PreparedPublicPnpmReplay
         'npm_config_fetch_timeout=10000', `npm_config_registry=${LOOPBACK_REGISTRY}`,
         PNPM_REPLAY_HELPER_PATH, `--protocol=${PNPM_REPLAY_PROTOCOL}`,
     ]);
-    return Object.freeze({ protocol: PNPM_REPLAY_PROTOCOL, image: `sha256:${expected.helperImageDigest}`, fixedCreateOptions, fixedEntrypointArgs,
+    const contract = Object.freeze({ protocol: PNPM_REPLAY_PROTOCOL, image: `sha256:${expected.helperImageDigest}`, helperExecutableDigest: expected.helperExecutableDigest, fixedCreateOptions, fixedEntrypointArgs,
         seedTarget: PNPM_REPLAY_SEED_TARGET, requiresVerifiedManagedVolume: true, noHelperMounts: true, requiresPhysicalAdmission: true,
         timeoutMs: TIMEOUT_MS, maxNativeStoreBytes: MAX_NATIVE_STORE_BYTES,
-        maxOutputBytes: MAX_NATIVE_STORE_BYTES + MAX_NATIVE_STORE_RECEIPT_BYTES + PNPM_NATIVE_STORE_MAGIC.length + 4, prepared });
+        maxOutputBytes: MAX_NATIVE_STORE_BYTES + MAX_NATIVE_STORE_RECEIPT_BYTES + PNPM_NATIVE_STORE_MAGIC.length + 4, prepared } as const);
+    verifiedNativeContracts.add(contract);
+    return contract;
 }

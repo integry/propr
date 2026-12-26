@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { loadPublicPnpmSeedPlan, type PublicPnpmSeedSource } from '../packages/core/src/agents/runtime/publicPnpmSeedPlan.js';
 import { createPublicPnpmSeedArtifact, PUBLIC_PNPM_SEED_FILENAME } from '../packages/core/src/agents/runtime/publicPnpmSeedArtifact.js';
@@ -37,7 +38,7 @@ function tarEntry(filename: string, value: string, mode: number): Buffer {
 }
 const tarballs = new Map(files.map(entry => [`${entry.name}@${entry.version}`, gzipSync(Buffer.concat([...entry.entries.map(row => tarEntry(row[0], row[1], row[2])), Buffer.alloc(1024)]))]));
 
-async function generate(root: string) {
+export async function syntheticNativeFixturePlan() {
     const manifest = Buffer.from(JSON.stringify({ packageManager: `pnpm@${version}`, dependencies: { [parent]: '1.0.0' } }));
     const lock = Buffer.from(JSON.stringify({ lockfileVersion: '9.0', settings: { autoInstallPeers: true, excludeLinksFromLockfile: false },
         importers: { '.': { dependencies: { [parent]: { specifier: '1.0.0', version: '1.0.0' } } } },
@@ -62,12 +63,16 @@ async function generate(root: string) {
     const result = await loadPublicPnpmSeedPlan({ octokit: { request } as unknown as PublicPnpmSeedSource['octokit'], owner: 'owner', repo: 'repo', repositoryId: 21,
         installationId: 42, expectedDefaultBranch: 'main', expectedBaseCommit: base, imageDigest: hash('synthetic runtime image'), credentialBoundary: hash('synthetic boundary'), managerVersion: version });
     assert.ok(result.eligible);
+    return result.plan;
+}
+async function generate(root: string) {
+    const plan = await syntheticNativeFixturePlan();
     const scratch = path.join(root, 'raw'); await mkdir(scratch, { mode: 0o700 });
-    const artifact = await createPublicPnpmSeedArtifact(scratch, result.plan, { async open(entry) {
+    const artifact = await createPublicPnpmSeedArtifact(scratch, plan, { async open(entry) {
         const bytes = tarballs.get(`${entry.name}@${entry.version}`); assert.ok(bytes);
         return { contentLength: bytes.length, chunks: (async function* () { yield bytes; })(), close() {} };
     } });
-    const prepared = await preparePublicPnpmReplay(scratch, result.plan, artifact); assert.ok(prepared);
+    const prepared = await preparePublicPnpmReplay(scratch, plan, artifact); assert.ok(prepared);
     const header = publicPnpmNativeInputHeader(prepared); assert.ok(header);
     await writeFile(path.join(root, 'input.bin'), Buffer.concat([header, await readFile(path.join(scratch, PUBLIC_PNPM_SEED_FILENAME))]), { mode: 0o600, flag: 'wx' });
     await writeFile(path.join(root, 'expected.json'), JSON.stringify(artifact), { mode: 0o600, flag: 'wx' });
@@ -102,7 +107,9 @@ async function verify(root: string) {
     assert.equal(seen.size, 7, 'exact 2 indexes and 5 regular tarball members; no script sentinel or unrelated data');
     console.log(`Verified complete native store receipt: ${seen.size} files, ${output.length} output bytes; 2 exact synthetic packages including scoped transitive dependency and executable file.`);
 }
-const [mode, root] = process.argv.slice(2);
-assert.ok(root && path.isAbsolute(root));
-assert.ok(mode === 'generate' || mode === 'verify');
-void (mode === 'generate' ? generate(root) : verify(root)).catch(error => { console.error(error); process.exitCode = 1; });
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+    const [mode, root] = process.argv.slice(2);
+    assert.ok(root && path.isAbsolute(root));
+    assert.ok(mode === 'generate' || mode === 'verify');
+    void (mode === 'generate' ? generate(root) : verify(root)).catch(error => { console.error(error); process.exitCode = 1; });
+}
