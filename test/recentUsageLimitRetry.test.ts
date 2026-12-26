@@ -261,3 +261,26 @@ test('an elapsed typed member reset retains its minimum delay when it is the fir
     assert.equal(usageLimitRetry(error)?.minimumRetryDelayMs, 15_000);
     assert.equal((await handlePoolFailure(error)).retries[0].delay, 15_000);
 });
+
+
+test('genuine wrapped and parenthetical direct provider limit messages retain their legacy retry path', async t => {
+    t.mock.method(Date, 'now', () => clock);
+    t.mock.method(Math, 'random', () => 0);
+    for (const message of [
+        'Agent execution failed: You have reached your usage limit. Try again later.',
+        "You've hit your usage limit (try again in an hour)",
+        'Task failed: The usage limit has been reached',
+        'Error: You’ve reached your usage limit: no credits remaining.',
+    ]) {
+        const error = new Error(message);
+        assert.ok(usageLimitRetry(error, true), message);
+        const result = await handlePoolFailure(error);
+        assert.equal(result.retries.length, 1, message);
+        assert.equal(result.retries[0].delay, 65 * 60_000);
+    }
+    for (const message of [
+        "You've hit your usage limit. Failed to authenticate: OAuth session expired",
+        "Agent execution failed: You've hit your usage limit. Execution aborted by user",
+        'Synthetic pool exhausted for \'fixture:smart\': codex:gpt (You have reached your usage limit)',
+    ]) assert.equal(usageLimitRetry(new Error(message), true), undefined, message);
+});

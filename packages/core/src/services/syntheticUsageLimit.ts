@@ -19,7 +19,7 @@ export interface UsageLimitRetry extends Pick<Error, 'name' | 'message'> {
 }
 
 const QUOTA_CODES = new Set(['usage_limit_reached', 'usage_limit_exceeded', 'quota_exceeded', 'insufficient_quota']);
-const KNOWN_LIMIT_LINE = /^(?:(?:you(?:'ve| have) hit your usage limit)|(?:(?:the |provider (?:subscription )?|claude(?: ai)? |codex |grok )?usage limit (?:has been )?(?:reached|exceeded))|(?:provider usage quota exceeded))(?:[.!]|$)/i;
+const KNOWN_LIMIT_LINE = /^(?:(?:you(?:['’]ve| have) (?:hit|reached) your usage limit)|(?:(?:the |provider (?:subscription )?|claude(?: ai)? |codex |grok )?usage limit (?:has been )?(?:reached|exceeded))|(?:provider usage quota exceeded))(?:[.!:]| \(|$)/i;
 const CONTRADICTORY_FAILURE = /failed to authenticate|authentication failed|oauth|unauthori[sz]ed|invalid (?:api[ -]?key|credentials)|session expired|\b401\b|\b403\b|connection (?:failed|reset)|timed out|\b(?:cancelled|canceled|aborted)\b/i;
 
 function validReset(value: unknown): number | undefined {
@@ -111,7 +111,7 @@ export function usageLimitProviderLabel(error: Pick<UsageLimitRetry, 'providers'
 export function directUsageLimitRetry(error: unknown, allowLegacyMessage = false): UsageLimitRetry | undefined {
   const value = error as (Error & { resetTimestamp?: unknown; minimumRetryDelayMs?: unknown; rawErrorMessage?: unknown }) | null;
   if (!value || typeof value.message !== 'string' || value.name === 'SyntheticPoolExhaustedError' || isSyntheticPoolFailureMessage(value.message)) return undefined;
-  const directLine = value.message.replace(/^Agent execution failed: |^Task failed: /, '');
+  const directLine = value.message.trim().replace(/^(?:Agent execution failed|Task failed|Error): /i, '');
   const legacy = allowLegacyMessage && directLine.length <= 4096 && !/[\r\n]/.test(directLine) && !CONTRADICTORY_FAILURE.test(directLine)
     && (KNOWN_LIMIT_LINE.test(directLine) || /^usage limit[.!]?$/i.test(directLine));
   if (value.name !== 'UsageLimitError' && !legacy) return undefined;
