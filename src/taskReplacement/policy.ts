@@ -1,3 +1,4 @@
+import { syntheticPoolHasQuotaRefusal } from '@propr/core/usage-limits';
 import { isDefaultRetryableError } from '@propr/core';
 import { DEFAULT_MAX_PROVIDER_REPLACEMENTS, parseMaxProviderReplacements } from '@propr/shared';
 
@@ -105,6 +106,7 @@ export function isTransientProviderError(error: unknown, terminationReason?: str
     const text = errorText(error).trim();
     const status = errorStatus(error, text);
     if (!text && status === undefined) return false;
+    if (syntheticPoolHasQuotaRefusal(error)) return false;
     if (status === 429 || NON_TRANSIENT_PROVIDER_PATTERNS.some(pattern => pattern.test(text))) return false;
     const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
     return isDefaultRetryableError({

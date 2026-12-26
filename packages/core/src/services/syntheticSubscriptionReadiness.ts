@@ -1,7 +1,7 @@
 import type { SyntheticModelMember, SyntheticUsageLimits } from '@propr/shared';
 import { SubscriptionUsageWaitError, type SubscriptionTelemetryState, type SyntheticMemberDiagnostic, type SyntheticUsageSnapshot, type SyntheticUsageSnapshotProvider, type SyntheticUsageWait } from './syntheticRoutingTypes.js';
 
-type UsageAdmission = { headroom: number; accountScope?: string } | { refusal: string; state?: SubscriptionTelemetryState };
+type UsageAdmission = { headroom: number; accountScope?: string } | { refusal: string; state?: SubscriptionTelemetryState; quota?: { resetTimestamp?: number } };
 
 export async function inspectSubscriptionLimits(
   member: Pick<SyntheticModelMember, 'directAgentAlias' | 'usageLimits'>,
@@ -20,28 +20,46 @@ export async function inspectSubscriptionLimits(
   }
   if (snapshot.directAgentAlias !== member.directAgentAlias) return { refusal: 'usage data belongs to another account', state: 'wrong_account' };
 
-  if (exactModel && snapshot.exhaustedModels?.some(scope => exhaustedScopeMatches(scope, exactModel))) return { refusal: 'model-specific usage cap reached' };
+  if (exactModel && snapshot.exhaustedModels?.some(scope => exhaustedScopeMatches(scope, exactModel))) return { refusal: 'model-specific usage cap reached', quota: {} };
   if (exactModel && !snapshot.accountScope) return { refusal: 'verified physical account identity unavailable', state: 'unknown' };
   const usage = assessSubscriptionWindows(limits, snapshot);
   return exactModel && 'headroom' in usage ? { ...usage, accountScope: snapshot.accountScope } : usage;
 }
 
+function futureResetTimestamp(reset: Date | undefined, now: number): number | undefined {
+  const seconds = reset instanceof Date ? Math.floor(reset.getTime() / 1000) : NaN;
+  return Number.isFinite(seconds) && seconds > now ? seconds : undefined;
+}
+
 export function assessSubscriptionWindows(limits: SyntheticUsageLimits, snapshot: SyntheticUsageSnapshot): UsageAdmission {
   const headrooms: number[] = [];
-  let missing: string | undefined;
-  for (const [window, max, percent] of [
-    ['session', limits.sessionMaxPercent, snapshot.sessionPercent],
-    ['weekly', limits.weeklyMaxPercent, snapshot.weeklyPercent],
+  let missing: string | undefined, refusal: string | undefined;
+  const resets: Array<number | undefined> = [];
+  const now = Math.floor(Date.now() / 1000);
+  for (const [window, max, percent, reset] of [
+    ['session', limits.sessionMaxPercent, snapshot.sessionPercent, snapshot.sessionResetsAt],
+    ['weekly', limits.weeklyMaxPercent, snapshot.weeklyPercent, snapshot.weeklyResetsAt],
   ] as const) {
     if (max === undefined) continue;
     if (percent === undefined) {
       missing ??= window;
       continue;
     }
-    if (percent >= max) return { refusal: window + ' usage cap reached' };
+    if (percent >= max) {
+      refusal ??= window + ' usage cap reached';
+      resets.push(futureResetTimestamp(reset, now));
+      continue;
+    }
     headrooms.push((max - percent) / max);
   }
-  // One measured refusal is decisive even if another window is missing.
+  // One measured refusal is decisive even if another window is missing. A
+  // member is ready only after *all* its exceeded windows reset; when a
+  // required observation/reset is missing or elapsed, use the hourly fallback.
+  if (refusal) {
+    const known = resets.filter((reset): reset is number => reset !== undefined);
+    const resetTimestamp = !missing && known.length === resets.length ? Math.max(...known) : undefined;
+    return { refusal, quota: { resetTimestamp } };
+  }
   if (missing) return { refusal: missing + ' usage is unavailable', state: 'unknown' };
   return { headroom: Math.min(...headrooms) };
 }

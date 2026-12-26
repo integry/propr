@@ -87,7 +87,7 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
     const { session, weekly, exhaustedModels } = accountUsageWindows(status, capturedAt);
     return {
       directAgentAlias: alias, capturedAt, sessionPercent: session?.percent, weeklyPercent: weekly?.percent,
-      sessionResetsAt: session?.resetsAt, ...(exhaustedModels.length ? { exhaustedModels } : {}),
+      sessionResetsAt: session?.resetsAt, ...(weekly?.resetsAt ? { weeklyResetsAt: weekly.resetsAt } : {}), ...(exhaustedModels.length ? { exhaustedModels } : {}),
     };
   }
 }

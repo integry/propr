@@ -1,3 +1,4 @@
+import { usageLimitRetry } from '@propr/core/usage-limits';
 import { stripStatusSlot } from '@propr/shared';
 import { startPRProcessingLockHeartbeat, releasePRProcessingLock } from './prProcessingLock.js';
 import { Job } from 'bullmq';
@@ -10,7 +11,7 @@ import { getRepoUrl } from '@propr/core';
 import type { MergeBaseIntoBranchOptions, MergeResult } from '@propr/core';
 import type { WorktreeInfo } from '@propr/core';
 import { ensureGitRepository } from '@propr/core';
-import { UsageLimitError, AgentRegistry } from '@propr/core';
+import { AgentRegistry } from '@propr/core';
 import type { MergeConflictJobData, JobResult } from '@propr/core';
 import { Redis } from 'ioredis';
 import { getDefaultModel, NoDefaultModelConfiguredError } from '@propr/core';
@@ -116,7 +117,7 @@ async function handleMergeJobError(error: Error, options: {
         }
     }
 
-    if (!(error instanceof UsageLimitError)) throw error;
+    if (!usageLimitRetry(error)) throw error;
     return { status: 'failed', reason: 'merge_conflict_resolution_failed' };
 }
 

@@ -190,7 +190,7 @@ test('a matching exhausted model window vetoes only the corresponding model, nev
   const req = { directAgentAlias: 'claude-one', usageLimits: { sessionMaxPercent: 100, weeklyMaxPercent: 100 } };
   const usage = { getSnapshot: async () => ({ directAgentAlias: 'claude-one', capturedAt: new Date(), accountScope: 'verified',
     sessionPercent: 40, weeklyPercent: 30, exhaustedModels: ['Sonnet'] }) };
-  assert.deepEqual(await inspectSubscriptionLimits(req, usage, 'brief', 'claude-sonnet-5-6'), { refusal: 'model-specific usage cap reached' });
+  assert.deepEqual(await inspectSubscriptionLimits(req, usage, 'brief', 'claude-sonnet-5-6'), { refusal: 'model-specific usage cap reached', quota: {} });
   assert.equal((await inspectSubscriptionLimits(req, usage, 'brief', 'claude-opus-5-6') as {headroom: number}).headroom, .6);
 });
 

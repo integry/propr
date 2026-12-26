@@ -11,6 +11,7 @@ import logger from '../utils/logger.js';
 import { confirmReviewAgent, fitAnalysis, revokedReviewPool, type PrepareAnalysis } from './syntheticAnalysisRequest.js';
 import { DEFAULT_OUTPUT_RESERVE_TOKENS } from './syntheticTaskTokens.js';
 import { SyntheticPoolExhaustedError, UnsupportedDotInvocationError, type RestrictedDotInvocation, type BeginSyntheticRoutingOptions, type SubscriptionTelemetryState, type SyntheticMemberDiagnostic, type SyntheticPhysicalSelection, type SyntheticRoutingServiceOptions, type SyntheticUsageSnapshotProvider, type SyntheticUsageWait } from './syntheticRoutingTypes.js';
+import type { MemberUsageLimit } from './syntheticUsageLimit.js';
 import { inspectSubscriptionLimits, assertSubscriptionTelemetryReady } from './syntheticSubscriptionReadiness.js';
 import { AliasSpecificAgentTankSnapshotProvider } from './syntheticUsageSnapshotProvider.js';
 import { AgentCapacityError, agentAliasHasCapacity } from '../agents/agentCapacity.js';
@@ -142,13 +143,13 @@ export class SyntheticRoutingService {
     usageWait: SyntheticUsageWait,
     groupType?: string,
   ): Promise<{ diagnostic: SyntheticMemberDiagnostic; eligible?: EligibleMember; exhaustedAccountKey?: string }> {
-    const reject = (reason: string, telemetryState?: SubscriptionTelemetryState) => ({
+    const reject = (reason: string, telemetryState?: SubscriptionTelemetryState, usageLimit?: MemberUsageLimit, disabled?: true) => ({
       diagnostic: { memberId: member.id, directAgentAlias: member.directAgentAlias, model: member.model, eligible: false, reason,
-        ...(telemetryState ? { telemetryState } : {}) },
+        ...(telemetryState ? { telemetryState } : {}), ...(usageLimit ? { usageLimit } : {}), ...(disabled ? { disabled } : {}) },
     });
-    if (!member.enabled) return reject('disabled');
-    if (session.attemptedMembers.has(member.id)) return reject(session.failureReason(member.id) ? `attempt failed: ${session.failureReason(member.id)}` : 'already attempted');
+    if (!member.enabled) return reject('disabled', undefined, undefined, true);
     const agent = this.getDirectAgent(member.directAgentAlias);
+    if (session.attemptedMembers.has(member.id)) return reject(session.failureReason(member.id) ? `attempt failed: ${session.failureReason(member.id)}` : 'already attempted', undefined, this.attemptedMemberUsageLimit(member, session, agent));
     if (!agent || !agent.config.enabled) return reject('direct agent unavailable or disabled');
     if (groupType && !matchesAccountMember(agent, member.model, member.id, groupType)) return reject('account identity or exact model changed');
     if (!session.isPhysicalAgentEligible(agent)) return reject('physical agent is ineligible for this routing session');
@@ -159,11 +160,18 @@ export class SyntheticRoutingService {
 
     if (groupType) return this.inspectNativeMember(member, agent, usageWait);
     const usage = await inspectSubscriptionLimits(member, this.usageProvider, usageWait);
-    if ('refusal' in usage) return reject(usage.refusal, usage.state);
+    if ('refusal' in usage) return reject(usage.refusal, usage.state, usage.quota && { provider: agent.config.type, resetTimestamp: usage.quota.resetTimestamp });
     return {
       diagnostic: { memberId: member.id, directAgentAlias: member.directAgentAlias, model: member.model, eligible: true, reason: 'eligible' },
       eligible: { member, agent, headroom: usage.headroom },
     };
+  }
+
+  /** A quota refusal from an earlier attempt is relevant only while that same member could still run. */
+  private attemptedMemberUsageLimit(member: SyntheticModelMember, session: SyntheticRoutingSession, agent: Agent | undefined): MemberUsageLimit | undefined {
+    const usage = session.failureUsageLimit(member.id, member.directAgentAlias, member.model, agent);
+    if (!usage || !agent || !session.isPhysicalAgentEligible(agent) || !antigravitySupportedModel(agent.config, member.model)) return undefined;
+    return session.requiredTokens <= getModelHardLimit(`${member.directAgentAlias}:${member.model}`) ? usage : undefined;
   }
 
   private async inspectNativeMember(member: SyntheticModelMember, agent: Agent, wait: SyntheticUsageWait) {

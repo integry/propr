@@ -156,7 +156,7 @@ test('exact Antigravity IDs win; a legacy agy fallback is isolated from a newly 
   exactAgy = 'supported';
   agent.id = 'main-2';
   hits.length = 0;
-  assert.deepEqual(await inspectSubscriptionLimits(member('antigravity'), reader), { refusal: 'session usage cap reached' });
+  assert.deepEqual(await inspectSubscriptionLimits(member('antigravity'), reader), { refusal: 'session usage cap reached', quota: { resetTimestamp: undefined } });
   assert.deepEqual(hits, ['POST /refresh/antigravity', 'GET /status/antigravity']);
   assert.ok('headroom' in await inspectSubscriptionLimits(member('agy'), reader));
   assert.equal((await reader.getSnapshot('agy'))?.sessionPercent, 3);

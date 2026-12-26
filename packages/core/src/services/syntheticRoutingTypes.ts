@@ -2,6 +2,8 @@ import { reservedAccountAlias, type AgentTankUsageWindow } from '@propr/shared';
 import type { Knex } from 'knex';
 import { DOT_AUTOMATION_REFUSAL, DOT_PLAYGROUND_REFUSAL, type SyntheticAgentConfig, type SyntheticUsageLimits } from '@propr/shared';
 import type { Agent, AgentExecutionResult, AnalysisResult } from '../agents/types.js';
+import { directUsageLimitRetry, earliestUsageLimit, type MemberUsageLimit, type UsageLimitRetry } from './syntheticUsageLimit.js';
+export { usageLimitProviderLabel, isSyntheticPoolFailureMessage, type UsageLimitRetry } from './syntheticUsageLimit.js';
 
 export interface SyntheticUsageSnapshot {
   directAgentAlias: string;
@@ -17,6 +19,8 @@ export interface SyntheticUsageSnapshot {
   weeklyPercent?: number;
   /** When the session window resets, from the countdown Agent Tank reported at `capturedAt`. */
   sessionResetsAt?: Date;
+  /** When the measured account-wide weekly window resets. */
+  weeklyResetsAt?: Date;
 }
 
 export type SubscriptionTelemetryState = 'fresh' | 'stale' | 'unknown' | 'error' | 'disabled' | 'wrong_account';
@@ -36,6 +40,10 @@ export interface SyntheticMemberDiagnostic {
   eligible: boolean;
   telemetryState?: SubscriptionTelemetryState;
   reason: string;
+  /** Deliberately disabled members do not participate in exhaustion. */
+  disabled?: true;
+  /** Verified quota refusal for this exact member. Missing means a different or unknown blocker. */
+  usageLimit?: Readonly<MemberUsageLimit>;
 }
 
 export interface SyntheticPhysicalSelection {
@@ -112,6 +120,7 @@ export interface SyntheticRoutingServiceOptions {
 }
 
 export class SyntheticPoolExhaustedError extends Error {
+  readonly usageLimitRetry?: Readonly<UsageLimitRetry>;
   constructor(
     public readonly virtualAgentAlias: string,
     public readonly virtualModel: string,
@@ -123,6 +132,16 @@ export class SyntheticPoolExhaustedError extends Error {
       : diagnostics.map(item => `${item.directAgentAlias}:${item.model} (${item.reason})`).join('; ');
     super(`${reservedAccountAlias(virtualAgentAlias) ? 'Provider account group unavailable' : 'Synthetic pool exhausted'} for '${virtualAgentAlias}:${virtualModel}' [call ${callId}]: ${details}`);
     this.name = 'SyntheticPoolExhaustedError';
+    const active = diagnostics.filter(item => !item.disabled);
+    // Native account groups have different pinning/admission semantics; only a
+    // genuine synthetic pool's exhausted eligible set is a quota retry.
+    if (!reservedAccountAlias(virtualAgentAlias) && active.length && active.every(item => !item.eligible && item.usageLimit)) {
+      const limits = active.map(item => item.usageLimit!);
+      const { resetTimestamp, minimumRetryDelayMs } = earliestUsageLimit(limits);
+      const rawErrorMessage = active.map(item => `${item.directAgentAlias}:${item.model} (usage limit reached)`).join('; ');
+      this.usageLimitRetry = Object.freeze({ name: 'UsageLimitError', message: this.message, rawErrorMessage, pool: true,
+        resetTimestamp, minimumRetryDelayMs, providers: Object.freeze([...new Set(limits.map(limit => limit.provider))]) });
+    }
   }
 
   /**
@@ -133,6 +152,21 @@ export class SyntheticPoolExhaustedError extends Error {
   providerCostUsd?: number;
   /** Physical attempts that ran in the analyze call this error ended; 0 means nothing was spent. */
   analysisAttempts?: number;
+}
+
+/** An exhausted pool can schedule a quota retry only from first-hand structured diagnostics. */
+export function syntheticUsageLimitRetry(error: unknown): Readonly<UsageLimitRetry> | undefined {
+  return error instanceof SyntheticPoolExhaustedError ? error.usageLimitRetry : undefined;
+}
+
+/** A mixed route with a real quota refusal must not be retried as a transient provider request. */
+export function syntheticPoolHasQuotaRefusal(error: unknown): boolean {
+  return error instanceof SyntheticPoolExhaustedError && error.diagnostics.some(item => !!item.usageLimit);
+}
+
+/** Shared job decision: never consult an aggregate's display text for quota evidence. */
+export function usageLimitRetry(error: unknown, allowLegacyDirectMessage = false): Readonly<UsageLimitRetry> | undefined {
+  return error instanceof SyntheticPoolExhaustedError ? error.usageLimitRetry : directUsageLimitRetry(error, allowLegacyDirectMessage);
 }
 
 /**

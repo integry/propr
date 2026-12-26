@@ -1,3 +1,4 @@
+import { usageLimitRetry } from '@propr/core/usage-limits';
 import { formatTaskTerminalReason } from '@propr/shared';
 /**
  * GitHub issue job processor - facade module that imports from issueJob/ subdirectory.
@@ -9,7 +10,7 @@ import { preClaimScope, skipLateClaim, startIssueProcessing, restoreIssueRateLim
 import { postCancellationNotice } from './errorHandlers.js';
 import {
   isBookkeepingCancellation, taskIntentIssueRef, isIssueClosureProtected, withdrawnIntentReason, updateWithdrawnIssueLabels, excludeWithdrawnIssue, retainClosureCleanup, releaseWithdrawalCleanup, db, associateSubmissionTask, findIssueSubmission, logger, TaskStates, ensureRepoCloned, getRepoUrl, ensureGitRepository,
-  UsageLimitError, resolveAgentTerminationReason, validateRepositoryInfo, addModelSpecificDelay, withRetry, retryConfigs, updatePlanIssueTaskId, runWithAgentAdmissionParent, parentScopeFromIssueBody
+  resolveAgentTerminationReason, validateRepositoryInfo, addModelSpecificDelay, withRetry, retryConfigs, updatePlanIssueTaskId, runWithAgentAdmissionParent, parentScopeFromIssueBody
 } from '@propr/core';
 import type { TaskStateData, TaskTerminalReason, IssueJobData, JobResult, WorktreeInfo, ClaudeCodeResponse, CommitResult, RepoValidationResult, RunCostGuard, IssuePublicationCheckpoint } from '@propr/core';
 import { issueRunCostCapDeps, issueRunCostCapTarget, withRunCostCap, type CommentOctokit } from './runCostCap.js';
@@ -274,8 +275,9 @@ async function handleIssueProcessingError(error: unknown, progress: {
     }
     return { status: 'cancelled', reason: latest.terminalReason };
   }
-  if (error instanceof UsageLimitError) {
-    await handleUsageLimitError(error, job, issueRef, {
+  const retry = usageLimitRetry(error);
+  if (retry) {
+    await handleUsageLimitError(retry, job, issueRef, {
       octokit, correlatedLogger, stateManager, taskId,
       AI_PROCESSING_TAG: context.processingLabelPending ? undefined : AI_PROCESSING_TAG, AI_WAITING_TAG, waitForRateLimit: context.lifecycle?.waitForRateLimit
     });
