@@ -6,6 +6,7 @@
  * this preflight is not a native store or extraction authorization.
  */
 import { gunzipSync } from 'node:zlib';
+import { createHash } from 'node:crypto';
 import { isPair, isScalar, parseDocument, visit } from 'yaml';
 import type { PublicPnpmSeedPackage } from './publicPnpmSeedPlan.js';
 
@@ -31,7 +32,8 @@ export interface PublicPnpmArchiveInspection {
     files: number;
     paths: number; // includes every implicit parent directory
 }
-interface ArchiveLimits { maxInflatedBytes: number; maxEntries: number; maxPaths: number }
+interface ArchiveLimits { maxInflatedBytes: number; maxEntries: number; maxPaths: number;
+    inspectFile?: (relativePath: string, mode: number, size: number, integrity: string) => void }
 
 function field(buffer: Buffer): string {
     const end = buffer.indexOf(0);
@@ -67,7 +69,7 @@ function safePath(header: Buffer, directory: boolean): string {
     return full;
 }
 
-interface ArchiveEntry { pathname: string; directory: boolean; size: number }
+interface ArchiveEntry { pathname: string; directory: boolean; size: number; mode: number }
 function parseHeader(header: Buffer): ArchiveEntry {
     requireArchive(header.subarray(257, 263).equals(Buffer.from('ustar\0')) && header.subarray(263, 265).equals(Buffer.from('00')));
     let checksum = 0;
@@ -75,7 +77,8 @@ function parseHeader(header: Buffer): ArchiveEntry {
     requireArchive(octal(header.subarray(148, 156)) === checksum);
     const type = header[156];
     requireArchive(type === 0 || type === 48 || type === 53);
-    requireArchive(field(header.subarray(157, 257)) === '' && octal(header.subarray(100, 108)) <= 0o777);
+    const mode = octal(header.subarray(100, 108));
+    requireArchive(field(header.subarray(157, 257)) === '' && mode <= 0o777);
     // Regular files/directories cannot declare a device or private tar extension.
     for (const device of [header.subarray(329, 337), header.subarray(337, 345)]) {
         if (device.some(byte => byte !== 0 && byte !== 32)) requireArchive(octal(device) === 0);
@@ -85,7 +88,7 @@ function parseHeader(header: Buffer): ArchiveEntry {
     octal(header.subarray(108, 116)); octal(header.subarray(116, 124)); octal(header.subarray(136, 148));
     const size = octal(header.subarray(124, 136)), directory = type === 53;
     requireArchive(!directory || size === 0);
-    return { pathname: safePath(header, directory), directory, size };
+    return { pathname: safePath(header, directory), directory, size, mode };
 }
 
 type EntryKind = 'implicit' | 'directory' | 'file';
@@ -163,6 +166,8 @@ function inspectUstar(archive: Buffer, entry: PublicPnpmSeedPackage, limits: Arc
         if (!current.directory) {
             files++;
             fileBytes += current.size;
+            if (limits.inspectFile) limits.inspectFile(current.pathname.slice('package/'.length), current.mode, current.size,
+                `sha512-${createHash('sha512').update(archive.subarray(offset, offset + current.size)).digest('base64')}`);
             if (current.pathname === 'package/package.json') {
                 requireArchive(!foundManifest);
                 verifyPackageManifest(archive.subarray(offset, offset + current.size), entry);
