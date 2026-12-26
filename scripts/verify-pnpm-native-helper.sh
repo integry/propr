@@ -20,7 +20,7 @@ if [[ -z "$node_bin" || -z "$docker_bin" || ! -x "$root/node_modules/.bin/esbuil
 work="$(mktemp -d)"
 chmod 700 "$work"
 mkdir -m 700 "$work/docker" "$work/context" "$work/fixture"
-image=''; import_image=''; container=''; preexisting=''
+image=''; import_image=''; consumer_image=''; container=''; preexisting=''
 fixture_id="$(basename "$work")"
 docker_local() { env -i PATH=/usr/bin:/bin HOME="$work/docker" DOCKER_CONFIG="$work/docker" DOCKER_BUILDKIT=0 "$docker_bin" --host unix:///var/run/docker.sock "$@"; }
 remove_container() {
@@ -30,9 +30,16 @@ cleanup() {
   local result=$?
   trap - EXIT
   if ! remove_container; then echo 'Exact fixture container cleanup failed.' >&2; result=1; fi
+  if [[ -z "$consumer_image" && -f "$work/consumer-image-id" ]]; then consumer_image="$(cat "$work/consumer-image-id")"; fi
+  if [[ "$consumer_image" =~ ^sha256:[0-9a-f]{64}$ && "$consumer_image" != "$base" ]] && ! grep -Fxq "$consumer_image" <<< "$preexisting"; then
+    if [[ "$(docker_local image inspect --format '{{index .Config.Labels "propr.replay-fixture"}}' "$consumer_image")" == "$fixture_id" ]] && docker_local image rm "$consumer_image" >/dev/null; then echo 'Exact newly built untagged consumer image removed.'; else echo 'Exact consumer image cleanup failed.' >&2; result=1; fi
+  fi
   if [[ -z "$image" && -f "$work/image-id" ]]; then image="$(cat "$work/image-id")"; fi
   if [[ "$image" =~ ^sha256:[0-9a-f]{64}$ && "$image" != "$base" ]] && ! grep -Fxq "$image" <<< "$preexisting"; then
-    if [[ "$(docker_local image inspect --format '{{index .Config.Labels "propr.replay-fixture"}}' "$image")" == "$fixture_id" ]] && docker_local image rm "$image" >/dev/null; then echo 'Exact newly built untagged helper image removed.'; else echo 'Exact fixture image cleanup failed.' >&2; result=1; fi
+    local remaining_images
+    if ! remaining_images="$(docker_local image ls -aq --no-trunc)"; then echo 'Exact fixture image inventory unavailable.' >&2; result=1
+    elif ! grep -Fxq "$image" <<< "$remaining_images"; then echo 'Exact helper image already absent after consumer removal.'
+    elif [[ "$(docker_local image inspect --format '{{index .Config.Labels "propr.replay-fixture"}}' "$image")" == "$fixture_id" ]] && docker_local image rm "$image" >/dev/null; then echo 'Exact newly built untagged helper image removed.'; else echo 'Exact fixture image cleanup failed.' >&2; result=1; fi
   fi
   if [[ -z "$import_image" && -f "$work/import-image-id" ]]; then import_image="$(cat "$work/import-image-id")"; fi
   if [[ "$import_image" =~ ^sha256:[0-9a-f]{64}$ && "$import_image" != "$base" ]] && ! grep -Fxq "$import_image" <<< "$preexisting"; then
@@ -106,5 +113,13 @@ if [[ "${PROPR_PNPM_NATIVE_VOLUME_ACCEPTANCE:-}" == 1 ]]; then
   import_image="$(cat "$work/import-image-id")"
   [[ "$import_image" =~ ^sha256:[0-9a-f]{64}$ && "$import_image" != "$base" && "$(docker_local image inspect --format '{{.Id}}|{{.Architecture}}' "$import_image")" == "$import_image|amd64" ]]
   printf 'Fixture importer image: %s; executable SHA256: %s\n' "$import_image" "$importer_digest"
-  (cd "$root" && "$node_bin" --import tsx scripts/pnpm-native-volume-fixture.ts "$work/fixture" "$docker_bin" "$work/docker" "$image" "$helper_digest" "$helper_container" "$daemon_digest" "$import_image" "$importer_digest")
+  if [[ "${PROPR_PNPM_NATIVE_CONSUMER_ACCEPTANCE:-}" == 1 ]]; then
+    mkdir -m 700 "$work/consumer-context"
+    printf 'FROM %s\nUSER 0:0\nCOPY propr-pnpm-seed-consumer.cjs /opt/propr/propr-pnpm-seed-consumer.cjs\nRUN chown 0:0 /opt/propr/propr-pnpm-seed-consumer.cjs && chmod 0444 /opt/propr/propr-pnpm-seed-consumer.cjs\nUSER 1000:1000\n' "$image" > "$work/consumer-context/Dockerfile"
+    cp "$script_dir/propr-pnpm-seed-consumer.cjs" "$work/consumer-context/"
+    docker_local build --network none --pull=false --no-cache --force-rm --label "propr.replay-fixture=$fixture_id" --iidfile "$work/consumer-image-id" "$work/consumer-context"
+    consumer_image="$(cat "$work/consumer-image-id")"
+    [[ "$consumer_image" =~ ^sha256:[0-9a-f]{64}$ && "$consumer_image" != "$base" && "$(docker_local image inspect --format '{{.Id}}|{{.Architecture}}' "$consumer_image")" == "$consumer_image|amd64" ]]
+  fi
+  (cd "$root" && "$node_bin" --import tsx scripts/pnpm-native-volume-fixture.ts "$work/fixture" "$docker_bin" "$work/docker" "$image" "$helper_digest" "$helper_container" "$daemon_digest" "$import_image" "$importer_digest" "$consumer_image")
 fi
