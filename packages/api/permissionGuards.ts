@@ -7,6 +7,11 @@ export const requireManageAgents = requirePermission('instance.manage_agents');
 export const requireManageMembers = requirePermission('instance.manage_members');
 export const requireManageRuntime = requirePermission('instance.manage_runtime');
 
+export const requireHumanBrowserSession: RequestHandler = (req, res, next) => {
+    if (req.authenticationMethod === 'session' && req.isAuthenticated?.() && req.user?.id) { next(); return; }
+    res.status(403).json({ error: 'An authenticated browser session is required.' });
+};
+
 export const DEMO_LIVE_DATA_UNAVAILABLE_CODE = 'DEMO_MODE_LIVE_DATA_UNAVAILABLE';
 
 /**

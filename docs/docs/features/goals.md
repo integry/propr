@@ -173,7 +173,7 @@ For direct implementation, ProPR prepares the branch and opens the draft PR befo
 {"checkpointReady":true,"message":"feat(example): implement the next coherent change","summary":"Describe the completed work."}
 ```
 
-Optional `include` and `exclude` arrays select repository-relative files. ProPR validates, commits, pushes, and records the checkpoint, then resumes the conversation with acknowledgement. The agent must leave Git operations and PR creation to ProPR.
+Optional `include` and `exclude` arrays select repository-relative files. ProPR validates, commits, pushes, and records the checkpoint, then resumes the conversation with acknowledgement. A rename reported by Git is one logical change: including either old or new path selects both, while excluding either leaves the whole rename out. Conflicting include and exclude choices on the same rename are rejected. If Git reports an unstaged move as a separate deletion and addition, list both paths to checkpoint both changes. The agent must leave Git operations and PR creation to ProPR.
 
 ## Continuing a finished goal
 

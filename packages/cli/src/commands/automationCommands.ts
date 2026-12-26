@@ -12,6 +12,7 @@
  */
 
 import { Command } from "commander";
+import { identifierArgument } from "../utils/identifierArguments.js";
 import { TERMINAL_AUTOMATION_RUN_STATES, type AutomationRunState } from "@propr/shared";
 import { ApiError } from "../api/errors.js";
 import { GoalMutationUncertainError, resolveIdempotencyKey } from "../api/goals.js";
@@ -490,7 +491,8 @@ Examples:
     });
 
   automation
-    .command("show <id>")
+    .command("show")
+    .addArgument(identifierArgument("<id>"))
     .description("Show an automation's prompt, schedule, event triggers, autonomy and repositories")
     .option("-j, --json", "Output the version 1 automation JSON document")
     .action(async (id: string, options: { json?: boolean }) => {
@@ -507,7 +509,8 @@ Examples:
     });
 
   automation
-    .command("run <id>")
+    .command("run")
+    .addArgument(identifierArgument("<id>"))
     .description("Trigger a run of an automation (idempotent with --idempotency-key)")
     .option("--idempotency-key <key>", "Reuse a key to retry this trigger without creating a second run (default: a new cli-<uuid>)")
     .option("--source <label>", "Free-form label recorded with the run (e.g. github-actions)")
@@ -607,7 +610,8 @@ GitHub Actions example:
     });
 
   automation
-    .command("runs <id>")
+    .command("runs")
+    .addArgument(identifierArgument("<id>"))
     .description("List an automation's runs, newest first")
     .option("-l, --limit <limit>", "Page size (1-200)", "20")
     .option("--offset <offset>", "Number of runs to skip")
@@ -643,7 +647,8 @@ GitHub Actions example:
     });
 
   automation
-    .command("report <runId>")
+    .command("report")
+    .addArgument(identifierArgument("<runId>"))
     .description("Print a run's report Markdown to stdout (metadata goes to stderr)")
     .option("-j, --json", "Output the version 1 automation-run JSON document")
     .addHelpText("after", `
@@ -680,7 +685,8 @@ Exits 1 when the run has no report yet.
     description: string,
     perform: (runId: string, options: { note?: string }) => Promise<AutomationRun>,
   ): Command => automation
-    .command(`${action} <runId>`)
+    .command(action)
+    .addArgument(identifierArgument("<runId>"))
     .description(description)
     .option("-j, --json", "Output the version 1 automation-run JSON document")
     .action(async (runId: string, options: { note?: string; json?: boolean }) => {

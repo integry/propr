@@ -837,15 +837,26 @@ test('v2 graph and replay blueprint retain validated root/snapshot edges and onl
     assert.ok(prepared);
     assert.deepEqual(JSON.parse(prepared.manifestJson), { name: 'propr-public-pnpm-replay', version: '1.0.0', private: true, packageManager: `pnpm@${version}`, dependencies: { a: '^1.2.0' } });
     const lock = parse(prepared.lockYaml);
-    assert.equal(lock.lockfileVersion, '9.0');
-    assert.deepEqual(lock.settings, { autoInstallPeers: true, excludeLinksFromLockfile: false });
-    assert.deepEqual(lock.importers['.'].dependencies, { a: { specifier: '^1.2.0', version: '1.2.3' } });
-    assert.equal(lock.packages['@scope/b@2.1.0'].hasBin, true);
-    assert.equal(lock.packages['@scope/b@2.1.0'].resolution.tarball, 'http://127.0.0.1:17381/@scope/b/-/b-2.1.0.tgz');
-    assert.equal(lock.packages['a@1.2.3'].resolution.integrity, integrity(tarballs.get('a@1.2.3')!));
-    assert.deepEqual(lock.snapshots['a@1.2.3'], { dependencies: { '@scope/b': '2.1.0' } });
+    assert.deepEqual(lock, {
+        lockfileVersion: '9.0',
+        settings: { autoInstallPeers: true, excludeLinksFromLockfile: false },
+        importers: { '.': { dependencies: { a: { specifier: '^1.2.0', version: '1.2.3' } } } },
+        packages: {
+            '@scope/b@2.1.0': { hasBin: true, resolution: {
+                integrity: integrity(tarballs.get('@scope/b@2.1.0')!),
+                tarball: 'http://127.0.0.1:17381/@scope/b/-/b-2.1.0.tgz',
+            } },
+            'a@1.2.3': { resolution: {
+                integrity: integrity(tarballs.get('a@1.2.3')!),
+                tarball: 'http://127.0.0.1:17381/a/-/a-1.2.3.tgz',
+            } },
+        },
+        snapshots: { '@scope/b@2.1.0': {}, 'a@1.2.3': { dependencies: { '@scope/b': '2.1.0' } } },
+    });
+    for (const key of ['@scope/b@2.1.0', 'a@1.2.3'] as const) {
+        assert.equal(new URL(lock.packages[key].resolution.tarball).origin, 'http://127.0.0.1:17381');
+    }
     assert.equal(prepared.manifestJson.includes(privateMarker), false);
-    assert.equal(prepared.lockYaml.includes('registry.npmjs.org'), false);
     assert.equal(prepared.entries, 2);
     assert.equal(prepared.files, 2);
     assert.equal(prepared.paths, 4, 'implicit package directories count toward bounds');

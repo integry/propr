@@ -26,14 +26,18 @@ export function normalizeSummaryPath(pathValue: string): string {
 }
 
 export function resolveExpectedSummaryPath(pathValue: string, expectedPaths: string[]): string | null {
+  // Git paths may contain literal backslashes and leading/trailing whitespace.
+  // Match exact names before accommodating an agent's workspace path spelling.
+  if (expectedPaths.includes(pathValue)) return pathValue;
   const normalizedPath = normalizeSummaryPath(pathValue);
+  if (!normalizedPath) return null;
   const normalizedExpected = expectedPaths.map(expectedPath => ({
     original: expectedPath,
     normalized: normalizeSummaryPath(expectedPath)
-  }));
+  })).filter(expected => expected.normalized.length > 0);
 
-  const exact = normalizedExpected.find(expected => expected.normalized === normalizedPath);
-  if (exact) return exact.original;
+  const exact = normalizedExpected.filter(expected => expected.normalized === normalizedPath);
+  if (exact.length > 0) return exact.length === 1 ? exact[0].original : null;
 
   const suffixMatches = normalizedExpected.filter(expected =>
     normalizedPath.endsWith(`/${expected.normalized}`)

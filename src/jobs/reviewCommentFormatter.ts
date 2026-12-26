@@ -12,7 +12,7 @@ import type { OmittedCoverage } from './epicCoverageOmissions.js';
  */
 
 import { getModelName, type AnalysisResult } from '@propr/core';
-import { readDotReviewExecution } from '@propr/shared';
+import { githubTaskNavigation, readDotReviewExecution } from '@propr/shared';
 import { CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE, DOT_REVIEW_UNCLAIMED_MESSAGE, formatFixCommand, isClaudeLoginExpiredFailure } from '@propr/shared';
 import { stripUpstreamPageTitles } from './upstreamPageTitle.js';
 import type { ReviewAssignment } from './prReviewRunner.js';
@@ -197,6 +197,13 @@ function formatReviewModelDetails(requested: string, result: AnalysisResult): st
     return `* **Requested model:** ${modelDisplayName}\n* **Worker-reported model:** ${model}\n* **Reasoning effort:** ${reasoningEffort ?? 'Not reported'}\n`;
 }
 
+/** Keep the review title at byte 0 for the structured review parser. The
+ * badge is directly below it; the text fallback stays in Review Details. */
+function reviewNavigation(taskUrl: string | undefined): { header: string; details: string } {
+    const navigation = githubTaskNavigation(taskUrl, 'View Task', 'review');
+    return navigation ? { header: `${navigation.badge}\n\n`, details: `\n${navigation.text}` } : { header: '', details: '' };
+}
+
 export function buildReviewComment(
     assignment: ReviewAssignment,
     analysisResult: AnalysisResult,
@@ -236,7 +243,8 @@ export function buildReviewComment(
         firstSuggestionNumber: options.firstSuggestionNumber,
         changedFilePaths: options.changedFilePaths,
     });
-    let comment = `## 🔍 AI Code Review — ${label}\n\n`;
+    const navigation = reviewNavigation(taskUrl);
+    let comment = `## 🔍 AI Code Review — ${label}\n\n${navigation.header}`;
     comment += publicResponse ?? `⚠️ **Review output was invalid.** ${describeInvalidReviewOutput(sanitizedResponse)}`;
 
     // --- Review Details ---
@@ -263,9 +271,7 @@ export function buildReviewComment(
     if (options.repositoryAccess) {
         comment += `* **Repository access:** ${describeRepositoryAccess(options.repositoryAccess)}\n`;
     }
-    if (taskUrl) {
-        comment += `\n[View Task](${taskUrl})`;
-    }
+    comment += navigation.details;
     comment += coverageLimitations(options.subReviewCoverage);
     if (omittedDiffFiles.length > 0) {
         comment += formatOmittedDiffFilesForComment(omittedDiffFiles, omissionReasons);

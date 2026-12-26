@@ -6,6 +6,7 @@
  */
 
 import { Command } from "commander";
+import { identifierArgument } from "../utils/identifierArguments.js";
 import { openAsBlob } from "node:fs";
 import { basename, extname } from "node:path";
 import {
@@ -35,6 +36,7 @@ export function formatStatus(status: PlanStatus): string {
     review: "Review",
     generating: "Generating",
     refining: "Refining",
+    executing: "Executing",
     executed: "Executed",
     approved: "Approved",
     merged: "Merged",
@@ -273,7 +275,7 @@ Examples:
   $ propr plan import --file epic.md --wait  # Import an existing plan
   $ propr plan get abc123                    # View plan details
   $ propr plan generate abc123 --wait        # Trigger generation for existing draft
-  $ propr plan finalize abc123               # Create GitHub issues from plan
+  $ propr plan finalize abc123               # Start publishing GitHub issues
   $ propr plan issues abc123                 # List plan issues
   $ propr plan delete abc123                 # Delete a plan
   $ propr plan abort abc123                  # Abort generation
@@ -396,7 +398,8 @@ Examples:
 
   // plan get
   plan
-    .command("get <draft-id>")
+    .command("get")
+    .addArgument(identifierArgument("<draft-id>"))
     .alias("show")
     .description("Get detailed information about a specific plan, including what it has cost so far")
     .option("-j, --json", "Output as JSON for programmatic use")
@@ -446,7 +449,8 @@ Examples:
 
   // plan delete
   plan
-    .command("delete <draft-id>")
+    .command("delete")
+    .addArgument(identifierArgument("<draft-id>"))
     .description("Delete a plan from the system permanently")
     .option("-f, --force", "Skip confirmation prompt")
     .addHelpText("after", `
@@ -512,7 +516,8 @@ Examples:
 
   // plan abort
   plan
-    .command("abort <draft-id>")
+    .command("abort")
+    .addArgument(identifierArgument("<draft-id>"))
     .description("Abort ongoing LLM generation for a plan (only works for generating/refining plans)")
     .addHelpText("after", `
 Argument:
@@ -582,7 +587,8 @@ Example:
 
   // plan generate
   plan
-    .command("generate <draft-id>")
+    .command("generate")
+    .addArgument(identifierArgument("<draft-id>"))
     .description("Trigger plan generation for an existing draft")
     .option("-w, --wait", "Wait for generation to complete")
     .addHelpText("after", `
@@ -645,30 +651,48 @@ Examples:
 
   // plan finalize
   plan
-    .command("finalize <draft-id>")
+    .command("finalize")
+    .addArgument(identifierArgument("<draft-id>"))
     .description("Finalize a plan by creating GitHub issues from its items")
     .option("-j, --json", "Output as JSON for programmatic use")
     .addHelpText("after", `
 Argument:
   draft-id    The unique identifier of the plan to finalize
 
-Example:
+Publication runs in the background; a successful exit means the request was accepted.
+
+Examples:
   $ propr plan finalize abc123-def456
+  $ propr plan get abc123-def456       # Check publication status
+  $ propr plan issues abc123-def456    # See published issues
 `)
     .action(async (draftId: string, options: { json?: boolean }) => {
       try {
-        console.log(`Finalizing plan ${draftId}...`);
+        if (!options.json) console.log(`Finalizing plan ${draftId}...`);
         const result = await finalizePlan(draftId);
+        if (result?.success !== true) {
+          throw new Error(typeof result?.message === "string" && result.message ? result.message : "Plan finalization was not accepted by the server.");
+        }
 
         if (printOutput(result, options.json ?? false)) {
           return;
         }
 
-        if (result.alreadyExecuted) {
+        // The current API acknowledges admission before any issue is created.
+        // Only a legacy response explicitly confirming an issue count or an
+        // already-finalized no-op can report synchronous completion.
+        if (result.status === "executing") {
+          console.log("Plan publishing started in the background. Issue creation is not confirmed yet.");
+        } else if (result.alreadyExecuted === true) {
           console.log("Plan was already finalized.");
-        } else {
+          return;
+        } else if (typeof result.issuesCreated === "number" && Number.isSafeInteger(result.issuesCreated) && result.issuesCreated >= 0) {
           console.log(`Created ${result.issuesCreated} GitHub issue(s).`);
+          return;
+        } else {
+          console.log("Plan finalization request accepted. Issue creation is not confirmed.");
         }
+        console.log(`Use 'propr plan get ${draftId}' to check status and 'propr plan issues ${draftId}' to see published issues.`);
       } catch (error) {
         presentApiError(error, {
           forbiddenMessage: "Error: Access denied. You do not have permission to finalize this plan.",
@@ -680,7 +704,8 @@ Example:
 
   // plan issues
   plan
-    .command("issues <draft-id>")
+    .command("issues")
+    .addArgument(identifierArgument("<draft-id>"))
     .description("List GitHub issues created from a plan")
     .option("-j, --json", "Output as JSON for programmatic use")
     .addHelpText("after", `

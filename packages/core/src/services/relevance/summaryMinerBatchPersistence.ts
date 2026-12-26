@@ -16,6 +16,7 @@ interface SaveBatchSummariesOptions {
   summaries: SummaryResult[];
   modelUsed: string;
   branch: string;
+  checkCancelled?: () => Promise<void>;
 }
 
 export async function saveBatchSummaries(options: SaveBatchSummariesOptions): Promise<void> {
@@ -26,6 +27,7 @@ export async function saveBatchSummaries(options: SaveBatchSummariesOptions): Pr
     const summary = summaryMap.get(file.path);
     if (!summary) continue;
 
+    await options.checkCancelled?.();
     await db('file_summaries')
       .insert({
         path: `${fullName}/${file.path}`,

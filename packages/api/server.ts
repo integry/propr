@@ -1,3 +1,4 @@
+import { createRepositoryImageControllerHandler } from './routes/repositoryImageControllerRoutes.js';
 import { checkApiQueueLayouts } from '@propr/core';
 import { once } from 'node:events';
 import { createScopedTokenPreflightRoute } from './routes/scopedTokenPreflightRoutes.js';
@@ -368,6 +369,9 @@ app.use(bodyParserErrorHandler);
 // Register demo read-only protection before routes so future mutating /api routes,
 // including auth-adjacent endpoints, cannot bypass it by ordering.
 app.use('/api', demoModeReadOnlyMiddleware);
+
+// Narrow pre-member route: independent controller body signature is mandatory.
+app.post('/api/agent-runtime/repository-image-controller', createOperatorRequestRateLimiter(), createRepositoryImageControllerHandler({ demo: () => demoMode }));
 
 const socketAuthMiddleware = setupAuth(app, demoMode);
 

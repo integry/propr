@@ -21,3 +21,18 @@ test('sanitizeErrorMessage redacts standalone GitHub tokens', () => {
     assert.ok(!sanitized.includes('ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn'));
     assert.ok(sanitized.includes('[REDACTED_GITHUB_TOKEN]'));
 });
+
+
+test('sanitizeErrorMessage preserves the truncation suffix without splitting an emoji', () => {
+    const prefix = 'Error: ' + 'x'.repeat(492);
+    assert.equal(prefix.length, 499);
+    assert.equal(sanitizeErrorMessage(`${prefix}🙂 more`), `${prefix}... [truncated]`);
+    const fittingPair = `${prefix.slice(0, -1)}🙂`;
+    assert.equal(fittingPair.length, 500);
+    assert.equal(sanitizeErrorMessage(`${fittingPair} more`), `${fittingPair}... [truncated]`);
+    assert.equal(sanitizeErrorMessage(fittingPair), fittingPair);
+    assert.equal(sanitizeErrorMessage('修正🙂詳細', 3), '修正... [truncated]');
+    assert.equal(sanitizeErrorMessage('修正🙂詳細', 4), '修正🙂... [truncated]');
+    assert.equal(sanitizeErrorMessage(undefined), 'Unknown error');
+    assert.equal(sanitizeErrorMessage('<html>Not Found</html>', 3), 'GitHub API resource not found (404)');
+});
