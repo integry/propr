@@ -50,11 +50,12 @@ export async function identifyStaleFiles<T extends GitFileInfo>(
   return { filesToProcess, filesToDelete };
 }
 
-export async function deleteFileSummaries(paths: string[], branch: string): Promise<void> {
+export async function deleteFileSummaries(paths: string[], branch: string, checkCancelled?: () => Promise<void>): Promise<void> {
   if (paths.length === 0) return;
 
   const CHUNK_SIZE = 500;
   for (let i = 0; i < paths.length; i += CHUNK_SIZE) {
+    await checkCancelled?.();
     const chunk = paths.slice(i, i + CHUNK_SIZE);
     await db('file_summaries')
       .whereIn('path', chunk)

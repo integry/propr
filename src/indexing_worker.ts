@@ -9,7 +9,7 @@ import { runWithNetworkPolicy } from './jobs/networkEgress.js';
 import { enforceInstanceNetworkPolicyOutsideRuns } from './jobs/networkEgressSafetyNet.js';
 import { generateCorrelationId } from '@propr/core';
 import { db } from '@propr/core';
-import { indexRepo, updateRepositoryStatus, resolveIndexingRevision } from '@propr/core';
+import { indexRepo, finishRepositoryIndexing, isIndexingCancelled, resolveIndexingRevision } from '@propr/core';
 import { loadSummarizationSettings, loadMonitoredReposRaw } from '@propr/core';
 import type { RepoToMonitor } from '@propr/core';
 import { ensureRepoCloned, getRepoUrl, getAuthenticatedOctokit, fetchLatestChanges } from '@propr/core';
@@ -376,7 +376,9 @@ async function startIndexingWorkerService(options: IndexingWorkerOptions = {}): 
                 'Indexing job failed, marking repository as failed'
             );
             try {
-                await updateRepositoryStatus(job.data.repository, 'failed', branch);
+                if (!await isIndexingCancelled(job.data.repository, branch)) {
+                    await finishRepositoryIndexing(job.data.repository, 'failed', branch);
+                }
             } catch (updateError) {
                 logger.error(
                     { repository: job.data.repository, branch, error: (updateError as Error).message },

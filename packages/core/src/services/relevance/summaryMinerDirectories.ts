@@ -7,6 +7,7 @@ import type { Logger } from 'pino';
 import { Agent } from '../../agents/types.js';
 import { db } from '../../db/connection.js';
 import { startDirectoryPhase, updateDirectoryProgress, publishProgress, isIndexingCancelled } from './indexingCancellation.js';
+import { throwIfIndexingCancelled } from './summaryMinerCancellation.js';
 import { getModelHardLimit } from '../../config/modelLimits.js';
 import { SyntheticAgent } from '../../agents/SyntheticAgent.js';
 import { AgentRegistry } from '../../agents/AgentRegistry.js';
@@ -62,6 +63,7 @@ interface DirectoryAggregationState {
 
 interface ProcessDepthOptions {
   dirsAtDepth: string[];
+  directories: ReadonlySet<string>;
   fileSummaries: Array<{ path: string; summary: string; commit_hash: string }>;
   dirSummaryCache: Map<string, string>;
   branch: string;
@@ -85,8 +87,11 @@ export async function aggregateDirectories(options: AggregateDirectoriesOptions)
     .andWhere({ branch })
     .select('path', 'summary', 'commit_hash');
 
+  await throwIfIndexingCancelled(fullName, branch);
   if (fileSummaries.length === 0) {
     log.debug('No file summaries to aggregate');
+    await throwIfIndexingCancelled(fullName, branch);
+    await deleteStaleDirectorySummaries(fullName, branch, new Set(), log);
     return { totalBatches: 0, failedBatches: 0, dirsProcessed: 0, fallbackUsed: false, stopProcessing: false };
   }
 
@@ -96,6 +101,7 @@ export async function aggregateDirectories(options: AggregateDirectoriesOptions)
 
   const totalDirs = Array.from(directories).length;
   log.info({ directoryCount: totalDirs, depthLevels: depths.length }, 'Aggregating directory summaries (batched)');
+  await throwIfIndexingCancelled(fullName, branch);
   await startDirectoryPhase(fullName, branch, totalDirs);
 
   const dirSummaryCache = new Map<string, string>();
@@ -128,6 +134,7 @@ export async function aggregateDirectories(options: AggregateDirectoriesOptions)
   for (const depth of depths) {
     const depthResult = await processDirectoryDepth({
       dirsAtDepth: dirsByDepth.get(depth) || [],
+      directories,
       fileSummaries,
       dirSummaryCache,
       branch,
@@ -143,6 +150,7 @@ export async function aggregateDirectories(options: AggregateDirectoriesOptions)
     if (state.stopProcessing) break;
   }
 
+  await throwIfIndexingCancelled(fullName, branch);
   if (!state.stopProcessing) {
     await deleteStaleDirectorySummaries(fullName, branch, directories, log);
   }
@@ -157,12 +165,13 @@ export async function aggregateDirectories(options: AggregateDirectoriesOptions)
 }
 
 async function processDirectoryDepth(options: ProcessDepthOptions): Promise<DirectoryAggregationState> {
-  const { dirsAtDepth, fileSummaries, dirSummaryCache, branch, fullName, maxBatchTokens, maxDirsPerBatch } = options;
+  const { dirsAtDepth, dirSummaryCache, branch, fullName, maxBatchTokens, maxDirsPerBatch } = options;
   const state: DirectoryAggregationState = { totalBatches: 0, failedBatches: 0, dirsProcessed: 0, fallbackUsed: false, stopProcessing: false };
   const dirsToProcess: DirectoryInfo[] = [];
 
   for (const dirPath of dirsAtDepth) {
-    const dirInfo = await checkDirectoryNeedsUpdate(dirPath, fileSummaries, dirSummaryCache, branch);
+    await throwIfIndexingCancelled(fullName, branch);
+    const dirInfo = await checkDirectoryNeedsUpdate(dirPath, options);
     if (dirInfo) {
       dirsToProcess.push(dirInfo);
     } else {
@@ -247,6 +256,7 @@ function mergeDirectoryAggregationResult(state: DirectoryAggregationState, resul
 
 async function processDirectoryAggregationBatch(batch: DirectoryInfo[], options: ProcessDepthOptions): Promise<DirectoryAggregationState> {
   const { getCurrentConfig, initialConfig, log, fullName, branch, dirSummaryCache } = options;
+  await throwIfIndexingCancelled(fullName, branch);
   const currentConfig = await getCurrentConfig();
   logDirectoryBatchAgentIfChanged(log, initialConfig, currentConfig);
   const currentModel = currentConfig.effectiveModel || currentConfig.modelOverride || currentConfig.agent.config.defaultModel || 'default';
@@ -263,11 +273,14 @@ async function processDirectoryAggregationBatch(batch: DirectoryInfo[], options:
     fullName,
     branch,
     routingSession,
+    checkCancelled: () => throwIfIndexingCancelled(fullName, branch),
   });
+  await throwIfIndexingCancelled(fullName, branch);
   const failedBatches = results.some(r => r.summary) ? 0 : 1;
   let dirsProcessed = 0;
 
   for (const result of results) {
+    await throwIfIndexingCancelled(fullName, branch);
     const saved = await saveBatchResult(result, batch, branch, dirSummaryCache);
     if (saved) {
       dirsProcessed++;
@@ -334,11 +347,14 @@ async function deleteStaleDirectorySummaries(fullName: string, branch: string, d
     .andWhere({ branch })
     .select('path');
 
-  const dirsToDelete = existingDirs.map((d: { path: string }) => d.path).filter((p: string) => !directories.has(p));
+  const dirsToDelete = existingDirs.map((d: { path: string }) => d.path)
+    .filter((p: string) => p.startsWith(`${fullName}/`) && !directories.has(p));
+  if (!directories.has(fullName) && await db('directory_summaries').where({ path: fullName, branch }).first('path')) dirsToDelete.push(fullName);
 
   if (dirsToDelete.length > 0) {
     const CHUNK_SIZE = 500;
     for (let i = 0; i < dirsToDelete.length; i += CHUNK_SIZE) {
+      await throwIfIndexingCancelled(fullName, branch);
       await db('directory_summaries').whereIn('path', dirsToDelete.slice(i, i + CHUNK_SIZE)).andWhere({ branch }).delete();
     }
     log.info({ count: dirsToDelete.length }, 'Deleted stale directory summaries');
@@ -347,9 +363,7 @@ async function deleteStaleDirectorySummaries(fullName: string, branch: string, d
 
 async function checkDirectoryNeedsUpdate(
   dirPath: string,
-  fileSummaries: Array<{ path: string; summary: string; commit_hash: string }>,
-  dirSummaryCache: Map<string, string>,
-  branch: string
+  { fileSummaries, dirSummaryCache, branch, directories }: ProcessDepthOptions
 ): Promise<DirectoryInfo | null> {
   const childFiles = fileSummaries.filter(f => path.dirname(f.path) === dirPath);
 
@@ -359,8 +373,10 @@ async function checkDirectoryNeedsUpdate(
     .andWhere({ branch })
     .select('path', 'summary', 'hash');
 
+  // Old rows remain until cleanup. Hash and prompt must use only current children.
+  const currentSubdirPaths = immediateSubdirPaths.filter(subdir => directories.has(subdir.path) && path.dirname(subdir.path) === dirPath);
   const childDirs: Array<{ path: string; summary: string }> = [];
-  for (const subdir of immediateSubdirPaths) {
+  for (const subdir of currentSubdirPaths) {
     const cachedSummary = dirSummaryCache.get(subdir.path);
     childDirs.push({ path: subdir.path, summary: cachedSummary || subdir.summary });
   }
@@ -369,7 +385,7 @@ async function checkDirectoryNeedsUpdate(
 
   const childrenData = [
     ...childFiles.map(f => `${f.path}:${f.commit_hash}`),
-    ...immediateSubdirPaths.map(d => `${d.path}:${d.hash}`)
+    ...currentSubdirPaths.map(d => `${d.path}:${d.hash}`)
   ].sort().join('|');
 
   const newHash = crypto.createHash('sha256').update(childrenData).digest('hex').substring(0, 16);
