@@ -13,8 +13,8 @@ import type { Stats } from 'node:fs';
 import { isVerifiedPublicPnpmSeedPlan, type PublicPnpmSeedPackage, type PublicPnpmSeedPlan } from './publicPnpmSeedPlan.js';
 import type { DependencySeedArtifact } from './repositoryDependencySeedVolumes.js';
 
-const MAGIC = Buffer.from('PROPR-PNPM-SEED1\n', 'ascii');
-export const PUBLIC_PNPM_SEED_FILENAME = 'propr-pnpm-seed-v1.bin';
+const MAGIC = Buffer.from('PROPR-PNPM-SEED2\n', 'ascii');
+export const PUBLIC_PNPM_SEED_FILENAME = 'propr-pnpm-seed-v2.bin';
 const MAX_ARTIFACT_BYTES = 512 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 1024 * 1024;
 const MAX_TARBALL_BYTES = 32 * 1024 * 1024;
@@ -258,18 +258,29 @@ class SeedReader {
         return buffer;
     }
 }
-async function verifyTarball(reader: SeedReader, entry: PublicPnpmSeedPackage): Promise<void> {
+export type PublicPnpmTarballInspector = (entry: PublicPnpmSeedPackage, verifiedCompressed: Buffer, signal: AbortSignal) => void | Promise<void>;
+
+async function verifyTarball(reader: SeedReader, entry: PublicPnpmSeedPackage, signal: AbortSignal, inspect?: PublicPnpmTarballInspector): Promise<void> {
     const length = (await reader.read(4)).readUInt32BE();
     requireArtifact(length >= 3 && length <= MAX_TARBALL_BYTES);
     const digest: Hash = createHash('sha512');
+    // A replay inspector sees only an exact-integrity-matched compressed
+    // package (at most MAX_TARBALL_BYTES), never unverified streamed bytes.
+    const compressed = inspect ? Buffer.alloc(length) : undefined;
     let remaining = length;
     while (remaining > 0) {
         const bytes = await reader.read(Math.min(READ_CHUNK_BYTES, remaining));
         if (remaining === length) checkGzipPrefix(bytes.subarray(0, 3));
         digest.update(bytes);
+        compressed?.set(bytes, length - remaining);
         remaining -= bytes.length;
     }
     requireArtifact(digest.digest().equals(expectedHash(entry)));
+    if (inspect && compressed) {
+        signal.throwIfAborted();
+        await inspect(entry, compressed, signal);
+        signal.throwIfAborted();
+    }
 }
 
 /** Re-read the complete fixed artifact without unpacking it, verifying the
@@ -277,22 +288,35 @@ async function verifyTarball(reader: SeedReader, entry: PublicPnpmSeedPackage): 
  * Future offline replay must use the same verified immutable artifact. */
 export async function verifyPublicPnpmSeedArtifact(directory: string, plan: PublicPnpmSeedPlan, attestation: DependencySeedArtifact,
     options: ArtifactOptions = {}): Promise<boolean> {
+    return inspectVerifiedPublicPnpmSeedArtifact(directory, plan, attestation, options);
+}
+
+/**
+ * Trusted, non-executing replay inspection of exact compressed frames on the
+ * same read-only file handle. The observer may only validate/accumulate bounded
+ * in-memory facts: do not extract, write, launch or publish before the whole
+ * attestation and final file identity/close/cancellation have verified.
+ */
+export async function inspectVerifiedPublicPnpmSeedArtifact(directory: string, plan: PublicPnpmSeedPlan, attestation: DependencySeedArtifact,
+    options: ArtifactOptions & { inspect?: PublicPnpmTarballInspector } = {}): Promise<boolean> {
     try {
         const limit = budget(options.maxBytes), signal = deadline(options.signal);
         const manifest = planManifest(plan);
-        requireArtifact(SHA256.test(attestation.digest) && Number.isSafeInteger(attestation.bytes) && attestation.bytes > 0 && attestation.bytes <= limit);
+        const { digest: expectedDigest, bytes: expectedBytes } = attestation;
+        const inspect = options.inspect;
+        requireArtifact(SHA256.test(expectedDigest) && Number.isSafeInteger(expectedBytes) && expectedBytes > 0 && expectedBytes <= limit);
         const root = await privateArtifactDirectory(directory);
         const filename = path.join(root, PUBLIC_PNPM_SEED_FILENAME);
         const file = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
         let verified = false;
         try {
             const info = await file.stat();
-            requireArtifact(safeFile(info, limit) && info.size === attestation.bytes);
+            requireArtifact(safeFile(info, limit) && info.size === expectedBytes);
             const reader = new SeedReader(file, info.size, signal);
             requireArtifact((await reader.read(MAGIC.length)).equals(MAGIC));
             const length = (await reader.read(4)).readUInt32BE();
             requireArtifact(length === manifest.length && (await reader.read(length)).equals(manifest));
-            for (const entry of plan.packages) await verifyTarball(reader, entry);
+            for (const entry of plan.packages) await verifyTarball(reader, entry, signal, inspect);
             const final = await file.stat();
             const named = await fs.lstat(filename);
             signal.throwIfAborted();
@@ -300,7 +324,7 @@ export async function verifyPublicPnpmSeedArtifact(directory: string, plan: Publ
                 && final.mtimeMs === info.mtimeMs && final.ctimeMs === info.ctimeMs
                 && safeFile(named, limit) && named.dev === final.dev && named.ino === final.ino
                 && named.size === final.size && named.mtimeMs === final.mtimeMs && named.ctimeMs === final.ctimeMs
-                && reader.digest.digest('hex') === attestation.digest;
+                && reader.digest.digest('hex') === expectedDigest;
         } finally { await file.close(); }
         signal.throwIfAborted(); // cancellation can arrive during the awaited close
         return verified;
