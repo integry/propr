@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import express, { type Request, type Response } from 'express';
 import { rateLimit } from 'express-rate-limit';
+import { AttachmentContentValidationError } from '../../core/src/services/attachmentContentValidation.js';
 import { AttachmentService, type Attachment } from '../../core/src/services/attachmentService.js';
 import { closeConnection } from '../../core/src/db/connection.js';
 import { createAttachmentUploader } from '../routes/attachmentUpload.js';
@@ -15,7 +16,7 @@ import { wrapAttachmentUploadMiddleware } from '../routes/attachmentUploadFilter
 
 // Exercise the real planner download handler with the real storage service but
 // without importing the entire worker entrypoint or accessing any live DB.
-await mock.module('@propr/core', { namedExports: { AttachmentService, parseExistingContextConfig: () => undefined } });
+await mock.module('@propr/core', { namedExports: { AttachmentContentValidationError, AttachmentService, parseExistingContextConfig: () => undefined } });
 const { createGetAttachmentContentHandler } = await import('../routes/plannerHelpers/handlers/attachmentHandlers.js');
 after(async () => closeConnection());
 
