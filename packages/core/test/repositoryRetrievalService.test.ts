@@ -140,6 +140,48 @@ async function expectRetrievalError(promise: Promise<unknown>, status: number, p
 
 // --- Semantic search ---
 
+// The two equally plausible branch names resolve to different actual commits.
+// A semantic lookup must use the exact same branch identity for the index.
+test('Unicode-whitespace branch selects its own commit and index, never the plain branch', async () => {
+  const branch = 'main\u00a0';
+  git('checkout', '-q', '-b', branch, 'main');
+  write('src/util.ts', 'Unicode branch only\n');
+  git('commit', '-q', '-am', 'Distinct Unicode branch');
+  const exactCommit = git('rev-parse', 'HEAD');
+  git('checkout', '-q', 'main');
+  try {
+    assert.notEqual(exactCommit, headCommit);
+    indexRowsByBranch = {
+      main: { indexing_status: 'completed', last_indexed_at: '2026-10-01T00:00:00.000Z', last_indexed_hash: headCommit },
+      [branch]: { indexing_status: 'completed', last_indexed_at: '2026-10-01T00:00:00.000Z', last_indexed_hash: exactCommit },
+    };
+    const semantic = await searchRepositoryFiles({ ...base, branch, query: 'Unicode branch' });
+    assert.equal(semantic.commit, exactCommit);
+    assert.equal(findRelevantFiles.mock.calls[0].arguments[2].branch, branch);
+    assert.equal(findRelevantFiles.mock.calls[0].arguments[2].commit, exactCommit);
+    assert.deepEqual(dbWhereCalls, [{ full_name: 'owner/repo', branch }]);
+    assert.equal(semantic.freshness?.usedIndex, true);
+    assert.equal(semantic.freshness?.stale, false);
+    // Missing exact index must never consult the similarly named explicit
+    // branch, even though its valid row is present.
+    delete indexRowsByBranch[branch];
+    dbWhereCalls.length = 0;
+    await searchRepositoryFiles({ ...base, branch, query: 'missing exact index' });
+    assert.deepEqual(dbWhereCalls, [{ full_name: 'owner/repo', branch }, { full_name: 'owner/repo', branch: 'HEAD' }]);
+    const literal = await searchRepositoryFiles({ ...base, ref: branch, query: 'Unicode branch only', mode: 'literal' });
+    assert.equal(literal.commit, exactCommit);
+    assert.equal(literal.matches.length, 1);
+    const file = await readRepositoryFileContent({ ...base, ref: branch, path: 'src/util.ts' });
+    assert.equal(file.commit, exactCommit);
+    assert.match(file.content ?? '', /Unicode branch only/);
+    const plain = await readRepositoryFileContent({ ...base, ref: 'main', path: 'src/util.ts' });
+    assert.equal(plain.commit, headCommit);
+    assert.doesNotMatch(plain.content ?? '', /Unicode branch only/);
+  } finally {
+    git('branch', '-D', branch);
+  }
+});
+
 test('semantic search ranks files with summary scoring when the index is fresh', async () => {
   relevanceFiles = [
     { path: 'src/auth/login.ts', score: 91.234, reason: 'combined', signals: ['semantic', 'path-match'] },
@@ -570,7 +612,7 @@ test('reads paths that contain ".." inside a name rather than as a segment', asy
 });
 
 test('rejects ref names git refuses as invalid input instead of trying to fetch them', async () => {
-  for (const bad of ['a.lock', 'refs/heads/x.lock', 'foo//bar', '@', '.hidden', 'x/.y', 'trailing.', 'slash/', '/lead', 'tab\tname', 'bell\x07']) {
+  for (const bad of ['a.lock', 'refs/heads/x.lock', 'foo//bar', '@', '.hidden', 'x/.y', 'trailing.', 'slash/', '/lead', 'tab\tname', 'bell\x07', 'a b', 'a \u00a0']) {
     await expectRetrievalError(readRepositoryFileContent({ ...base, path: 'src/util.ts', ref: bad }), 400, /Invalid ref/);
   }
   await expectRetrievalError(readRepositoryFileContent({ repository: 'owner/never-cloned', path: 'src/util.ts', ref: 'a.lock' }), 400, /Invalid ref/);
