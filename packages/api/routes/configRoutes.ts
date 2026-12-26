@@ -18,7 +18,7 @@ import { saveThenPublishConfigUpdate } from './configRoutesPersistence.js';
 import type { AgentPreparationDeps } from './configRoutesAgentsTypes.js';
 import type { Knex } from 'knex';
 import { normalizeRepoConfig, preserveRepoSettings } from './configRepoValidation.js';
-import { appendMissingRepos, loadReposWithAttachmentCapacity } from './configRoutesRepos.js';
+import { appendMissingRepos, sendRepositoryConfigSnapshot } from './configRoutesRepos.js';
 interface ConfigRoutesDeps { redisClient: RedisClientType; configStore?: Partial<typeof configManager>; database?: Pick<Knex, 'transaction'>; agentPreparationDeps?: Partial<AgentPreparationDeps>; }
 interface JsonPostHandlerConfig<T> {
   lockKey: string;
@@ -153,16 +153,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
   const getFollowupIgnoreKeywords = createJsonGetHandler(() => configStore.loadFollowupIgnoreKeywords(), followup_ignore_keywords => ({ followup_ignore_keywords }), 'Failed to load followup ignore keywords', '/api/config/followup-ignore-keywords GET');
   const postFollowupIgnoreKeywords = createJsonPostHandler({ lockKey: 'config:ignore-keywords:lock', pickValue: body => body.followup_ignore_keywords, validate: followup_ignore_keywords => parseNormalizedStringArrayResult(followup_ignore_keywords, 'followup_ignore_keywords'), save: followup_ignore_keywords => configStore.saveFollowupIgnoreKeywords(followup_ignore_keywords), subtype: 'followup_ignore_keywords_update', body: followup_ignore_keywords => ({ followup_ignore_keywords }), committedErrorMessage: 'Follow-up ignore keywords were saved, but publishing the config update notification failed. Persisted config may require a follow-up check.' });
 
-  async function getRepos(_req: Request, res: Response): Promise<void> {
-    try {
-      const { stored, decorated } = await loadReposWithAttachmentCapacity(configStore);
-      setRepoConfigRevision(res, stored);
-      res.json({ repos_to_monitor: decorated });
-    } catch (error) {
-      console.error('Error in /api/config/repos GET:', error);
-      res.status(500).json({ error: 'Failed to load repository configuration' });
-    }
-  }
+  const getRepos = (_req: Request, res: Response) => sendRepositoryConfigSnapshot(configStore, res);
 
   async function postRepos(req: Request, res: Response): Promise<void> {
     const bodyValidation = validateJsonObjectBody(req.body);
