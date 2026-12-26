@@ -8,6 +8,7 @@ import type { Response } from 'express';
 import knex from 'knex';
 import fs from 'fs-extra';
 import type { FlatRequest } from '../requestTypes.js';
+import { AttachmentContentValidationError } from '../../core/src/services/attachmentContentValidation.js';
 import { up as migrate } from '../../core/src/db/migrations/20251216000000_initial_sqlite_schema.js';
 import { installSqliteRetry } from '../../core/src/db/sqliteRetry.js';
 
@@ -17,7 +18,7 @@ after(() => database.destroy());
 mock.module('../../core/src/db/connection.js', { namedExports: { db: database } });
 const { AttachmentService } = await import('../../core/src/services/attachmentService.js');
 import type { Attachment, MulterFile } from '../../core/src/services/attachmentService.js';
-mock.module('@propr/core', { namedExports: { AttachmentService, parseExistingContextConfig: () => null } });
+mock.module('@propr/core', { namedExports: { AttachmentContentValidationError, AttachmentService, parseExistingContextConfig: () => null } });
 const { createDeleteAttachmentHandler } = await import('../routes/plannerHelpers/handlers/attachmentHandlers.js');
 
 async function fixture(t: TestContext, owner = 'fixture-owner') {
