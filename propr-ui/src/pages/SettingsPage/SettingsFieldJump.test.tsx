@@ -10,7 +10,7 @@ import { useSettingsCategoryRoute } from './useSettingsCategoryRoute';
 const RoutedSettingsNavigation = ({ settingsSections }: { settingsSections: SettingsNavigationSection[] }) => {
   const categoryRoute = useSettingsCategoryRoute();
   const location = useLocation();
-  return <><output data-testid="settings-location">{location.search}</output><SettingsNavigation sections={settingsSections} {...categoryRoute} /></>;
+  return <><output data-testid="settings-location">{location.search}{location.hash}</output><SettingsNavigation sections={settingsSections} {...categoryRoute} /></>;
 };
 const JumpExample = () => {
   const jump = useContext(SettingsFieldJumpContext);
@@ -25,7 +25,7 @@ const jumpSections: SettingsNavigationSection[] = [
 test('direct setting jump opens the owning routed category and focuses the non-editable field wrapper', () => {
   render(<MemoryRouter initialEntries={['/settings?flow=desktop']}><RoutedSettingsNavigation settingsSections={jumpSections}/></MemoryRouter>);
   fireEvent.click(screen.getByRole('button', { name: 'Reviewers per cycle settings' }));
-  expect(screen.getByTestId('settings-location')).toHaveTextContent('flow=desktop&tab=ultrafix');
+  expect(screen.getByTestId('settings-location')).toHaveTextContent('?flow=desktop&tab=ultrafix#setting-ultrafix_review_panel_size');
   expect(screen.getByRole('group', { name: 'Setting: Reviewers per cycle' })).toHaveFocus();
   expect(screen.getByLabelText('Reviewers per cycle')).toHaveValue('1');
 });
@@ -34,4 +34,11 @@ test('a direct reviewers-per-cycle anchor focuses the exact field in its categor
   render(<MemoryRouter initialEntries={['/settings?tab=ultrafix#setting-ultrafix_review_panel_size']}><RoutedSettingsNavigation settingsSections={jumpSections}/></MemoryRouter>);
   expect(screen.getByRole('group', { name: 'Setting: Reviewers per cycle' })).toHaveFocus();
   expect(screen.getByLabelText('Reviewers per cycle')).toHaveValue('1');
+});
+
+test('changing category normally clears the field anchor while preserving unrelated query parameters', () => {
+  render(<MemoryRouter initialEntries={['/settings?flow=desktop&tab=ultrafix#setting-ultrafix_review_panel_size']}><RoutedSettingsNavigation settingsSections={jumpSections}/></MemoryRouter>);
+  expect(screen.getByRole('group', { name: 'Setting: Reviewers per cycle' })).toHaveFocus();
+  fireEvent.click(screen.getByRole('tab', { name: 'AI models & reasoning' }));
+  expect(screen.getByTestId('settings-location')).toHaveTextContent(/^\?flow=desktop$/);
 });

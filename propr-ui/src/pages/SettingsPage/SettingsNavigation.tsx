@@ -134,7 +134,7 @@ interface SettingsNavigationProps {
   sections: SettingsNavigationSection[];
   isReadOnly?: boolean;
   activeCategory?: SettingsCategoryId;
-  onActiveCategoryChange?(category: SettingsCategoryId): void;
+  onActiveCategoryChange?(category: SettingsCategoryId, anchor?: string): void;
   /** Page title block, aligned to the settings container. Phones hide it inside a category. */
   header?: React.ReactNode;
   /**
@@ -319,23 +319,27 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
     if (!nextQuery) searchRef.current?.focus();
   };
 
-  const selectCategory = (category: SettingsCategoryId): void => {
+  const selectCategory = (category: SettingsCategoryId, anchor?: string): void => {
     setLocalActiveCategory(category);
     setFocusedCategory(null);
-    onActiveCategoryChange?.(category);
+    if (anchor) onActiveCategoryChange?.(category, anchor);
+    else onActiveCategoryChange?.(category);
     setQuery('');
   };
 
-  const selectMatch = (match: SettingsMatch): void => {
+  const selectMatch = (match: SettingsMatch, anchor?: string): void => {
     pendingFocus.current = match;
-    selectCategory(match.section.category);
+    selectCategory(match.section.category, anchor);
     setMobileCategoryOpen(true);
   };
   const jumpToField = (fieldId: string): boolean => {
     const match = findSettingsField(panelsRef.current, sections, fieldId);
     if (!match) return false;
-    if (match.section.category === activeCategory && !normalizedQuery) focusSettingsMatch(match);
-    else selectMatch(match);
+    const anchor = match.target.id || undefined;
+    if (match.section.category === activeCategory && !normalizedQuery) {
+      selectCategory(match.section.category, anchor);
+      focusSettingsMatch(match);
+    } else selectMatch(match, anchor);
     return true;
   };
 

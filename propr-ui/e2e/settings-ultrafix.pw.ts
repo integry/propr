@@ -81,18 +81,19 @@ for (const width of [320, 1280]) {
     await expect(link).toHaveAttribute('href', /tab=ultrafix#setting-ultrafix_review_panel_size$/);
     if (width === 320) await link.click();
     else { await link.focus(); await page.keyboard.press('Enter'); }
-    await expect(page).toHaveURL(/tab=ultrafix/);
+    await expect(page).toHaveURL(/tab=ultrafix#setting-ultrafix_review_panel_size$/);
     const field = page.getByLabel('Reviewers per cycle', { exact: true });
     await expect(field).toBeInViewport();
     await expect(field).toHaveValue('1');
     await expect(page.getByRole('group', { name: 'Setting: Reviewers per cycle' })).toBeFocused();
     await capture(page, `review-panel-jump-${width}`, field);
     expect(writes).toEqual([]);
-    await page.goto('/settings?tab=ultrafix#setting-ultrafix_review_panel_size');
+    // Reload the URL reached by the ordinary link activation, not a separately typed URL.
+    await page.reload();
     await expect(page.getByRole('group', { name: 'Setting: Reviewers per cycle' })).toBeFocused();
     await expect(page.getByLabel('Reviewers per cycle', { exact: true })).toBeInViewport();
     expect(writes).toEqual([]);
-    await page.reload();
+    await page.goto('/settings?tab=ultrafix#setting-ultrafix_review_panel_size');
     await expect(page.getByRole('group', { name: 'Setting: Reviewers per cycle' })).toBeFocused();
     await expect(page.getByLabel('Reviewers per cycle', { exact: true })).toBeInViewport();
     expect(writes).toEqual([]);
