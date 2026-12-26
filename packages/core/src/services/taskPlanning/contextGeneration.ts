@@ -3,7 +3,7 @@
  */
 
 import { ContextTokenLimitError, generateContext } from '../context/index.js';
-import { buildSummaryContext } from '../relevance/contextBuilder.js';
+import { buildSummaryContext, summaryFallbackNotice } from '../relevance/contextBuilder.js';
 import {
   validatePromptTokens, CLAUDE_CODE_OVERHEAD, CHARS_PER_TOKEN, PlanningFailedError, buildFullContext, getModelHardLimit, getRawInputCharLimit
 } from '../planning/index.js';
@@ -12,7 +12,7 @@ import { calculateEffectiveAdditionalContextBudget } from './tokenBudgets.js';
 import type { ContextGenerationParams, ContextGenerationResult } from './types.js';
 
 export async function generateContextWithRetry(params: ContextGenerationParams): Promise<ContextGenerationResult> {
-  const { worktreePath, config, relevantFilePaths, candidateSummaries, budgets, base64Images, draft, draftId, runId, githubToken, correlationId, generationModel, correlatedLogger } = params;
+  const { worktreePath, config, relevantFilePaths, candidateSummaries, summarySnapshot, budgets, base64Images, draft, draftId, runId, githubToken, correlationId, generationModel, correlatedLogger } = params;
   const modelHardLimit = getModelHardLimit(generationModel);
   const rawInputCharLimit = getRawInputCharLimit(generationModel);
   let currentRepomixLimit = budgets.repomixTokenLimit;
@@ -49,7 +49,7 @@ export async function generateContextWithRetry(params: ContextGenerationParams):
     const includedFilesSet = new Set(contextResult.includedFiles);
     const filteredCandidates = candidateSummaries.filter(s => !includedFilesSet.has(s.path));
     const summaryBudgetChars = budgets.summaryTokenCost * CHARS_PER_TOKEN;
-    let filteredSummaries = '';
+    let filteredSummaries = filteredCandidates.length ? summaryFallbackNotice(summarySnapshot) : '';
     let summariesIncludedCount = 0;
     for (const s of filteredCandidates) {
       const entry = `FILE ${s.path}: ${s.summary}\n`;
@@ -57,11 +57,11 @@ export async function generateContextWithRetry(params: ContextGenerationParams):
       filteredSummaries += entry;
       summariesIncludedCount++;
     }
-    filteredSummaries = filteredSummaries.trim();
+    filteredSummaries = summariesIncludedCount ? filteredSummaries.trim() : '';
 
     correlatedLogger.info({ totalCandidates: candidateSummaries.length, includedInContext: contextResult.includedFiles.length, summariesIncluded: summariesIncludedCount, summariesTruncated: summariesIncludedCount < filteredCandidates.length, summaryBudgetChars, retryCount }, 'Filtered summaries for context enrichment');
 
-    const smartSummaryResult = await buildSummaryContext({ tokenBudget: currentSmartSummaryBudget, priorityPaths: currentFilePaths.length > 0 ? currentFilePaths : relevantFilePaths, repoName: draft.repository, correlationId });
+    const smartSummaryResult = await buildSummaryContext({ tokenBudget: currentSmartSummaryBudget, priorityPaths: currentFilePaths.length > 0 ? currentFilePaths : relevantFilePaths, repoName: draft.repository, branch: summarySnapshot.requestedBranch, summarySnapshot, correlationId });
     const smartSummaries = smartSummaryResult.context || undefined;
     if (smartSummaries) {
       correlatedLogger.info({ fileSummaryCount: smartSummaryResult.fileSummaryCount, dirSummaryCount: smartSummaryResult.dirSummaryCount, estimatedTokens: smartSummaryResult.estimatedTokens, truncated: smartSummaryResult.truncated }, 'Built smart summary context');

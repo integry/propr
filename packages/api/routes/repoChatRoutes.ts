@@ -245,6 +245,7 @@ export function createRepoChatRoutes() {
       const tokenBudget = getEffectiveTokenLimit(requestedModel, contextPercentage);
       const summaryResult = await buildSummaryContext({
         repoName: repository,
+        branch,
         correlationId,
         tokenBudget
       });

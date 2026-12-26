@@ -34,9 +34,9 @@ await mock.module('../packages/core/src/services/planning/planningUtils.js', {
   namedExports: { ...planningUtils, findFilesForPlan },
 });
 const summaries = await import('../packages/core/src/services/relevance/contextBuilder.js');
-const loadFileSummaries = skipped('loadFileSummaries');
+const loadSummaryContextRows = skipped('loadSummaryContextRows');
 await mock.module('../packages/core/src/services/relevance/contextBuilder.js', {
-  namedExports: { ...summaries, loadFileSummaries },
+  namedExports: { ...summaries, loadSummaryContextRows },
 });
 const generateContextWithRetry = skipped('generateContextWithRetry');
 await mock.module('../packages/core/src/services/taskPlanning/contextGeneration.js', {
@@ -126,7 +126,7 @@ test('one isolated conversion saves the original titles, order, stated dependenc
   assert.deepEqual(lastInput, { pastedText: source, attachments: [{ name: 'epic.md', text: untrustedNote }] });
   assert.equal(executeTask.mock.callCount(), 1);
   assert.equal(beginRoutingSession.mock.callCount(), 1, 'no context or repair model route');
-  for (const skippedCall of [checkoutBaseBranch, findFilesForPlan, loadFileSummaries, generateContextWithRetry, enforceGranularity, pathValidation]) {
+  for (const skippedCall of [checkoutBaseBranch, findFilesForPlan, loadSummaryContextRows, generateContextWithRetry, enforceGranularity, pathValidation]) {
     assert.equal(skippedCall.mock.callCount(), 0);
   }
 
