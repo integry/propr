@@ -1,5 +1,5 @@
 import {
-  PluginDeliveryError, DISCORD_THREAD_FLOOR, discordCommandRepository, discordDeliveryId, discordThreadKey, discordWorkLink, storedDiscordCommand, validDiscordId,
+  cappedText, PluginDeliveryError, DISCORD_THREAD_FLOOR, discordCommandRepository, discordDeliveryId, discordThreadKey, discordWorkLink, storedDiscordCommand, validDiscordId,
   type PluginContext, type PluginEventInput, type PluginWebhookInput, type StoredDiscordCommand,
 } from '@propr/shared';
 import { deliverChatNotification } from '../_shared/chatDelivery.js';
@@ -12,6 +12,7 @@ import { DISCORD } from './format.js';
 const keyFor = (job: StoredDiscordCommand) => discordThreadKey(job.request.app, job.request.guild, job.request.parent, job.request.channel);
 
 const permanent = (message: string) => new PluginDeliveryError(message, { permanent: true });
+const ISSUE_TITLE_LIMIT = 200;
 function validLink(value: unknown) {
   const parsed = discordWorkLink.safeParse(value);
   return parsed.success ? parsed.data : null;
@@ -46,7 +47,11 @@ async function startWork(ctx: PluginContext, job: StoredDiscordCommand): Promise
   if (typeof label !== 'string') throw permanent('Configure a valid issue intake label');
   // start is already atomically reserved with its reply capacity.
   const safeText = neutralizeGitHubMentions(r.text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const created = await ctx.propr.createIssue(repository, { title: neutralizeGitHubMentions(r.text.split('\n')[0]).slice(0, 200), body: safeText.split('\n').map(line => '> ' + line).join('\n'), labels: [label] });
+  const firstLine = neutralizeGitHubMentions(r.text.split('\n')[0]);
+  // Count UTF-16 units after neutralizing mentions; reserve room for the
+  // ellipsis and never leave half of a supplementary character in the title.
+  const title = firstLine.length > ISSUE_TITLE_LIMIT ? `${cappedText(firstLine, ISSUE_TITLE_LIMIT - 1)}…` : firstLine;
+  const created = await ctx.propr.createIssue(repository, { title, body: safeText.split('\n').map(line => '> ' + line).join('\n'), labels: [label] });
   if (created.repository.toLowerCase() !== repository || !Number.isSafeInteger(created.number) || created.number <= 0) throw permanent('The issue creation outcome could not be verified');
   const bound = await ctx.state.update(key, old => old && typeof old === 'object' && !Array.isArray(old) && old.starting === r.id ?
     { kind: 'issue', repository, number: created.number, replies:old.replies ?? {} } : undefined);
