@@ -364,7 +364,7 @@ test('GET settings resolves auto capacity separately for repositories with diffe
   ]);
 });
 
-test('corrupt repository config stays readable for repair and intake while agent launches fail closed', async () => {
+test('corrupt repository config keeps tolerant intake defaults but revision-bearing reads and launches fail closed', async () => {
   const { runMigrations } = await import('@propr/core');
   const { loadMonitoredRepos, loadMonitoredReposRaw, loadMonitoredReposStrict } = await import('../../core/src/config/configManager.js');
   const { loadReposFromConfig, getRepos: getIntakeRepos } = await import('../../core/src/daemon/configLoader.js');
@@ -387,8 +387,8 @@ test('corrupt repository config stays readable for repair and intake while agent
     } });
     const response = createResponse();
     await routes.getRepos({} as never, response as never);
-    assert.equal(response.statusCode, 200);
-    assert.deepEqual(response.body, { repos_to_monitor: [] });
+    assert.equal(response.statusCode, 500);
+    assert.deepEqual(response.body, { error: 'Failed to load repository configuration' });
     await db('system_configs').where({ key: 'repos_to_monitor' }).update({ value: JSON.stringify([{ name: 'owner/task', enabled: true }]) });
     assert.deepEqual(await loadMonitoredRepos(), ['owner/task']);
     assert.equal((await loadMonitoredReposStrict())[0].name, 'owner/task');

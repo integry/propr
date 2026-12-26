@@ -9,23 +9,16 @@ interface SaveThenPublishConfigUpdateOptions {
   successBody: Record<string, unknown>;
 }
 
-export async function saveThenPublishConfigUpdate({
-  save,
+type CommittedConfigUpdateOptions = Omit<SaveThenPublishConfigUpdateOptions, 'save'>;
+
+export async function publishCommittedConfigUpdate({
   publish,
   lock,
   publicationContext,
   committedErrorMessage,
   successBody
-}: SaveThenPublishConfigUpdateOptions): Promise<{ status: number; body: Record<string, unknown> }> {
-  await lock?.assertLockHeld();
-  const saveResult = await save();
-  if (saveResult === false) {
-    throw new ConfigRouteError(500, {
-      error: 'Configuration update was not persisted. No update notification was published.'
-    });
-  }
-  // Persistence is durable once save resolves. Record that before any
-  // post-commit notification so a lock loss cannot make the write look retryable.
+}: CommittedConfigUpdateOptions): Promise<{ status: number; body: Record<string, unknown> }> {
+  // Record durability before any post-commit work, including lock checks.
   lock?.markCommitted();
   try {
     await publish();
@@ -37,4 +30,18 @@ export async function saveThenPublishConfigUpdate({
     return { status: 500, body: { error: committedErrorMessage, committed: true } };
   }
   return { status: 200, body: successBody };
+}
+
+export async function saveThenPublishConfigUpdate({
+  save,
+  ...committed
+}: SaveThenPublishConfigUpdateOptions): Promise<{ status: number; body: Record<string, unknown> }> {
+  await committed.lock?.assertLockHeld();
+  const saveResult = await save();
+  if (saveResult === false) {
+    throw new ConfigRouteError(500, {
+      error: 'Configuration update was not persisted. No update notification was published.'
+    });
+  }
+  return publishCommittedConfigUpdate(committed);
 }

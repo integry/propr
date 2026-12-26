@@ -1913,6 +1913,7 @@ describe('config route follow-up helpers', () => {
             } as never,
         });
         const res = {
+            setHeader() {},
             statusCode: 200,
             body: undefined as Record<string, unknown> | undefined,
             status(code: number) {
@@ -3200,6 +3201,7 @@ describe('config route follow-up helpers', () => {
             } as never,
         });
         const res = {
+            setHeader() {},
             statusCode: 200,
             body: undefined as Record<string, unknown> | undefined,
             status(code: number) {

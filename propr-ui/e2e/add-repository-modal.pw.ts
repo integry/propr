@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { repositoryConfigFixture } from './repositoryRevision.fixture';
 
 const admin = {
   id: 'preview-admin',
@@ -17,6 +18,7 @@ interface ConfigWrite {
 }
 
 async function stubRepositoryApis(page: Page, onConfigWrite?: (body: ConfigWrite) => void): Promise<void> {
+  const configuration = repositoryConfigFixture([]);
   await page.route('**/api/**', async route => {
     const request = route.request();
     const pathname = new URL(request.url()).pathname;
@@ -24,11 +26,8 @@ async function stubRepositoryApis(page: Page, onConfigWrite?: (body: ConfigWrite
     if (pathname === '/api/auth/demo-mode') return route.fulfill({ json: { demoMode: false } });
     if (pathname === '/api/auth/user') return route.fulfill({ json: admin });
     if (pathname === '/api/config/repos') {
-      if (request.method() === 'POST') {
-        onConfigWrite?.(request.postDataJSON() as ConfigWrite);
-        return route.fulfill({ json: { success: true, repos_to_monitor: [] } });
-      }
-      return route.fulfill({ json: { repos_to_monitor: [] } });
+      if (request.method() === 'POST') onConfigWrite?.(request.postDataJSON() as ConfigWrite);
+      return configuration.respond(route);
     }
     if (pathname === '/api/github/repos') {
       return route.fulfill({ json: { repos: ['integry/propr', 'integry/second-repository'] } });

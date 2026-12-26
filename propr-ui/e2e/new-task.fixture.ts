@@ -47,7 +47,7 @@ export async function fixture(page: Page, failDispatch = false) {
       [`/api/task/${taskId}/file-changes`]: { taskId, lastUpdated: '2026-09-22T09:05:00Z', files: [{ path: 'src/invoices/dateFormat.ts', status: 'modified', linesAdded: 8, linesRemoved: 3, diff: '' }] },
       [`/api/task/${taskId}/analysis`]: { analysis: { analysis: JSON.stringify({ summary_of_changes: 'Invoice dates now use the account locale on the invoice page and PDF export. Formatting tests pass.', implementation_critique_score: 9 }) } },
     };
-    return route.fulfill(pathname in responses ? { json: responses[pathname] } : { status: 503, json: { error: 'Optional endpoint unavailable in visual fixture' } });
+    return route.fulfill(pathname in responses ? { json: responses[pathname], ...(pathname === '/api/config/repos' ? { headers: { 'X-ProPR-Config-Revision': 'fixture-read' } } : {}) } : { status: 503, json: { error: 'Optional endpoint unavailable in visual fixture' } });
   });
   return requests;
 }

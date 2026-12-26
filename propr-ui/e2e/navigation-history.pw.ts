@@ -37,7 +37,7 @@ async function stubShell(page: Page, responses: Record<string, { status?: number
       '/api/instance/catalog': { repositories: [], agents: [] },
       '/api/tasks': { tasks: [], total: 0 },
     };
-    if (pathname in responses) return route.fulfill({ status: responses[pathname].status ?? 200, json: responses[pathname].json });
+    if (pathname in responses) return route.fulfill({ status: responses[pathname].status ?? 200, json: responses[pathname].json, ...(pathname === '/api/config/repos' ? { headers: { 'X-ProPR-Config-Revision': 'fixture-read' } } : {}) });
     if (pathname in shell) return route.fulfill({ json: shell[pathname] });
     return route.fulfill({ status: 503, json: { error: 'Unavailable in the navigation fixture' } });
   });

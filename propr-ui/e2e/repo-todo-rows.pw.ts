@@ -71,7 +71,7 @@ async function todoStore(page: Page) {
       '/api/notifications/unread-count': { unreadCount: 0 },
       '/api/notifications/preferences': { preferences: {}, quietHours: {}, badgeEnabled: false },
     };
-    return route.fulfill(pathname in responses ? { json: responses[pathname] } : { status: 503, json: { error: 'Unavailable in to-do row fixture' } });
+    return route.fulfill(pathname in responses ? { json: responses[pathname], ...(pathname === '/api/config/repos' ? { headers: { 'X-ProPR-Config-Revision': 'fixture-read' } } : {}) } : { status: 503, json: { error: 'Unavailable in to-do row fixture' } });
   });
   return { todos, writes };
 }
