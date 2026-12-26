@@ -89,6 +89,18 @@ test("late subscribers still receive earlier events via history replay", async (
   assert.equal(await answer, true);
 });
 
+test("buildSetupPrompts preserves significant Unicode whitespace in a repository branch", async () => {
+  for (const [entered, expected] of [["  main\u00a0  ", "main\u00a0"], ["\u00a0", "\u00a0"], ["   ", undefined]]) {
+    const bridge = new SetupBridge();
+    const answers = [true, "integry/propr", entered];
+    bridge.subscribe(event => {
+      if (event.type === "prompt") bridge.resolve(event.prompt.id, answers.shift());
+    });
+    const result = await buildSetupPrompts(bridge).addRepository!({ rootDir: "/s" });
+    assert.deepEqual(result, { fullName: "integry/propr", baseBranch: expected });
+  }
+});
+
 test("buildSetupPrompts maps agent selection to a multi-choice prompt", async () => {
   const bridge = new SetupBridge();
   const prompts = capture(bridge);

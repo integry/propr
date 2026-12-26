@@ -14,7 +14,9 @@ export const DEFAULT_SUMMARIZATION_RUNTIME_STATE: SummarizationRuntimeState = {
 };
 
 export function normalizeSummarizationBranch(branch?: string): string {
-    return branch?.trim() || 'HEAD';
+    // A nonempty Git ref is an exact identifier. Unicode whitespace is legal
+    // in refs and must not alias a different branch (or the default).
+    return branch || 'HEAD';
 }
 
 export function getSummarizationCooldownKey(repository: string, branch?: string): string {

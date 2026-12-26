@@ -1,4 +1,3 @@
-import { simpleGit, SimpleGit } from 'simple-git';
 import path from 'path';
 import type { Logger } from 'pino';
 import logger, { generateCorrelationId } from '../../utils/logger.js';
@@ -14,7 +13,7 @@ import type { AggregateDirectoriesResult } from './summaryMinerDirectories.js';
 import { clearIndexingCancellation, IndexingCancelledError, initIndexingProgress, ensureIndexingProgress, clearIndexingProgress, publishIndexingStatus } from './indexingCancellation.js';
 import type { IndexingPhase } from '@propr/shared';
 import { updateRepositoryStatus, getRepositoryIndexingStatus } from './summaryMinerQueries.js';
-import { filterProcessableGitFiles, scanGitFiles } from './summaryFileFilter.js';
+import { filterRevisionFiles, resolveIndexingRevision, scanRevisionTree } from './summaryRevisionTree.js';
 import { discoverRepositoryIcon } from './repositoryIconDiscovery.js';
 import { deleteFileSummaries, identifyStaleFiles } from './summaryMinerStaleness.js';
 
@@ -115,25 +114,6 @@ async function setupAgent(settings: { agent_alias?: string; fallback_agent_alias
   };
 }
 
-interface HeadInfo {
-  hash?: string;
-  commitMessage?: string;
-}
-
-async function resolveHeadInfo(repoPath: string, branch: string, log: Logger): Promise<HeadInfo> {
-  try {
-    const git: SimpleGit = simpleGit(repoPath);
-    const refToResolve = branch === 'HEAD' ? 'origin/HEAD' : `origin/${branch}`;
-    const hash = (await git.raw(['-c', 'safe.directory=*', 'rev-parse', refToResolve])).trim();
-    const logResult = await git.raw(['-c', 'safe.directory=*', 'log', '-1', '--format=%s', refToResolve]);
-    const commitMessage = logResult.trim() || undefined;
-    return { hash, commitMessage };
-  } catch (error) {
-    log.warn({ error: (error as Error).message, branch }, 'Failed to resolve branch hash or commit message');
-    return {};
-  }
-}
-
 async function safePublishIndexingStatus(fullName: string, branch: string, status: IndexingPhase): Promise<void> {
   try {
     await publishIndexingStatus(fullName, branch, status);
@@ -146,7 +126,7 @@ interface IndexingCompletionOptions {
   repoPath: string;
   fullName: string;
   branch: string;
-  currentHeadHash?: string;
+  currentHeadHash: string;
   currentHeadCommitMessage?: string;
   iconPath: string | null;
   batchResult: { filesProcessed: number; failedBatches: number; totalBatches: number };
@@ -157,7 +137,7 @@ interface IndexingCompletionOptions {
 async function handleNoFilesToProcess(options: {
   fullName: string;
   branch: string;
-  currentHeadHash?: string;
+  currentHeadHash: string;
   currentHeadCommitMessage?: string;
   iconPath: string | null;
   agent: Agent;
@@ -217,11 +197,9 @@ export async function indexRepo(repoPath: string, options: IndexingOptions = {})
   const fullName = options.fullName || path.basename(repoPath);
   const branch = options.branch || 'HEAD';
 
-  const { hash: currentHeadHash, commitMessage: currentHeadCommitMessage } = await resolveHeadInfo(repoPath, branch, correlatedLogger);
-
   try {
     // Phase A: Setup & Staleness Check
-    correlatedLogger.info({ repoPath, fullName, branch, headHash: currentHeadHash }, 'Starting repository indexing');
+    correlatedLogger.info({ repoPath, fullName, branch }, 'Starting repository indexing');
 
     // Check if summarization is enabled before considering runtime cooldowns.
     const settings = await loadSummarizationSettings();
@@ -246,9 +224,11 @@ export async function indexRepo(repoPath: string, options: IndexingOptions = {})
       return;
     }
 
-    // Reuse this single tracked-file scan for icon discovery and summarization.
-    // A failed scan is not evidence that a previously discovered icon was removed.
-    const trackedFiles = await scanGitFiles(repoPath, correlatedLogger, { throwOnError: true });
+    // Pin the exact tracked remote commit before any scan, icon change or stale
+    // summary deletion. Queue delay and later checkouts cannot alter this tree.
+    const { hash: currentHeadHash, commitMessage: currentHeadCommitMessage } = await resolveIndexingRevision(repoPath, branch);
+    const trackedFiles = await scanRevisionTree(repoPath, currentHeadHash);
+    const gitFiles = await filterRevisionFiles(repoPath, trackedFiles);
     const iconPath = discoverRepositoryIcon(trackedFiles, correlatedLogger);
 
     // Persist icon discovery (including an explicit null) at the start of the run.
@@ -272,8 +252,6 @@ export async function indexRepo(repoPath: string, options: IndexingOptions = {})
       'Using agent for summarization'
     );
 
-    // Filter the tracked files for content summarization without invoking Git again.
-    const gitFiles = filterProcessableGitFiles(repoPath, trackedFiles);
     correlatedLogger.info({ fileCount: gitFiles.length }, 'Scanned git files');
 
     // 5. Filter and identify staleness

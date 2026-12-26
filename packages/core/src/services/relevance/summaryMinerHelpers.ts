@@ -1,17 +1,14 @@
 import { antigravitySupportedModel } from '../../agents/impl/antigravityModelIds.js';
-import fs from 'fs';
-import path from 'path';
 import type { Logger } from 'pino';
 import { Agent } from '../../agents/types.js';
 import { getModelHardLimit } from '../../config/modelLimits.js';
 import { SyntheticAgent } from '../../agents/SyntheticAgent.js';
 import { AgentRegistry } from '../../agents/AgentRegistry.js';
-import type { GitFileInfo } from './summaryFileFilter.js';
+import { readRevisionBlobs, type RevisionTreeFile } from './summaryRevisionTree.js';
 import { getSummarizationMetricsSummary, getSummarizationCallHistory } from './summaryMinerMetrics.js';
 import type { SummarizationCallMetrics, SummarizationMetricsSummary } from './summaryMinerMetrics.js';
 import { aggregateDirectories } from './summaryMinerDirectories.js';
 import { isIndexingCancelled, IndexingCancelledError, updateIndexingProgress, publishProgress } from './indexingCancellation.js';
-import { isProcessableFile } from './summaryFileFilter.js';
 import { processSingleBatch, type BatchFile } from './summaryMinerBatch.js';
 import { getSummarizationBatchLimitOverride } from './summaryMinerBatchLimits.js';
 import type { SyntheticRoutingSession } from '../syntheticRoutingService.js';
@@ -57,7 +54,7 @@ const AGENT_PROMPT_OVERHEAD_TOKENS = 100_000;
 export interface ProcessBatchesOptions {
   repoPath: string;
   fullName: string;
-  files: GitFileInfo[];
+  files: RevisionTreeFile[];
   agent: Agent;
   log: Logger;
   modelOverride?: string; // Optional model override for token budgeting and logging
@@ -174,28 +171,16 @@ export async function processBatches(options: ProcessBatchesOptions): Promise<Pr
     return route;
   };
 
-  for (const file of files) {
+  for await (const { file, bytes } of readRevisionBlobs(repoPath, files)) {
     // Check for cancellation before processing each file
     if (await isIndexingCancelled(fullName, branch)) {
       log.info({ repository: fullName }, 'Indexing cancelled by user');
       throw new IndexingCancelledError(fullName);
     }
 
-    const filePath = path.join(repoPath, file.path);
-
-    // Read file content
-    let content: string;
-    try {
-      const stats = fs.statSync(filePath);
-      if (!isProcessableFile(repoPath, file.path)) {
-        log.debug({ path: file.path, size: stats.size }, 'Skipping non-summarizable file');
-        continue;
-      }
-      content = fs.readFileSync(filePath, 'utf8');
-    } catch (error) {
-      log.debug({ path: file.path, error: (error as Error).message }, 'Failed to read file');
-      continue;
-    }
+    // The pinned tree's blob ID and bytes are verified together by the reader.
+    // Read failure is an indexing failure, not a silently skipped file.
+    const content = bytes.toString('utf8');
 
     const estimatedTokens = Math.ceil(content.length / CHARS_PER_TOKEN_ESTIMATE);
 

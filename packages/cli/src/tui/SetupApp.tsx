@@ -23,7 +23,7 @@ import { createGithubApp, hasGithubAppCredentials, openGithubAppBrowser } from "
 
 import React, { useEffect, useReducer, useState } from "react";
 import { Box, Text, useApp, useInput } from "ink";
-import { DEFAULT_PROPR_GH_RELAY_URL, githubAppPublicUrl, type GithubAuthMode } from "@propr/shared";
+import { DEFAULT_PROPR_GH_RELAY_URL, githubAppPublicUrl, trimGitBranchInput, type GithubAuthMode } from "@propr/shared";
 import type { AuthorizedInstallation } from "../api/relay.js";
 import type {
   SetupPrompts,
@@ -455,7 +455,7 @@ export function buildSetupPrompts(bridge: SetupBridge, createApp = createGithubA
       if (!add) return null;
       const fullName = (await bridge.input({ title: "Repository (owner/repo)", defaultValue: "" })).trim();
       if (!fullName) return null;
-      const baseBranch = (await bridge.input({ title: "Base branch (optional, blank for the default)", defaultValue: "" })).trim();
+      const baseBranch = trimGitBranchInput(await bridge.input({ title: "Base branch (optional, blank for the default)", defaultValue: "" }));
       return { fullName, baseBranch: baseBranch || undefined };
     },
 

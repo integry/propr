@@ -1,5 +1,6 @@
 import { escapeLikePattern } from '@propr/shared';
 import { db } from '../db/connection.js';
+import { normalizeSummarizationBranch } from './configManagerSummarizationState.js';
 import { getIndexingProgress } from '../services/relevance/indexingCancellation.js';
 import logger from '../utils/logger.js';
 import type { RepoToMonitor } from './configManager.js';
@@ -38,15 +39,10 @@ interface RepositoryIndexKey {
     branch: string;
 }
 
-const DEFAULT_INDEX_BRANCH = 'HEAD';
 type IndexCleanupDbClient = Knex | Knex.Transaction;
 
-function normalizeIndexBranch(branch?: string): string {
-    return branch?.trim() || DEFAULT_INDEX_BRANCH;
-}
-
 function toRepositoryIndexKey(repo: Pick<RepoToMonitor, 'name' | 'baseBranch'>): RepositoryIndexKey {
-    return { repository: repo.name, branch: normalizeIndexBranch(repo.baseBranch) };
+    return { repository: repo.name, branch: normalizeSummarizationBranch(repo.baseBranch) };
 }
 
 function serializeRepositoryIndexKey({ repository, branch }: RepositoryIndexKey): string {

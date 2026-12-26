@@ -107,3 +107,15 @@ test('an explicit blank branch selector is rejected without writing', async () =
   await removeRepo('acme/api', single.client);
   assert.deepEqual(single.postedRepos(), []);
 });
+
+
+test('add, select, rename and remove preserve independently monitored Unicode refs', async () => {
+  const first = { id: 'plain', name: 'acme/api', enabled: true, baseBranch: 'main', autoFollowupOnFailedCi: false };
+  const { client, postedRepos } = createClient([first]);
+  await addRepo('acme/api', { baseBranch: 'main\u00a0' }, client);
+  assert.deepEqual(postedRepos().map(repo => repo.baseBranch), ['main', 'main\u00a0']);
+  await updateRepo('acme/api', { selectBranch: 'main\u00a0', baseBranch: 'main\u2028inside' }, client);
+  assert.deepEqual(postedRepos().map(repo => repo.baseBranch), ['main', 'main\u2028inside']);
+  await removeRepo('acme/api', client, 'main\u2028inside');
+  assert.deepEqual(postedRepos(), [first]);
+});

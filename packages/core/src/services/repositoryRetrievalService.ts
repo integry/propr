@@ -35,12 +35,12 @@ import {
   type SearchRepositoryFilesResult,
 } from './repositoryRetrievalTypes.js';
 import {
-  assertSafeRef,
+  normalizeRetrievalIndexBranch,
   boundedInteger,
   buildPagination,
   canonicalRepositoryPath,
   isFullCommitSha,
-  normalizeCommitSha,
+  normalizeRetrievalRef,
   normalizePathPrefix,
   parseRepository,
   remoteRefMappings,
@@ -196,7 +196,7 @@ async function resolveManagedCommit(
  */
 async function resolveTarget(options: RepositoryTargetOptions): Promise<ResolvedTarget> {
   const { owner, repoName } = parseRepository(options.repository);
-  const ref = normalizeCommitSha(assertSafeRef((options.ref || options.branch || 'HEAD').trim()));
+  const ref = normalizeRetrievalRef(options.ref || options.branch || 'HEAD');
 
   if (options.repoPath) {
     const commit = await resolveCommit(options.repoPath, ref);
@@ -311,7 +311,7 @@ async function scoreRelevance(...args: Parameters<typeof findRelevantFiles>): Re
 async function searchSemantic({ options, query, pathPrefix, offset, limit }: SearchRequest): Promise<SearchRepositoryFilesResult> {
   const repository = options.repository.trim();
   const target = await resolveTarget(options);
-  const requestedIndexBranch = options.branch?.trim() || 'HEAD';
+  const requestedIndexBranch = normalizeRetrievalIndexBranch(options.branch);
   const { row, indexBranch } = await loadIndexRowWithFallback(repository, requestedIndexBranch);
 
   let caveat = describeIndexCaveat(row, indexBranch);

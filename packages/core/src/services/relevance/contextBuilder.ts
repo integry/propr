@@ -211,7 +211,7 @@ function tryAddDirEntry(state: ContextState, budgetChars: number, dir: Directory
 }
 
 function normalizeSummaryBranch(branch?: string): string {
-  return typeof branch === 'string' && branch.trim() ? branch.trim() : 'HEAD';
+  return typeof branch === 'string' && branch.length ? branch : 'HEAD';
 }
 
 function scopedSummaries(table: 'file_summaries' | 'directory_summaries', repoName?: string) {
