@@ -13,6 +13,7 @@ import {
 } from '../api/proprApi';
 import { triggerRepositoryIndexing } from '../api/repoIndexingApi';
 import { CommittedConfigWriteError } from '../api/apiClient';
+import { StaleConfigRevisionError } from '../api/configApi';
 
 const authState = vi.hoisted(() => ({
   permissions: ['instance.manage_settings']
@@ -110,7 +111,7 @@ describe('useRepositoryManagement', () => {
     mockGetUserRepoPreferences.mockResolvedValue({});
     mockStopRepositoryIndexing.mockResolvedValue({ success: true });
     mockTriggerRepositoryIndexing.mockResolvedValue({ success: true });
-    mockUpdateRepoConfig.mockResolvedValue({ success: true, repos_to_monitor: [{ id: 'repo-1', name: 'integry/propr', enabled: true, baseBranch: 'release/2026' }] });
+    mockUpdateRepoConfig.mockResolvedValue({ success: true, revision: 'saved-revision', repos_to_monitor: [{ id: 'repo-1', name: 'integry/propr', enabled: true, baseBranch: 'release/2026' }] });
   });
 
   afterEach(() => {
@@ -566,6 +567,120 @@ describe('useRepositoryManagement', () => {
     await waitFor(() => expect(result.current.saveStatus).toBe('error'));
     expect(result.current.error).toContain('Reload this page before editing repositories again');
     act(() => result.current.handleToggleRepo(result.current.repos[0].id)); expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends the loaded repository revision and uses each save response revision for the next save', async () => {
+    const repo = { id: 'repo-1', name: 'integry/propr', enabled: true };
+    mockGetRepoConfig.mockResolvedValueOnce({ repos_to_monitor: [repo], revision: 'rev-1' });
+    mockUpdateRepoConfig
+      .mockResolvedValueOnce({ success: true, repos_to_monitor: [{ ...repo, enabled: false }], revision: 'rev-2' })
+      .mockResolvedValueOnce({ success: true, repos_to_monitor: [{ ...repo, enabled: true }], revision: 'rev-3' });
+    const { result } = renderHook(() => useRepositoryManagement());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    act(() => result.current.handleToggleRepo('repo-1'));
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1));
+    expect(mockUpdateRepoConfig.mock.calls[0][1]).toEqual({ expectedRevision: 'rev-1' });
+
+    await waitFor(() => expect(result.current.repos[0].enabled).toBe(false));
+    act(() => result.current.handleToggleRepo('repo-1'));
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(2));
+    expect(mockUpdateRepoConfig.mock.calls[1][1]).toEqual({ expectedRevision: 'rev-2' });
+  });
+
+  it('reloads the repository list and asks the user to repeat the change on STALE_REVISION', async () => {
+    const one = { id: 'repo-1', name: 'integry/acme', enabled: true };
+    const added = { id: 'repo-2', name: 'integry/added', enabled: true };
+    mockGetRepoConfig
+      .mockResolvedValueOnce({ repos_to_monitor: [one], revision: 'rev-1' })
+      .mockResolvedValueOnce({ repos_to_monitor: [one, added], revision: 'rev-2' });
+    mockUpdateRepoConfig.mockRejectedValueOnce(new StaleConfigRevisionError());
+    const { result } = renderHook(() => useRepositoryManagement());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    act(() => result.current.handleToggleRepo('repo-1'));
+    await waitFor(() => expect(result.current.saveStatus).toBe('error'));
+    expect(mockGetRepoConfig).toHaveBeenCalledTimes(2);
+    expect(result.current.repos.map(repo => repo.name)).toEqual(['integry/acme', 'integry/added']);
+    expect(result.current.error).toMatch(/changed since this page loaded/i);
+    expect(result.current.error).toMatch(/repeat your change/i);
+
+    mockUpdateRepoConfig.mockResolvedValueOnce({ success: true, repos_to_monitor: [one, added], revision: 'rev-3' });
+    act(() => result.current.handleToggleRepo('repo-1'));
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(2));
+    expect(mockUpdateRepoConfig.mock.calls[1][1]).toEqual({ expectedRevision: 'rev-2' });
+  });
+
+  it('blocks further saves when refreshing a stale repository list fails', async () => {
+    mockGetRepoConfig
+      .mockResolvedValueOnce({ repos_to_monitor: [{ id: 'repo-1', name: 'integry/propr', enabled: true }], revision: 'rev-1' })
+      .mockRejectedValueOnce(new Error('offline'));
+    mockUpdateRepoConfig.mockRejectedValueOnce(new StaleConfigRevisionError());
+    const { result } = renderHook(() => useRepositoryManagement());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    act(() => result.current.handleToggleRepo('repo-1'));
+    await waitFor(() => expect(result.current.saveStatus).toBe('error'));
+    expect(result.current.error).toContain('Reload this page and repeat your change');
+
+    act(() => result.current.handleToggleRepo('repo-1'));
+    await waitFor(() => expect(result.current.error).toBe('Reload the current repository configuration before saving again.'));
+    expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for an in-flight save before sending the next save with the updated revision', async () => {
+    const repo = { id: 'repo-1', name: 'integry/propr', enabled: true };
+    mockGetRepoConfig.mockResolvedValueOnce({ repos_to_monitor: [repo], revision: 'rev-1' });
+    type SaveResult = Awaited<ReturnType<typeof updateRepoConfig>>;
+    let resolveFirst: ((value: SaveResult) => void) | undefined;
+    mockUpdateRepoConfig
+      .mockImplementationOnce(() => new Promise<SaveResult>(resolve => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce({ success: true, repos_to_monitor: [repo], revision: 'rev-3' });
+    const { result } = renderHook(() => useRepositoryManagement());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    act(() => result.current.handleToggleRepo('repo-1'));
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(result.current.repos[0].enabled).toBe(false));
+
+    act(() => result.current.handleToggleNotifications('repo-1'));
+    expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFirst?.({ success: true, repos_to_monitor: [repo], revision: 'rev-2' });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(2));
+    expect(mockUpdateRepoConfig.mock.calls[1][1]).toEqual({ expectedRevision: 'rev-2' });
+  });
+
+  it('drops a save queued behind a stale conflict instead of overwriting the reloaded list', async () => {
+    const one = { id: 'repo-1', name: 'integry/acme', enabled: true };
+    const added = { id: 'repo-2', name: 'integry/added', enabled: true };
+    mockGetRepoConfig
+      .mockResolvedValueOnce({ repos_to_monitor: [one], revision: 'rev-1' })
+      .mockResolvedValueOnce({ repos_to_monitor: [one, added], revision: 'rev-2' });
+    type SaveResult = Awaited<ReturnType<typeof updateRepoConfig>>;
+    let rejectFirst: ((error: unknown) => void) | undefined;
+    mockUpdateRepoConfig.mockImplementationOnce(() => new Promise<SaveResult>((_resolve, reject) => { rejectFirst = reject; }));
+    const { result } = renderHook(() => useRepositoryManagement());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    act(() => result.current.handleToggleRepo('repo-1'));
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(result.current.repos[0].enabled).toBe(false));
+    act(() => result.current.handleToggleNotifications('repo-1'));
+
+    await act(async () => {
+      rejectFirst?.(new StaleConfigRevisionError());
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(result.current.saveStatus).toBe('error'));
+    expect(result.current.repos.map(repo => repo.name)).toEqual(['integry/acme', 'integry/added']);
+    expect(result.current.error).toMatch(/repeat your change/i);
+
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1);
   });
 
   it('applies branch-aware websocket updates and clears stale progress for terminal states', async () => {

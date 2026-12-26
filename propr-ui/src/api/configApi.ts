@@ -29,6 +29,24 @@ async function postJson<T>(path: string, body: Record<string, unknown>): Promise
 
 export interface RepoConfigUpdateResponse extends RepoConfigResponse {
   success: boolean;
+  /** Revision of the saved list from `X-ProPR-Config-Revision`, for the next save's expectedRevision. */
+  revision?: string;
+}
+
+export interface RepoConfigSnapshot extends RepoConfigResponse {
+  /** Revision of the stored list from `X-ProPR-Config-Revision`; absent on servers that do not send it. */
+  revision?: string;
+}
+
+/** A repository save was refused because the stored list changed after this page loaded it. */
+export class StaleConfigRevisionError extends Error {
+  readonly status = 409;
+  readonly code = 'STALE_REVISION';
+
+  constructor(message = 'Repository configuration changed. Read it again and repeat the change.') {
+    super(message);
+    this.name = 'StaleConfigRevisionError';
+  }
 }
 
 export interface GithubReposResponse {
@@ -57,9 +75,38 @@ export interface PrimaryProcessingLabelsResponse {
 
 type ConfigWriteResponse<T> = T & { success: boolean };
 
-export const getRepoConfig = (): Promise<RepoConfigResponse> => getJson('/api/config/repos');
-export const updateRepoConfig = (repos: MonitoredRepo[]): Promise<RepoConfigUpdateResponse> =>
-  postJson('/api/config/repos', { repos_to_monitor: repos });
+export const getRepoConfig = async (): Promise<RepoConfigSnapshot> => {
+  const response = await apiFetch(`${API_BASE_URL}/api/config/repos`, { credentials: 'include' });
+  await handleApiResponse(response);
+  const data = await response.json() as RepoConfigResponse;
+  const revision = response.headers.get('X-ProPR-Config-Revision');
+  return revision ? { ...data, revision } : data;
+};
+export const updateRepoConfig = async (
+  repos: MonitoredRepo[],
+  { expectedRevision }: { expectedRevision: string | null }
+): Promise<RepoConfigUpdateResponse> => {
+  if (!expectedRevision?.trim()) {
+    throw new Error('Cannot save without the repository configuration revision. Reload this page and repeat the change.');
+  }
+  const response = await apiFetch(`${API_BASE_URL}/api/config/repos`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      repos_to_monitor: repos,
+      expectedRevision
+    }),
+    credentials: 'include'
+  });
+  if (response.status === 409) {
+    const code = await response.clone().json().then((body: { code?: unknown }) => body?.code, () => undefined);
+    if (code === 'STALE_REVISION') throw new StaleConfigRevisionError();
+  }
+  await handleApiResponse(response);
+  const data = await response.json() as RepoConfigUpdateResponse;
+  const revision = response.headers.get('X-ProPR-Config-Revision');
+  return revision ? { ...data, revision } : data;
+};
 export const getAvailableGithubRepos = (): Promise<GithubReposResponse> => getJson('/api/github/repos');
 export const getRepoBranches = (owner: string, repo: string): Promise<RepoBranchesResponse> =>
   getJson(`/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`);

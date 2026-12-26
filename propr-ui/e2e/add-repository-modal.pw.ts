@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { repositoryConfigFixture, type RepositoryConfigWrite } from './repository-config.fixture';
 
 const admin = {
   id: 'preview-admin',
@@ -12,11 +13,10 @@ const admin = {
   authorizationSource: 'local',
 };
 
-interface ConfigWrite {
-  repos_to_monitor: Array<{ name: string; baseBranch?: string }>;
-}
+type ConfigWrite = RepositoryConfigWrite<{ name: string; baseBranch?: string }>;
 
-async function stubRepositoryApis(page: Page, onConfigWrite?: (body: ConfigWrite) => void): Promise<void> {
+async function stubRepositoryApis(page: Page, onConfigWrite?: (body: ConfigWrite) => void, exposeRevision = true): Promise<void> {
+  const config = repositoryConfigFixture<ConfigWrite['repos_to_monitor'][number]>([], write => onConfigWrite?.(write), exposeRevision);
   await page.route('**/api/**', async route => {
     const request = route.request();
     const pathname = new URL(request.url()).pathname;
@@ -24,11 +24,7 @@ async function stubRepositoryApis(page: Page, onConfigWrite?: (body: ConfigWrite
     if (pathname === '/api/auth/demo-mode') return route.fulfill({ json: { demoMode: false } });
     if (pathname === '/api/auth/user') return route.fulfill({ json: admin });
     if (pathname === '/api/config/repos') {
-      if (request.method() === 'POST') {
-        onConfigWrite?.(request.postDataJSON() as ConfigWrite);
-        return route.fulfill({ json: { success: true, repos_to_monitor: [] } });
-      }
-      return route.fulfill({ json: { repos_to_monitor: [] } });
+      return config.respond(route);
     }
     if (pathname === '/api/github/repos') {
       return route.fulfill({ json: { repos: ['integry/propr', 'integry/second-repository'] } });
@@ -195,4 +191,20 @@ test('does not add the repository when Enter is pressed directly in the branch f
   expect(configWrites[0]).toMatchObject({
     repos_to_monitor: [{ name: 'integry/propr', baseBranch: 'release/2026.09' }],
   });
+});
+
+test('refuses to submit repository configuration when the revision header is unavailable', async ({ page }) => {
+  await stubRepositoryApis(page, undefined, false);
+  let requests = 0;
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/config/repos' && request.method() === 'POST') requests++;
+  });
+  await page.goto('/repositories');
+  await page.getByRole('button', { name: '+ Add Repository' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Add Repository' });
+  await dialog.getByLabel('Repository *').fill('integry/propr');
+  await dialog.getByRole('button', { name: 'Add Repository', exact: true }).click();
+
+  await expect(page.getByText('Cannot save without the repository configuration revision. Reload this page and repeat the change.', { exact: true }).first()).toBeVisible();
+  expect(requests).toBe(0);
 });

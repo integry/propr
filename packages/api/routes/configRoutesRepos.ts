@@ -1,6 +1,8 @@
 import { matchesMonitoredBranch } from '@propr/shared';
 import type * as configManager from '@propr/core';
 import type { RepoToMonitor } from '@propr/core';
+import type { Response } from 'express';
+import { setRepoConfigRevision } from './configRevision.js';
 import { preserveRepoSettings, withDefaultRepoOptions } from './configRepoValidation.js';
 
 type RepoConfigStore = Pick<typeof configManager, 'loadMonitoredReposRaw' | 'loadGitHubAttachmentCapacity'>;
@@ -52,4 +54,15 @@ export async function loadReposWithAttachmentCapacity(configStore: RepoConfigSto
     };
   }));
   return { stored, decorated };
+}
+
+export async function sendRepositoryConfigSnapshot(configStore: RepoConfigStore, res: Response): Promise<void> {
+  try {
+    const { stored, decorated } = await loadReposWithAttachmentCapacity(configStore);
+    setRepoConfigRevision(res, stored);
+    res.json({ repos_to_monitor: decorated });
+  } catch (error) {
+    console.error('Error in /api/config/repos GET:', error);
+    res.status(500).json({ error: 'Failed to load repository configuration' });
+  }
 }

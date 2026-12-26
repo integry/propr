@@ -1914,6 +1914,7 @@ describe('config route follow-up helpers', () => {
         });
         const res = {
             statusCode: 200,
+            setHeader() { return this; },
             body: undefined as Record<string, unknown> | undefined,
             status(code: number) {
                 this.statusCode = code;
@@ -3201,6 +3202,7 @@ describe('config route follow-up helpers', () => {
         });
         const res = {
             statusCode: 200,
+            setHeader() { return this; },
             body: undefined as Record<string, unknown> | undefined,
             status(code: number) {
                 this.statusCode = code;
