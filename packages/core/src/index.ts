@@ -305,6 +305,7 @@ export { generatePlan, refinePlan, normalizeRefinedPlan, RefinementOutputError, 
 export type { GeneratePlanOptions, RefinePlanOptions, RefinePlanResult, RefinePlanEstimation, GenerateContextPreviewOptions, PreviewResult, PreviewStats, SmartFileSelection, TaskDraftConfig, Granularity } from './services/taskPlanningService.js';
 export type { IncompleteRefinedTask, NormalizedRefinedPlan, RefinementOutputDetails, RefinementOutputFailureReason } from './services/taskPlanningService.js';
 export { parseExistingContextConfig } from './services/planning/previewUtils.js';
+export { lockEditableContextPreviewDraft } from './services/planning/previewPersistence.js';
 export { pauseDraft, resumeDraft, isDraftPaused, getDraftPauseState } from './services/taskPlanning/draftPauseResume.js';
 export type { PauseResumeResult } from './services/taskPlanning/draftPauseResume.js';
 export { estimateLlmDuration, estimateUsagePercent } from './utils/llmEstimation.js';
@@ -312,9 +313,11 @@ export type { EstimationResult, EstimationOptions } from './utils/llmEstimation.
 export type { Base64Image, ContextRepository } from './services/planning/planningTypes.js';
 export { updateTrace, parseGenerationTrace, buildDraftUpdateTraceSnapshot, sanitizeDraftUpdateStepData } from './services/planning/traceService.js';
 export { executeDraft, ensureEpicPR, generateEpicBranchName, isEpicBranch, EPIC_BRANCH_PATTERN } from './services/taskExecutionService.js';
+export { claimDraftPublication, failDraftPublication, reviseDraftPublication, assertDraftPublicationEditable, DraftPublicationError } from './services/taskExecutionPublication.js';
 export type { IssueLink, ExecutionResult, EpicPRResult, EnsureEpicPROptions } from './services/taskExecutionService.js';
 export { validateAttachmentBaseUrlConfig } from './services/taskExecutionHelpers.js';
 export { AttachmentService } from './services/attachmentService.js';
+export { AttachmentContentValidationError } from './services/attachmentContentValidation.js';
 export type { Attachment, MulterFile } from './services/attachmentService.js';
 export * from './services/visualPreviewService.js';
 export * from './services/publishedVisualPreviewService.js';
@@ -754,6 +757,8 @@ export { effectiveAgentBaseImage } from './agents/managedAgentPin.js';
 export {
     getMessagesForRepository,
     saveMessage,
+    saveMessagesForRepository,
+    ChatMessageConflictError,
     deleteMessage,
     clearMessagesForRepository
 } from './services/repoChatMessages.js';
@@ -788,6 +793,7 @@ export {
     updateTodo,
     deleteTodo,
     batchReorderTodos,
+    RepoTodoValidationError,
     linkTodosToDraft,
     completeTodosForDraft,
     getTodosForDraft,
@@ -862,7 +868,7 @@ export * from './workflow/repositoryValidationResult.js';
 export * from './workflow/reviewDigest.js';
 export * from './workflow/reviewDigestMarkdown.js';
 export { findAddedDependencies } from './workflow/reviewDependencies.js';
-export { collectReviewDigest } from './workflow/reviewDigestCollect.js';
+export { collectReviewDigest, collectReviewDigestChanges } from './workflow/reviewDigestCollect.js';
 export { withRepositoryWorkflowSlot, releaseRepositoryWorkflowSlot, reconcileRepositoryWorkflowSlot, forgetRepositoryWorkflowWaiter, RepositoryWorkflowCapacityError, RepositoryWorkflowLeaseLostError } from './workflow/workflowConcurrency.js';
 export * from './services/taskCancellation.js';
 export * from './services/taskIntent.js';

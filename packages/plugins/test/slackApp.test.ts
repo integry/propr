@@ -301,6 +301,12 @@ test('message text cannot set the labels, the repository or the model (injection
   assert.equal(quotedRequest('a@b.com and @someone\n\nnext'), '> a@b.com and @⁠someone\n>\n> next');
 });
 
+test('Slack text trims line endings while preserving table spacing and paragraph breaks', () => {
+  const message = '<@U0BOT> \r\n  Name    Status \t\u00a0\r\n \t\r\n\n  Alpha\tReady\u2003\r\n';
+  assert.equal(slackPlainText(message, 'U0BOT'), 'Name    Status\n\n  Alpha\tReady');
+  assert.equal(slackPlainText('<@U0BOT> \t\r\n\u00a0\u2003', 'U0BOT'), '');
+});
+
 test('the reply is posted on a later attempt when it failed after the issue was created; an uncertain creation is not retried', async () => {
   const k = await kit();
   k.respond('https://slack.com/api/chat.postMessage', WEB.rateLimited);

@@ -3660,8 +3660,16 @@ describe('production SQLite connection initialization', { concurrency: false }, 
         connectionModule.configurePooledSqliteConnection,
       );
 
+      const [lowered] = await connectionModule.db.raw('SELECT propr_unicode_lower(?) AS folded', ['ÜNÏ']);
+      assert.equal(lowered.folded, 'ünï');
+
       const pragmaCalls: string[] = [];
+      const textFunctions: Array<{ name: string; lower: (value: unknown) => string | null }> = [];
       const validConnection = {
+        function(name: string, options: { deterministic: true; directOnly: true }, lower: (value: unknown) => string | null): void {
+          assert.deepEqual(options, { deterministic: true, directOnly: true });
+          textFunctions.push({ name, lower });
+        },
         pragma(statement: string, options?: { simple?: boolean }): unknown {
           pragmaCalls.push(statement);
           if (options?.simple && statement === 'foreign_keys') {
@@ -3686,6 +3694,9 @@ describe('production SQLite connection initialization', { concurrency: false }, 
           },
         );
       });
+      assert.deepEqual(textFunctions.map(fn => fn.name), ['propr_unicode_lower']);
+      assert.equal(textFunctions[0].lower('ÜNÏ'), 'ünï');
+      assert.equal(textFunctions[0].lower(null), null);
       for (const pragma of [
         'journal_mode = WAL',
         'foreign_keys = ON',
@@ -3699,6 +3710,7 @@ describe('production SQLite connection initialization', { concurrency: false }, 
       await new Promise<void>((resolve) => {
         connectionModule.configurePooledSqliteConnection(
           {
+            function(): void { assert.fail('Failed pragma must prevent subsequent registration'); },
             pragma(statement: string, options?: { simple?: boolean }): unknown {
               if (statement === 'foreign_keys' && options?.simple) {
                 return 0;

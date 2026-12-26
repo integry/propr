@@ -105,7 +105,7 @@ export function slackPlainText(raw: string, botUserId: string | null): string {
     .replace(/<((?:https?|mailto):[^|>]+)>/g, '$1')
     .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
     .replace(/[\x00-\x08\x0b-\x1f\x7f‪-‮⁦-⁩]/g, '');
-  return value.split('\n').map(line => line.replace(/\s+$/, '')).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  return value.split('\n').map(line => line.trimEnd()).join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 /** The issue title: the first non-empty line, whitespace collapsed, without `<` and `>`, at most `MENTION_LIMITS.titleChars`. */

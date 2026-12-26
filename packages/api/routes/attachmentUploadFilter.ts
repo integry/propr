@@ -60,7 +60,8 @@ export type AttachmentUploadValidation =
  * attachments. Returns a user-facing error message suitable for HTTP 400.
  */
 export function validateAttachmentUpload(file: { originalname: string; mimetype: string }): AttachmentUploadValidation {
-  if (file.originalname.includes('..') || file.originalname.includes('/') || file.originalname.includes('\\')) {
+  if (!file.originalname || /\p{Cc}/u.test(file.originalname) || !file.originalname.isWellFormed()
+    || file.originalname.includes('..') || file.originalname.includes('/') || file.originalname.includes('\\')) {
     return { valid: false, error: 'Invalid filename' };
   }
   if (file.originalname.length > 255) {

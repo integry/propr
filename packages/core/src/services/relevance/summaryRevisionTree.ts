@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { spawn } from 'node:child_process';
 import type { GitFileInfo } from './summaryFileFilter.js';
 import { isSummarizableFileSize, isTextLikeBuffer, shouldProcessFilePath } from './summaryFileFilter.js';
@@ -7,7 +8,6 @@ const MAX_TREE_BYTES = 64 * 1024 * 1024;
 const MAX_METADATA_BYTES = 256 * 1024;
 const BLOB_BATCH_SIZE = 64;
 const TEXT_SAMPLE_BYTES = 8192;
-const utf8 = new TextDecoder('utf-8', { fatal: true });
 
 /** Read only local Git objects; never the checkout, replacement objects or a lazy remote fetch. */
 function readLocalGit(repoPath: string, args: string[], maxBytes: number, input?: string): Promise<Buffer> {
@@ -45,8 +45,13 @@ export async function resolveIndexingRevision(repoPath: string, branch: string):
   try {
     let ref = `refs/remotes/origin/${branch}`;
     if (branch === 'HEAD') {
-      const target = (await readLocalGit(repoPath, ['symbolic-ref', ref], MAX_METADATA_BYTES)).toString('utf8').trim();
+      const rawTarget = await readLocalGit(repoPath, ['symbolic-ref', ref], MAX_METADATA_BYTES);
+      if (!isUtf8(rawTarget)) throw new Error('Invalid tracked default branch encoding');
+      const target = rawTarget.toString('utf8').replace(/\r?\n$/, '');
       if (!target.startsWith('refs/remotes/origin/') || target === ref) throw new Error('Invalid tracked default branch');
+      await readLocalGit(repoPath, ['check-ref-format', target], MAX_METADATA_BYTES);
+      // Resolve the exact validated target, not a mutable alias that can move
+      // between validation and lookup. UTF-8 decoding above is lossless.
       ref = target;
     }
     hash = (await readLocalGit(repoPath, ['show-ref', '--verify', '--hash', ref], MAX_METADATA_BYTES)).toString('ascii').trim();
@@ -66,19 +71,24 @@ export interface RevisionTreeFile extends GitFileInfo { size: number }
 export async function scanRevisionTree(repoPath: string, commit: string): Promise<RevisionTreeFile[]> {
   if (!OBJECT_ID.test(commit)) throw new Error('Indexing requires a pinned commit ID');
   const raw = await readLocalGit(repoPath, ['ls-tree', '-r', '-l', '-z', '--full-tree', commit], MAX_TREE_BYTES);
-  const fields = utf8.decode(raw).split('\0');
-  if (fields.pop() !== '') throw new Error('Incomplete Git tree listing');
   const files: RevisionTreeFile[] = [];
-  for (const field of fields) {
-    const tab = field.indexOf('\t');
-    const metadata = /^([0-7]{6}) (blob|commit) ([0-9a-f]{40}(?:[0-9a-f]{24})?)\s+(\d+|-)$/.exec(field.slice(0, tab));
-    if (tab < 0 || !metadata || !field.slice(tab + 1)) throw new Error('Invalid Git tree entry');
+  for (let offset = 0; offset < raw.length;) {
+    const end = raw.indexOf(0, offset);
+    if (end < 0) throw new Error('Incomplete Git tree listing');
+    const field = raw.subarray(offset, end);
+    offset = end + 1;
+    const tab = field.indexOf(0x09);
+    if (tab < 0 || tab + 1 === field.length) throw new Error('Invalid Git tree entry');
+    const metadata = /^([0-7]{6}) (blob|commit) ([0-9a-f]{40}(?:[0-9a-f]{24})?) +(\d+|-)$/.exec(field.toString('latin1', 0, tab));
+    if (!metadata) throw new Error('Invalid Git tree entry');
     const [, mode, kind, blobHash, rawSize] = metadata;
     // Symlinks and submodules are not regular files. Never follow their targets.
     if (mode !== '100644' && mode !== '100755') continue;
     const size = Number(rawSize);
     if (kind !== 'blob' || !Number.isSafeInteger(size) || size < 0) throw new Error('Invalid regular Git tree entry');
-    files.push({ path: field.slice(tab + 1), blobHash, size });
+    // Git paths are bytes; skip only names that cannot be represented losslessly as summary keys.
+    const path = field.subarray(tab + 1);
+    if (isUtf8(path)) files.push({ path: path.toString('utf8'), blobHash, size });
   }
   return files;
 }

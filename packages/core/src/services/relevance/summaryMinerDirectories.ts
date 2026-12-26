@@ -1,3 +1,4 @@
+import { escapeLikePattern } from '@propr/shared';
 import { antigravitySupportedModel } from '../../agents/impl/antigravityModelIds.js';
 import path from 'path';
 import crypto from 'crypto';
@@ -82,7 +83,7 @@ export async function aggregateDirectories(options: AggregateDirectoriesOptions)
     fallbackAgent, fallbackModelOverride, fallbackEffectiveModel, fallbackAgentAliasSetting
   } = options;
   const fileSummaries = await db('file_summaries')
-    .where('path', 'like', `${fullName}/%`)
+    .whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(fullName)}/%`, '\\'])
     .andWhere({ branch })
     .select('path', 'summary', 'commit_hash');
 
@@ -342,7 +343,7 @@ function shouldPublishDirectoryProgress(progress: IndexingProgress): boolean {
 
 async function deleteStaleDirectorySummaries(fullName: string, branch: string, directories: Set<string>, log: Logger): Promise<void> {
   const existingDirs = await db('directory_summaries')
-    .where('path', 'like', `${fullName}/%`)
+    .whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(fullName)}/%`, '\\'])
     .andWhere({ branch })
     .select('path');
 
@@ -367,8 +368,8 @@ async function checkDirectoryNeedsUpdate(
   const childFiles = fileSummaries.filter(f => path.dirname(f.path) === dirPath);
 
   const immediateSubdirPaths = await db('directory_summaries')
-    .where('path', 'like', `${dirPath}/%`)
-    .whereRaw(`path NOT LIKE ?`, [`${dirPath}/%/%`])
+    .whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(dirPath)}/%`, '\\'])
+    .whereRaw('?? NOT LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(dirPath)}/%/%`, '\\'])
     .andWhere({ branch })
     .select('path', 'summary', 'hash');
 

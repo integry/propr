@@ -159,7 +159,7 @@ async function queueResummarizationForRepo({
       ignoreCooldown
     },
     {
-      jobId: `index-${repoFullName.replace('/', '-')}-${sanitizeJobIdSegment(effectiveBranch)}-prompt-change-${Date.now()}`,
+      jobId: `index-${repoFullName.replace('/', '-')}-${sanitizeJobIdSegment(effectiveBranch)}-prompt-change-${correlationId}`,
       priority: 2
     }
   );

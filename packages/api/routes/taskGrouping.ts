@@ -1,6 +1,7 @@
 import { Knex } from 'knex';
 import { timeApiStage } from '../apiPerformanceTiming.js';
 import { assigneeRows, type AssigneeSelection } from './taskAssignees.js';
+import { taskSearchPredicate } from './taskSearch.js';
 
 export interface TaskIdentityRow {
   task_id: unknown;
@@ -115,10 +116,9 @@ export async function narrowToTaskPage(
     );
   }
   if (selection.search) {
-    const term = `%${selection.search}%`;
     columns.push(db.raw(
-      `CASE WHEN t.repository LIKE ? OR CAST(t.issue_number AS TEXT) LIKE ? OR t.initial_job_data LIKE ? THEN 1 ELSE 0 END AS matches_search`,
-      [term, term, term],
+      'CASE WHEN ? THEN 1 ELSE 0 END AS matches_search',
+      [taskSearchPredicate(db, selection.search)],
     ));
   }
   if (selection.assignee) {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, mock, test } from 'node:test';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -173,6 +173,19 @@ test('unresolved branch fails before replacing prior metadata or deleting prior 
   assert.equal((await files(branch))['src/common.ts'].summary, 'Prior ordinary fixture summary');
 });
 
+test('one non-UTF-8 Git path cannot abort the scan or alias a valid replacement-character name', async () => {
+  // mktree takes raw bytes, so this fixture does not depend on host filesystem encoding.
+  const valid = ['good.ts', 'café.ts', 'legacy-\uFFFD.ts', '\uFEFFkeep.ts'];
+  const invalid = Buffer.concat([Buffer.from('legacy-'), Buffer.from([0xe9]), Buffer.from('.ts')]);
+  const entries = [...valid.map(name => Buffer.from(name)), invalid].map((name, i) =>
+    Buffer.concat([Buffer.from(`100644 blob ${i < valid.length ? mainBlob : releaseBlob}\t`), name, Buffer.from([0])]));
+  const tree = execFileSync('git', ['mktree', '-z'], { cwd: shared, env: gitEnv, input: Buffer.concat(entries), encoding: 'utf8' }).trim();
+  const commit = await git(shared, 'commit-tree', tree, '-m', 'mixed path encodings');
+  const files = await filterRevisionFiles(shared, await scanRevisionTree(shared, commit));
+  assert.deepEqual(files.map(file => file.path).sort(), valid.sort());
+  assert.ok(files.every(file => file.blobHash === mainBlob));
+});
+
 test('immutable tree filtering and exact batch byte count reject mismatched synthetic metadata', async () => {
   const tree = await scanRevisionTree(shared, mainHash);
   assert.ok(tree.some(file => file.path === peculiar));
@@ -186,6 +199,42 @@ test('immutable tree filtering and exact batch byte count reject mismatched synt
   await assert.rejects(async () => { for await (const _blob of readRevisionBlobs(shared, [{ ...file, size: file.size + 1 }])) { /* no matching frame */ } }, /pinned Git tree|unexpected indexed blob/i);
 });
 
+
+
+test('default revision lookup cannot switch to an untracked local branch after target validation', { skip: process.platform === 'win32' }, async () => {
+  const raceRepo = path.join(root, 'race-repo');
+  const wrapperDir = path.join(root, 'race-bin');
+  await git(root, 'init', '-b', 'main', raceRepo);
+  await git(raceRepo, 'commit', '--allow-empty', '-m', 'Tracked fixture');
+  const tracked = await git(raceRepo, 'rev-parse', 'HEAD');
+  await git(raceRepo, 'update-ref', 'refs/remotes/origin/main', tracked);
+  await git(raceRepo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  await git(raceRepo, 'commit', '--allow-empty', '-m', 'Untracked local fixture');
+  assert.notEqual(await git(raceRepo, 'rev-parse', 'HEAD'), tracked);
+  await fs.mkdir(wrapperDir);
+  // A local Git shim changes the alias precisely while its old target is
+  // validated. Every object and ref is disposable; no remote is configured.
+  await fs.writeFile(path.join(wrapperDir, 'git'), [
+    '#!/bin/sh',
+    'PATH=${PATH#*:}; export PATH',
+    'for arg in "$@"; do',
+    '  if [ "$arg" = check-ref-format ]; then',
+    '    git symbolic-ref refs/remotes/origin/HEAD refs/heads/main',
+    '    break',
+    '  fi',
+    'done',
+    'exec git "$@"',
+    '',
+  ].join('\n'), { mode: 0o700 });
+  const originalPath = process.env.PATH;
+  try {
+    process.env.PATH = wrapperDir + path.delimiter + originalPath;
+    assert.equal((await resolveIndexingRevision(raceRepo, 'HEAD')).hash, tracked);
+    assert.equal(await git(raceRepo, 'symbolic-ref', 'refs/remotes/origin/HEAD'), 'refs/heads/main');
+  } finally {
+    process.env.PATH = originalPath;
+  }
+});
 
 test('an empty commit subject clears the previous subject while retaining pinned content', async () => {
   await fs.writeFile(path.join(writer, 'src/common.ts'), 'empty-subject content\n');

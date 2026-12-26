@@ -2,16 +2,14 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { randomBytes, createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer as createHttpServer } from 'node:http';
-import { createServer } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import express from 'express';
 import session from 'express-session';
-import { chromium, type Page } from 'playwright';
+import type { Page } from 'playwright';
 import knex from 'knex';
 import { closeConnection } from '@propr/core';
 import { up } from '../../core/src/db/migrations/20260910220000_add_mcp.js';
@@ -22,6 +20,7 @@ import { GitHubReauthRequired, mountMcpBrowser } from '../mcp/browser.js';
 import { configureDemoMode } from '../demoMode.js';
 import { mountMcp } from '../mcp/server.js';
 import { configureApiProxyTrust } from '../requestRateLimits.js';
+import { launchConsentBrowser, listenHttpsFixture, restrictFixtureRequests, waitForCallback } from './fixtures/mcpBrowser.js';
 
 after(async () => closeConnection());
 
@@ -98,10 +97,9 @@ test('authorize limits GET and POST before client lookup and respects explicit p
 });
 
 test('real consent and connected-app routes work at desktop/mobile widths and enforce CSRF and revocation', async t => {
-  const executablePath = process.env.CHROMIUM_PATH || (existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : chromium.executablePath());
-  assert.ok(existsSync(executablePath), 'Install Chromium with npx playwright install --with-deps chromium or set CHROMIUM_PATH');
   configureDemoMode(false);
   const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  t.after(() => db.destroy());
   await db.schema.createTable('task_drafts', table => table.string('draft_id').primary()); await up(db); await lifecycleMigration(db);
   await db.schema.createTable('instance_members', table => { table.string('github_user_id').primary(); table.string('role'); table.string('source'); });
   // Exercise real TLS and Secure cookies with an ephemeral, local-only certificate.
@@ -114,9 +112,14 @@ test('real consent and connected-app routes work at desktop/mobile widths and en
   app.use(session({ secret: randomBytes(32).toString('hex'), resave: false, saveUninitialized: false,
     cookie: { secure: true, httpOnly: true, sameSite: 'lax' } }));
   app.use((req, _res, next) => { req.user = { id: '123', username: 'demo-developer', login: 'demo-developer', displayName: 'Demo developer', email: null, avatarUrl: null, accessToken: 'fixture-only' }; req.isAuthenticated = (() => true) as never; next(); });
-  const server = createServer({ key: await readFile(join(tlsDirectory, 'key.pem')), cert: await readFile(join(tlsDirectory, 'cert.pem')) }, app);
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const origin = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const tls = { key: await readFile(join(tlsDirectory, 'key.pem')), cert: await readFile(join(tlsDirectory, 'cert.pem')) };
+  const origin = await listenHttpsFixture(t, app, tls);
+  // An independent loopback HTTPS client preserves the cross-origin OAuth
+  // redirect and CSP checks without relying on DNS or browser route mocks.
+  const clientApp = express();
+  clientApp.get('/callback', (_req, res) => res.type('html').send('<h1>OAuth test callback</h1>'));
+  const clientOrigin = await listenHttpsFixture(t, clientApp, tls);
+  const callback = `${clientOrigin}/callback`;
   const oauth = new McpOAuthProvider(new McpStore(db, randomBytes(32)), { origin, resource: `${origin}/api/mcp`, instanceId: 'development-instance', encryptionKey: randomBytes(32) });
   let accessibleRepositories = ['acme/web-app', 'acme/api-service'];
   mountMcpBrowser(app, oauth, {
@@ -125,7 +128,7 @@ test('real consent and connected-app routes work at desktop/mobile widths and en
       name, starred: name === 'acme/web-app', iconPath: name === 'acme/web-app' ? 'public/logo.png' : null, iconRevision: 'main',
     })),
   });
-  const client = await oauth.clientsStore.registerClient!({ client_name: 'Development chat client', token_endpoint_auth_method: 'none', redirect_uris: ['https://client.example/callback'], grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'] });
+  const client = await oauth.clientsStore.registerClient!({ client_name: 'Development chat client', token_endpoint_auth_method: 'none', redirect_uris: [callback], grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'] });
   const verifier = randomBytes(32).toString('base64url');
   const authorize = async (scopes = ['read', 'plan', 'execute'], clientName = client.client_name) => {
     let consent = '';
@@ -135,8 +138,9 @@ test('real consent and connected-app routes work at desktop/mobile widths and en
   const consent = await authorize();
   let browser;
   try {
-    browser = await chromium.launch({ executablePath, args: ['--no-sandbox'] });
+    browser = await launchConsentBrowser();
     const context = await browser.newContext({ viewport: { width: 1200, height: 1000 }, ignoreHTTPSErrors: true });
+    await restrictFixtureRequests(context, [origin, clientOrigin]);
     const page = await context.newPage();
     // Serve the project's logo through the real repository icon URL; no external requests.
     const fixtureIcon = await readFile('propr-ui/public/logo.png');
@@ -150,7 +154,7 @@ test('real consent and connected-app routes work at desktop/mobile widths and en
     assert.ok(nonce);
     assert.match(policy, /default-src 'none'/);
     assert.match(policy, /frame-ancestors 'none'; base-uri 'none'/);
-    assert.ok(policy.includes(`form-action 'self' https://client.example`));
+    assert.ok(policy.includes(`form-action 'self' ${clientOrigin}`));
     assert.ok(policy.includes(`style-src 'nonce-${nonce}'`));
     assert.ok(policy.includes('img-src https://raw.githubusercontent.com'));
     assert.doesNotMatch(policy, /unsafe-inline|unsafe-eval|\*/);
@@ -288,7 +292,6 @@ test('real consent and connected-app routes work at desktop/mobile widths and en
     accessibleRepositories = ['acme/api-service'];
     assert.equal((await context.request.post(`${origin}/mcp/consent`, { form: forgedForm, headers: { Origin: origin } })).status(), 400);
     accessibleRepositories = ['acme/web-app', 'acme/api-service'];
-    await page.route('https://client.example/callback*', route => route.fulfill({ body: 'OAuth test callback' }));
     // Record, from inside the page, what the form shows once it has been submitted:
     // the page cannot be read from here while its navigation is pending.
     type SubmitState = { label: string | null; allowDisabled: string | null; denyDisabled: string | null; busy: string | null; status: string; statusHidden: boolean; secondSubmitPrevented: boolean };
@@ -311,11 +314,13 @@ test('real consent and connected-app routes work at desktop/mobile widths and en
       });
     });
     await page.getByRole('button', { name: 'Allow selected access' }).click();
-    await page.waitForURL('https://client.example/callback*', { timeout: 3000 }).catch(async () => { throw new Error(`Consent navigation failed: ${await page.locator('body').innerText()}`); });
+    const approval = await waitForCallback(page, callback, 3000);
     // The form showed that the approval was in progress and refused a second submission.
     assert.deepEqual(submitting, { label: 'Allowing…', allowDisabled: 'true', denyDisabled: 'true', busy: 'true',
       status: 'Connecting… You will be returned to the app in a moment.', statusHidden: false, secondSubmitPrevented: true });
-    const code = new URL(page.url()).searchParams.get('code')!;
+    const code = approval.get('code')!;
+    assert.ok(code);
+    assert.equal(approval.has('error'), false);
     const token = await oauth.exchangeAuthorizationCode(client, code, verifier, client.redirect_uris[0], new URL(`${origin}/api/mcp`));
     assert.equal(consentPosts, 1);
     assert.deepEqual(token.scope?.split(' ').sort(), ['plan', 'read']);
@@ -334,6 +339,7 @@ test('real consent and connected-app routes work at desktop/mobile widths and en
 
     // Progressive enhancement: manual selection and approval still work without JavaScript.
     const noScriptContext = await browser.newContext({ javaScriptEnabled: false, ignoreHTTPSErrors: true });
+    await restrictFixtureRequests(noScriptContext, [origin, clientOrigin]);
     const noScriptPage = await noScriptContext.newPage();
     await noScriptPage.goto(await authorize());
     assert.equal(await noScriptPage.getByRole('button', { name: 'Select all permissions' }).isVisible(), false);
@@ -342,10 +348,12 @@ test('real consent and connected-app routes work at desktop/mobile widths and en
     await noScriptPage.getByLabel('plan', { exact: true }).check();
     await noScriptPage.getByLabel('plan', { exact: true }).uncheck();
     await noScriptPage.getByLabel('acme/api-service').check();
-    await noScriptPage.route('https://client.example/callback*', route => route.fulfill({ body: 'OAuth test callback' }));
     await noScriptPage.getByRole('button', { name: 'Allow selected access' }).click();
-    await noScriptPage.waitForURL('https://client.example/callback*');
-    const noScriptToken = await oauth.exchangeAuthorizationCode(client, new URL(noScriptPage.url()).searchParams.get('code')!, verifier, client.redirect_uris[0], new URL(`${origin}/api/mcp`));
+    const noScriptApproval = await waitForCallback(noScriptPage, callback);
+    const noScriptCode = noScriptApproval.get('code')!;
+    assert.ok(noScriptCode);
+    assert.equal(noScriptApproval.has('error'), false);
+    const noScriptToken = await oauth.exchangeAuthorizationCode(client, noScriptCode, verifier, client.redirect_uris[0], new URL(`${origin}/api/mcp`));
     const noScriptAccess = await oauth.verifyAccessToken(noScriptToken.access_token);
     assert.deepEqual(noScriptAccess.scopes, ['read']);
     assert.deepEqual((await oauth.store.get<McpGrant>('grant', noScriptAccess.extra.grantId))?.repositories, ['acme/api-service']);
@@ -370,16 +378,16 @@ test('real consent and connected-app routes work at desktop/mobile widths and en
     assert.equal(await page.getByText('No accessible repositories are available.', { exact: false }).isVisible(), true);
     assert.equal(await page.getByRole('button', { name: 'Allow selected access' }).isDisabled(), true);
     await page.getByRole('button', { name: 'Deny', exact: true }).click();
-    await page.waitForURL('https://client.example/callback*');
-    assert.equal(new URL(page.url()).searchParams.get('error'), 'access_denied');
-    assert.equal(new URL(page.url()).searchParams.has('code'), false);
+    const denial = await waitForCallback(page, callback);
+    assert.equal(denial.get('error'), 'access_denied');
+    assert.equal(denial.has('code'), false);
     assert.equal((await db('mcp_records').where({ kind: 'grant' })).length, 2, 'denial must not create another grant');
     if (capture) await writeFile('.propr/previews/manifest.json', JSON.stringify({ previews: [
       { path: '.propr/previews/mcp-consent-desktop.png', title: 'MCP repository selection', description: 'Actual consent route with shared repository rows, icons, starred grouping and a name filter. Fictional fixture data.' },
       { path: '.propr/previews/mcp-consent-mobile.png', title: 'Mobile MCP repository selection', description: 'The same selected consent state at a 390-pixel mobile viewport.' },
       { path: '.propr/previews/mcp-consent-filtered.png', title: 'Filtered repository selection', description: 'Name filtering shows the matching repository while retaining the selected repository outside the filter.' },
     ], toolSuggestions: [] }, null, 2));
-  } finally { await browser?.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await db.destroy(); }
+  } finally { await browser?.close(); }
 });
 
 test('a rejected GitHub session token sends consent back through sign-in instead of failing', async () => {

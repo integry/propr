@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import type { FlatRequest } from '../requestTypes.js';
 import {
   db,
+  RepoTodoValidationError,
   createCategory,
   updateCategory,
   deleteCategory,
@@ -129,6 +130,15 @@ function ownerScope(userId: string): string | null {
   return isDemoMode() ? null : userId;
 }
 
+function handleTodoMutationError(res: Response, error: unknown, operation: string): void {
+  if (error instanceof RepoTodoValidationError) {
+    res.status(400).json({ error: error.message });
+    return;
+  }
+  console.error(`Error ${operation}:`, error);
+  res.status(500).json({ error: 'Internal server error' });
+}
+
 export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeResolver } = {}) {
   const repositoryScope = deps.repositoryScope ?? resolveRepositoryScope;
   /** The configured spelling of a configured, visible repository; null once a failure was answered. */
@@ -174,6 +184,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
    */
   async function createCategoryHandler(req: Request, res: Response): Promise<void> {
     try {
+      if (req.body != null && !requireObjectBody(req, res)) return;
       const { repository, name, orderIndex } = (req.body ?? {}) as CreateCategoryRequest;
 
       if (!repository || typeof repository !== 'string') {
@@ -206,8 +217,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
       await rememberCreator(req.user);
       res.status(201).json(await withCreator(category, req.user.id));
     } catch (error) {
-      console.error('Error creating category:', error);
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Internal server error' });
+      handleTodoMutationError(res, error, 'creating category');
     }
   }
 
@@ -231,11 +241,6 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
 
       if (!requireObjectBody(req, res)) return;
       const { name, orderIndex } = req.body as UpdateCategoryRequest;
-      if (name !== undefined && typeof name !== 'string') {
-        res.status(400).json({ error: 'name must be a string' });
-        return;
-      }
-
       const category = await updateCategory(categoryId, req.user.id, { name, orderIndex });
 
       if (!category) {
@@ -245,8 +250,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
 
       res.json(await withCreator(category, req.user.id));
     } catch (error) {
-      console.error('Error updating category:', error);
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Internal server error' });
+      handleTodoMutationError(res, error, 'updating category');
     }
   }
 
@@ -282,6 +286,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
    */
   async function reorderCategories(req: Request, res: Response): Promise<void> {
     try {
+      if (req.body != null && !requireObjectBody(req, res)) return;
       const { repository, items } = (req.body ?? {}) as BatchReorderRequest;
 
       if (!repository || typeof repository !== 'string') {
@@ -305,8 +310,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
       await batchReorderCategories(req.user.id, canonical, items);
       res.json({ success: true });
     } catch (error) {
-      console.error('Error reordering categories:', error);
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Internal server error' });
+      handleTodoMutationError(res, error, 'reordering categories');
     }
   }
 
@@ -382,6 +386,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
    */
   async function createTodoHandler(req: Request, res: Response): Promise<void> {
     try {
+      if (req.body != null && !requireObjectBody(req, res)) return;
       const { repository, categoryId, content, orderIndex } = (req.body ?? {}) as CreateTodoRequest;
 
       if (!repository || typeof repository !== 'string') {
@@ -415,8 +420,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
       await rememberCreator(req.user);
       res.status(201).json(await withCreator(todo, req.user.id));
     } catch (error) {
-      console.error('Error creating todo:', error);
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Internal server error' });
+      handleTodoMutationError(res, error, 'creating todo');
     }
   }
 
@@ -455,8 +459,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
 
       res.json(await withCreator(todo, req.user.id));
     } catch (error) {
-      console.error('Error updating todo:', error);
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Internal server error' });
+      handleTodoMutationError(res, error, 'updating todo');
     }
   }
 
@@ -492,6 +495,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
    */
   async function reorderTodos(req: Request, res: Response): Promise<void> {
     try {
+      if (req.body != null && !requireObjectBody(req, res)) return;
       const { repository, items } = (req.body ?? {}) as BatchReorderRequest;
 
       if (!repository || typeof repository !== 'string') {
@@ -515,8 +519,7 @@ export function createRepoTodoRoutes(deps: { repositoryScope?: RepositoryScopeRe
       await batchReorderTodos(req.user.id, canonical, items);
       res.json({ success: true });
     } catch (error) {
-      console.error('Error reordering todos:', error);
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Internal server error' });
+      handleTodoMutationError(res, error, 'reordering todos');
     }
   }
 

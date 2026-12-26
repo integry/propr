@@ -18,7 +18,7 @@ import { resolveRepositoryClonePath } from '../git/repositoryPaths.js';
 import { findRelevantFiles, type RelevantFile } from './relevanceService.js';
 import logger from '../utils/logger.js';
 import { selectLines, splitLines } from './repositoryFileLines.js';
-import { GrepAggregator, MAX_GREP_MATCHED_FILES, streamGitGrep } from './repositoryLiteralGrep.js';
+import { GrepAggregator, MAX_GREP_MATCHED_FILES, streamGitGrep, literalScanMetadata } from './repositoryLiteralGrep.js';
 import { readBlob } from './repositoryBlobReader.js';
 import { cachedRelevance, relevanceCacheKey } from './repositoryRelevanceCache.js';
 import { cloneManagedRepository, fetchRequestedRef, isKnownMissingTag, managedRefMappings, resolveCloneToken } from './repositoryManagedClone.js';
@@ -35,12 +35,12 @@ import {
   type SearchRepositoryFilesResult,
 } from './repositoryRetrievalTypes.js';
 import {
-  assertSafeRef,
+  normalizeRetrievalIndexBranch,
   boundedInteger,
   buildPagination,
   canonicalRepositoryPath,
   isFullCommitSha,
-  normalizeCommitSha,
+  normalizeRetrievalRef,
   normalizePathPrefix,
   parseRepository,
   remoteRefMappings,
@@ -196,7 +196,7 @@ async function resolveManagedCommit(
  */
 async function resolveTarget(options: RepositoryTargetOptions): Promise<ResolvedTarget> {
   const { owner, repoName } = parseRepository(options.repository);
-  const ref = normalizeCommitSha(assertSafeRef((options.ref || options.branch || 'HEAD').trim()));
+  const ref = normalizeRetrievalRef(options.ref || options.branch || 'HEAD');
 
   if (options.repoPath) {
     const commit = await resolveCommit(options.repoPath, ref);
@@ -311,7 +311,7 @@ async function scoreRelevance(...args: Parameters<typeof findRelevantFiles>): Re
 async function searchSemantic({ options, query, pathPrefix, offset, limit }: SearchRequest): Promise<SearchRepositoryFilesResult> {
   const repository = options.repository.trim();
   const target = await resolveTarget(options);
-  const requestedIndexBranch = options.branch?.trim() || 'HEAD';
+  const requestedIndexBranch = normalizeRetrievalIndexBranch(options.branch);
   const { row, indexBranch } = await loadIndexRowWithFallback(repository, requestedIndexBranch);
 
   let caveat = describeIndexCaveat(row, indexBranch);
@@ -400,7 +400,9 @@ async function searchLiteral({ options, query, pathPrefix, offset, limit }: Sear
   });
 
   // --no-column keeps a configured grep.column from adding a third metadata
-  // field that the parser would read as line text.
+  // field that the parser would read as line text. Retain -I: overriding Git's
+  // binary classification with -a would expose binary bytes as line previews.
+  // Report its deliberate scope in the result, including for zero matches.
   const args = ['grep', '-n', '-I', '-z', '--no-color', '--no-column', '-F'];
   if (!options.caseSensitive) args.push('-i');
   args.push('-e', query, target.commit, '--');
@@ -438,7 +440,7 @@ async function searchLiteral({ options, query, pathPrefix, offset, limit }: Sear
     pathPrefix,
     matches,
     pagination: buildPagination(offset, limit, all.length),
-    scanTruncated,
+    ...literalScanMetadata(scanTruncated, options.caseSensitive),
     ...(target.refCaveat ? { refCaveat: target.refCaveat } : {}),
   };
 }
