@@ -75,22 +75,18 @@ export interface CombinedCommentResult {
 }
 
 export function buildCombinedComment(unprocessedComments: UnprocessedComment[]): CombinedCommentResult {
-    let combinedCommentBody: string;
-    let combinedBodyHtml: string | undefined;
-    let commentAuthors: string[] = [];
-
     if (unprocessedComments.length === 1) {
-        combinedCommentBody = unprocessedComments[0].body;
-        combinedBodyHtml = unprocessedComments[0].body_html;
-        commentAuthors = [unprocessedComments[0].author];
-    } else {
-        combinedCommentBody = unprocessedComments.map((comment, index) => `**Comment ${index + 1}** (by ${formatGitHubActor(comment.author)}):\n${comment.body}`).join('\n\n---\n\n');
-        // Combine HTML content too (for signed image URLs)
-        const htmlParts = unprocessedComments.filter(c => c.body_html).map(c => c.body_html);
-        combinedBodyHtml = htmlParts.length > 0 ? htmlParts.join('\n') : undefined;
-        commentAuthors = [...new Set(unprocessedComments.map(c => c.author))];
+        const [comment] = unprocessedComments;
+        return { combinedCommentBody: comment.body, combinedBodyHtml: comment.body_html, commentAuthors: [comment.author] };
     }
-    return { combinedCommentBody, combinedBodyHtml, commentAuthors };
+    const combinedCommentBody = unprocessedComments.map((comment, index) => `**Comment ${index + 1}** (by ${formatGitHubActor(comment.author)}):\n${comment.body}`).join('\n\n---\n\n');
+    // Combine HTML content too (for signed image URLs)
+    const htmlParts = unprocessedComments.filter(c => c.body_html).map(c => c.body_html);
+    return {
+        combinedCommentBody,
+        combinedBodyHtml: htmlParts.length > 0 ? htmlParts.join('\n') : undefined,
+        commentAuthors: [...new Set(unprocessedComments.map(c => c.author))],
+    };
 }
 
 export function extractModelFromLabels(labels: Array<{ name: string }>, currentLlm: string | null | undefined, pullRequestNumber: number, correlatedLogger: Logger): string | null {
