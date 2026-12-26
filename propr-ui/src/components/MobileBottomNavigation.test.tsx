@@ -94,13 +94,9 @@ describe('MobileBottomNavigation', () => {
     const navigation = screen.getByRole('navigation', { name: 'Primary navigation' });
     const destinations = within(navigation).getAllByText(/^(Dashboard|Tasks|Create|Feed|More)$/);
 
-    expect(destinations.map(destination => destination.textContent)).toEqual([
-      'Dashboard',
-      'Tasks',
-      'Create',
-      'Feed',
-      'More',
-    ]);
+    expect(destinations.map(destination => destination.textContent)).toEqual(
+      ['Dashboard', 'Tasks', 'Create', 'Feed', 'More'],
+    );
     expect(within(navigation).getByTestId('feed-unread-dot')).toBeInTheDocument();
     expect(within(navigation).getByRole('link', { name: 'Feed, 7 unread notifications' })).toBeInTheDocument();
     expect(within(navigation).queryByText('7')).not.toBeInTheDocument();
