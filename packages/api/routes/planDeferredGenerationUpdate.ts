@@ -1,6 +1,7 @@
 import type { Knex } from 'knex';
+import type { Response } from 'express';
 import {
-  applyPlanDeferredGeneration, isOnPrerequisitesLanded, parseDeferredExecutionSettings, PlanDeferredGenerationError, readPlanDeferredGeneration,
+  applyPlanDeferredGeneration, isOnPrerequisitesLanded, parseDeferredExecutionSettings, PlanDeferredGenerationError, PlanPrerequisiteError, readPlanDeferredGeneration,
   type DeferredStartRequester,
 } from '@propr/core';
 
@@ -29,4 +30,12 @@ export function parseDeferredGenerationUpdate(body: Record<string, unknown>, req
     await applyPlanDeferredGeneration(trx, draftId, { ...(onPrerequisitesLanded !== undefined ? { onPrerequisitesLanded } : {}),
       ...(settings ? { executionSettings: settings } : {}), requestedBy, requireChaining: true });
   };
+}
+
+/** Answers a refused prerequisite change or deletion with its status, code and details; false for any other error. */
+export function sendPrerequisiteError(res: Response, error: unknown): boolean {
+  if (error instanceof PlanDeferredGenerationError) { res.status(error.status).json({ error: error.message, code: error.code }); return true; }
+  if (!(error instanceof PlanPrerequisiteError)) return false;
+  res.status(error.status).json({ error: error.message, code: error.code, ...(error.details ? { details: error.details } : {}) });
+  return true;
 }

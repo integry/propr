@@ -45,6 +45,7 @@ import { lockPlanRow } from './planStartAdmission.js';
 import { startWaitingPlan, type PlanStartRequest, type PlanStartRunner, type WaitingStartOutcome } from './planWaitingStart.js';
 import { publishedIssuesOfPlan, readPublicationEvidence, type DeferredPublicationEvidence } from './planDeferredPublicationEvidence.js';
 import { finishPublication, parsePlanItems } from './planDeferredPublicationOutcome.js';
+import type { DeferredPublicationClaim } from '../taskExecutionPublication.js';
 import {
     deferredStartArgs, hasPlanItems, markerOf, MARKER_KEY, parseConfig, REQUESTER_KEY, settingOf, storedDeferredExecutionSettings,
     type DeferredMarker, type DeferredStartRequester, type OnPrerequisitesLanded,
@@ -57,7 +58,7 @@ export * from './planDeferredGenerationSweep.js';
 export type DeferredPlanGenerator = (input: { draftId: string; runId: string; repository: string; baseBranch: string | null; importing: boolean }) => Promise<void>;
 
 /** Publishes the plan's items as GitHub issues (the REST publication, `executeDraft`). */
-export type DeferredPlanPublisher = (draftId: string, userId: string, correlationId: string) => Promise<{ success: boolean; results?: unknown[] }>;
+export type DeferredPlanPublisher = (draftId: string, userId: string, correlationId: string, claim: DeferredPublicationClaim) => Promise<{ success: boolean; results?: unknown[] }>;
 
 /**
  * How long a publication claim belongs to the process that took it. A plan still `executing` under the chain's
@@ -117,9 +118,9 @@ const defaultGenerator: DeferredPlanGenerator = async ({ draftId, runId, reposit
     await runWithPlannerAbortContext(draftId, runId, () => generatePlan({ draftId, worktreePath, githubToken: authToken, correlationId: runId, runId }));
 };
 
-const defaultPublisher: DeferredPlanPublisher = async (draftId, userId, correlationId) => {
+const defaultPublisher: DeferredPlanPublisher = async (draftId, userId, correlationId, claim) => {
     const { executeDraft } = await import('../taskExecutionService.js');
-    return executeDraft(draftId, userId, correlationId);
+    return executeDraft(draftId, userId, correlationId, claim);
 };
 
 /**
@@ -191,9 +192,10 @@ async function generationStep(draft: DraftRow, setting: OnPrerequisitesLanded, m
 /** The later steps: record a publication that completed unrecorded, request the start, record its outcome. */
 async function laterStep(draft: DraftRow, setting: OnPrerequisitesLanded, marker: DeferredMarker | null, context: StepContext): Promise<StepResult> {
     const executed = draft.status === 'executed';
-    // The publication committed (`executeDraft` left the plan executed) before its step was recorded: never published again.
-    if (marker?.step === 'publishing' && executed) {
-        const published = await finishPublication(draft, marker, null, context);
+    // A terminal publication may have committed before its step was recorded. Its exact
+    // receipt, not the independently updated draft status, proves it is safe to settle.
+    if (marker?.step === 'publishing' && (executed || draft.status === 'failed')) {
+        const published = await finishPublication(draft, marker, { source: 'sweep' }, context);
         return published === 'published' || published === 'moved' ? {} : { done: published };
     }
     // The publication's process stopped while the plan was `executing` (before or during `executeDraft`).
@@ -349,7 +351,7 @@ async function publishDeferredPlan(draft: DraftRow, marker: DeferredMarker, opti
     const draftId = draft.draft_id;
     // The claim: `review` → `executing`, as a REST publication claims it, dated for its lease. A publication whose
     // process stops before it is recorded is reconciled by the sweep once the lease lapses (`recoverInterruptedPublication`).
-    const publishing: DeferredMarker = { ...marker, step: 'publishing', publishingAt: new Date((options.now ?? Date.now)()).toISOString() };
+    const publishing: DeferredMarker = { ...marker, step: 'publishing', publicationStopped: undefined, publishingAt: new Date((options.now ?? Date.now)()).toISOString() };
     if (!(await updateMarker(database, { draftId, from: { context_config: draft.context_config, status: 'review' }, marker: publishing, extra: { status: 'executing' } }))) return 'in_progress';
     return runPublication(draft, publishing, options);
 }
@@ -359,17 +361,18 @@ async function runPublication(draft: DraftRow, publishing: DeferredMarker,
     options: DeferredGenerationOptions & { database: Knex; log: Log }): Promise<'published' | 'publish_failed' | 'in_progress' | 'moved'> {
     const { database, log } = options;
     const draftId = draft.draft_id;
+    if (!publishing.publishingAt) return 'in_progress';
     const publish = options.publish ?? publisherOverride ?? defaultPublisher;
     let failure: string | null = null;
     try {
-        const result = await publish(draftId, String(draft.user_id), publishing.runId);
+        const result = await publish(draftId, String(draft.user_id), publishing.runId, { deferred: { runId: publishing.runId, publishingAt: publishing.publishingAt } });
         if (!result.success) failure = 'No issue could be created on GitHub.';
     } catch (error) {
         failure = (error as Error)?.message || String(error);
     }
     const after = await readDraft(database, draftId);
     if (!after) return 'publish_failed';
-    return finishPublication(after, publishing, failure, { database, log });
+    return finishPublication(after, publishing, { source: 'callback', failure }, { database, log });
 }
 
 /**
@@ -417,7 +420,7 @@ async function stopPartialPublication(draft: DraftRow, marker: DeferredMarker,
     { setting, published }: { setting: OnPrerequisitesLanded; published: number[] }, { database, log }: StepContext): Promise<DeferredGenerationOutcome> {
     const draftId = draft.draft_id;
     const reason = `The publication step was interrupted after creating ${published.map(number => `#${number}`).join(', ')}; it was not resumed, and nothing was started.`;
-    const stopped: DeferredMarker = { ...marker, step: 'stopped', failedStep: 'publish', reason, publishedIssues: published, notificationPending: true, pendingEvent: {
+    const stopped: DeferredMarker = { ...marker, step: 'stopped', failedStep: 'publish', publicationStopped: undefined, reason, publishedIssues: published, notificationPending: true, pendingEvent: {
         type: 'generation_failed', dedupeKey: `plan-publication-interrupted:${draftId}:${marker.runId}`, payload: { runId: marker.runId, onPrerequisitesLanded: setting, reason },
     } };
     const stored = await updateMarker(database, { draftId, from: { context_config: draft.context_config, status: 'executing' }, marker: stopped, extra: { status: 'failed' } });

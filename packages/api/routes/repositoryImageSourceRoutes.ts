@@ -1,3 +1,5 @@
+import { artifactDecisionInput } from '../openapi/routeDocsImageArtifact.js';
+import { assertApprovedArtifactSource, readArtifactTrust, verifyArtifactReceipt, verifyArtifactObjectProof } from '../services/repositoryImageArtifactReceipt.js';
 import { isTrustedApprovalOrigin } from '../authApprovalOrigin.js';
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
@@ -8,10 +10,20 @@ import { proveImageSourceAccess } from '../services/repositoryImageSourceAccess.
 import { enabledImageMonitor, ImageSourceError, inspectImageSource, sameImageRepository, type ImageMonitor } from '../services/repositoryImageSource.js';
 
 const ledger = 'repository_image_source_decisions';
+const artifactLedger = 'repository_image_artifact_decisions';
 type Candidate = Awaited<ReturnType<typeof inspectImageSource>>;
 type Row = { monitored_id: string; generation: number; action: 'approve' | 'revoke'; actor_id: string; recorded_at: string; provenance: string | null };
 async function latest(cx: Knex, id: string) {
   return cx<Row>(ledger).where({ monitored_id: id }).orderBy('generation', 'desc').first();
+}
+type ArtifactRow = Omit<Row, 'action' | 'provenance'> & { action: 'accept' | 'revoke'; source_generation: number | null };
+async function latestArtifact(cx: Knex, id: string) {
+  return cx<ArtifactRow>(artifactLedger).where({ monitored_id: id }).orderBy('generation', 'desc').first();
+}
+function artifactStatus(row?: ArtifactRow) {
+  return { generation: row?.generation ?? 0, lastDecision: row?.action ?? null,
+    actorId: row?.actor_id ?? null, decidedAt: row?.recorded_at ?? null,
+    sourceGeneration: row?.source_generation ?? null, authorizesBuildOrLaunch: false as const };
 }
 async function monitored(cx: Knex, id: string) {
   return enabledImageMonitor(await getConfigWithClient<ImageMonitor[]>('repos_to_monitor', [], cx, true), id);
@@ -42,7 +54,7 @@ function fail(res: Response, error: unknown) {
   return res.status(503).json({ error: 'Repository image source verification is unavailable.' });
 }
 export function createRepositoryImageSourceRoutes({
-  frontendUrl = process.env.FRONTEND_URL, database = db, inspect = inspectImageSource, proveAccess = proveImageSourceAccess,
+  frontendUrl = process.env.FRONTEND_URL, database = db, inspect = inspectImageSource, proveAccess = proveImageSourceAccess, loadArtifactTrust = readArtifactTrust,
 } = {}) {
   function origin(req: Request) {
     if ((req.method === 'POST' || req.get('origin') !== undefined) && !isTrustedApprovalOrigin(req.get('origin'), frontendUrl)) {
@@ -79,6 +91,55 @@ export function createRepositoryImageSourceRoutes({
     return actor;
   }
   return {
+    async readArtifactDecision(req: Request, res: Response) {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        origin(req);
+        const id = entryId(req);
+        const row = await database.transaction(async tx => { await requireActor(req, tx); return latestArtifact(tx, id); });
+        res.json(artifactStatus(row));
+      } catch (e) { fail(res, e); }
+    },
+    async decideArtifact(req: Request, res: Response) {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        origin(req);
+        await requireActor(req, database);
+        const id = entryId(req);
+        const parsed = artifactDecisionInput.safeParse(req.body);
+        if (!req.is('application/json') || !parsed.success) throw new ImageSourceError(400, 'Invalid artifact decision or receipt.');
+        const command = parsed.data;
+        let fingerprint: string | undefined;
+        if (command.action === 'accept') {
+          if (command.receipt.payload.artifactManifestDigest !== command.outputManifestDigest ||
+              command.receipt.payload.artifactImageId !== command.outputImageId) {
+            throw new ImageSourceError(400, 'Explicitly selected output does not match the signed receipt.');
+          }
+          fingerprint = verifyArtifactReceipt(command.receipt, loadArtifactTrust());
+          verifyArtifactObjectProof(command.receipt.payload, command.proof);
+        }
+        const preview = command.action === 'accept' ? await discover(req, id) : undefined;
+        const result = await database.transaction(async tx => {
+          const actor = await confirm(tx, req, id, preview);
+          const previous = await latestArtifact(tx, id);
+          if ((previous?.generation ?? 0) !== command.expectedGeneration) throw new ImageSourceError(409, 'Artifact decision changed. Refresh first.');
+          let provenance = {};
+          if (command.action === 'accept') {
+            if (verifyArtifactReceipt(command.receipt, loadArtifactTrust()) !== fingerprint) throw new ImageSourceError(409, 'Controller trust changed. Retry.');
+            const approved = await latest(tx, id);
+            if (!preview || approved?.action !== 'approve' || !approved.provenance) throw new ImageSourceError(409, 'No current source approval.');
+            assertApprovedArtifactSource(command.receipt.payload, JSON.parse(approved.provenance) as Candidate,
+              preview.source, { source: approved.generation, artifact: command.expectedGeneration });
+            provenance = { receipt: JSON.stringify(command.receipt), controller_key_fingerprint: fingerprint, source_generation: approved.generation };
+          }
+          const inserted = await tx(artifactLedger).insert({ monitored_id: id, generation: command.expectedGeneration + 1,
+            actor_id: actor, action: command.action, ...provenance }).onConflict(['monitored_id', 'generation']).ignore().returning('generation');
+          if (inserted.length !== 1) throw new ImageSourceError(409, 'Another artifact decision won. Refresh first.');
+          return artifactStatus(await latestArtifact(tx, id));
+        });
+        res.json(result);
+      } catch (e) { fail(res, e); }
+    },
     async readImageSource(req: Request, res: Response) {
       res.setHeader('Cache-Control', 'no-store');
       try {
