@@ -38,6 +38,13 @@ async function runRepoWrite(
   return postedRepos;
 }
 
+test("repo add and toggle configure automatic Ultrafix", async () => {
+  const added = await runRepoWrite(["add", "integry/propr", "--auto-ultrafix-on-open", "on"], []);
+  assert.equal(added[0]?.autoUltrafixOnOpen, true);
+  const updated = await runRepoWrite(["toggle", "integry/propr", "--auto-ultrafix-on-open", "off"], added);
+  assert.equal(updated[0]?.autoUltrafixOnOpen, false);
+});
+
 test("repo add enables automatic CI follow-up only when requested", async () => {
   const existing: MonitoredRepo = {
     id: "repo-1",

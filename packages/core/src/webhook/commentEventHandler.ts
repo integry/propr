@@ -38,6 +38,7 @@ import { readPrOriginRegistry } from '../intake/prOriginRegistry.js';
 import { hasCommentAuthor } from './webhookPayloadGuards.js';
 
 export interface UltrafixDeps {
+    autoStartOnOpen?: (params: { owner: string; repo: string; pullRequestNumber: number; redisClient: Redis; correlationId: string; correlatedLogger: ReturnType<typeof logger.withCorrelation> }) => Promise<void>;
     loadIndependent?: () => Promise<boolean>;
     resolvePins?: (reviewModel: string, fixModel: string | null, log: ReturnType<typeof logger.withCorrelation>) => Promise<NonNullable<UltrafixCommandMeta['pins']>>;
     loadUltrafixRatingGoal: () => Promise<number>;
@@ -68,6 +69,10 @@ let _ultrafixDeps: UltrafixDeps | null = null;
 
 export function setUltrafixDeps(deps: UltrafixDeps): void {
     _ultrafixDeps = deps;
+}
+
+export async function autoStartUltrafixFromWebhook(params: Omit<Parameters<NonNullable<UltrafixDeps['autoStartOnOpen']>>[0], 'redisClient'>, redis: () => Redis) {
+    await _ultrafixDeps?.autoStartOnOpen?.({ ...params, redisClient: redis() });
 }
 
 function loadUltrafixDeps(): UltrafixDeps {

@@ -1,5 +1,6 @@
 import type { Redis } from 'ioredis';
 
+export const AUTO_OPEN_MARKER_TTL_SECONDS = 90 * 24 * 60 * 60;
 export const ULTRAFIX_DEFERRED_KEY_PREFIX = 'ultrafix:deferred';
 const AUTOMATIC_WORK_EPOCH_KEY_PREFIX = 'ultrafix:automatic-work-epoch';
 const ULTRAFIX_STATE_KEY_PREFIX = 'ultrafix:state';
@@ -46,11 +47,16 @@ redis.call('SET', KEYS[2], ARGV[2])
 return 1
 `;
 
+export function autoOpenMarker(owner: string, repo: string, pr: number): string {
+    return `ultrafix:auto-open:${owner.toLowerCase()}/${repo.toLowerCase()}:${pr}`;
+}
+
 const CLEAR_STATE_IF_CURRENT_SCRIPT = `
 local current_epoch = redis.call('GET', KEYS[1]) or '0'
 if current_epoch ~= ARGV[1] then
     return 0
 end
+if ARGV[2] then redis.call('SET', KEYS[3], ARGV[2], 'EX', ${AUTO_OPEN_MARKER_TTL_SECONDS}) end
 redis.call('DEL', KEYS[2])
 return 1
 `;
@@ -305,13 +311,16 @@ export async function clearUltrafixStateIfCurrent(
     redis: Redis,
     identity: { owner: string; repo: string; pr: number },
     workEpoch: number,
+    succeededHead?: string,
 ): Promise<boolean> {
     const cleared = await redis.eval(
         CLEAR_STATE_IF_CURRENT_SCRIPT,
-        2,
+        succeededHead ? 3 : 2,
         getUltrafixAutomaticWorkEpochKey(identity.owner, identity.repo, identity.pr),
         `${ULTRAFIX_STATE_KEY_PREFIX}:${identity.owner}:${identity.repo}:${identity.pr}`,
+        ...(succeededHead ? [autoOpenMarker(identity.owner, identity.repo, identity.pr)] : []),
         String(workEpoch),
+        ...(succeededHead ? [succeededHead] : []),
     );
     return Number(cleared) === 1;
 }

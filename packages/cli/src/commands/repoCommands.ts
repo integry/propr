@@ -413,6 +413,7 @@ Examples:
     .description("Add a repository to the monitored list for ProPR")
     .option("-a, --alias <alias>", "Display alias for the repository")
     .option("-b, --branch <branch>", "Base branch name (default: main/master)")
+    .option("--auto-ultrafix-on-open <on|off>", "Automatically start Ultrafix on managed pull requests")
     .option("--auto-ci-followup", "Enable automatic follow-up when CI fails (default: off)")
     .option("--no-notifications", "Do not generate Inbox or push notifications for this repository (default: on)")
     .option("--auto-resolve-conflicts <mode>", "Merge-conflict auto-resolution: on, off, or inherit the instance default (default: inherit)")
@@ -441,7 +442,7 @@ Examples:
     .action(
       async (
         fullName: string,
-        options: AutoAssignFlags & { prTitleStatus?: string; alias?: string; branch?: string; autoCiFollowup?: boolean; notifications?: boolean; autoResolveConflicts?: string; visualPreviews?: boolean; previewTypes?: string; previewInstructions?: string; githubAttachmentPlan?: string },
+        options: AutoAssignFlags & { autoUltrafixOnOpen?: string; prTitleStatus?: string; alias?: string; branch?: string; autoCiFollowup?: boolean; notifications?: boolean; autoResolveConflicts?: string; visualPreviews?: boolean; previewTypes?: string; previewInstructions?: string; githubAttachmentPlan?: string },
         command: Command
       ) => {
         try {
@@ -485,6 +486,7 @@ Examples:
             notificationsEnabled,
             autoResolveMergeConflicts,
             ...autoAssign,
+            ...(options.autoUltrafixOnOpen !== undefined && { autoUltrafixOnOpen: parseOnOff(options.autoUltrafixOnOpen, "--auto-ultrafix-on-open") }),
             ...prTitleStatus,
             visualPreview: {
               ...(options.githubAttachmentPlan !== undefined ? { githubAttachmentPlan: parseAttachmentPlan(options.githubAttachmentPlan) } : {}),
@@ -628,6 +630,7 @@ Example:
     .description("Update monitoring, automatic CI follow-up, notifications, merge-conflict auto-resolution, GitHub PR template fallback, automatic pull request assignment, or visual previews for a repository")
     .option("--enable", "Enable monitoring for the repository")
     .option("--disable", "Disable monitoring for the repository")
+    .option("--auto-ultrafix-on-open <on|off>", "Automatically start Ultrafix on managed pull requests")
     .option("--auto-ci-followup", "Enable automatic follow-up when CI fails")
     .option("--no-auto-ci-followup", "Disable automatic follow-up when CI fails")
     .option("--notifications", "Generate Inbox and push notifications for the repository")
@@ -666,7 +669,7 @@ Examples:
     .action(
       async (
         fullName: string,
-        options: AutoAssignFlags & { prTitleStatus?: string; branch?: string; enable?: boolean; disable?: boolean; autoCiFollowup?: boolean; notifications?: boolean; autoResolveConflicts?: string; githubPrTemplate?: boolean; visualPreviews?: boolean; previewTypes?: string; previewInstructions?: string; githubAttachmentPlan?: string }
+        options: AutoAssignFlags & { autoUltrafixOnOpen?: string; prTitleStatus?: string; branch?: string; enable?: boolean; disable?: boolean; autoCiFollowup?: boolean; notifications?: boolean; autoResolveConflicts?: string; githubPrTemplate?: boolean; visualPreviews?: boolean; previewTypes?: string; previewInstructions?: string; githubAttachmentPlan?: string }
       ) => {
         try {
           if (options.enable && options.disable) {
@@ -676,7 +679,7 @@ Examples:
             process.exit(1);
           }
 
-          if (!options.enable && !options.disable && options.autoCiFollowup === undefined && options.notifications === undefined && options.autoResolveConflicts === undefined && options.githubPrTemplate === undefined && options.visualPreviews === undefined && options.previewTypes === undefined && options.previewInstructions === undefined && options.githubAttachmentPlan === undefined && options.prTitleStatus === undefined && !hasAutoAssignFlags(options)) {
+          if (!options.enable && !options.disable && options.autoCiFollowup === undefined && options.notifications === undefined && options.autoResolveConflicts === undefined && options.githubPrTemplate === undefined && options.visualPreviews === undefined && options.previewTypes === undefined && options.previewInstructions === undefined && options.githubAttachmentPlan === undefined && options.autoUltrafixOnOpen === undefined && options.prTitleStatus === undefined && !hasAutoAssignFlags(options)) {
             console.error(
               "Error: Must specify a monitoring, automatic CI follow-up, notification, merge-conflict auto-resolution, GitHub PR template, automatic assignment, PR title status, or visual preview option."
             );
@@ -729,6 +732,7 @@ Examples:
             ...(autoResolveMergeConflicts !== undefined && { autoResolveMergeConflicts }),
             ...(options.githubPrTemplate !== undefined && { githubPrTemplateFallback: options.githubPrTemplate }),
             ...autoAssign,
+            ...(options.autoUltrafixOnOpen !== undefined && { autoUltrafixOnOpen: parseOnOff(options.autoUltrafixOnOpen, "--auto-ultrafix-on-open") }),
             ...prTitleStatus,
             ...(visualPreviewUpdate && { visualPreview: visualPreviewUpdate }),
           });

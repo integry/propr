@@ -67,6 +67,11 @@ test('MCP repository configuration sets and reads prTitleStatus', async () => {
       const tool = catalog.find(candidate => candidate.name === name)!;
       return (await executeTool(tool, { ...args, ...(tool.readOnly ? {} : { idempotencyKey: `pr-title-status-${key++}` }) }, principal, deps)).data as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
     };
+    const automatic = catalog.find(tool => tool.name === 'update_repository_configuration')!.schema.shape.autoUltrafixOnOpen;
+    assert.equal(automatic.safeParse('true').success, false);
+    assert.equal((await call('update_repository_configuration', { repository: 'acme/one', selectBranch: 'main', autoUltrafixOnOpen: true })).state, 'completed');
+    assert.deepEqual((await core.loadMonitoredReposRaw()).map(repo => repo.autoUltrafixOnOpen), [true, true, false]);
+    assert.equal(normalizeRepoConfig({ name: 'acme/one', autoUltrafixOnOpen: 'true' }).ok, false);
     const stored = async (name: string) => (await core.loadMonitoredReposRaw()).filter(repo => repo.name === name).map(repo => repo.prTitleStatus);
 
     assert.equal((await call('get_repository_configuration', { repository: 'acme/one', selectBranch: 'main' })).prTitleStatus, true, 'on by default');

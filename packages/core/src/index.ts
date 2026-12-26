@@ -573,7 +573,7 @@ export type {
 
 export {
     getRepos,
-    isMonitoredRepository, monitoredRepositoryFilter, normalizeMonitoredRepositoryName, isAutoCiFollowupEnabledForRepository, isCancelCiDuringFollowupEnabledForRepository,
+    isMonitoredRepository, monitoredRepositoryFilter, normalizeMonitoredRepositoryName, isAutoUltrafixOnOpenEnabledForRepository, isAutoCiFollowupEnabledForRepository, isCancelCiDuringFollowupEnabledForRepository,
     getCancelCiDuringFollowupWorkflowsForRepository,
     getNonBlockingChecksForRepository,
     resolveRepositoryAutoAssignment,

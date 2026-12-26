@@ -4,7 +4,7 @@ import type { RepoToMonitor, VisualPreviewSettings, VisualPreviewType } from '@p
 import { normalizeOptionalBranchName } from './branchNameValidation.js';
 import { normalizeContextRepositories } from './configRepoContext.js';
 import { normalizeRepoAutoAssign, preserveRepoAutoAssign, withDefaultRepoAutoAssign } from './configRepoAutoAssign.js';
-import { preserveRepoPrTitleStatus } from './configRepoPrTitleStatus.js';
+import { preserveRepositoryBooleanSetting } from './configRepoPrTitleStatus.js';
 import { isValidBranchOverride, normalizeBranchOverride, preserveRepoBranchOverride, withBranchOverride } from './configRepoAutoResolve.js';
 
 const MAX_VISUAL_PREVIEW_INSTRUCTIONS_LENGTH = 4000;
@@ -79,6 +79,7 @@ export function withDefaultRepoOptions(repo: RepoToMonitor): RepoToMonitor {
     nonBlockingChecks: normalizeStoredWorkflowSelection(repo.nonBlockingChecks),
     notificationsEnabled: repo.notificationsEnabled !== false,
     githubPrTemplateFallback: repo.githubPrTemplateFallback !== false,
+    autoUltrafixOnOpen: repo.autoUltrafixOnOpen === true,
     prTitleStatus: repo.prTitleStatus !== false,
     visualPreview: normalizeStoredVisualPreviewSettings(repo.visualPreview)
   };
@@ -368,7 +369,7 @@ function normalizeNonBlockingChecks(value: unknown, repoName: string): Validatio
 }
 
 /** Optional booleans that are rejected when present with a non-boolean value. */
-const OPTIONAL_BOOLEAN_FIELDS = ['autoFollowupOnFailedCi', 'cancelCiDuringFollowup', 'notificationsEnabled', 'githubPrTemplateFallback', 'autoAssignPullRequests', 'autoAssignRequestReview', 'prTitleStatus'] as const;
+const OPTIONAL_BOOLEAN_FIELDS = ['autoUltrafixOnOpen', 'autoFollowupOnFailedCi', 'cancelCiDuringFollowup', 'notificationsEnabled', 'githubPrTemplateFallback', 'autoAssignPullRequests', 'autoAssignRequestReview', 'prTitleStatus'] as const;
 
 function validateOptionalBooleans(candidate: Partial<RepoToMonitor>, repoName: string): ValidationResult<undefined> {
   for (const field of OPTIONAL_BOOLEAN_FIELDS) {
@@ -423,6 +424,7 @@ export function normalizeRepoConfig(repo: unknown): ValidationResult<RepoToMonit
     nonBlockingChecks: nonBlockingChecks.value,
     notificationsEnabled: candidate.notificationsEnabled !== false,
     githubPrTemplateFallback: candidate.githubPrTemplateFallback !== false,
+    autoUltrafixOnOpen: candidate.autoUltrafixOnOpen ?? false,
     prTitleStatus: candidate.prTitleStatus !== false,
     visualPreview: visualPreview.value,
     ...autoAssign.value,
@@ -478,7 +480,8 @@ export function preserveRepoSettings(
   repos = preserveRepoNonBlockingChecks(previousRepos, repos, incomingRepos);
   repos = preserveRepoBranchOverride(previousRepos, repos, incomingRepos, 'autoUpdateCleanBranches');
   repos = preserveRepoBranchOverride(previousRepos, preserveRepoNotifications(previousRepos, repos, incomingRepos), incomingRepos);
+  repos = preserveRepositoryBooleanSetting(previousRepos, repos, incomingRepos, 'autoUltrafixOnOpen');
   repos = preserveRepoAutoAssign(previousRepos, preserveRepoGitHubPrTemplateFallback(previousRepos, repos, incomingRepos), incomingRepos);
-  repos = preserveRepoPrTitleStatus(previousRepos, repos, incomingRepos);
+  repos = preserveRepositoryBooleanSetting(previousRepos, repos, incomingRepos);
   return preserveRepoVisualPreview(previousRepos, repos, incomingRepos);
 }

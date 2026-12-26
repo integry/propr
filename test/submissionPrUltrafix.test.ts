@@ -51,6 +51,8 @@ await mock.module('@propr/core', {
         db: mock.fn(() => { throw new Error('No plan lookup expected'); }),
     },
 });
+const automaticStart = mock.fn();
+await mock.module('../src/jobs/autoUltrafixOnOpen.js', { namedExports: { autoUltrafixOnOpen: automaticStart } });
 await mock.module('../src/github/autoMergeOperations.js', {
     namedExports: {
         enableAutoMerge: mock.fn(async ({ prNumber, mergeMethod, expectedHead }: { prNumber: number; mergeMethod?: string; expectedHead?: unknown }) => {
@@ -89,7 +91,10 @@ async function runWithSubmission(
 }
 
 test('a submitted task without an ultrafix opt-in starts no ultrafix loop', async () => {
+    automaticStart.mock.resetCalls();
     assert.deepEqual(await runWithSubmission({ instruction: 'Fix dates' }, ['AI']), []);
+    assert.equal(automaticStart.mock.callCount(), 1);
+    assert.equal(automaticStart.mock.calls[0].arguments[0].pullRequestNumber, 101);
     assert.deepEqual(await runWithSubmission(undefined, ['AI']), []);
     assert.equal(processCommentEvent.mock.callCount(), 0);
 });

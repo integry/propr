@@ -254,7 +254,7 @@ describe('Ultrafix continuation entry point', () => {
         assert.equal(afterFix.nextAction, 'review');
 
         const checkRequests = context.mock.fn(async (route: string, _args?: Record<string, unknown>) => ({
-            data: route.startsWith('POST') ? { id: 8801 } : { check_runs: [], labels: [{ name: 'ultrafix' }] },
+            data: route.startsWith('POST') ? { id: 8801 } : { head: { sha: head }, check_runs: [], labels: [{ name: 'ultrafix' }] },
         }));
         mockOctokitRequest.mock.mockImplementation(checkRequests);
         try {
@@ -281,10 +281,12 @@ describe('Ultrafix continuation entry point', () => {
                 isPartial: false,
             }));
             const afterReview = await continueUltrafixLoop({
-                ...params, completedAction: 'review', currentReviewCommentIds: [881], currentReviewResultCount: 1,
+                ...params, completedAction: 'review', reviewedHead: head, currentReviewCommentIds: [881], currentReviewResultCount: 1,
             });
 
             assert.equal(afterReview.outcome, 'goal_reached');
+            assert.equal(await loadState(redis as never, 'acme', 'web', 88), null);
+            assert.equal(await redis.get('ultrafix:auto-open:acme/web:88'), head);
             assert.equal(mockQueueAdd.mock.callCount(), 1);
             const writes = checkRequests.mock.calls.map(call => call.arguments).filter(([route]) => route.includes('/check-runs') && /^(POST|PATCH) /.test(route));
             assert.deepEqual(writes.map(([, body]) => [body?.head_sha, body?.check_run_id, body?.status, body?.conclusion]), [

@@ -124,6 +124,13 @@ const HANDLERS: Array<[marker: string, handler: ScriptHandler]> = [
 
 /** Epoch-conditional save or clear of one key (deferred record or state). */
 function saveOrClearIfCurrent(store: Map<string, string>, args: string[], script: string): number {
+    if (args.length === 5 && script.includes("redis.call('SET', KEYS[3], ARGV[2], 'EX'")) {
+        const [epochKey, stateKey, marker, epoch, head] = args;
+        if (epochOf(store, epochKey) !== epoch) return 0;
+        store.set(marker, head);
+        store.delete(stateKey);
+        return 1;
+    }
     const [epochKey, targetKey, expectedEpoch, value] = args;
     if (epochOf(store, epochKey) !== expectedEpoch) return 0;
     if (script.includes("redis.call('DEL', KEYS[2])")) store.delete(targetKey);

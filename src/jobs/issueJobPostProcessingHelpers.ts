@@ -415,6 +415,14 @@ export async function handleCreatedPlanIssuePR(options: {
         return;
     }
 
+    try {
+        const { autoUltrafixOnOpen } = await import('./autoUltrafixOnOpen.js');
+        await autoUltrafixOnOpen({ owner: issueRef.repoOwner, repo: issueRef.repoName, pullRequestNumber: prNumber,
+            redisClient, correlatedLogger, correlationId: issueRef.correlationId ?? repository }, true);
+    } catch (error) {
+        correlatedLogger.warn({ repository, prNumber, error }, 'Failed to start automatic Ultrafix on the opened pull request');
+    }
+
     if (!hasAutoMergeLabel) return;
 
     correlatedLogger.info({ prNumber }, 'Auto-merge label detected, evaluating the repository auto-merge policy');

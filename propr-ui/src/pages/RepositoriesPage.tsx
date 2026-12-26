@@ -33,7 +33,7 @@ const RepositoriesPage: React.FC = () => {
     repos, loading, error, availableRepos, indexingStatuses, saveStatus, showHiddenRepos,
     filteredRepos, hiddenCount, handleStopIndexing, handleReindexRepo, handleAddRepo,
     handleRemoveRepo, handleToggleRepo, handleToggleStar, handleToggleHidden,
-    handleToggleAutoCiFollowup, handleToggleCancelCiDuringFollowup, handleUpdateCancelCiWorkflows, handleUpdateNonBlockingChecks,
+    handleToggleAutoUltrafixOnOpen, handleToggleAutoCiFollowup, handleToggleCancelCiDuringFollowup, handleUpdateCancelCiWorkflows, handleUpdateNonBlockingChecks,
     handleToggleNotifications, handleUpdateBranchOverride, handleToggleAutoAssign, handleUpdateAutoAssignTarget, handleToggleAutoAssignReview, handleTogglePrTitleStatus, handleUpdateVisualPreview,
     handleToggleShowHidden, handleRetry
   } = useRepositoryManagement();
@@ -113,6 +113,7 @@ const RepositoriesPage: React.FC = () => {
       onReindex={handleReindexRepo}
       onToggleStar={handleToggleStar}
       onToggleHidden={handleToggleHidden}
+      onToggleAutoUltrafixOnOpen={handleToggleAutoUltrafixOnOpen}
       onToggleAutoCiFollowup={handleToggleAutoCiFollowup}
       onToggleCancelCiDuringFollowup={handleToggleCancelCiDuringFollowup}
       onUpdateCancelCiWorkflows={handleUpdateCancelCiWorkflows}

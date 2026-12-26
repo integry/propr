@@ -81,6 +81,7 @@ export interface UltrafixLoopState extends StoredUltrafixRoles, UltrafixLoopWait
     lastActionTimestamp: string | null;
     /** Whether the loop is currently active */
     active: boolean;
+    lastActionHead?: string;
     /** Automatic-work epoch that owns this loop state. */
     workEpoch: number;
     /** GitHub comment ID of the `/ultrafix` command that started this loop. */
@@ -426,7 +427,7 @@ export async function startLoop(redis: Redis, options: StartLoopOptions, hasPend
 // `unresolvedFindings`: findings whose decline was refused; they stay `open`, not `addressed`.
 // `validation`: what a completed validation step left; a validation is not counted as a step.
 export async function recordAction(redis: Redis, params: {
-    owner: string; repo: string; pr: number; action: UltrafixAction; workEpoch?: number; publishedFixCommit?: string;
+    owner: string; repo: string; pr: number; action: UltrafixAction; reviewedHead?: string; workEpoch?: number; publishedFixCommit?: string;
     declinedFindings?: readonly UltrafixDeclinedFinding[]; unresolvedFindings?: readonly UltrafixUnresolvedFinding[]; validation?: UltrafixValidationResult;
 }): Promise<UltrafixLoopState | null> {
     const { owner, repo, pr, action, workEpoch } = params;
@@ -441,6 +442,7 @@ export async function recordAction(redis: Redis, params: {
     if (action === 'fix') delete state.pendingInstructionFix;
     state.fixCount = fixCount + (action === 'fix' ? 1 : 0);
     state.cycleCount = Math.min(state.reviewCount, state.fixCount);
+    state.lastActionHead = params.publishedFixCommit ?? params.reviewedHead ?? state.lastActionHead;
     recordFinalFix(state, action, params.publishedFixCommit);
 
     if (action === 'fix' && state.findingLifecycle) settleSelectedFindings(state.findingLifecycle, params.declinedFindings, params.unresolvedFindings);

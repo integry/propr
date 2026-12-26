@@ -141,7 +141,7 @@ export async function finishUltrafixLoop(input: {
             return true;
         }
 
-        const stateCleared = await clearUltrafixStateIfCurrent(redisClient, identity, workEpoch);
+        const stateCleared = await clearUltrafixStateIfCurrent(redisClient, identity, workEpoch, params.reviewedHead);
         if (!stateCleared) return false;
         await clearDeferredContinuationIfCurrent(redisClient, identity, workEpoch);
         await removeUltrafixLabel(owner, repo, pullRequestNumber, correlatedLogger);
