@@ -129,6 +129,16 @@ test('Unicode whitespace in default refs is significant, even with a similarly n
     assert.equal((await resolveIndexingRevision(shared, 'HEAD')).hash, exact);
     assert.equal((await resolveIndexingRevision(shared, name)).hash, exact);
     assert.equal((await resolveIndexingRevision(shared, 'main')).hash, plainMain);
+    const { ensureRepoCloned, detectDefaultBranch } = await import('../packages/core/src/git/repoManager.js');
+    const { listRemoteRefs } = await import('../packages/core/src/git/seedCommit.js');
+    const { createHooklessGit } = await import('../packages/core/src/git/hooklessGit.js');
+    assert.equal((await listRemoteRefs(`https://github.com/${owner}/${repoName}.git`, 'unused-fixture-token')).has(`refs/heads/${name}`), true);
+    assert.equal(await detectDefaultBranch(createHooklessGit(shared), owner, repoName), name);
+    await git(shared, 'checkout', 'release');
+    assert.equal(await ensureRepoCloned({ repoUrl: `https://github.com/${owner}/${repoName}.git`, owner, repoName, authToken: 'unused-fixture-token', baseBranch: name }), shared);
+    assert.equal(await git(shared, 'symbolic-ref', 'HEAD'), `refs/heads/${name}`);
+    assert.equal((await fetch(name)).success, true);
+    assert.equal((await resolveIndexingRevision(shared, name)).hash, exact);
     assert.equal(await git(shared, 'rev-parse', 'HEAD'), exact, 'reset preserves the checked-out exact branch');
 
     // Exercise local resolution independently of the remote parser: a deleted
@@ -150,20 +160,48 @@ test('renaming and deleting the originally cloned branch does not block the new 
   await git(writer, 'push', `file://${remote}`, '--delete', 'release');
   await assert.rejects(git(shared, 'fetch', 'origin', '--prune'), /couldn't find remote ref refs\/heads\/release/);
   const plainMain = await git(writer, 'rev-parse', 'main');
+  // The new default has a previously unknown local branch, with a distinct tip.
+  await git(writer, 'checkout', '-b', 'trunk', 'main');
+  await fs.writeFile(path.join(writer, 'notes'), 'new default fixture');
+  await git(writer, 'commit', '-am', 'New default after release deletion');
+  const trunk = await git(writer, 'rev-parse', 'HEAD');
+  assert.notEqual(trunk, plainMain);
+  await git(writer, 'push', `file://${remote}`, 'trunk');
+  await git(remote, 'symbolic-ref', 'HEAD', 'refs/heads/trunk');
+  await git(shared, 'checkout', 'release');
   const { ensureRepoCloned } = await import('../packages/core/src/git/repoManager.js');
   assert.equal(await ensureRepoCloned({ repoUrl: `https://github.com/${owner}/${repoName}.git`, owner, repoName,
     authToken: 'unused-fixture-token', baseBranch: 'HEAD' }), shared);
+  assert.equal(await git(shared, 'symbolic-ref', 'HEAD'), 'refs/heads/trunk');
+  assert.equal(await git(shared, 'rev-parse', 'HEAD'), trunk);
   const outcome = await fetch('HEAD');
   assert.equal(outcome.success, true, outcome.error);
-  assert.equal((await resolveIndexingRevision(shared, 'HEAD')).hash, plainMain);
+  assert.equal((await resolveIndexingRevision(shared, 'HEAD')).hash, trunk);
   assert.equal(await git(shared, 'config', '--get-all', 'remote.origin.fetch'), initialRefspec);
   await git(shared, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/heads/release');
   await assert.rejects(resolveIndexingRevision(shared, 'HEAD'), 'a local-branch alias is not a tracked default');
   await git(shared, 'update-ref', '--no-deref', 'refs/remotes/origin/HEAD', plainMain);
   await assert.rejects(resolveIndexingRevision(shared, 'HEAD'), 'a direct ref is not an advertised symbolic default');
   assert.equal((await fetch('HEAD')).success, true);
-  assert.equal((await resolveIndexingRevision(shared, 'HEAD')).hash, plainMain);
+  assert.equal((await resolveIndexingRevision(shared, 'HEAD')).hash, trunk);
   assert.equal((await fetch('release')).success, false, 'a stale explicit branch must never succeed');
+
+  // A later fallback can fast-forward an existing target but may not discard
+  // local-only commit history. The original shallow-clone refspec stays intact.
+  await fs.writeFile(path.join(writer, 'notes'), 'advanced trunk fixture');
+  await git(writer, 'commit', '-am', 'Advance trunk');
+  const advanced = await git(writer, 'rev-parse', 'HEAD');
+  await git(writer, 'push', `file://${remote}`, 'trunk');
+  const options = { repoUrl: `https://github.com/${owner}/${repoName}.git`, owner, repoName,
+    authToken: 'unused-fixture-token', baseBranch: 'HEAD' };
+  assert.equal(await ensureRepoCloned(options), shared);
+  assert.equal(await git(shared, 'rev-parse', 'HEAD'), advanced);
+  await fs.writeFile(path.join(shared, 'notes'), 'local-only trunk fixture');
+  await git(shared, 'commit', '-am', 'Local-only trunk commit');
+  const localOnly = await git(shared, 'rev-parse', 'HEAD');
+  await assert.rejects(ensureRepoCloned(options), /not at the advertised upstream revision/);
+  assert.equal(await git(shared, 'rev-parse', 'HEAD'), localOnly);
+  assert.equal(await git(shared, 'config', '--get-all', 'remote.origin.fetch'), initialRefspec);
 
   await git(remote, 'symbolic-ref', 'HEAD', 'refs/heads/no-default');
   assert.equal((await fetch('HEAD')).success, false, 'no advertised default means no indexing');

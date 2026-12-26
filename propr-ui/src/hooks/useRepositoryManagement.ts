@@ -14,7 +14,7 @@ import {
 } from '../api/proprApi';
 import { triggerRepositoryIndexing, getRepoStatusKey } from '../api/repoIndexingApi';
 import { useSocket } from '../contexts/useSocket';
-import { IndexingUpdatePayload } from '@propr/shared';
+import { IndexingUpdatePayload, trimGitBranchInput } from '@propr/shared';
 import { buildUpdatedStatus } from '../utils/indexingStatusHelpers';
 import { useCurrentUser, userHasPermission } from '../contexts/AuthContext';
 import { isCommittedConfigWriteError } from '../api/apiClient';
@@ -350,7 +350,8 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
 
   const handleAddRepo = (newRepo: string, newAlias: string, newBaseBranch: string, autoFollowupOnFailedCi: boolean, newVisualPreview = defaultVisualPreview()): boolean => {
     if (!canManageRepositories || !newRepo) return false;
-    const isDuplicate = repos.some(r => r.name === newRepo && (r.baseBranch || '') === (newBaseBranch || ''));
+    const baseBranch = trimGitBranchInput(newBaseBranch);
+    const isDuplicate = repos.some(r => r.name === newRepo && (r.baseBranch || '') === baseBranch);
     if (isDuplicate) {
       const branchInfo = newBaseBranch ? ` with branch "${newBaseBranch}"` : ' with default branch';
       alert(`Repository "${newRepo}"${branchInfo} has already been added to the list.`);
@@ -393,7 +394,7 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
       prTitleStatus: resolveRepositoryPrTitleStatus(repos, repositoryKey),
       visualPreview,
       alias: newAlias.trim() || undefined,
-      baseBranch: newBaseBranch.trim() || undefined
+      baseBranch: baseBranch || undefined
     };
     const newRepos = [
       ...repos.map(repo => getRepositoryConfigKey(repo.name) === repositoryKey

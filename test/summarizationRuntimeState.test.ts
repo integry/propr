@@ -189,6 +189,17 @@ describe('summarization fallback runtime state', () => {
     assert.equal(state.warning?.mode, 'fallback_degraded');
   });
 
+  test('distinct Unicode-whitespace branches have independent cooldown state', async () => {
+    const repository = 'integry/propr';
+    await recordSummarizationCooldown({ repository, branch: 'main' });
+    await recordSummarizationCooldown({ repository, branch: 'main\u00a0' });
+    assert.equal((await getSummarizationCooldown(repository, 'main'))?.branch, 'main');
+    assert.equal((await getSummarizationCooldown(repository, 'main\u00a0'))?.branch, 'main\u00a0');
+    await clearSummarizationCooldown(repository, 'main\u00a0');
+    assert.equal(await getSummarizationCooldown(repository, 'main\u00a0'), null);
+    assert.equal((await getSummarizationCooldown(repository, 'main'))?.branch, 'main');
+  });
+
   test('records and returns repository branch cooldown', async () => {
     const cooldown = await recordSummarizationCooldown({
       repository: 'integry/propr',

@@ -1,4 +1,4 @@
-import { matchesMonitoredBranch, selectMonitoredBranch } from '@propr/shared';
+import { matchesMonitoredBranch, selectMonitoredBranch, trimGitBranchInput } from '@propr/shared';
 import type { ConnectInlinePreviewPolicy, GitHubAttachmentCapacity, GitHubAttachmentPlanOverride } from '@propr/shared';
 /**
  * Repository Configuration API
@@ -453,7 +453,7 @@ export async function addRepo(
     ...(options.prTitleStatus !== undefined && { prTitleStatus: options.prTitleStatus }),
     visualPreview: options.visualPreview ?? { enabled: false, types: ['image'] },
     alias: options.alias?.trim() || undefined,
-    baseBranch: options.baseBranch?.trim() || undefined,
+    baseBranch: trimGitBranchInput(options.baseBranch ?? '') || undefined,
   };
 
   // Add to list and save
@@ -535,7 +535,7 @@ export async function updateRepo(
       }
     }),
     ...(updates.alias !== undefined && { alias: updates.alias?.trim() || undefined }),
-    ...(updates.baseBranch !== undefined && { baseBranch: updates.baseBranch?.trim() || undefined }),
+    ...(updates.baseBranch !== undefined && { baseBranch: trimGitBranchInput(updates.baseBranch ?? '') || undefined }),
   };
 
   // Replace in list. The template fallback is repository-wide, so every branch entry follows it.

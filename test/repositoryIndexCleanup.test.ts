@@ -87,6 +87,21 @@ describe('repository index cleanup', () => {
     await db('repositories').delete();
   });
 
+  test('removing a Unicode-whitespace ref never deletes the similarly named branch index', async () => {
+    const repo = 'integry/propr';
+    const branch = 'main\u00a0';
+    await seedRepositoryIndex(repo, 'main');
+    await seedRepositoryIndex(repo, branch);
+    const cleanup = await clearRemovedRepositoryIndexData([
+      { name: repo, baseBranch: 'main' }, { name: repo, baseBranch: branch },
+    ], [{ name: repo, baseBranch: 'main' }]);
+    assert.deepEqual(cleanup, { repositories: 1, file_summaries: 1, directory_summaries: 2 });
+    for (const table of ['repositories', 'file_summaries', 'directory_summaries']) {
+      assert.equal(await countRows(table, repo, branch), 0);
+      assert.ok(await countRows(table, repo, 'main') > 0);
+    }
+  });
+
   test('removing one configured branch deletes only that branch index data', async () => {
     await seedRepositoryIndex('integry/propr', 'main');
     await seedRepositoryIndex('integry/propr', 'develop');

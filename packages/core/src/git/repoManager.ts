@@ -169,10 +169,11 @@ async function finishExistingRepoRefresh(git: SimpleGit, { localRepoPath, opts }
         if (!effectiveBranch) targetBranch = advertisedDefault ?? await detectDefaultBranch(git, owner, repoName);
         try {
             if (effectiveBranch) await checkoutRequestedBranch(git, effectiveBranch);
+            else if (advertisedDefault) await checkoutFetchedDefault(git, advertisedDefault);
             else await git.checkout([targetBranch, '--']);
             logger.info({ repo: `${owner}/${repoName}`, branch: targetBranch, isBaseBranch: !!baseBranch }, 'Checked out target branch');
         } catch (checkoutError) {
-            if (effectiveBranch) throw checkoutError;
+            if (effectiveBranch || advertisedDefault) throw checkoutError;
             logger.warn({ repo: `${owner}/${repoName}`, branch: targetBranch, error: (checkoutError as Error).message }, 'Failed to checkout target branch');
         }
     }
@@ -229,7 +230,7 @@ async function refExists(git: SimpleGit, ref: string): Promise<boolean> {
     return /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(hash);
 }
 
-async function checkoutRequestedBranch(git: SimpleGit, branch: string): Promise<void> {
+async function checkoutRequestedBranch(git: SimpleGit, branch: string, alreadyFetched = false): Promise<void> {
     const localRef = `refs/heads/${branch}`;
     const remoteRef = `refs/remotes/origin/${branch}`;
     if (branch.startsWith('-')) throw new Error('Invalid requested branch name');
@@ -241,10 +242,25 @@ async function checkoutRequestedBranch(git: SimpleGit, branch: string): Promise<
     const mapped = !values.some(value => value.startsWith('^')) && values.some(value =>
         [`${localRef}:${remoteRef}`, 'refs/heads/*:refs/remotes/origin/*'].includes(value.replace(/^\+/, '')));
     const remotePresent = await refExists(git, remoteRef);
-    if (!mapped || !remotePresent) await fetchRequestedBranch(git, branch, !remotePresent);
+    if (alreadyFetched && !remotePresent) throw new Error('Fetched default branch ref is missing');
+    if (!alreadyFetched && (!mapped || !remotePresent)) await fetchRequestedBranch(git, branch, !remotePresent);
     if (!await refExists(git, localRef)) await git.checkout(['-b', branch, mapped ? '--track' : '--no-track', remoteRef]);
     else await git.checkout([branch, '--']);
-    if ((await git.raw(['symbolic-ref', 'HEAD'])).trim() !== localRef) throw new Error(`Could not check out requested branch ${branch}`);
+    if ((await git.raw(['symbolic-ref', 'HEAD'])).replace(/\r?\n$/, '') !== localRef) throw new Error(`Could not check out requested branch ${branch}`);
+}
+
+// The original tracked branch vanished. A newly advertised default is not
+// necessarily covered by the clone's fetch mapping or present locally. Use
+// the freshly fetched exact ref without adding a permanent refspec; advance
+// an existing local branch only by fast-forward, never discard local commits.
+async function checkoutFetchedDefault(git: SimpleGit, branch: string): Promise<void> {
+    await checkoutRequestedBranch(git, branch, true);
+    const remoteRef = `refs/remotes/origin/${branch}`;
+    const expected = (await git.raw(['show-ref', '--verify', '--hash', remoteRef])).trim();
+    if ((await git.revparse(['HEAD'])).trim() !== expected) {
+        await git.raw(['merge', '--ff-only', '--no-edit', remoteRef]);
+        if ((await git.revparse(['HEAD'])).trim() !== expected) throw new Error(`Local default branch ${branch} is not at the advertised upstream revision`);
+    }
 }
 
 async function finishNewRepoClone(repoGit: SimpleGit, { localRepoPath, opts }: UpdateExistingRepoParams): Promise<void> {
