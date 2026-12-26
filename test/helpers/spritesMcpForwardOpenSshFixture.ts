@@ -239,12 +239,21 @@ async function startSshd(dir: string): Promise<ChildProcess> {
         fs.chmodSync(configPath, 0o644);
         for (const file of ['host_key', 'authorized_keys']) fs.chownSync(path.join(dir, file), fixtureUid, fixtureGid);
     }
-    const check = spawnSync(...sshdCommand('-t', '-f', configPath), { encoding: 'utf8' });
+    const debug = process.env.PROPR_TEST_SSHD_DEBUG;
+    const configArgs = [...(debug ? ['-o', 'LogLevel=DEBUG1'] : []), '-f', configPath];
+    const check = spawnSync(...sshdCommand('-t', ...configArgs), { encoding: 'utf8' });
     assert.equal(check.status, 0, check.stderr);
+    if (!namespaced) {
+        // Even a broken PermitListen policy must never make the real wildcard
+        // negative control bind a non-loopback listener on the shared runner.
+        const effective = spawnSync(...sshdCommand('-T', ...configArgs), { encoding: 'utf8' });
+        assert.equal(effective.status, 0, effective.stderr);
+        assert.deepEqual(effective.stdout.split('\n').filter(line => line.startsWith('gatewayports ')), ['gatewayports no'],
+            'host fixture requires effective GatewayPorts no before starting sshd');
+    }
     // -d exits after one connection, so the first rejected key would end the test.
     await releasePort(sshdPort);
-    const debug = process.env.PROPR_TEST_SSHD_DEBUG;
-    const daemon = spawn(...sshdCommand('-D', '-e', ...(debug ? ['-o', 'LogLevel=DEBUG1'] : []), '-f', configPath), { stdio: ['ignore', 'ignore', 'pipe'] });
+    const daemon = spawn(...sshdCommand('-D', '-e', ...configArgs), { stdio: ['ignore', 'ignore', 'pipe'] });
     daemons.add(daemon);
     if (!namespaced) assert.equal(parentOf(daemon.pid!), process.pid, 'sshd belongs to this fixture');
     daemon.once('exit', () => daemons.delete(daemon));
