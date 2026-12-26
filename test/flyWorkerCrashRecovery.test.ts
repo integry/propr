@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { after, mock, test } from 'node:test';
 import type { CommentJobData } from '@propr/core';
-import { fixtureClaudeOAuthLogin } from './fixtures/claudeOAuthLogin.js';
+import { claudeCredentialFiles } from './fixtures/claudeCredentialFiles.js';
 
 // Fly Machines runs whose worker process dies, against real guest wrappers (see fixtures/flyLocalMachines.ts).
 
@@ -166,7 +166,7 @@ function claudeLogin(t: { after(fn: () => void): void }, root: string) {
     const canonical = path.join(root, 'canonical');
     fs.mkdirSync(canonical);
     const file = path.join(canonical, '.credentials.json');
-    fs.writeFileSync(file, fixtureClaudeOAuthLogin('original'));
+    fs.writeFileSync(file, claudeCredentialFiles.original);
     const saved = { runs: process.env.PROPR_AGENT_CREDENTIAL_RUN_DIR, login: process.env.FLY_CRASH_CREDENTIAL_ROOT };
     process.env.PROPR_AGENT_CREDENTIAL_RUN_DIR = path.join(root, 'runs');
     process.env.FLY_CRASH_CREDENTIAL_ROOT = canonical;
@@ -182,7 +182,7 @@ function claudeLogin(t: { after(fn: () => void): void }, root: string) {
     return { file, failures, recovered, records: () => fs.readdirSync(path.join(root, 'runs', 'fly-recovery')).filter(name => name.endsWith('.json')) };
 }
 
-const refreshed = fixtureClaudeOAuthLogin('rotated');
+const refreshed = claudeCredentialFiles.rotated;
 const guestCredentials = (api: InstanceType<typeof LocalMachines>, id: string) => path.join(api.dir(id), 'fs', 'home', 'node', '.claude', '.credentials.json');
 
 test('a worker killed after the agent refreshed its login: recovery writes the new token back before the retry, which runs with it', { timeout: 180_000 }, async t => {

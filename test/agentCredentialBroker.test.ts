@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, mock, test } from 'node:test';
-import { fixtureClaudeOAuthLogin } from './fixtures/claudeOAuthLogin.js';
+import { claudeCredentialFiles } from './fixtures/claudeCredentialFiles.js';
 import { largeLegacyLoginDatabase, loginDatabase, openHistoryInWal, readLoginDatabase } from './fixtures/openCodeLogin.js';
 
 type Call = { command: string; args: string[]; options: Record<string, any> };
@@ -117,7 +117,7 @@ const roundTrips: Array<{ provider: Provider; store?: 'config' | 'data'; target:
 
 for (const scenario of roundTrips) {
     test(`token refresh round trip: ${scenario.provider} ${scenario.store ?? 'config'}`, async () => {
-        const original = scenario.provider === 'claude' ? fixtureClaudeOAuthLogin('old') : `{"token":"${scenario.provider}-old"}`;
+        const original = scenario.provider === 'claude' ? claudeCredentialFiles.old : `{"token":"${scenario.provider}-old"}`;
         const root = makeStore({ [scenario.token]: original, ...scenario.config, ...scenario.noise });
         const spec = specWith([{ provider: scenario.provider, store: scenario.store, source: root, target: scenario.target }]);
         const staged = stageAgentRunCredentials(spec, { environment: brokerEnvironment });
@@ -131,7 +131,7 @@ for (const scenario of roundTrips) {
         assert.ok(renderDockerRunArgs(staged.spec).includes(`${storeDir}:${scenario.target}:rw`));
 
         // The CLI refreshes its token, edits config and writes new state inside the run.
-        const updated = scenario.provider === 'claude' ? fixtureClaudeOAuthLogin('new') : `{"token":"${scenario.provider}-new"}`;
+        const updated = scenario.provider === 'claude' ? claudeCredentialFiles.new : `{"token":"${scenario.provider}-new"}`;
         refreshIn(storeDir, scenario.token, updated);
         const configFile = Object.keys(scenario.config)[0];
         if (configFile) fs.writeFileSync(path.join(storeDir, configFile), 'tampered');
@@ -430,12 +430,14 @@ describe('operator mutations while a run is active', () => {
 });
 
 test('concurrent completions in parallel serialise on the store lock', async () => {
-    const root = makeStore({ '.credentials.json': fixtureClaudeOAuthLogin('v0') });
+    const root = makeStore({ '.credentials.json': claudeCredentialFiles.v0 });
     const runs = Array.from({ length: 6 }, () => stageAgentRunCredentials(specWith([{ provider: 'claude', source: root, target: '/home/node/.claude' }]), { environment: brokerEnvironment })!);
     const base = Date.now();
-    runs.forEach((run, index) => refreshIn(stagedSource(run.spec, '/home/node/.claude'), '.credentials.json', fixtureClaudeOAuthLogin(`v${index + 1}`), base + (index + 1) * 1_000));
+    const updates = [claudeCredentialFiles.v1, claudeCredentialFiles.v2, claudeCredentialFiles.v3,
+        claudeCredentialFiles.v4, claudeCredentialFiles.v5, claudeCredentialFiles.v6];
+    runs.forEach((run, index) => refreshIn(stagedSource(run.spec, '/home/node/.claude'), '.credentials.json', updates[index], base + (index + 1) * 1_000));
     await Promise.all(runs.reverse().map(run => run.complete()));
-    assert.equal(fs.readFileSync(path.join(root, '.credentials.json'), 'utf8'), fixtureClaudeOAuthLogin('v6'));
+    assert.equal(fs.readFileSync(path.join(root, '.credentials.json'), 'utf8'), claudeCredentialFiles.v6);
     assert.deepEqual(inspectCredentialStoreLock(path.join(runRoot, '.locks'), root), { epoch: 6, held: false }, 'every write-back took and released the lock');
 });
 
@@ -636,7 +638,7 @@ test('every provider manifest declares at least one refreshable or secret creden
 });
 
 test('runAgent mounts the per-run copy, passes secrets by name and writes the refreshed token back', async () => {
-    const root = makeStore({ '.credentials.json': fixtureClaudeOAuthLogin('claude-v1'), 'projects/x/s.jsonl': '{}' });
+    const root = makeStore({ '.credentials.json': claudeCredentialFiles['claude-v1'], 'projects/x/s.jsonl': '{}' });
     const spec = specWith([{ provider: 'claude', source: root, target: '/home/node/.claude' }]);
     calls.length = 0;
     let observedStore = '';
@@ -644,7 +646,7 @@ test('runAgent mounts the per-run copy, passes secrets by name and writes the re
         const volume = call.args[call.args.indexOf('-v', call.args.indexOf('-v') + 1) + 1];
         observedStore = volume.split(':')[0];
         assert.deepEqual(listFiles(observedStore), ['.credentials.json']);
-        refreshIn(observedStore, '.credentials.json', fixtureClaudeOAuthLogin('claude-v2'));
+        refreshIn(observedStore, '.credentials.json', claudeCredentialFiles['claude-v2']);
     };
     try {
         await runAgent(null, spec, {});
@@ -654,7 +656,7 @@ test('runAgent mounts the per-run copy, passes secrets by name and writes the re
     assert.equal(calls.length, 1);
     assert.ok(observedStore.startsWith(runRoot + path.sep));
     assert.ok(!calls[0].args.some(arg => arg.startsWith(`${root}:`)), 'the canonical store is not mounted');
-    assert.equal(fs.readFileSync(path.join(root, '.credentials.json'), 'utf8'), fixtureClaudeOAuthLogin('claude-v2'));
+    assert.equal(fs.readFileSync(path.join(root, '.credentials.json'), 'utf8'), claudeCredentialFiles['claude-v2']);
     assert.equal(fs.existsSync(observedStore), false);
 
     const vibeRoot = makeStore({ '.env': 'MISTRAL_API_KEY=mk-run', 'config.toml': '' });

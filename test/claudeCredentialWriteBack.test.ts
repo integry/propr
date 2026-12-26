@@ -6,11 +6,11 @@ import { test, type TestContext } from 'node:test';
 import { CredentialBroker, type CredentialBundle } from '../packages/core/src/agents/credentials/broker.js';
 import { writeCredentialStoreFiles } from '../packages/core/src/agents/credentials/credentialStoreWriter.js';
 import { inspectCredentialStoreLock } from '../packages/core/src/agents/credentials/credentialStoreLock.js';
-import { fixtureClaudeOAuthLogin } from './fixtures/claudeOAuthLogin.js';
+import { claudeCredentialFiles } from './fixtures/claudeCredentialFiles.js';
 
 const relative = '.credentials.json';
 const storeId = 'claude-config';
-const original = fixtureClaudeOAuthLogin('original');
+const original = claudeCredentialFiles.original;
 
 function fixture(t: TestContext, initial: string | null = original) {
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-claude-writeback-'));
@@ -42,12 +42,12 @@ const invalid: Array<[string, string | Buffer]> = [
     ['a non-object OAuth entry', '{"claudeAiOauth":[]}'],
     ['a missing access token', '{"claudeAiOauth":{"refreshToken":"fixture-refresh"}}'],
     ['a missing refresh token', '{"claudeAiOauth":{"accessToken":"fixture-access"}}'],
-    ['an empty access token', fixtureClaudeOAuthLogin('bad', { accessToken: '' })],
-    ['an empty refresh token', fixtureClaudeOAuthLogin('bad', { refreshToken: '' })],
-    ['whitespace-only access token', fixtureClaudeOAuthLogin('bad', { accessToken: '  \t' })],
-    ['whitespace-only refresh token', fixtureClaudeOAuthLogin('bad', { refreshToken: '  \n' })],
-    ['a non-string access token', fixtureClaudeOAuthLogin('bad', { accessToken: 1 })],
-    ['a non-string refresh token', fixtureClaudeOAuthLogin('bad', { refreshToken: null })],
+    ['an empty access token', claudeCredentialFiles.emptyAccess],
+    ['an empty refresh token', claudeCredentialFiles.emptyRefresh],
+    ['whitespace-only access token', claudeCredentialFiles.whitespaceAccess],
+    ['whitespace-only refresh token', claudeCredentialFiles.whitespaceRefresh],
+    ['a non-string access token', claudeCredentialFiles.nonStringAccess],
+    ['a non-string refresh token', claudeCredentialFiles.nonStringRefresh],
     ['invalid UTF-8 bytes within JSON', Buffer.concat([Buffer.from('{"claudeAiOauth":{"accessToken":"'), Buffer.from([0xff]), Buffer.from('","refreshToken":"fixture-refresh"}}')])],
 ];
 
@@ -68,18 +68,18 @@ test('structurally complete returned tokens still write back and preserve origin
     const f = fixture(t);
     // The provider may omit expiry or supply a numeric string. The guard does
     // not impose an expiry format/clock requirement or alter extra metadata.
-    const updated = fixtureClaudeOAuthLogin('refreshed', { expiresAt: '2000000000000', extra: 'retained' });
+    const updated = claudeCredentialFiles.stringExpiry;
     const mtime = Date.now() + 60_000;
     assert.deepEqual(await f.complete(f.materialize(), updated, mtime), ['written']);
     assert.equal(fs.readFileSync(f.target, 'utf8'), updated);
     assert.equal(fs.statSync(f.target).mode & 0o777, 0o640);
     assert.ok(Math.abs(fs.statSync(f.target).mtimeMs - mtime) < 2);
-    const withoutExpiry = fixtureClaudeOAuthLogin('another', { expiresAt: undefined });
+    const withoutExpiry = claudeCredentialFiles.withoutExpiry;
     assert.deepEqual(await f.complete(f.materialize(), withoutExpiry, mtime + 1000), ['written']);
     assert.equal(fs.readFileSync(f.target, 'utf8'), withoutExpiry);
     // A provider response may keep its previous refresh token and fail to
     // supply usable expiry metadata; neither prevents saving the new access token.
-    const nonRotating = fixtureClaudeOAuthLogin('nonrotating', { refreshToken: 'fixture-refresh-another', expiresAt: 0 });
+    const nonRotating = claudeCredentialFiles.nonRotating;
     assert.deepEqual(await f.complete(f.materialize(), nonRotating, mtime + 2000), ['written']);
     assert.equal(fs.readFileSync(f.target, 'utf8'), nonRotating);
 });
@@ -87,8 +87,8 @@ test('structurally complete returned tokens still write back and preserve origin
 test('a later failed refresh cannot displace another run’s valid rotation, and a valid later refresh still wins', async t => {
     const f = fixture(t);
     const [valid, failed, later] = [f.materialize(), f.materialize(), f.materialize()];
-    const refreshed = fixtureClaudeOAuthLogin('rotated');
-    const laterLogin = fixtureClaudeOAuthLogin('later');
+    const refreshed = claudeCredentialFiles.rotated;
+    const laterLogin = claudeCredentialFiles.later;
     const baseTime = Date.now();
     assert.deepEqual(await f.complete(valid, refreshed, baseTime + 1000), ['written']);
     assert.deepEqual(await f.complete(failed, invalid[0][1], baseTime + 30_000), ['kept-canonical']);
@@ -101,15 +101,15 @@ test('a later failed refresh cannot displace another run’s valid rotation, and
 test('operator replacement or removal still fences both invalid and valid run output', async t => {
     const f = fixture(t);
     const [failed, valid] = [f.materialize(), f.materialize()];
-    const operator = fixtureClaudeOAuthLogin('operator');
+    const operator = claudeCredentialFiles.operator;
     await writeCredentialStoreFiles(f.root, [{ path: relative, content: Buffer.from(operator) }], { lock: { lockRoot: f.lockRoot } });
     assert.deepEqual(await f.complete(failed, invalid[0][1]), ['kept-operator-change']);
-    assert.deepEqual(await f.complete(valid, fixtureClaudeOAuthLogin('old-run-rotation')), ['kept-operator-change']);
+    assert.deepEqual(await f.complete(valid, claudeCredentialFiles['old-run-rotation']), ['kept-operator-change']);
     assert.equal(fs.readFileSync(f.target, 'utf8'), operator);
     const [removedFailed, removedValid] = [f.materialize(), f.materialize()];
     await writeCredentialStoreFiles(f.root, [{ path: relative, content: null }], { lock: { lockRoot: f.lockRoot } });
     assert.deepEqual(await f.complete(removedFailed, invalid[0][1]), ['kept-operator-change']);
-    assert.deepEqual(await f.complete(removedValid, fixtureClaudeOAuthLogin('old-removed-rotation')), ['kept-operator-change']);
+    assert.deepEqual(await f.complete(removedValid, claudeCredentialFiles['old-removed-rotation']), ['kept-operator-change']);
     assert.equal(fs.existsSync(f.target), false);
     assert.equal(f.publications(), 0);
 });
@@ -119,7 +119,7 @@ test('an absent canonical credential is not created from invalid output, but a c
     const bundle = f.materialize();
     assert.deepEqual(await f.complete(bundle, invalid[0][1]), ['kept-canonical']);
     assert.equal(fs.existsSync(f.target), false);
-    const newLogin = fixtureClaudeOAuthLogin('first-valid');
+    const newLogin = claudeCredentialFiles['first-valid'];
     assert.deepEqual(await f.complete(bundle, newLogin), ['written']);
     assert.equal(fs.readFileSync(f.target, 'utf8'), newLogin);
 });
@@ -137,7 +137,7 @@ test('existing operator token-only or opaque login files are still staged unchan
         assert.deepEqual(await f.complete(bundle, initial), ['unchanged']);
         assert.equal(fs.readFileSync(f.target, 'utf8'), initial);
         assert.equal(f.publications(), 0);
-        const valid = fixtureClaudeOAuthLogin('after-token-only');
+        const valid = claudeCredentialFiles['after-token-only'];
         assert.deepEqual(await f.complete(bundle, valid), ['written']);
         assert.equal(fs.readFileSync(f.target, 'utf8'), valid);
     }
@@ -149,7 +149,7 @@ test('Claude setup-token and API-key runs neither receive nor write back the can
         const bundle = f.materialize([name]);
         assert.equal(bundle.stores[0].files.some(file => file.path === relative), false);
         assert.equal(bundle.stores[0].outputs.includes(relative), false);
-        assert.deepEqual(await f.complete(bundle, fixtureClaudeOAuthLogin('unexpected')), []);
+        assert.deepEqual(await f.complete(bundle, claudeCredentialFiles.unexpected), []);
         assert.equal(fs.readFileSync(f.target, 'utf8'), original);
     }
     assert.equal(f.publications(), 0);

@@ -124,6 +124,8 @@ export const MAX_RETURNED_CREDENTIAL_BYTES = 1024 * 1024;
 /** Write-back attempts per store; a revoked attempt re-acquires the lock and re-decides from the then-current canonical file. */
 const MAX_WRITE_BACK_ATTEMPTS = 3;
 
+// Fingerprints of complete file bytes for change detection, not password
+// verifiers. Preserve the digest format used by durable Fly recovery metadata.
 const sha256 = (content: Buffer): string => createHash('sha256').update(content).digest('hex');
 
 export function openCodeDatabaseInUse(root: string, prefix = ''): boolean {

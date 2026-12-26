@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { fixtureClaudeOAuthLogin } from './fixtures/claudeOAuthLogin.js';
+import { claudeCredentialFiles } from './fixtures/claudeCredentialFiles.js';
 
 const { credentialStoreLockPath, inspectCredentialStoreLock } = await import('../packages/core/src/agents/credentials/credentialStoreLock.ts');
 
@@ -109,9 +109,9 @@ test('a writer suspended before publishing cannot overwrite the newer token of t
         const store = path.join(scratch, 'store');
         const workDir = path.join(scratch, 'work');
         for (const dir of [lockRoot, store, workDir]) fs.mkdirSync(dir);
-        const baseline = fixtureClaudeOAuthLogin('v0');
-        const olderLogin = fixtureClaudeOAuthLogin('v-older');
-        const newerLogin = fixtureClaudeOAuthLogin('v-newer');
+        const baseline = claudeCredentialFiles.v0;
+        const olderLogin = claudeCredentialFiles['v-older'];
+        const newerLogin = claudeCredentialFiles['v-newer'];
         fs.writeFileSync(path.join(store, '.credentials.json'), baseline, { mode: 0o600 });
         const shared = [lockRoot, store, workDir];
         const marker = (name: string) => fs.existsSync(path.join(workDir, name));

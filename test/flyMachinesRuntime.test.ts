@@ -6,7 +6,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { text } from 'node:stream/consumers';
 import { CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS } from '@propr/shared';
-import { fixtureClaudeOAuthLogin } from './fixtures/claudeOAuthLogin.js';
+import { claudeCredentialFiles } from './fixtures/claudeCredentialFiles.js';
 import { claudeDiagnosticTask, claudeConnectorInit } from './helpers/claudeConnectorPolicy.js';
 import logger from '../packages/core/src/utils/logger.ts';
 import { MachinesHttpError } from '../packages/core/src/agents/runtime/fly/api.ts';
@@ -502,7 +502,7 @@ test('SIGKILL allows a provider to exit and write refreshed files back through t
     const name = '.credentials.json';
     const original = '{"claudeAiOauth":{"accessToken":"synthetic-original","refreshToken":"fixture-original-refresh"},"plan":"subscription-label"}';
     api.files.set(RUN + '/stdout', Buffer.from('synthetic-original subscription-label'));
-    const updated = fixtureClaudeOAuthLogin('refreshed');
+    const updated = claudeCredentialFiles.refreshed;
     fs.writeFileSync(path.join(root, name), original);
     fs.writeFileSync(path.join(root, 'unrelated'), 'private');
     builder.credentialBind(root, '/home/node/.claude', false, { provider: 'claude', store: 'config', perRun: true });
@@ -609,7 +609,7 @@ test('credential export and canonical write failures retain the Machine through 
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fly-credential-test-'));
         t.after(() => fs.rmSync(root, { recursive: true, force: true }));
         const name = '.credentials.json';
-        fs.writeFileSync(path.join(root, name), fixtureClaudeOAuthLogin('original'));
+        fs.writeFileSync(path.join(root, name), claudeCredentialFiles.original);
         builder.credentialBind(root, '/home/node/.claude', false, { provider: 'claude', store: 'config', perRun: true });
         api.files.set(RUN + '/workspace/status', Buffer.from('pushed commit'));
         api.files.delete(RUN + '/workspace/result.bundle');
@@ -630,7 +630,7 @@ test('credential export and canonical write failures retain the Machine through 
             if (failure === 'invalid payload') return { exit_code: 0, stdout: JSON.stringify([1, secret]) };
             fs.rmSync(path.join(root, name));
             fs.mkdirSync(path.join(root, name));
-            return { exit_code: 0, stdout: JSON.stringify([Date.now(), Buffer.from(fixtureClaudeOAuthLogin('updated')).toString('base64')]) };
+            return { exit_code: 0, stdout: JSON.stringify([Date.now(), Buffer.from(claudeCredentialFiles.updated).toString('base64')]) };
         };
         const run = runtime.start(builder.build());
         await exporting.promise;
