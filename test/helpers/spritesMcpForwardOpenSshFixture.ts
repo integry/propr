@@ -130,17 +130,38 @@ let api: http.Server;
 let apiPort = 0;
 const daemons = new Set<ChildProcess>();
 const daemonLogs = new WeakMap<ChildProcess, () => string>();
-async function initialForwardError(error: unknown, daemon: ChildProcess | undefined): Promise<unknown> {
+async function initialForwardError(error: unknown, daemon: ChildProcess | undefined, logOffset = 0): Promise<unknown> {
     if (!namespaced && daemon) {
         // Only a real sshd listener-bind diagnostic justifies a fresh port
         // attempt. Other authentication, policy or reconnect errors fail.
         await new Promise(resolve => setTimeout(resolve, 20));
-        const log = daemonLogs.get(daemon)?.() ?? '';
+        const log = (daemonLogs.get(daemon)?.() ?? '').slice(logOffset);
         if (log.includes(`bind [127.0.0.1]:${forwardPort}: Address already in use`)) {
             return new FixtureInitialBindCollision(log);
         }
     }
     return error;
+}
+/** An SSH request failure is not proof of policy denial: sshd may allow the
+ * request and fail only when a peer happens to occupy its listener. Require
+ * the exact requested endpoint's fresh server-side policy diagnostic. */
+async function assertRemoteForwardDenied(daemon: ChildProcess, address: string, port: number,
+    forwardIn: (address: string, port: number) => Promise<void>): Promise<void> {
+    const readLog = daemonLogs.get(daemon);
+    assert.ok(readLog);
+    const offset = readLog().length;
+    await assert.rejects(forwardIn(address, port), `no remote listener on ${address}:${port}`);
+    const denial = ` to remote forward to host ${address} port ${port}, but the request was denied.`;
+    const collision = `bind [127.0.0.1]:${port}: Address already in use`;
+    // stderr and the SSH reply travel independently, so wait for the fresh
+    // exact evidence rather than accepting a generic rejection or old log.
+    for (let attempt = 0; attempt < 100; attempt++) {
+        const log = readLog().slice(offset);
+        if (log.split('\n').some(line => line.includes('Received request from ') && line.includes(denial))) return;
+        if (!namespaced && log.includes(collision)) throw new FixtureInitialBindCollision(log);
+        await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail(`sshd did not report a policy denial for ${address}:${port}: ${readLog().slice(offset)}`);
 }
 function assertOwnedSessions(daemon: ChildProcess | undefined) {
     if (namespaced || !daemon?.pid) return;
@@ -295,20 +316,24 @@ if (scenario === 'security') test('real sshd: loopback only, key only, and nothi
         const client = await connect(key.private);
         try {
             const forwardIn = (address: string, port: number) => new Promise<void>((resolve, reject) => client.forwardIn(address, port, error => error ? reject(error) : resolve()));
-            // Do not keep reservations on the negative-control ports: an
-            // occupied port could otherwise incorrectly make a permissive
-            // sshd look secure.
+            // Deliberately keep our own reservation on the permitted port
+            // for one local negative control. A bind collision rejects the
+            // SSH request, but must never count as a policy denial. The same
+            // endpoint succeeds below once our reservation has been released.
+            if (!namespaced) await assert.rejects(assertRemoteForwardDenied(daemon, '127.0.0.1', forwardPort, forwardIn),
+                { name: 'FixtureInitialBindCollision' });
             await releasePort(forwardPort);
             await releasePort(deniedPort);
-            await assert.rejects(forwardIn('0.0.0.0', forwardPort), 'no listener on other addresses');
-            await assert.rejects(forwardIn('127.0.0.1', deniedPort), 'no listener on other ports');
+            await assertRemoteForwardDenied(daemon, '0.0.0.0', forwardPort, forwardIn);
+            await assertRemoteForwardDenied(daemon, '127.0.0.1', deniedPort, forwardIn);
             await assert.rejects(new Promise<void>((resolve, reject) => client.forwardOut('127.0.0.1', 0, '127.0.0.1', apiPort, error => error ? reject(error) : resolve())),
                 'no local (-L) forwarding into the Sprite');
             await assert.rejects(new Promise<void>((resolve, reject) => client.exec('id', (error, stream) => {
                 if (error) return reject(error);
                 stream.once('close', (code: number | null) => code === 0 ? resolve() : reject(new Error(`exit ${code}`)));
             })), 'no sessions or commands');
-            await forwardIn('127.0.0.1', forwardPort).catch(async error => { throw await initialForwardError(error, daemon); });
+            const initialLogOffset = daemonLogs.get(daemon)!().length;
+            await forwardIn('127.0.0.1', forwardPort).catch(async error => { throw await initialForwardError(error, daemon, initialLogOffset); });
             assertOwnedSessions(daemon);
         } finally { client.end(); }
     } finally { await stopSshd(daemon); }
