@@ -7,6 +7,7 @@ import {
     cleanCommitTitle,
     epicSquashCommitFields,
     inferCommitType,
+    formatCommitSubject,
     isAcceptableCommitDescription,
     isProprAgentCommit,
     normalizeCommitDescription,
@@ -54,6 +55,14 @@ test('an over-long subject is cut at a word boundary within 72 characters', () =
     assert.ok(subject.length <= COMMIT_SUBJECT_MAX_CHARS, subject);
     assert.match(subject, /^chore: commit subjects: a short imperative line generated separately…$/);
     assert.ok(!/\s…$/.test(subject));
+});
+
+test('a Japanese subject at the limit drops a partial emoji without exceeding 72 UTF-16 units', () => {
+    const prefix = '修'.repeat(COMMIT_SUBJECT_MAX_CHARS - 'fix: '.length - 2);
+    const description = `${prefix}🙂追加`;
+    assert.equal(formatCommitSubject('fix', description), `fix: ${prefix}…`);
+    assert.equal(formatCommitSubject('fix', description, COMMIT_SUBJECT_MAX_CHARS + 1), `fix: ${prefix}🙂…`);
+    assert.ok(formatCommitSubject('fix', description).length <= COMMIT_SUBJECT_MAX_CHARS);
 });
 
 test('generation failure falls back to the title, then to the fixed subject, never to the summary', () => {

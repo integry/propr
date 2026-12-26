@@ -55,10 +55,11 @@ export async function getMessagesForRepository(repository: string): Promise<Chat
       role: record.role,
       content: record.content,
       timestamp: new Date(record.timestamp).getTime(),
-      metadata: record.role === 'assistant' ? {
+      metadata: record.role === 'assistant' || record.estimated_duration_ms != null ||
+        record.actual_duration_ms != null || record.is_historical_estimate != null ? {
         estimatedDurationMs: record.estimated_duration_ms ?? undefined,
         actualDurationMs: record.actual_duration_ms ?? undefined,
-        isHistoricalEstimate: record.is_historical_estimate ?? undefined,
+        isHistoricalEstimate: record.is_historical_estimate == null ? undefined : Boolean(record.is_historical_estimate),
       } : undefined,
     }));
   } catch (error) {
@@ -67,27 +68,60 @@ export async function getMessagesForRepository(repository: string): Promise<Chat
   }
 }
 
-/**
- * Save a new chat message.
- */
-export async function saveMessage(params: SaveMessageParams): Promise<void> {
-  try {
-    await db<ChatMessageRecord>('repo_chat_messages').insert({
-      message_id: params.messageId,
-      repository: params.repository,
-      role: params.role,
-      content: params.content,
-      timestamp: new Date(params.timestamp).toISOString(),
-      estimated_duration_ms: params.estimatedDurationMs ?? null,
-      actual_duration_ms: params.actualDurationMs ?? null,
-      is_historical_estimate: params.isHistoricalEstimate ?? null,
-    });
-
-    logger.debug({ messageId: params.messageId, repository: params.repository, role: params.role }, 'Chat message saved');
-  } catch (error) {
-    logger.error({ error: (error as Error).message, repository: params.repository }, 'Failed to save chat message');
-    throw error;
+/** An existing ID cannot be rebound to a different message or repository. */
+export class ChatMessageConflictError extends Error {
+  constructor() {
+    super('Message ID already exists with different data');
+    this.name = 'ChatMessageConflictError';
   }
+}
+
+/**
+ * Save an entire batch or none of it. Exact retries are successful, but existing
+ * rows are immutable. The unique constraint serializes competing inserts; only
+ * inspect a conflicting row inside the requested repository's shared history.
+ */
+export async function saveMessagesForRepository(repository: string, messages: readonly Omit<SaveMessageParams, 'repository'>[]): Promise<void> {
+  await db.transaction(async trx => {
+    for (const params of messages) {
+      const row = {
+        message_id: params.messageId,
+        repository,
+        role: params.role,
+        content: params.content,
+        timestamp: new Date(params.timestamp).toISOString(),
+        estimated_duration_ms: params.estimatedDurationMs ?? null,
+        actual_duration_ms: params.actualDurationMs ?? null,
+        is_historical_estimate: params.isHistoricalEstimate ?? null,
+      };
+      const inserted = await trx<ChatMessageRecord>('repo_chat_messages')
+        .insert(row)
+        .onConflict('message_id').ignore()
+        .returning('message_id');
+      if (inserted.length > 0) continue;
+
+      const existing = await trx<ChatMessageRecord>('repo_chat_messages')
+        .where({ repository, message_id: row.message_id })
+        .first();
+      // SQLite returns booleans as integers. Compare null separately from false.
+      const existingHistorical = existing?.is_historical_estimate == null
+        ? null : Boolean(existing.is_historical_estimate);
+      if (!existing ||
+          existing.role !== row.role ||
+          existing.content !== row.content ||
+          new Date(existing.timestamp).getTime() !== params.timestamp ||
+          existing.estimated_duration_ms !== row.estimated_duration_ms ||
+          existing.actual_duration_ms !== row.actual_duration_ms ||
+          existingHistorical !== row.is_historical_estimate) {
+        throw new ChatMessageConflictError();
+      }
+    }
+  });
+}
+
+/** Save a single message using the same immutable insert semantics. */
+export async function saveMessage({ repository, ...message }: SaveMessageParams): Promise<void> {
+  await saveMessagesForRepository(repository, [message]);
 }
 
 /**

@@ -18,7 +18,7 @@ import { resolveRepositoryClonePath } from '../git/repositoryPaths.js';
 import { findRelevantFiles, type RelevantFile } from './relevanceService.js';
 import logger from '../utils/logger.js';
 import { selectLines, splitLines } from './repositoryFileLines.js';
-import { GrepAggregator, MAX_GREP_MATCHED_FILES, streamGitGrep } from './repositoryLiteralGrep.js';
+import { GrepAggregator, MAX_GREP_MATCHED_FILES, streamGitGrep, literalScanMetadata } from './repositoryLiteralGrep.js';
 import { readBlob } from './repositoryBlobReader.js';
 import { cachedRelevance, relevanceCacheKey } from './repositoryRelevanceCache.js';
 import { cloneManagedRepository, fetchRequestedRef, isKnownMissingTag, managedRefMappings, resolveCloneToken } from './repositoryManagedClone.js';
@@ -400,7 +400,9 @@ async function searchLiteral({ options, query, pathPrefix, offset, limit }: Sear
   });
 
   // --no-column keeps a configured grep.column from adding a third metadata
-  // field that the parser would read as line text.
+  // field that the parser would read as line text. Retain -I: overriding Git's
+  // binary classification with -a would expose binary bytes as line previews.
+  // Report its deliberate scope in the result, including for zero matches.
   const args = ['grep', '-n', '-I', '-z', '--no-color', '--no-column', '-F'];
   if (!options.caseSensitive) args.push('-i');
   args.push('-e', query, target.commit, '--');
@@ -438,7 +440,7 @@ async function searchLiteral({ options, query, pathPrefix, offset, limit }: Sear
     pathPrefix,
     matches,
     pagination: buildPagination(offset, limit, all.length),
-    scanTruncated,
+    ...literalScanMetadata(scanTruncated, options.caseSensitive),
     ...(target.refCaveat ? { refCaveat: target.refCaveat } : {}),
   };
 }

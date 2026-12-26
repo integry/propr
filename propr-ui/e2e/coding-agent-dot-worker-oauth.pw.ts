@@ -40,6 +40,7 @@ for (const width of [1440, 690, 390, 320]) {
       });
       await page.goto('/ai-agents');
       if (narrow) await page.getByRole('button', { name: 'Configuration', exact: true }).tap();
+      await page.getByRole('button', { name: 'Expand dot configuration and models' }).click();
       const disclosures = page.locator('details:visible');
       const setup = disclosures.filter({ hasText: 'Dot worker setup' });
       const pending = disclosures.filter({ hasText: 'Pending work' });
@@ -117,6 +118,7 @@ test('authorized Dot without a monitored repository shows the actual blocker and
   });
   await page.goto('/ai-agents');
   await page.getByRole('button', { name: 'Configuration', exact: true }).click();
+  await page.getByRole('button', { name: 'Expand dot configuration and models' }).click();
   const setup = page.locator('details:visible').filter({ hasText: 'Dot worker setup' });
   const summary = setup.locator('summary');
   await expect(summary.getByText('Needs repository', { exact: true })).toBeVisible();

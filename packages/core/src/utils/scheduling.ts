@@ -6,6 +6,9 @@ export function formatResetTime(resetTimestamp: number | null | undefined): stri
     return `${resetDate.toLocaleString('en-US', { hour: '2-digit', minute: '2-digit', timeZoneName: 'short' })} on ${resetDate.toLocaleDateString()}`;
 }
 
+// Minute-precision provider text can arrive a little after the reset itself.
+const TIME_ONLY_RESET_GRACE_MS = 5 * 60 * 1000;
+
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 
 /**
@@ -40,6 +43,25 @@ function wallClockToUtcMs(fields: [number, number, number, number, number], time
     return asUtc - second;
 }
 
+/**
+ * A time-only reset can be named twice on the fall-back day. Consider both
+ * real occurrences before advancing a day; keep the prior conversion for
+ * nonexistent wall-clock times in a forward jump and for unknown zones.
+ */
+function timeOnlyResetOccurrences(fields: [number, number, number, number, number], timeZone: string): number[] {
+    const primary = wallClockToUtcMs(fields, timeZone);
+    const dayMs = 24 * 60 * 60 * 1000;
+    const offsets = [zoneOffsetMs(primary - dayMs, timeZone), zoneOffsetMs(primary + dayMs, timeZone)];
+    if (offsets[0] === offsets[1]) return [primary];
+    const wall = Date.UTC(...fields);
+    const exact = offsets.flatMap(offset => {
+        if (offset === null) return [];
+        const candidate = wall - offset;
+        return zoneOffsetMs(candidate, timeZone) === offset ? [candidate] : [];
+    });
+    return exact.length ? [...new Set(exact)].sort((a, b) => a - b) : [primary];
+}
+
 function resetClauseTimestamp(match: RegExpMatchArray, nowMs: number): number | null {
     const [, monthName, dayText, hourText, minuteText, meridiem, zone] = match;
     const hours = parseInt(hourText, 10);
@@ -61,11 +83,18 @@ function resetClauseTimestamp(match: RegExpMatchArray, nowMs: number): number | 
         return Math.floor(resetMs / 1000);
     }
 
-    // A time of day without a date is its next occurrence. Candidate days are
-    // calendar days in the reset's zone.
+    // A time of day without a date is its next occurrence, except for a
+    // freshly elapsed minute. The provider may have emitted the message before
+    // the reset or just before its own counters refreshed. Keep that actual
+    // timestamp rather than scheduling an otherwise needless extra day.
+    // Candidate days are calendar days in the reset's zone (including the
+    // previous local day just after midnight).
     for (let dayDelta = -1; dayDelta <= 2; dayDelta++) {
-        const resetMs = wallClockToUtcMs([local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate() + dayDelta, hour24, minutes], timeZone);
-        if (resetMs > nowMs) return Math.floor(resetMs / 1000);
+        for (const resetMs of timeOnlyResetOccurrences([
+            local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate() + dayDelta, hour24, minutes,
+        ], timeZone)) {
+            if (resetMs >= nowMs - TIME_ONLY_RESET_GRACE_MS) return Math.floor(resetMs / 1000);
+        }
     }
     return null;
 }
@@ -79,8 +108,14 @@ function resetClauseTimestamp(match: RegExpMatchArray, nowMs: number): number | 
  * @returns Unix timestamp (seconds) or null if not parseable
  */
 export function parseResetTimeFromMessage(message: string, nowMs: number = Date.now()): number | null {
+    return parseResetTimeDetails(message, nowMs)?.timestamp ?? null;
+}
+
+/** Preserve why an elapsed timestamp was accepted for the retry scheduler. */
+export function parseResetTimeDetails(message: string, nowMs: number = Date.now()):
+    { timestamp: number; recentlyElapsedTimeOnly: boolean } | null {
     if (!message) return null;
-    const candidates: Array<{ timestamp: number; hit: boolean }> = [];
+    const candidates: Array<{ timestamp: number; hit: boolean; recentlyElapsedTimeOnly: boolean }> = [];
     let previousEnd = 0;
     for (const match of message.matchAll(RESET_CLAUSE)) {
         const start = match.index ?? 0;
@@ -88,11 +123,21 @@ export function parseResetTimeFromMessage(message: string, nowMs: number = Date.
         const describedLimit = message.slice(previousEnd, start);
         previousEnd = start + match[0].length;
         const timestamp = resetClauseTimestamp(match, nowMs);
-        if (timestamp !== null) candidates.push({ timestamp, hit: /\b(?:hit|reached)\b/i.test(describedLimit) });
+        if (timestamp !== null) candidates.push({
+            timestamp,
+            hit: /\b(?:hit|reached)\b/i.test(describedLimit),
+            recentlyElapsedTimeOnly: !match[1] && timestamp * 1000 <= nowMs,
+        });
     }
     if (candidates.length === 0) return null;
     const hit = candidates.filter(candidate => candidate.hit);
-    return Math.max(...(hit.length ? hit : candidates).map(candidate => candidate.timestamp));
+    const relevant = hit.length ? hit : candidates;
+    const timestamp = Math.max(...relevant.map(candidate => candidate.timestamp));
+    return {
+        timestamp,
+        recentlyElapsedTimeOnly: relevant.filter(candidate => candidate.timestamp === timestamp)
+            .every(candidate => candidate.recentlyElapsedTimeOnly),
+    };
 }
 
 /**

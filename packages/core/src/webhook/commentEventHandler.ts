@@ -35,6 +35,7 @@ import { enqueueCommentPluginCommand } from '../plugins/pluginCommandDeliveries.
 import { ensurePendingCommentDrain, pendingCommentsRetainedUntil } from './pendingCommentDrain.js';
 import { isRegisteredEpicPRUltrafixCommand } from '../services/epicPRUltrafix.js';
 import { readPrOriginRegistry } from '../intake/prOriginRegistry.js';
+import { hasCommentAuthor } from './webhookPayloadGuards.js';
 
 export interface UltrafixDeps {
     loadIndependent?: () => Promise<boolean>;
@@ -268,6 +269,7 @@ export async function handleCommentEdited(payload: CommentPayload, eventType: Co
     const details = getCommentEventDetails(payload, eventType, `${owner}/${repo}`, correlatedLogger);
     if (!details) return;
     const { prNumber, comment } = details;
+    if (!hasCommentAuthor(comment)) return;
 
     // ProPR's own edits include CI-failure updates for work already requested.
     if (isProprCommentEdit(payload)) {
@@ -1223,6 +1225,7 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
     if (!eventDetails) return { status: 'ignored', reason: 'not_pull_request_comment' };
 
     const { prNumber, comment: rawComment } = eventDetails;
+    if (!hasCommentAuthor(rawComment)) return { status: 'ignored', reason: 'filtered_author' };
     // A goal creates this inert resource before GitHub assigns the ID it signs.
     if (rawComment.body.trim() === '<!-- propr-parent-execution-pending -->') {
         return { status: 'ignored', reason: 'admission_parent_pending' };

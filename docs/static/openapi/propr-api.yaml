@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 421
-    documented: 179
+    total: 426
+    documented: 184
     undocumented: 242
 servers:
   - url: "{origin}"
@@ -2890,6 +2890,227 @@ paths:
       x-propr-auth: member
       x-propr-permission: instance.manage_runtime
       x-undocumented: true
+      x-legacy-error: true
+  /api/agent-runtime/repository-image-sources/{id}:
+    get:
+      operationId: inspectRepositoryImageSource
+      summary: Inspect the exact monitored branch Dockerfile
+      description: |-
+        Requires a signed-in browser session with a durable instance administrator role. Browser writes require the exact configured frontend Origin. No build, activation or runtime change is performed.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The exact monitored repository entry ID, not its name or a PR ref.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Immutable review link, provenance and source-only decision.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepositoryImageSourceInspection"
+        "403":
+          description: Not authorized for this repository.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "404":
+          description: No recipe at this path.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: A unique enabled source with an attested installation could not be established.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: browserSession
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/agent-runtime/repository-image-sources/{id}/artifact-decision:
+    get:
+      operationId: readRepositoryImageArtifactDecision
+      summary: Read the historical artifact decision generation
+      description: |-
+        Requires a durable instance administrator browser session. Accepts only independently signed controller receipts under the operator-pinned trust policy; does not establish image availability or enable an image to run.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Exact monitored repository entry ID.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Last historical artifact decision; no assertion of readiness or source validity.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepositoryImageArtifactDecision"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: browserSession
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+    post:
+      operationId: decideRepositoryImageArtifact
+      summary: Accept or revoke a separately attested immutable artifact
+      description: |-
+        Requires a durable instance administrator browser session. Accepts only independently signed controller receipts under the operator-pinned trust policy; does not establish image availability or enable an image to run.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Exact monitored repository entry ID.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RepositoryImageArtifactDecisionInput"
+      responses:
+        "200":
+          description: Committed output trust decision; not build or launch authority.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepositoryImageArtifactDecision"
+        "400":
+          description: Malformed receipt or mismatched explicitly selected output.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "409":
+          description: Untrusted, stale, revoked, or changed receipt, source or generation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: No usable trusted controller config or verification unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: browserSession
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/agent-runtime/repository-image-sources/{id}/decision:
+    get:
+      operationId: readRepositoryImageSourceDecision
+      summary: Read the source decision generation without contacting GitHub
+      description: |-
+        Requires a signed-in browser session with a durable instance administrator role. Browser writes require the exact configured frontend Origin. No build, activation or runtime change is performed.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The exact monitored repository entry ID, not its name or a PR ref.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Latest generation and actor; no current-source assertion.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepositoryImageSourceDecision"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: browserSession
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+    post:
+      operationId: decideRepositoryImageSource
+      summary: Record or revoke approval of reviewed source bytes only
+      description: |-
+        Requires a signed-in browser session with a durable instance administrator role. Browser writes require the exact configured frontend Origin. No build, activation or runtime change is performed.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Agents
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The exact monitored repository entry ID, not its name or a PR ref.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RepositoryImageSourceDecisionInput"
+      responses:
+        "200":
+          description: Committed source-only decision.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepositoryImageSourceDecision"
+        "400":
+          description: Invalid JSON command.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "409":
+          description: Source or generation changed; inspect again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: browserSession
+      x-propr-permission: instance.manage_runtime
       x-legacy-error: true
   /api/agents/chat:
     post:
@@ -22719,6 +22940,379 @@ components:
         - timeoutSeconds
       additionalProperties: false
       description: Outcome of a bounded wait for repository change events.
+    RepositoryImageArtifactDecision:
+      type: object
+      properties:
+        generation:
+          type: integer
+          minimum: 0
+        lastDecision:
+          anyOf:
+            - type: string
+              enum:
+                - accept
+                - revoke
+            - type: "null"
+        actorId:
+          type:
+            - string
+            - "null"
+        decidedAt:
+          type:
+            - string
+            - "null"
+        authorizesBuildOrLaunch:
+          type: boolean
+          const: false
+        sourceGeneration:
+          anyOf:
+            - type: integer
+              exclusiveMinimum: 0
+            - type: "null"
+      required:
+        - generation
+        - lastDecision
+        - actorId
+        - decidedAt
+        - authorizesBuildOrLaunch
+        - sourceGeneration
+      additionalProperties: false
+    RepositoryImageArtifactDecisionInput:
+      oneOf:
+        - type: object
+          properties:
+            action:
+              type: string
+              const: accept
+            expectedGeneration:
+              type: integer
+              minimum: 0
+              maximum: 9007199254740990
+            outputManifestDigest:
+              type: string
+              pattern: ^sha256:[0-9a-f]{64}$
+            outputImageId:
+              type: string
+              pattern: ^sha256:[0-9a-f]{64}$
+            receipt:
+              type: object
+              properties:
+                payload:
+                  type: object
+                  properties:
+                    version:
+                      type: number
+                      const: 1
+                    instanceScope:
+                      type: string
+                      format: uuid
+                      pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+                    runner:
+                      type: string
+                      const: docker
+                    platform:
+                      type: string
+                      enum:
+                        - linux/amd64
+                        - linux/arm64
+                    baseManifestDigest:
+                      type: string
+                      pattern: ^sha256:[0-9a-f]{64}$
+                    baseImageId:
+                      type: string
+                      pattern: ^sha256:[0-9a-f]{64}$
+                    builderPolicyDigest:
+                      type: string
+                      pattern: ^sha256:[0-9a-f]{64}$
+                    monitoredRepositoryId:
+                      type: string
+                      pattern: ^[a-zA-Z0-9_-]{1,128}$
+                    repositoryId:
+                      type: string
+                      pattern: ^[1-9][0-9]{0,15}$
+                    repositoryNodeId:
+                      type: string
+                      minLength: 1
+                      maxLength: 512
+                    installationId:
+                      type: string
+                      pattern: ^[1-9][0-9]{0,15}$
+                    baseBranch:
+                      type: string
+                      minLength: 1
+                      maxLength: 255
+                    sourceGeneration:
+                      type: integer
+                      minimum: 1
+                      maximum: 9007199254740990
+                    artifactGenerationFence:
+                      type: integer
+                      minimum: 0
+                      maximum: 9007199254740990
+                    sourceKey:
+                      type: string
+                      pattern: ^[0-9a-f]{64}$
+                    sourceDigest:
+                      type: string
+                      pattern: ^[0-9a-f]{64}$
+                    approvedCommit:
+                      type: string
+                      pattern: ^[0-9a-f]{40}$
+                    approvedTree:
+                      type: string
+                      pattern: ^[0-9a-f]{40}$
+                    approvedBlob:
+                      type: string
+                      pattern: ^[0-9a-f]{40}$
+                    context:
+                      type: string
+                      const: dockerfile-only
+                    contextDigest:
+                      type: string
+                      pattern: ^[0-9a-f]{64}$
+                    artifactManifestDigest:
+                      type: string
+                      pattern: ^sha256:[0-9a-f]{64}$
+                    artifactImageId:
+                      type: string
+                      pattern: ^sha256:[0-9a-f]{64}$
+                  required:
+                    - version
+                    - instanceScope
+                    - runner
+                    - platform
+                    - baseManifestDigest
+                    - baseImageId
+                    - builderPolicyDigest
+                    - monitoredRepositoryId
+                    - repositoryId
+                    - repositoryNodeId
+                    - installationId
+                    - baseBranch
+                    - sourceGeneration
+                    - artifactGenerationFence
+                    - sourceKey
+                    - sourceDigest
+                    - approvedCommit
+                    - approvedTree
+                    - approvedBlob
+                    - context
+                    - contextDigest
+                    - artifactManifestDigest
+                    - artifactImageId
+                  additionalProperties: false
+                signature:
+                  type: string
+                  pattern: ^[A-Za-z0-9+/]{86}==$
+              required:
+                - payload
+                - signature
+              additionalProperties: false
+            proof:
+              type: object
+              properties:
+                base:
+                  type: object
+                  properties:
+                    manifestBase64:
+                      type: string
+                      minLength: 1
+                      maxLength: 174764
+                      pattern: ^[A-Za-z0-9+/]+={0,2}$
+                    configBase64:
+                      type: string
+                      minLength: 1
+                      maxLength: 174764
+                      pattern: ^[A-Za-z0-9+/]+={0,2}$
+                  required:
+                    - manifestBase64
+                    - configBase64
+                  additionalProperties: false
+                output:
+                  type: object
+                  properties:
+                    manifestBase64:
+                      type: string
+                      minLength: 1
+                      maxLength: 174764
+                      pattern: ^[A-Za-z0-9+/]+={0,2}$
+                    configBase64:
+                      type: string
+                      minLength: 1
+                      maxLength: 174764
+                      pattern: ^[A-Za-z0-9+/]+={0,2}$
+                  required:
+                    - manifestBase64
+                    - configBase64
+                  additionalProperties: false
+              required:
+                - base
+                - output
+              additionalProperties: false
+          required:
+            - action
+            - expectedGeneration
+            - outputManifestDigest
+            - outputImageId
+            - receipt
+            - proof
+          additionalProperties: false
+        - type: object
+          properties:
+            action:
+              type: string
+              const: revoke
+            expectedGeneration:
+              type: integer
+              minimum: 1
+              maximum: 9007199254740990
+          required:
+            - action
+            - expectedGeneration
+          additionalProperties: false
+    RepositoryImageSourceDecision:
+      type: object
+      properties:
+        generation:
+          type: integer
+          minimum: 0
+        lastDecision:
+          anyOf:
+            - type: string
+              enum:
+                - approve
+                - revoke
+            - type: "null"
+        actorId:
+          type:
+            - string
+            - "null"
+        decidedAt:
+          type:
+            - string
+            - "null"
+        authorizesBuildOrLaunch:
+          type: boolean
+          const: false
+      required:
+        - generation
+        - lastDecision
+        - actorId
+        - decidedAt
+        - authorizesBuildOrLaunch
+      additionalProperties: false
+    RepositoryImageSourceDecisionInput:
+      oneOf:
+        - type: object
+          properties:
+            action:
+              type: string
+              const: approve
+            expectedGeneration:
+              type: integer
+              minimum: 0
+            sourceKey:
+              type: string
+              pattern: ^[0-9a-f]{64}$
+          required:
+            - action
+            - expectedGeneration
+            - sourceKey
+          additionalProperties: false
+        - type: object
+          properties:
+            action:
+              type: string
+              const: revoke
+            expectedGeneration:
+              type: integer
+              exclusiveMinimum: 0
+          required:
+            - action
+            - expectedGeneration
+          additionalProperties: false
+    RepositoryImageSourceInspection:
+      type: object
+      properties:
+        generation:
+          type: integer
+          minimum: 0
+        lastDecision:
+          anyOf:
+            - type: string
+              enum:
+                - approve
+                - revoke
+            - type: "null"
+        actorId:
+          type:
+            - string
+            - "null"
+        decidedAt:
+          type:
+            - string
+            - "null"
+        authorizesBuildOrLaunch:
+          type: boolean
+          const: false
+        matchesLastSourceApproval:
+          type: boolean
+        source:
+          type: object
+          properties:
+            repositoryId:
+              type: string
+            repositoryNodeId:
+              type: string
+            installationId:
+              type: string
+            baseBranch:
+              type: string
+            monitoredRepositoryId:
+              type: string
+            repository:
+              type: string
+            path:
+              type: string
+              const: .propr/Dockerfile
+            commit:
+              type: string
+            tree:
+              type: string
+            blob:
+              type: string
+            sourceDigest:
+              type: string
+              pattern: ^[0-9a-f]{64}$
+            sourceKey:
+              type: string
+              pattern: ^[0-9a-f]{64}$
+            reviewUrl:
+              type: string
+          required:
+            - repositoryId
+            - repositoryNodeId
+            - installationId
+            - baseBranch
+            - monitoredRepositoryId
+            - repository
+            - path
+            - commit
+            - tree
+            - blob
+            - sourceDigest
+            - sourceKey
+            - reviewUrl
+          additionalProperties: false
+      required:
+        - generation
+        - lastDecision
+        - actorId
+        - decidedAt
+        - authorizesBuildOrLaunch
+        - matchesLastSourceApproval
+        - source
+      additionalProperties: false
     RotatedRunnerEnrolmentToken:
       type: object
       properties:

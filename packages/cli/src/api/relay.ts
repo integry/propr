@@ -8,6 +8,8 @@
  * token against /v1/installation-token.
  */
 
+import { encodeId, requireNonBlankId } from "../utils/identifiers.js";
+
 const FETCH_TIMEOUT_MS = 15_000;
 
 export interface RelayClientOptions {
@@ -139,21 +141,22 @@ export function fetchAuthenticatedUser(
   return relayRequest<AuthenticatedUser>(options, "/auth/me", "GET", undefined, { operation: "discovery" });
 }
 
-export function enrollRelayToken(
+export async function enrollRelayToken(
   options: RelayClientOptions,
   params: { installationId: string | number; label?: string | null }
 ): Promise<EnrollRelayTokenResult> {
+  requireNonBlankId(String(params.installationId), "Installation ID");
   return relayRequest<EnrollRelayTokenResult>(options, "/relay-tokens", "POST", {
     installation_id: params.installationId,
     label: params.label ?? null,
   }, { operation: "enrollment" });
 }
 
-export function listRelayTokens(
+export async function listRelayTokens(
   options: RelayClientOptions,
   installationId: string | number
 ): Promise<{ tokens: RelayTokenSummary[] }> {
-  const query = encodeURIComponent(String(installationId));
+  const query = encodeId(String(installationId), "Installation ID");
   return relayRequest<{ tokens: RelayTokenSummary[] }>(
     options,
     `/relay-tokens?installation_id=${query}`,
@@ -161,10 +164,12 @@ export function listRelayTokens(
   );
 }
 
-export function revokeRelayToken(
+export async function revokeRelayToken(
   options: RelayClientOptions,
   params: { installationId: string | number; tokenId: string }
 ): Promise<{ status: string; token_id: string }> {
+  requireNonBlankId(String(params.installationId), "Installation ID");
+  requireNonBlankId(params.tokenId, "Token ID");
   return relayRequest<{ status: string; token_id: string }>(
     options,
     "/relay-tokens/revoke",

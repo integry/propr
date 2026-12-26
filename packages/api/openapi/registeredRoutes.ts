@@ -17,7 +17,7 @@ import {
   requireAgentTankUsageAccess,
   requireManageAgents,
   requireManageMembers,
-  requireManageRuntime,
+  requireManageRuntime, requireHumanBrowserSession,
   requireManageSettings,
 } from '../permissionGuards.js';
 import { DIRECT_ROUTE_REGISTRATIONS } from './directRoutes.js';
@@ -63,7 +63,7 @@ export function listRegistryRouteEntries(): RouteEntry[] {
 export function listRegisteredRoutes(): RegisteredRoute[] {
   const registry = listRegistryRouteEntries().map(([method, path, ...handlers]): RegisteredRoute => {
     const permission = handlers.map(handler => PERMISSION_GUARDS.get(handler)).find(Boolean);
-    return { method, path, auth: 'member', ...(permission ? { permission } : {}), source: 'routeRegistry.ts' };
+    return { method, path, auth: handlers.some(handler => handler === requireHumanBrowserSession) ? 'browserSession' : 'member', ...(permission ? { permission } : {}), source: 'routeRegistry.ts' };
   });
   return [...registry, ...DIRECT_ROUTE_REGISTRATIONS];
 }

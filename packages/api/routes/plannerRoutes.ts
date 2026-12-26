@@ -1,14 +1,14 @@
 import type { Request, Response } from 'express';
 import type { FlatRequest } from '../requestTypes.js';
 import { Knex } from 'knex';
-import multer from 'multer';
 import { ALL_REPOSITORIES, repositoryScopeOrRespond, resolveRepositoryScope, type RepositoryScopeResolver } from '../repositoryScope.js';
 import { createListBlockedEventsHandler, createRetryQueueIssueHandler, createSkipQueueIssueHandler } from './planExecutionQueueActionHandlers.js';
 import path from 'path';
 import fs from 'fs-extra';
 import crypto from 'crypto';
 import { validatePagination, validateRepository, validateEnum, validateUUID } from './validation.js';
-import { AttachmentUploadRejectedError, validateAttachmentUpload, wrapAttachmentUploadMiddleware } from './attachmentUploadFilter.js';
+import { wrapAttachmentUploadMiddleware } from './attachmentUploadFilter.js';
+import { createAttachmentUploader } from './attachmentUpload.js';
 import {
   checkDbAndAuth,
   sendCheckError,
@@ -37,11 +37,12 @@ import {
   planStorageUpdates,
 } from './plannerHelpers/index.js';
 import { parseSearchWords, scoreDrafts, sortDraftsByScore, removeSearchScore } from './plannerSearchHelpers.js';
-import { buildIssueSummaryMap, parseDraftJsonFields, attachIssueSummaries } from './plannerDraftHelpers.js';
+import { buildIssueSummaryMap, parseDraftJsonFields, attachIssueSummaries, validateDraftUpdateMetadata } from './plannerDraftHelpers.js';
 import { readPlanSpendForResponse } from './planSpendRead.js';
 import { readPlanPauseAndCeiling } from './planSpendCeilingGate.js';
 import { createGenerateHandler, createRefineHandler, createFinalizeHandler, createReviseDraftHandler } from './plannerActionHandlers.js';
 import { createAbortGenerationHandler, createAbortRefinementHandler } from './plannerAbortHandlers.js';
+import { createResetDraftToSetupHandler } from './plannerResetHandler.js';
 import {
   buildUpdatedExecutionConfig,
   ExecutionSettingsContextConfigError,
@@ -52,9 +53,9 @@ import {
 } from './plannerExecutionSettings.js';
 export { buildUpdatedExecutionConfig, mergeExecutionContextConfig } from './plannerExecutionSettings.js';
 import { resolveEpicOnComplete } from '@propr/shared';
-import { linkTodosToDraft, pauseDraft, resumeDraft, reconcilePlanIssueRefinement, readPlanPreflight, storedEpicTrackingIssue, listPlanPrerequisites, readPlanWaitingState, setPlanPrerequisites, assertPlanDeletable, PlanPrerequisiteError, PlanDeferredGenerationError } from '@propr/core';
+import { linkTodosToDraft, pauseDraft, resumeDraft, reconcilePlanIssueRefinement, readPlanPreflight, storedEpicTrackingIssue, listPlanPrerequisites, readPlanWaitingState, setPlanPrerequisites, assertPlanDeletable, assertDraftPublicationEditable, DraftPublicationError } from '@propr/core';
 import { restStartRequester } from './planWaitingStartGate.js';
-import { deferredGenerationFields, parseDeferredGenerationUpdate } from './planDeferredGenerationUpdate.js';
+import { deferredGenerationFields, parseDeferredGenerationUpdate, sendPrerequisiteError } from './planDeferredGenerationUpdate.js';
 import { isDemoMode } from '../demoMode.js';
 import { timeApiStage } from '../apiPerformanceTiming.js';
 import { attachCreator, projectCreator, rememberCreator } from '../services/creatorProjection.js';
@@ -62,16 +63,7 @@ import { attachCreator, projectCreator, rememberCreator } from '../services/crea
 const uploadDir = path.join(process.cwd(), 'temp_uploads');
 fs.ensureDirSync(uploadDir);
 
-const upload = multer({
-  dest: uploadDir,
-  limits: { fileSize: 10 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => {
-    const check = validateAttachmentUpload(file);
-    if (!check.valid) return cb(new AttachmentUploadRejectedError(check.error));
-    file.mimetype = check.normalizedMimeType;
-    cb(null, true);
-  },
-});
+const upload = createAttachmentUploader(uploadDir);
 
 export const attachmentUpload = wrapAttachmentUploadMiddleware(upload.single('file'));
 export const goalAttachmentUpload = upload.array('files', 10);
@@ -83,14 +75,6 @@ function parsePrerequisiteIds(value: unknown): string[] | undefined | Error {
     return new Error('dependsOnPlans must be an array of plan ids');
   }
   return value as string[];
-}
-
-/** Answers a refused prerequisite change or deletion with its status, code and details; false for any other error. */
-function sendPrerequisiteError(res: Response, error: unknown): boolean {
-  if (error instanceof PlanDeferredGenerationError) { res.status(error.status).json({ error: error.message, code: error.code }); return true; }
-  if (!(error instanceof PlanPrerequisiteError)) return false;
-  res.status(error.status).json({ error: error.message, code: error.code, ...(error.details ? { details: error.details } : {}) });
-  return true;
 }
 
 interface PlannerRoutesDeps {
@@ -277,6 +261,8 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
 
       const { plan_json, context_config, status, name, chat_history, initial_prompt, dependsOnPlans } = req.body;
+      const metadataError = validateDraftUpdateMetadata(status, name, initial_prompt);
+      if (metadataError) { res.status(400).json({ error: metadataError }); return; }
       const prerequisiteIds = parsePrerequisiteIds(dependsOnPlans);
       if (prerequisiteIds instanceof Error) { res.status(400).json({ error: prerequisiteIds.message }); return; }
       const applyDeferredGeneration = parseDeferredGenerationUpdate(req.body, { source: 'rest', ...restStartRequester(req) });
@@ -297,6 +283,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       if (initial_prompt !== undefined) updateData.initial_prompt = initial_prompt;
 
       await db!.transaction(async trx => {
+        if (plan_json !== undefined || context_config !== undefined || status !== undefined) await assertDraftPublicationEditable(trx, req.params.id, req.user!.id, { planJson: plan_json, contextConfig: context_config });
         await trx('task_drafts').where({ draft_id: req.params.id }).update(updateData);
         // A caller may add only plans it can read: its own.
         if (prerequisiteIds) await setPlanPrerequisites(req.params.id, prerequisiteIds, { database: trx, canRead: candidate => candidate.user_id === req.user!.id });
@@ -311,6 +298,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       res.json(responseData);
     } catch (error) {
       if (sendPrerequisiteError(res, error)) return;
+      if (error instanceof DraftPublicationError) { res.status(error.status).json({ error: error.message, code: error.code }); return; }
       console.error('Update draft error:', error);
       res.status(500).json({ error: 'Failed to update draft' });
     }
@@ -342,25 +330,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
   const previewContext = withAuthCheck(db, createPreviewContextHandler({ verifyOwnership: ownershipVerifier, validateInput: validatePreviewInput, db }));
   const deleteAttachment = withAuthCheck(db, createDeleteAttachmentHandler({ verifyOwnership: ownershipVerifier }));
 
-  async function resetDraftToSetup(req: FlatRequest, res: Response): Promise<void> {
-    const check = checkDbAndAuth(db, req.user?.id);
-    if (!check.valid) { sendCheckError(res, check); return; }
-    const idValidation = validateUUID(req.params.id, 'Draft ID');
-    if (!idValidation.valid) { res.status(400).json({ error: idValidation.error }); return; }
-    try {
-      const ownership = await verifyDraftOwnership(db!, req.params.id, req.user!.id, ['user_id', 'status', 'context_config']);
-      if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
-      if (ownership.draft!.status !== 'review') { res.status(400).json({ error: 'Can only reset drafts that are in review status' }); return; }
-      await db!('task_drafts').where({ draft_id: req.params.id }).update({ status: 'draft', plan_json: null, chat_history: null, updated_at: db!.fn.now() });
-      const updated = await db!('task_drafts').where({ draft_id: req.params.id }).first();
-      const parsedDraft = parseDraftJsonFields(updated) as Record<string, unknown> & { task_title?: string };
-      parsedDraft.task_title = updated.name;
-      res.json(parsedDraft);
-    } catch (error) {
-      console.error('Reset draft to setup error:', error);
-      res.status(500).json({ error: 'Failed to reset draft' });
-    }
-  }
+  const resetDraftToSetup = createResetDraftToSetupHandler(db);
 
   const getAttachmentContent = withAuthCheck(db, createGetAttachmentContentHandler({ verifyOwnership: ownershipVerifier }));
   const listPlanRevisions = withAuthCheck(db, createListPlanRevisionsHandler({ db, verifyOwnership: ownershipVerifier }));
@@ -414,14 +384,17 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
     if (!idValidation.valid) { res.status(400).json({ error: idValidation.error }); return; }
 
     try {
-      const ownership = await verifyDraftOwnership(db!, req.params.id, req.user!.id, ['user_id', 'context_config']);
-      if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
-      const existingConfig = parseExistingExecutionConfig(ownership.draft!.context_config);
-      const updatedConfig = buildUpdatedExecutionConfig(existingConfig, req.body as Record<string, unknown>);
-      const persistedConfig = mergeExecutionContextConfig(ownership.draft!.context_config, updatedConfig);
-
-      await db!('task_drafts').where({ draft_id: req.params.id }).update({ context_config: JSON.stringify(persistedConfig), updated_at: db!.fn.now() });
-      sendExecutionSettingsResponse(res, updatedConfig);
+      const result = await db!.transaction(async trx => {
+        const ownership = await verifyDraftOwnership(trx, req.params.id, req.user!.id, ['user_id', 'context_config']);
+        if (!ownership.authorized) return { status: ownership.status!, error: ownership.error };
+        const existingConfig = parseExistingExecutionConfig(ownership.draft!.context_config);
+        const updatedConfig = buildUpdatedExecutionConfig(existingConfig, req.body as Record<string, unknown>);
+        const persistedConfig = mergeExecutionContextConfig(ownership.draft!.context_config, updatedConfig);
+        await trx('task_drafts').where({ draft_id: req.params.id }).update({ context_config: JSON.stringify(persistedConfig), updated_at: trx.fn.now() });
+        return { updatedConfig };
+      });
+      if (!result.updatedConfig) { res.status(result.status!).json({ error: result.error }); return; }
+      sendExecutionSettingsResponse(res, result.updatedConfig);
     } catch (error) {
       if (error instanceof ExecutionSettingsValidationError) {
         res.status(400).json({ error: error.message });

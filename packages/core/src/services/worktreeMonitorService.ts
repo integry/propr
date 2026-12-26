@@ -204,7 +204,7 @@ async function parseStatLine(line: string, statusOutput: string, git: SimpleGit)
  * Uses git diff --stat and git diff to get change information
  * Supply the task's starting commit to include changes even after commit and push.
  */
-export async function getWorktreeChanges(worktreePath: string, comparisonRef?: string, taskId?: string, options?: { includeUntracked?: boolean }): Promise<FileChange[]> {
+export async function getWorktreeChanges(worktreePath: string, comparisonRef?: string, taskId?: string, options?: { includeUntracked?: boolean; fullIndex?: boolean }): Promise<FileChange[]> {
     const logOnce = (condition: string, log: () => void) => logOncePerTaskWorktree(taskId, worktreePath, condition, log);
     try {
         const git: SimpleGit = simpleGit({ baseDir: worktreePath });
@@ -216,7 +216,10 @@ export async function getWorktreeChanges(worktreePath: string, comparisonRef?: s
             const untracked = options?.includeUntracked
                 ? (await git.raw(['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean)
                 : [];
-            const files = parseCommitDiffOutput(await git.diff([comparisonRef, '--']));
+            // The review digest alone requests complete blob IDs to bind a
+            // later scoped manifest read to this exact patch. Default live
+            // monitoring and cached/general diff output stay unchanged.
+            const files = parseCommitDiffOutput(await git.diff([...(options?.fullIndex ? ['--full-index'] : []), comparisonRef, '--']));
             const trackedPaths = new Set(files.map(file => file.path));
             for (const path of untracked) {
                 if (trackedPaths.has(path) || path.endsWith('/')) continue;
@@ -380,10 +383,10 @@ export async function updateFileChangesFromWorktree(taskId: string, worktreePath
  * Get full diff output for a specific commit using simple-git
  * Returns both the stat summary and the full diff content in one call
  */
-async function getCommitFullDiff(git: SimpleGit, commitHash: string): Promise<string> {
+async function getCommitFullDiff(git: SimpleGit, commitHash: string, fullIndex = false): Promise<string> {
     try {
         // Use git show with --format="" to skip commit message, -p for patch
-        return (await git.show(['--format=', '-p', '--stat', commitHash])).trim();
+        return (await git.show(['--format=', '-p', '--stat', ...(fullIndex ? ['--full-index'] : []), commitHash])).trim();
     } catch (error) {
         logger.debug({ commitHash, error: (error as Error).message }, 'Failed to get commit diff');
         return '';
@@ -441,7 +444,7 @@ function parseCommitDiffOutput(fullDiff: string): FileChange[] {
  * Get file changes from a specific commit hash
  * This is used for viewing historic changes after the worktree has been deleted
  */
-export async function getCommitChanges(repoPath: string, commitHash: string): Promise<FileChange[]> {
+export async function getCommitChanges(repoPath: string, commitHash: string, options?: { fullIndex?: boolean }): Promise<FileChange[]> {
     try {
         // Validate commit hash to prevent injection
         if (!isValidCommitHash(commitHash)) {
@@ -452,7 +455,7 @@ export async function getCommitChanges(repoPath: string, commitHash: string): Pr
         const git: SimpleGit = simpleGit({ baseDir: repoPath });
 
         // Get full diff in one call (optimized - no per-file git processes)
-        const fullDiff = await getCommitFullDiff(git, commitHash);
+        const fullDiff = await getCommitFullDiff(git, commitHash, options?.fullIndex);
 
         if (!fullDiff) return [];
 

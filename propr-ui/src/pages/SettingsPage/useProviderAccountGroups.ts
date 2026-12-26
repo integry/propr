@@ -5,6 +5,7 @@ interface Snapshot extends Partial<GroupSettings> {
   owner: string | null;
   busy?: 'load' | SwitchingProvider;
   error?: string;
+  errorProvider?: SwitchingProvider;
 }
 
 /** One owner and request across both responsive layouts. Never overwrite another provider's setting. */
@@ -28,6 +29,7 @@ export function useProviderAccountGroups(owner: string | null, revision = "") {
       // write based on stale state. A read is safe; don't revert any physical account.
       if (!run.signal.aborted) setSnapshot(prev => ({
         owner, providers: prev.owner === owner ? prev.providers : undefined,
+        errorProvider: change?.provider,
         error: error instanceof Error ? error.message : 'Account switching settings unavailable.',
       }));
     } finally {

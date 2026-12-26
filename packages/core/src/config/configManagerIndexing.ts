@@ -1,3 +1,4 @@
+import { escapeLikePattern } from '@propr/shared';
 import { db } from '../db/connection.js';
 import { getIndexingProgress } from '../services/relevance/indexingCancellation.js';
 import logger from '../utils/logger.js';
@@ -50,10 +51,6 @@ function toRepositoryIndexKey(repo: Pick<RepoToMonitor, 'name' | 'baseBranch'>):
 
 function serializeRepositoryIndexKey({ repository, branch }: RepositoryIndexKey): string {
     return `${repository}\0${branch}`;
-}
-
-function escapeLikePattern(value: string): string {
-    return value.replace(/[\\%_]/g, match => `\\${match}`);
 }
 
 function whereRepositoryPathPrefix(query: Knex.QueryBuilder, repository: string) {

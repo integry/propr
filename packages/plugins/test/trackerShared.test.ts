@@ -169,6 +169,12 @@ const KEY_ENTITY = /&(?:amp|lt|gt);/g;
 /** Whether every `&` in the text starts a whole entity: no cut left half of one. */
 const wholeEntities = (text: string) => !text.replace(KEY_ENTITY, '').includes('&');
 
+test('ticket quote trims line endings but preserves internal whitespace, indentation and paragraph breaks', () => {
+  const description = '\r\n  Name    Status \t\u00a0\r\n \t\r\n\n  Alpha\tReady\u2003\r\n';
+  assert.equal(inertQuote(description), '> Name    Status\n>\n>   Alpha\tReady');
+  assert.equal(inertQuote(' \t\r\n\u00a0\u2003'), '>');
+});
+
 test('a description that grows when escaped still fits the issue body, cut on whole entities', async () => {
   const ampersands = '&'.repeat(14_000);
   const body = ticketIssueBody(handOff('ticket-amp', ampersands));
