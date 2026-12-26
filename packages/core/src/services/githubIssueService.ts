@@ -66,6 +66,8 @@ export interface ProcessTaskResult {
   success: boolean;
   issue?: CreatedIssue;
   error?: string;
+  /** The create request was definitively rejected, not a lost/uncertain response. */
+  creationRejected?: boolean;
 }
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -83,6 +85,7 @@ export async function createGitHubIssue(options: CreateIssueOptions): Promise<Cr
   let issueBody = task.body || '';
   issueBody += '\n\n---\n*Created by ProPR AI Planner*';
 
+  // Issue creation is not idempotent. A lost response must not trigger another POST.
   const response = await withRetry(
     () => octokit.request('POST /repos/{owner}/{repo}/issues', {
       owner,
@@ -91,7 +94,7 @@ export async function createGitHubIssue(options: CreateIssueOptions): Promise<Cr
       body: issueBody,
       labels: ['propr-planned']
     }),
-    { ...retryConfigs.githubApi, correlationId },
+    { ...retryConfigs.githubApi, maxAttempts: 1, correlationId },
     `create_issue_${owner}/${repoName}`
   );
 
@@ -209,7 +212,9 @@ export async function processTaskAndCreateIssue(options: ProcessTaskOptions): Pr
       taskTitle: task.title,
       error: (issueError as Error).message
     }, 'Failed to create GitHub issue after retries');
-    return { success: false, error: `Failed to create issue: ${(issueError as Error).message}` };
+    const status = (issueError as { status?: unknown })?.status;
+    const creationRejected = typeof status === 'number' && [400, 401, 403, 404, 422, 429].includes(status);
+    return { success: false, error: `Failed to create issue: ${(issueError as Error).message}`, creationRejected };
   }
 
   // Create plan_issue record to track this issue
