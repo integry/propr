@@ -54,9 +54,10 @@ export async function detectDefaultBranch(git: SimpleGit, owner: string, repoNam
     }
     try {
         const remoteShow = await git.raw(['remote', 'show', 'origin']);
-        const headBranchMatch = remoteShow.match(/HEAD branch: (.+)/);
-        if (headBranchMatch) {
-            const defaultBranch = headBranchMatch[1].trim();
+        const prefix = 'HEAD branch: ';
+        const headBranch = remoteShow.split(/\r?\n/).find(line => line.replace(/^ +/, '').startsWith(prefix));
+        if (headBranch) {
+            const defaultBranch = headBranch.replace(/^ +/, '').slice(prefix.length);
             logger.debug({
                 repo: `${owner}/${repoName}`,
                 defaultBranch
@@ -72,9 +73,10 @@ export async function detectDefaultBranch(git: SimpleGit, owner: string, repoNam
 
     try {
         const symbolicRef = await git.raw(['symbolic-ref', 'refs/remotes/origin/HEAD']);
-        const branchMatch = symbolicRef.match(/refs\/remotes\/origin\/(.+)/);
-        if (branchMatch) {
-            const defaultBranch = branchMatch[1].trim();
+        const ref = symbolicRef.replace(/\r?\n$/, '');
+        const prefix = 'refs/remotes/origin/';
+        if (ref.startsWith(prefix) && ref.length > prefix.length) {
+            const defaultBranch = ref.slice(prefix.length);
             logger.debug({
                 repo: `${owner}/${repoName}`,
                 defaultBranch

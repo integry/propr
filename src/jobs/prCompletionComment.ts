@@ -7,6 +7,7 @@ import {
     rewriteWorkspaceLinks,
     describeReviewFeedbackSelection,
     formatGitHubActor,
+    githubTaskNavigation,
     isEmptyReviewFeedbackSelection,
 } from '@propr/shared';
 import { buildMetricsSection } from './prCommentJobUtils.js';
@@ -282,6 +283,7 @@ export async function buildCompletionComment(
     claudeResult: ClaudeCodeResponse
 ): Promise<string> {
     const { changesSummary, commitMessage, llm, authorsText, undoContext, taskUrl, consumedReviewCommentIds, addressedFeedback, visualPreviewSection } = commentContext;
+    const navigation = githubTaskNavigation(taskUrl, 'View Task Execution');
     const declined = commentContext.declinedFindings ?? [];
     const unresolved = commentContext.unresolvedDeclines ?? [];
     const addressedLine = buildOutcomeLine(addressedFeedback, declined, unresolved);
@@ -329,11 +331,9 @@ export async function buildCompletionComment(
         if (undoContext) {
             const undoLink = buildUndoLink(undoContext, commitResult.commitHash);
             prCommentBody += `\n\n[Undo Changes](${undoLink})`;
-            if (taskUrl) {
-                prCommentBody += ` • [View Task Execution](${taskUrl})`;
-            }
-        } else if (taskUrl) {
-            prCommentBody += `\n\n[View Task Execution](${taskUrl})`;
+            if (navigation) prCommentBody += ` • ${navigation.text}\n\n${navigation.badge}`;
+        } else if (navigation) {
+            prCommentBody += `\n\n${navigation.text}\n\n${navigation.badge}`;
         }
 
         prCommentBody += `\n\n---\n`;
@@ -357,9 +357,7 @@ export async function buildCompletionComment(
         noChangesBody += buildRepositoryValidationSection(claudeResult.repositoryValidation, claudeResult.extensionNotice);
         noChangesBody += await buildMetricsSection(claudeResult, llm, authorsText, true);
 
-        if (taskUrl) {
-            noChangesBody += `\n\n[View Task Execution](${taskUrl})`;
-        }
+        if (navigation) noChangesBody += `\n\n${navigation.text}\n\n${navigation.badge}`;
 
         noChangesBody += `\n\n---\n`;
         noChangesBody += buildSlashCommandsBlock(commentContext.pluginCommands);
@@ -394,7 +392,8 @@ export async function buildBlockedCompletionComment(
     if (uncommitted) body += `${uncommitted}\n\n`;
     body += 'Resolve the blocker, then reply with updated instructions to try again.\n\n';
     body += await buildMetricsSection(claudeResult, llm, authorsText, true);
-    if (taskUrl) body += `\n\n[View Task Execution](${taskUrl})`;
+    const navigation = githubTaskNavigation(taskUrl, 'View Task Execution');
+    if (navigation) body += `\n\n${navigation.text}\n\n${navigation.badge}`;
     body += `\n\n---\n`;
     body += buildSlashCommandsBlock(commentContext.pluginCommands);
     body += `${buildAttributionLine()}\n`;

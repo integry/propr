@@ -56,6 +56,8 @@ Planner Studio can include several kinds of context before generation:
 - File attachments, selected manually or automatically
 - Context statistics and an estimated issue count before generation
 
+To explicitly include a tracked file, reference it in the prompt, for example `@src/components/Button.tsx` or `@app/users/[id]/page.tsx`. A complete repository-relative path wins; shorter directory suffixes or basenames resolve only when unambiguous. For paths containing spaces or unusual characters, quote the entire path, for example `@"docs/release notes.md"`. Either single or double quotes work; escape the chosen quote and literal backslashes with a backslash inside the quotes. Unresolved references are not silently replaced with a different file.
+
 The goal is not to flood the model with every file. The goal is to make the proposed work easy to inspect before it runs, so reviewers can tell whether the agent saw enough relevant context. Repository summaries and indexing improve this step; see [Repository Knowledge](./repository-knowledge.md).
 
 ## How The Plan Is Written

@@ -46,6 +46,7 @@ const TAGS: { name: string; description: string; prefixes: string[] }[] = [
 const SECURITY: Record<RouteAuth, Record<string, string[]>[]> = {
   member: [{ sessionCookie: [] }, { bearerAuth: [] }],
   public: [],
+  controllerSignature: [], // Signed canonical JSON body, not an HTTP bearer.
   instanceToken: [{ bearerAuth: [] }],
   mcp: [{ mcpOAuth: ['read'] }],
   dotWorker: [{ dotWorkerBearer: [] }],

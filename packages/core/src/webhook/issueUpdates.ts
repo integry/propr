@@ -66,7 +66,7 @@ export function identifyIssueUpdate(payload: IssueEvent, deliveryId?: string): I
     let update: Omit<IssueUpdate, 'id'>;
     if ('comment' in payload && payload.action === 'created') {
         const { comment } = payload;
-        if (comment.user.login !== sender.login || !normalized(comment.body)) return null;
+        if (comment.user?.login !== sender.login || !normalized(comment.body)) return null;
         update = { kind: 'comment', actor: sender.login, time: Date.parse(comment.created_at), text: comment.body, commentId: comment.id };
     } else if (!('comment' in payload) && payload.action === 'edited' && payload.changes.body) {
         const before = payload.changes.body.from ?? '';

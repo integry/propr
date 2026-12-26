@@ -1,3 +1,4 @@
+import { escapeLikePattern } from '@propr/shared';
 import type { Logger } from 'pino';
 import { db } from '../../db/connection.js';
 import type { GitFileInfo } from './summaryFileFilter.js';
@@ -7,18 +8,18 @@ interface IdentifyStaleFilesOptions {
   fullReindex?: boolean;
 }
 
-export async function identifyStaleFiles(
+export async function identifyStaleFiles<T extends GitFileInfo>(
   fullName: string,
-  gitFiles: GitFileInfo[],
+  gitFiles: T[],
   log: Logger,
   options: IdentifyStaleFilesOptions
 ): Promise<{
-  filesToProcess: GitFileInfo[];
+  filesToProcess: T[];
   filesToDelete: string[];
 }> {
   const { branch, fullReindex } = options;
   const existingSummaries = await db('file_summaries')
-    .where('path', 'like', `${fullName}/%`)
+    .whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(fullName)}/%`, '\\'])
     .andWhere({ branch })
     .select('path', 'commit_hash');
 
@@ -49,11 +50,12 @@ export async function identifyStaleFiles(
   return { filesToProcess, filesToDelete };
 }
 
-export async function deleteFileSummaries(paths: string[], branch: string): Promise<void> {
+export async function deleteFileSummaries(paths: string[], branch: string, checkCancelled?: () => Promise<void>): Promise<void> {
   if (paths.length === 0) return;
 
   const CHUNK_SIZE = 500;
   for (let i = 0; i < paths.length; i += CHUNK_SIZE) {
+    await checkCancelled?.();
     const chunk = paths.slice(i, i + CHUNK_SIZE);
     await db('file_summaries')
       .whereIn('path', chunk)

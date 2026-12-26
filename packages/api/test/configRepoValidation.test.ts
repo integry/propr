@@ -298,3 +298,21 @@ test('context repository names use the launch identity limits', () => {
     assert.equal(result.ok, true, name);
   }
 });
+
+
+test('configuration preserves exact Unicode refs while retaining ASCII padding and validation', () => {
+  const repo = { name: 'owner/repo', enabled: true };
+  for (const name of ['main\u00a0', 'main\u2028inside', '\u00a0']) {
+    const result = normalizeRepoConfig({ ...repo, baseBranch: name, defaultBranch: name });
+    assert.ok(result.ok);
+    assert.equal(result.value.baseBranch, name);
+    assert.equal(result.value.defaultBranch, name);
+  }
+  const padded = normalizeRepoConfig({ ...repo, baseBranch: '  main  ', defaultBranch: '   ' });
+  assert.ok(padded.ok);
+  assert.equal(padded.value.baseBranch, 'main');
+  assert.equal(padded.value.defaultBranch, undefined);
+  for (const invalid of ['a b', 'a\tb', 'a\nb', 'a..b', 'a:b', 'a.lock', 'a*']) {
+    assert.equal(normalizeRepoConfig({ ...repo, baseBranch: invalid }).ok, false);
+  }
+});

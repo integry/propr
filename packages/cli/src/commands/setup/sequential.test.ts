@@ -251,6 +251,16 @@ test("addRepository: declining returns null, accepting collects owner/repo", asy
   });
 });
 
+test("addRepository preserves a legal Unicode branch while trimming only ASCII form padding", async () => {
+  for (const [entered, expected] of [["  main\u00a0  ", "main\u00a0"], ["\u00a0", "\u00a0"], ["   ", undefined]]) {
+    const io = scriptedIo(["y", "integry/propr", entered!]);
+    assert.deepEqual(await buildSequentialPrompts(io).addRepository!({ rootDir: "/s" }), {
+      fullName: "integry/propr", baseBranch: expected,
+    });
+  }
+});
+
+
 // --- reporter ---------------------------------------------------------------
 
 test("reporter prints a heading on start and a glyph + detail on settle", () => {

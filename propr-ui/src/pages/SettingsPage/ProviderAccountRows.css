@@ -1,0 +1,17 @@
+.provider-account-group {
+  container-type: inline-size;
+}
+
+/* The coding-agent pane can be narrower than the viewport (including desktop splits). */
+@container (max-width: 370px) {
+  .provider-account-group-header {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 0.125rem;
+  }
+
+  .provider-account-group-switch {
+    max-width: none;
+    width: 100%;
+    padding-inline-start: 1.5rem;
+  }
+}
