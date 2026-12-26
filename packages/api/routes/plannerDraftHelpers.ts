@@ -2,6 +2,25 @@
  * Helper functions for draft operations in planner routes
  */
 
+import type { DraftStatus } from '@propr/shared';
+
+// Only persisted lifecycle statuses, not list-filter values such as "all".
+// Exhaustiveness is checked against the shared backend/frontend contract.
+const DRAFT_UPDATE_STATUSES = {
+  draft: true, generating: true, refining: true, review: true, approved: true,
+  executed: true, executing: true, pr_created: true, merged: true, failed: true,
+} satisfies Record<DraftStatus, true>;
+
+export function validateDraftUpdateMetadata(status: unknown, name: unknown, initialPrompt: unknown): string | undefined {
+  if (status !== undefined && (typeof status !== 'string' || !Object.hasOwn(DRAFT_UPDATE_STATUSES, status))) {
+    return `status must be one of: ${Object.keys(DRAFT_UPDATE_STATUSES).join(', ')}`;
+  }
+  // Both text columns are nullable; missing fields leave the stored value alone.
+  if (name !== undefined && name !== null && typeof name !== 'string') return 'name must be a string or null';
+  if (initialPrompt !== undefined && initialPrompt !== null && typeof initialPrompt !== 'string') return 'initial_prompt must be a string or null';
+  return undefined;
+}
+
 interface IssueSummary {
   total: number;
   pending: number;

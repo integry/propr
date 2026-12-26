@@ -371,6 +371,10 @@ test('extension task-history API retains accounting and catalog decisions withou
   await up(database); await grantMigration(database); await libraryMigration(database);
   await database('instance_members').insert({ github_user_id: '1', role: 'admin' });
   await database('tasks').insert({ task_id: 'catalog-accounting', repository: 'example/docs', task_type: 'issue', issue_number: 1 });
+  await database('task_history').insert([
+    { task_id: 'catalog-accounting', state: 'processing', timestamp: '2025-01-01T00:00:00Z' },
+    { task_id: 'catalog-accounting', state: 'cancelled', timestamp: '2025-01-02T00:00:00Z', reason: 'Cancelled' },
+  ]);
   const entry = { id: 'internal-docs', kind: 'https' as const, url: 'https://10.43.21.9/catalog-endpoint-sentinel', addresses: ['10.43.21.9'], tools: ['lookup'], capability: 'read' as const };
   const filename = path.join(root, 'catalog.json'); await fs.writeFile(filename, JSON.stringify([entry]), { mode: 0o600 });
   const store = new ExtensionLibraryStore(database, { SYSTEM_TASK_SECRET: 'synthetic-history-key', PROPR_EXTENSION_CATALOG_FILE: filename });
@@ -386,8 +390,9 @@ test('extension task-history API retains accounting and catalog decisions withou
   const routes = createTaskHistoryRoutes({ db: database, redisClient: nullRedis, taskQueue: {} as never });
   const recorder = responseRecorder();
   await routes.getTaskHistory({ params: { taskId: 'catalog-accounting' } } as unknown as FlatRequest, recorder.response);
-  const body = recorder.body() as { history: Array<{ metadata: Record<string, unknown> }> };
-  const metadata = body.history[0].metadata;
+  const body = recorder.body() as { history: Array<{ state: string; metadata: Record<string, unknown> }> };
+  assert.deepEqual(body.history.map(row => row.state), ['processing', 'cancelled', 'cancelled']);
+  const metadata = body.history[2].metadata;
   assert.equal(metadata.event, 'network.extensions'); assert.equal(metadata.calls, 1); assert.equal(metadata.denied, 1);
   assert.deepEqual(metadata.network, { mode: 'restricted' });
   assert.deepEqual(metadata.resolutions, [{ host: `catalog:${entry.id}@${digest}`, allowed: true }, { allowed: false }]);

@@ -43,6 +43,7 @@ test('keeps the visual preview slot in a preview-only follow-up without a commit
         llm: 'gpt-5.6-sol',
         authorsText: '@integry',
         visualPreviewSection: VISUAL_PREVIEW_SLOT,
+        taskUrl: 'https://propr.example/tasks?task=preview-only',
     }, result);
 
     assert.match(comment, /Preview capture succeeded using Chromium/);
@@ -50,6 +51,9 @@ test('keeps the visual preview slot in a preview-only follow-up without a commit
     assert.match(comment, /Visual preview results are included below/);
     assert.match(comment, new RegExp(VISUAL_PREVIEW_SLOT));
     assert.doesNotMatch(comment, /\.propr\/previews\//);
+    assert.match(comment, /\[View Task Execution\]\(https:\/\/propr\.example\/tasks\?task=preview-only\)/);
+    assert.match(comment, /alt="View task"/);
+    assert.ok(comment.indexOf('<picture>') < comment.indexOf('<!-- propr:work-evidence'));
 });
 
 test('omits agent-side commit housekeeping from a committed follow-up report', async () => {
@@ -98,6 +102,7 @@ test('omits agent-side commit housekeeping from a committed follow-up report', a
         llm: 'gpt-6-astra',
         authorsText,
         workspaceLinks: { repoOwner: 'contributor', repoName: 'fork', headSha: '8ce976cca544' },
+        taskUrl: 'https://propr.example/tasks?task=committed',
     }, result);
 
     assert.match(comment, /Applied the requested follow-up changes.*8ce976c/);
@@ -109,6 +114,9 @@ test('omits agent-side commit housekeeping from a committed follow-up report', a
     assert.match(comment, /61 focused tests passed/);
     assert.doesNotMatch(commitMessage, /No commits|uncommitted/i);
     assert.doesNotMatch(comment, /No commits|uncommitted/i);
+    assert.match(comment, /\[View Task Execution\]\(https:\/\/propr\.example\/tasks\?task=committed\)/);
+    assert.match(comment, /alt="View task"/);
+    assert.ok(comment.indexOf('<picture>') < comment.indexOf('<!-- propr:work-evidence'));
 });
 
 test('names the findings and the suggestions a fix run addressed', async () => {

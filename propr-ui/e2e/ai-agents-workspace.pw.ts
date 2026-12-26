@@ -66,6 +66,9 @@ async function stubWorkspaceApis(page: Page): Promise<void> {
     if (pathname === '/api/auth/demo-mode') return route.fulfill({ json: { demoMode: false } });
     if (pathname === '/api/auth/user') return route.fulfill({ json: user });
     if (pathname === '/api/config/agents') return route.fulfill({ json: { agents } });
+    if (pathname === '/api/config/provider-account-groups') {
+      return route.fulfill({ json: { providers: [], coverage: {} } });
+    }
     if (pathname === '/api/config/synthetic-agents') {
       return route.fulfill({ json: { synthetic_agents: [] } });
     }
@@ -84,6 +87,17 @@ async function stubWorkspaceApis(page: Page): Promise<void> {
       body: JSON.stringify({ error: 'Unavailable in layout fixture' }),
     });
   });
+}
+
+// This fixture has 14 accounts of one provider. Expand the visual group to
+// exercise individual rows and real vertical overflow, as a user would.
+async function expandCodexAccounts(page: Page): Promise<void> {
+  const disclosure = page.getByRole('button', { name: /Codex accounts/ });
+  await expect(disclosure).toHaveAttribute('aria-expanded', 'false');
+  await disclosure.click();
+  await expect(disclosure).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.getByRole('button', { name: 'More actions for Codex 1', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'More actions for Codex 14', exact: true })).toBeVisible();
 }
 
 async function box(locator: Locator) {
@@ -131,6 +145,7 @@ for (const fixture of [
 
     await expect(group).toBeVisible();
     await expect(composer).toBeEnabled();
+    await expandCodexAccounts(page);
     await expectAlignedPane(configurationPane, configurationHeader, configurationScroll);
     await expectAlignedPane(playgroundPane, playgroundHeader, playgroundContent);
 
@@ -246,6 +261,7 @@ test('preserves one direct agent editor and its draft across the responsive brea
   const configurationTab = page.getByRole('button', { name: 'Configuration', exact: true });
   await expect(configurationTab).toBeFocused();
   await configurationTab.click();
+  await expandCodexAccounts(page);
   await page.getByRole('button', { name: 'More actions for Codex 1', exact: true }).click();
   await page.getByRole('menuitem', { name: 'Edit agent', exact: true }).click();
   await page.getByRole('dialog', { name: 'Edit agent' }).getByLabel('ID / Alias').fill('mobile-draft');

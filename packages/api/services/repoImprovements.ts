@@ -201,6 +201,7 @@ async function buildReferenceContext(
   try {
     const referenceSummaryResult = await buildSummaryContext({
       repoName: referenceRepoId,
+      branch: 'HEAD',
       correlationId
     });
     if (referenceSummaryResult.context) {
@@ -307,6 +308,7 @@ export async function generateRepoImprovements(
   const tokenBudget = getEffectiveTokenLimit(requestedModel, contextPercentage);
   const targetSummaryResult = await buildSummaryContext({
     repoName: repository,
+    branch,
     correlationId,
     tokenBudget
   });

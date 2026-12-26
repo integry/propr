@@ -1,4 +1,5 @@
 import { Command } from "commander";
+import { identifierArgument } from "../utils/identifierArguments.js";
 import type { SyntheticAgentConfig } from "@propr/shared";
 import {
   deleteSyntheticAgent,
@@ -95,7 +96,8 @@ Examples:
       }
     });
 
-  pool.command("delete <id-or-alias>")
+  pool.command("delete")
+    .addArgument(identifierArgument("<id-or-alias>"))
     .description("Delete a synthetic pool by ID or alias")
     .option("-j, --json", "Output the backend response as JSON")
     .action(async (idOrAlias: string, options: { json?: boolean }) => {
