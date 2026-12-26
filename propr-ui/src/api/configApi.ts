@@ -84,14 +84,17 @@ export const getRepoConfig = async (): Promise<RepoConfigSnapshot> => {
 };
 export const updateRepoConfig = async (
   repos: MonitoredRepo[],
-  options: { expectedRevision?: string } = {}
+  { expectedRevision }: { expectedRevision: string | null }
 ): Promise<RepoConfigUpdateResponse> => {
+  if (!expectedRevision?.trim()) {
+    throw new Error('Cannot save without the repository configuration revision. Reload this page and repeat the change.');
+  }
   const response = await apiFetch(`${API_BASE_URL}/api/config/repos`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       repos_to_monitor: repos,
-      ...(options.expectedRevision ? { expectedRevision: options.expectedRevision } : {})
+      expectedRevision
     }),
     credentials: 'include'
   });

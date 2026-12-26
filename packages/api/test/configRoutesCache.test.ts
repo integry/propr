@@ -132,7 +132,11 @@ test('repository writes return the persisted revision so the next save stays cur
     });
     assert.equal(saved.statusCode, 200);
     const persisted = await core.loadMonitoredReposRaw({ fresh: true });
+    const loaded = await post(routes.getRepos, {});
+    assert.equal(loaded.headers['access-control-expose-headers'], 'X-ProPR-Config-Revision');
+    assert.equal(saved.headers['access-control-expose-headers'], 'X-ProPR-Config-Revision');
     const revision = saved.headers['x-propr-config-revision'];
+    assert.equal(loaded.headers['x-propr-config-revision'], revision);
     assert.equal(typeof revision, 'string');
     assert.equal(revision, configRevision(persisted));
 

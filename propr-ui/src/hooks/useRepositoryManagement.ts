@@ -305,11 +305,11 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
             return false;
           }
         }
-        const expectedRevision = repoConfigRevisionRef.current;
-        const saved = await updateRepoConfig(reposToSave, expectedRevision ? { expectedRevision } : undefined);
+        const saved = await updateRepoConfig(reposToSave, { expectedRevision: repoConfigRevisionRef.current });
         if (saved.revision) {
           repoConfigRevisionRef.current = saved.revision;
-        } else if (expectedRevision) {
+        } else {
+          repoConfigRevisionRef.current = null;
           // A save that did not report its revision cannot guard the next one; re-read both.
           await loadRepos();
         }

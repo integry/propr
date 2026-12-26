@@ -39,11 +39,9 @@ describe('repository configuration revisions', () => {
     expect(JSON.parse(String(init.body))).toEqual({ repos_to_monitor: repos, expectedRevision: 'rev-1' });
   });
 
-  it('omits expectedRevision when no revision is known', async () => {
-    apiFetch.mockResolvedValueOnce(jsonResponse(200, { success: true, repos_to_monitor: [] }));
-    await updateRepoConfig([]);
-    const [, init] = apiFetch.mock.calls[0] as [string, RequestInit];
-    expect(JSON.parse(String(init.body))).toEqual({ repos_to_monitor: [] });
+  it.each([null, '', '   '])('refuses a whole-list write without a usable revision (%s)', async revision => {
+    await expect(updateRepoConfig([], { expectedRevision: revision })).rejects.toThrow(/reload this page/i);
+    expect(apiFetch).not.toHaveBeenCalled();
   });
 
   it('reports a 409 STALE_REVISION as a stale revision error', async () => {

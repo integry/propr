@@ -1,6 +1,6 @@
 import { getIntegerSettingOrDefault, storedUltrafixValidation } from './configSettings.js';
 import { DEFAULT_GOAL_QUESTION_MAX_WAIT_MS, DEFAULT_MAX_PROVIDER_REPLACEMENTS, GOAL_QUESTION_MAX_WAIT_SETTING, MIN_GOAL_QUESTION_MAX_WAIT_MS, parseMaxProviderReplacements, parseUsageTipsSettings, DEFAULT_ULTRAFIX_VALIDATION_MODE } from '@propr/shared';
-import { assertConfigRevision, configRevision } from './configRevision.js';
+import { assertConfigRevision, setRepoConfigRevision } from './configRevision.js';
 import { Request, Response } from 'express';
 import { RedisClientType } from 'redis';
 import * as configManager from '@propr/core';
@@ -156,7 +156,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
   async function getRepos(_req: Request, res: Response): Promise<void> {
     try {
       const { stored, decorated } = await loadReposWithAttachmentCapacity(configStore);
-      res.setHeader('X-ProPR-Config-Revision', configRevision(stored));
+      setRepoConfigRevision(res, stored);
       res.json({ repos_to_monitor: decorated });
     } catch (error) {
       console.error('Error in /api/config/repos GET:', error);
@@ -224,7 +224,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
       if (Array.isArray(result.body.repos_to_monitor)) {
         // The web UI echoes this back as expectedRevision on its next save, so a save it never
         // saw (another administrator, tab, or the CLI) is refused with STALE_REVISION.
-        res.setHeader('X-ProPR-Config-Revision', configRevision(result.body.repos_to_monitor));
+        setRepoConfigRevision(res, result.body.repos_to_monitor);
       }
       try {
         await logActivityHelper(`Updated monitored repositories list (${validatedRepos.length} repos)`, 'config-update', 'config_updated', req.user?.username);
