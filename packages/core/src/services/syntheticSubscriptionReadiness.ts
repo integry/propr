@@ -41,7 +41,12 @@ export function assessSubscriptionWindows(limits: SyntheticUsageLimits, snapshot
     if (percent >= max) {
       const sessionOnly = window === 'session' && (limits.weeklyMaxPercent === undefined || (snapshot.weeklyPercent !== undefined && snapshot.weeklyPercent < limits.weeklyMaxPercent));
       const reset = sessionOnly ? snapshot.sessionResetsAt?.getTime() : undefined;
-      return { refusal: window + ' usage cap reached', quota: { resetTimestamp: reset !== undefined && Number.isFinite(reset) && reset > 0 ? Math.floor(reset / 1000) : undefined } };
+      // A fresh sample that still exceeds the cap after its advertised reset
+      // is evidence of a refusal, not of a future reset. Use the bounded retry
+      // fallback rather than repeatedly scheduling immediately on a stale clock.
+      const resetTimestamp = reset !== undefined && Number.isFinite(reset) && Math.floor(reset / 1000) > Math.floor(Date.now() / 1000)
+        ? Math.floor(reset / 1000) : undefined;
+      return { refusal: window + ' usage cap reached', quota: { resetTimestamp } };
     }
     headrooms.push((max - percent) / max);
   }

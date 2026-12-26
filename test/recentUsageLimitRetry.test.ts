@@ -105,15 +105,18 @@ test('real retry handlers keep future, distant-past rollover, explicit dated and
 type Failure = Error | Partial<AgentExecutionResult>;
 const codexLimitText = "You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Dec 25th, 2026 1:15 AM (UTC).";
 const authFailure = 'Failed to authenticate: OAuth session expired and could not be refreshed';
-async function exhaustedPool(failures: [Failure, Failure], flags: { disabled?: boolean; missing?: boolean; cap?: boolean; unknownUsage?: boolean; changedAgent?: boolean } = {}): Promise<SyntheticPoolExhaustedError> {
+async function exhaustedPool(failures: [Failure, Failure], flags: { disabled?: boolean; missing?: boolean; cap?: boolean; unknownUsage?: boolean; changedAgent?: boolean; removedModel?: boolean; changedEligibility?: boolean; expiredCap?: boolean } = {}): Promise<SyntheticPoolExhaustedError> {
     const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
     try {
         await createRoutingCursors(db);
         const definitions = [ { alias: 'custom-primary', type: 'codex', model: 'gpt-5-mini' }, { alias: 'custom-secondary', type: 'claude', model: 'claude-opus-4-6' } ] as const;
+        let eligible = true;
         const agents = definitions.map(({ alias, type, model }, index) => ({
             config: { id: alias, alias, type, enabled: true, configPath: 'fixture', dockerImage: 'fixture', supportedModels: [model], defaultModel: model },
             executeTask: async () => {
                 if (index === 1 && flags.changedAgent) agents[0].config.id = 'replacement-agent';
+                if (index === 1 && flags.removedModel) agents[0].config.supportedModels = [];
+                if (index === 1 && flags.changedEligibility) eligible = false;
                 const failure = failures[index];
                 if (failure instanceof Error) throw failure;
                 return { success: false, error: 'Unknown error', executionTimeMs: 1, logs: '', modifiedFiles: [], modelUsed: model, ...failure };
@@ -128,10 +131,10 @@ async function exhaustedPool(failures: [Failure, Failure], flags: { disabled?: b
         const router = new SyntheticRoutingService({ database: db, loadSyntheticConfigs: async () => [config],
             getDirectAgent: alias => agents.find(agent => agent.config.alias === alias && !(flags.missing && alias === definitions[1].alias)),
             aliasCapacity: async () => true,
-            usageSnapshotProvider: { getSnapshot: async alias => flags.cap ? { directAgentAlias: alias, capturedAt: new Date(), sessionPercent: 80, sessionResetsAt: new Date(clock + 40 * 60_000) } : null },
+            usageSnapshotProvider: { getSnapshot: async alias => flags.cap ? { directAgentAlias: alias, capturedAt: new Date(), sessionPercent: 80, sessionResetsAt: new Date(clock + (flags.expiredCap ? -60_000 : 40 * 60_000)) } : null },
         });
         try {
-            await router.begin({ requestedAgentAlias: config.alias }).executeTask({ worktreePath: '/tmp/unused-fixture-worktree', issueRef: { number: 42, repoOwner: 'fixture', repoName: 'repo' }, prompt: 'offline synthetic fixture', githubToken: 'unused-fixture' });
+            await router.begin({ requestedAgentAlias: config.alias, physicalAgentEligibility: agent => agent.config.alias !== definitions[0].alias || eligible }).executeTask({ worktreePath: '/tmp/unused-fixture-worktree', issueRef: { number: 42, repoOwner: 'fixture', repoName: 'repo' }, prompt: 'offline synthetic fixture', githubToken: 'unused-fixture' });
         } catch (error) {
             assert.ok(error instanceof SyntheticPoolExhaustedError, String(error));
             return error;
@@ -231,11 +234,23 @@ test('confirmed limit with unknown reset uses the ordinary one-hour retry and ke
 });
 
 
-test('a replaced physical member cannot inherit an older attempted member’s quota evidence', async () => {
-    const error = await exhaustedPool([{ error: codexLimitText }, new UsageLimitError('Claude usage limit reached', (clock + 3600_000) / 1000)], { changedAgent: true });
-    assert.equal(error.diagnostics[0].usageLimit, undefined);
-    assert.equal(error.diagnostics[1].usageLimit?.provider, 'claude');
-    assert.equal(usageLimitRetry(error, true), undefined);
+test('a replaced or newly ineligible physical member cannot inherit an older attempted member’s quota evidence', async () => {
+    for (const flags of [{ changedAgent: true }, { removedModel: true }, { changedEligibility: true }]) {
+        const error = await exhaustedPool([{ error: codexLimitText }, new UsageLimitError('Claude usage limit reached', (clock + 3600_000) / 1000)], flags);
+        assert.equal(error.diagnostics[0].usageLimit, undefined);
+        assert.equal(error.diagnostics[1].usageLimit?.provider, 'claude');
+        assert.equal(usageLimitRetry(error, true), undefined);
+    }
+});
+
+test('a measured cap that is still reached after its advertised reset uses the bounded hourly fallback', async t => {
+    t.mock.method(Date, 'now', () => clock);
+    t.mock.method(Math, 'random', () => 0);
+    const error = await exhaustedPool([new UsageLimitError('Codex usage limit reached', (clock + 2 * 3600_000) / 1000), new Error(authFailure)], { cap: true, expiredCap: true });
+    assert.deepEqual(usageLimitRetry(error)?.providers, ['codex', 'claude']);
+    assert.equal(error.diagnostics[1].usageLimit?.resetTimestamp, undefined);
+    assert.equal(usageLimitRetry(error)?.resetTimestamp, undefined);
+    assert.equal((await handlePoolFailure(error)).retries[0].delay, 65 * 60_000);
 });
 
 test('an elapsed typed member reset retains its minimum delay when it is the first useful reset', async t => {
