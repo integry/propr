@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HTMLAttributes, PropsWithChildren } from 'react';
 import type { AgentConfig } from '../api/proprApi';
@@ -164,6 +164,9 @@ describe('AiAgentsPage model selection', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Configuration' }));
 
+    for (const group of screen.getAllByRole('region', { name: 'Codex account group' })) {
+      fireEvent.click(within(group).getByRole('button', { name: /Codex accounts/ }));
+    }
     const disabledModelButtons = screen.getAllByRole('button', {
       name: `Select ${sharedModelDisplayName} from Disabled Codex in Playground`
     });

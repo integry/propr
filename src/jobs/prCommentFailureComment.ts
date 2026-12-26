@@ -1,3 +1,4 @@
+import { githubTaskNavigationBlock } from '@propr/shared';
 import { describeFailureCause } from './failureCause.js';
 import { taskPageUrl } from './taskPageUrl.js';
 import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
@@ -26,6 +27,7 @@ export function buildFollowupFailureCommentBody(options: {
 }): string {
     const { prefixes = [], authorsText, errorMessage, pushFailureMarkdown, comments, taskId } = options;
     const prefix = prefixes.filter(Boolean).join('\n\n');
+    const navigation = githubTaskNavigationBlock(taskPageUrl(taskId), 'View task');
     const cause = pushFailureMarkdown ? null : describeFailureCause(errorMessage);
     const detail = pushFailureMarkdown
         ?? `${cause ? `${cause}\n\n` : ''}\`\`\`\n${errorMessage}\n\`\`\``;
@@ -39,7 +41,7 @@ export function buildFollowupFailureCommentBody(options: {
         prefix ? `${prefix}\n\n` : '',
         `❌ **Failed to apply follow-up changes** requested by ${authorsText}\n\n`,
         detail,
-        taskId ? `\n\n[View task](${taskPageUrl(taskId)})` : '',
+        navigation ? `\n\n${navigation}` : '',
         footer ? `\n\n---\n${footer}` : '',
     ].join('');
 }

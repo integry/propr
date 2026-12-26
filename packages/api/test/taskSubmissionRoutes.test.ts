@@ -154,11 +154,12 @@ test('attachment processing persists worker-readable bytes before publishing the
           const row = await db('task_submissions').first();
           const attachments = JSON.parse(row.attachments);
           assert.equal(Buffer.from(attachments[0].content, 'base64').toString(), 'Expected invoice format: DD/MM/YYYY');
+          assert.equal(attachments[0].originalName, '請求書 résumé.txt');
           assert.ok(issueBody.includes(`.propr/assets/${row.id}/${attachments[0].id}.txt`));
           return { data: { number: 42, html_url: 'https://github.com/owner/repo/issues/42' } };
         }
         if (route.endsWith('/labels') && (body.labels as string[]).includes('AI')) {
-          assert.ok(issueBody.includes('invoice.txt'));
+          assert.ok(issueBody.includes('"請求書 résumé.txt"'));
           assert.equal((await db('task_submissions').first()).issue_number, 42);
         }
         if (route.endsWith('/timeline')) return { data: [] };
@@ -166,7 +167,7 @@ test('attachment processing persists worker-readable bytes before publishing the
       } }) as never,
     } });
     const req = request({ repository: 'owner/repo', instruction: 'Fix invoice dates' });
-    req.files = [{ path: filename, originalname: 'invoice.txt', mimetype: 'text/plain', size: 34 }] as Request['files'];
+    req.files = [{ path: filename, originalname: '請求書 résumé.txt', mimetype: 'text/plain', size: 34 }] as Request['files'];
     const value = response();
     await routes.submit(req, value.res);
     assert.equal(value.state.body.state, 'queued');

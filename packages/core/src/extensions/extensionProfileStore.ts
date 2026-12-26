@@ -590,17 +590,25 @@ export class ExtensionLibraryStore {
       allowed,
       ...(/^catalog:[a-z][a-z0-9_-]{0,63}@[0-9a-f]{64}$/.test(host) ? { host } : {}),
     }));
-    await this.database('task_history').insert({
-      task_id: row.task_id, state: 'processing', timestamp: new Date().toISOString(), reason: 'Extension MCP network accounting',
-      metadata: JSON.stringify({ event: 'network.extensions', network, calls: row.calls, responseBytes: row.bytes, requestBytes: row.request_bytes, denied: row.network_denials, resolutions }),
+    await this.appendTaskHistoryEvent(row.task_id, 'Extension MCP network accounting', {
+      event: 'network.extensions', network, calls: row.calls, responseBytes: row.bytes, requestBytes: row.request_bytes, denied: row.network_denials, resolutions,
     });
   }
   /** Record which library items a run launched with and which it skipped. Never fails the run. */
   async recordResolution(taskId: string, event: ExtensionResolutionEvent): Promise<void> {
     if (!await this.database.schema.hasTable('task_history') || !await this.database('tasks').where({ task_id: taskId }).first()) return;
-    await this.database('task_history').insert({
-      task_id: taskId, state: 'processing', timestamp: new Date().toISOString(), reason: extensionResolutionReason(event), metadata: JSON.stringify(event),
-    });
+    await this.appendTaskHistoryEvent(taskId, extensionResolutionReason(event), event);
+  }
+  /** Informational events repeat the durable state; they are not lifecycle transitions. */
+  private async appendTaskHistoryEvent(taskId: string, reason: string, metadata: object): Promise<void> {
+    // Lifecycle readers use insertion order, not timestamps: a recovered
+    // settlement may have an older timestamp. Read the state and append in
+    // one SQLite statement so an intervening cancellation cannot be overwritten.
+    // Preserve the history-less task fallback and skip a concurrently removed task.
+    await this.database.raw(`INSERT INTO task_history (task_id, state, timestamp, reason, metadata)
+      SELECT t.task_id, COALESCE((SELECT h.state FROM task_history h WHERE h.task_id = t.task_id
+        ORDER BY h.history_id DESC LIMIT 1), 'processing'), ?, ?, ?
+      FROM tasks t WHERE t.task_id = ?`, [new Date().toISOString(), reason, JSON.stringify(metadata), taskId]);
   }
   async finishGatewayCall(token: string, bytes: number): Promise<void> {
     try {

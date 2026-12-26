@@ -11,7 +11,7 @@ import {
   type AgentStatusResponse
 } from '@propr/core';
 import { readAgentTankUsageResponse } from '../services/agentTankUsageResponse.js';
-import { AGENT_TANK_HISTORY_RETENTION_DAYS, AGENT_TANK_MODES, isAgentTankMode, normalizeAgentTankMode } from '@propr/shared';
+import { AGENT_TANK_HISTORY_RETENTION_DAYS, AGENT_TANK_MODES, AGENT_TANK_ORIGIN_ERROR, isAgentTankMode, isAgentTankOrigin, normalizeAgentTankMode, type AgentTankMode } from '@propr/shared';
 
 /**
  * Tells every open tab that capacity may have moved.
@@ -90,6 +90,19 @@ function verifiedBundledRefresh(row: AgentStatusResponse, previous: AgentStatusR
   return sameBaseline && measuredAt > baseline;
 }
 
+/** An omitted or inactive blank URL keeps the saved value; validate an explicit
+ * external URL before reading or saving any settings. */
+function agentTankUrlInput(mode: AgentTankMode, value: unknown): { url?: string; error?: string } {
+  if (value === undefined) return {};
+  if (typeof value !== 'string') return { error: AGENT_TANK_ORIGIN_ERROR };
+  const url = value.trim();
+  if (mode === 'external') {
+    if (!url) return { error: 'url is required when mode is "external"' };
+    if (!isAgentTankOrigin(url)) return { error: AGENT_TANK_ORIGIN_ERROR };
+  }
+  return { url };
+}
+
 export function createAgentTankRoutes() {
   async function getAgentTankSettings(_req: Request, res: Response): Promise<void> {
     try {
@@ -113,16 +126,22 @@ export function createAgentTankRoutes() {
       const resolvedMode = mode === undefined
         ? (enabled === true ? 'external' : 'disabled')
         : normalizeAgentTankMode(mode);
-      if (resolvedMode === 'external' && typeof url === 'string' && url.trim() === '') {
-        res.status(400).json({ error: 'url is required when mode is "external"' });
+      const { url: suppliedUrl, error } = agentTankUrlInput(resolvedMode, url);
+      if (error) {
+        res.status(400).json({ error });
         return;
       }
       // Keep a hand-tuned external URL when the caller omits one (bundled mode
       // has no URL to send), so switching modes back and forth is lossless.
       const previous = await configManager.loadAgentTankSettings({ fresh: true });
-      const resolvedUrl = typeof url === 'string' && url.trim()
-        ? url.trim()
-        : previous.url;
+      const resolvedUrl = suppliedUrl || previous.url;
+      // Older clients echo the saved URL when disabling or bundling. Keep an
+      // unchanged invalid legacy value only while inactive, never activate it
+      // or allow a newly invalid URL to replace the saved one.
+      if (!isAgentTankOrigin(resolvedUrl) && (resolvedMode === 'external' || resolvedUrl !== previous.url)) {
+        res.status(400).json({ error: AGENT_TANK_ORIGIN_ERROR });
+        return;
+      }
       await configManager.saveAgentTankSettings({ mode: resolvedMode, url: resolvedUrl });
       res.json({ success: true });
       // Enabling, disabling or repointing the integration changes what every

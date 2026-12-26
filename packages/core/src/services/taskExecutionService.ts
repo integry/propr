@@ -1,7 +1,8 @@
+import { randomUUID } from 'node:crypto';
+import type { Knex } from 'knex';
 import { db } from '../db/connection.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
-import logger, { type EnhancedLogger } from '../utils/logger.js';
-import { type Logger } from 'pino';
+import logger from '../utils/logger.js';
 import { generateAndSaveTaskTitle } from './taskExecutionHelpers.js';
 import { resolveEpicTitleGenerationModel } from './epicTitleModel.js';
 import { getEventPublisher } from '../utils/eventPublisher.js';
@@ -9,14 +10,17 @@ import { loadSummarizationSettings } from '../config/configManager.js';
 import { resolveConfiguredModel } from '../config/configuredModel.js';
 import { type PlanTask, type CreatedIssue } from './githubIssueService.js';
 import { publishPlanTask, type PublishFailure } from './taskExecutionPublishTask.js';
-import type { TaskDraftConfig } from './planning/planningTypes.js';
-import { normalizePlanItems } from '@propr/shared';
 import { recordPlanIssueDependencies } from '../config/planIssueDependencies.js';
 import { syncPlanDependencyLinks, type PlanDependencyLinksResult } from './planDependencyLinks.js';
 import { syncEpicTrackingIssue } from './taskPlanning/epicTrackingIssue.js';
 import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
 import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
-import { withCurrentDeferredConfig } from './taskPlanning/planDeferredGenerationSetting.js';
+import { MARKER_KEY, PUBLICATION_RECEIPT_KEY } from './taskPlanning/planDeferredGenerationSetting.js';
+import {
+  assertExecutionPublicationClaim, claimDraftPublication, DraftPublicationError, inspectPublication, parseContextConfig, parsePublicationPlan,
+  type ExecutionPublicationClaim, type TaskDraft, type TaskExecutionContextConfig
+} from './taskExecutionPublication.js';
+export { parseContextConfig } from './taskExecutionPublication.js';
 
 // Re-export Epic PR functions from separate module
 export {
@@ -38,34 +42,6 @@ export interface ExecutionResult {
   results?: CreatedIssue[];
 }
 
-interface TaskDraft {
-  draft_id: string;
-  user_id: string;
-  repository: string;
-  name: string;
-  initial_prompt: string;
-  plan_json: string | PlanTask[];
-  context_config: string | TaskExecutionContextConfig;
-  status: string;
-  created_at: Date;
-  updated_at: Date;
-}
-
-type TaskExecutionContextConfig = Partial<TaskDraftConfig> & {
-  useEpic?: boolean;
-  autoMerge?: boolean;
-  runUltrafix?: boolean;
-  ultrafixGoal?: number | null;
-  ultrafixMaxCycles?: number | null;
-  executionResults?: CreatedIssue[];
-  executionFailures?: Array<{ taskIndex: number; title: string; error: string }>;
-  executedAt?: string;
-  /** GitHub "blocked by" links of the last publication; absent for a plan without dependencies. */
-  dependencyLinks?: PlanDependencyLinksResult;
-  /** A successful read-back of a plan published without dependencies (see planDependencyReadback); a publication drops it. */
-  dependencyLinksReadback?: unknown;
-};
-
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 interface ValidatedDraftData {
@@ -73,32 +49,14 @@ interface ValidatedDraftData {
   planJson: PlanTask[];
   owner: string;
   repoName: string;
-  isReFinalization: boolean;
   contextConfig: TaskExecutionContextConfig;
-}
-
-export function parseContextConfig(
-  contextConfig: string | TaskExecutionContextConfig
-): TaskExecutionContextConfig {
-  if (!contextConfig) {
-    return {};
-  }
-  if (typeof contextConfig !== 'string') {
-    return contextConfig ?? {};
-  }
-
-  const parsed = JSON.parse(contextConfig) as unknown;
-  if (!parsed) return {};
-  if (typeof parsed === 'object' && !Array.isArray(parsed)) {
-    return parsed as TaskExecutionContextConfig;
-  }
-  throw new Error('Draft context_config must be a JSON object');
+  reused: Map<number, CreatedIssue>;
 }
 
 export function buildExecutionContextConfig(
   existingConfig: TaskExecutionContextConfig,
   results: CreatedIssue[],
-  failures: Array<{ taskIndex: number; title: string; error: string }>
+  failures: PublishFailure[]
 ): TaskExecutionContextConfig {
   const updatedConfig: TaskExecutionContextConfig = {
     ...existingConfig,
@@ -115,89 +73,46 @@ export function buildExecutionContextConfig(
   return updatedConfig;
 }
 
-// Statuses that allow RE-finalization (will detach existing issues and recreate)
-const RE_FINALIZABLE_STATUSES = ['approved', 'executed', 'pr_created', 'merged', 'failed'];
+async function validateAndPrepareDraft(draftId: string, userId: string, claim?: ExecutionPublicationClaim): Promise<ValidatedDraftData> {
+  const draft = claim ? await assertExecutionPublicationClaim(db, draftId, userId, claim)
+    : await db<TaskDraft>('task_drafts').where({ draft_id: draftId }).first();
+  if (!draft) throw new Error('Draft not found');
+  if (draft.user_id !== userId) throw new Error('Unauthorized');
+  if (draft.status !== 'executing') throw new Error(`Draft must be in 'executing' status. Current status: ${draft.status}`);
 
-async function validateAndPrepareDraft(
-  draftId: string,
-  userId: string,
-  correlatedLogger: Logger | EnhancedLogger
-): Promise<ValidatedDraftData> {
-  if (!db) {
-    throw new Error('Database not available');
-  }
-
-  const draft = await db<TaskDraft>('task_drafts').where({ draft_id: draftId }).first();
-
-  if (!draft) {
-    throw new Error('Draft not found');
-  }
-
-  if (draft.user_id !== userId) {
-    throw new Error('Unauthorized');
-  }
-
-  const isReFinalization = RE_FINALIZABLE_STATUSES.includes(draft.status);
-  // 'executing' status means the handler already validated and set the status atomically
-  // This is the normal execution flow, not a re-finalization
-  const isNormalExecution = draft.status === 'review' || draft.status === 'executing';
-
-  if (!isNormalExecution && !isReFinalization) {
-    throw new Error(`Draft must be in 'review' status to execute. Current status: ${draft.status}`);
-  }
-
-  // For re-finalization, detach existing issues first
-  if (isReFinalization) {
-    correlatedLogger.info({ draftId, previousStatus: draft.status }, 'Re-finalizing draft, detaching existing issues');
-    const deletedCount = await db('plan_issues').where({ draft_id: draftId }).delete();
-    correlatedLogger.info({ draftId, deletedCount }, 'Detached existing plan issues');
-  }
-
-  const storedPlan: PlanTask[] = typeof draft.plan_json === 'string'
-    ? JSON.parse(draft.plan_json)
-    : draft.plan_json;
-
-  if (!Array.isArray(storedPlan) || storedPlan.length === 0) {
-    throw new Error('Draft has no tasks to execute');
-  }
-
-  // Older drafts may lack item ids; give them ids so each issue records the
-  // item it came from, and refuse a plan whose dependencies are invalid.
-  const normalizedPlan = normalizePlanItems(storedPlan);
-  if (!normalizedPlan.ok) {
-    throw new Error(`Plan has invalid dependencies: ${normalizedPlan.message}`);
-  }
-  const planJson = normalizedPlan.plan;
-
-  // For re-finalization, clear old issue references from plan tasks
-  if (isReFinalization) {
-    for (const task of planJson) {
-      delete task.issue_number;
-      delete task.issue_url;
-    }
-  }
-
+  const planJson = parsePublicationPlan(draft);
   const [owner, repoName] = draft.repository.split('/');
-  if (!owner || !repoName) {
-    throw new Error(`Invalid repository format: ${draft.repository}`);
-  }
-
+  if (!owner || !repoName) throw new Error(`Invalid repository format: ${draft.repository}`);
   const contextConfig = parseContextConfig(draft.context_config);
-
-  return {
-    draft,
-    planJson,
-    owner,
-    repoName,
-    isReFinalization,
-    contextConfig
-  };
+  const inspectionContext = { ...contextConfig };
+  if (claim && 'deferred' in claim) delete inspectionContext[MARKER_KEY];
+  if (claim && 'token' in claim) delete inspectionContext.restPublicationAttempt;
+  const previousStatus = claim && 'previousStatus' in claim ? claim.previousStatus : draft.status;
+  const inspection = await inspectPublication(db, { ...draft, status: previousStatus }, planJson, inspectionContext);
+  if (inspection.complete) throw new Error('The publication already has all its issues; no new issue was created.');
+  return { draft, planJson, owner, repoName, contextConfig, reused: inspection.reused };
 }
 
 /** Creates the GitHub issue of each plan item in order. */
-async function publishPlanTasks(context: Omit<Parameters<typeof publishPlanTask>[0], 'task' | 'taskIndex'> & { planJson: PlanTask[] }): Promise<void> {
+async function publishPlanTasks(context: Omit<Parameters<typeof publishPlanTask>[0], 'task' | 'taskIndex'> & {
+  planJson: PlanTask[];
+  reused: Map<number, CreatedIssue>;
+  beforeCreate: () => Promise<unknown>;
+}): Promise<void> {
   const { planJson } = context;
   for (let i = 0; i < planJson.length; i++) {
+    const existing = context.reused.get(i);
+    if (existing) {
+      context.results.push(existing);
+      // Advance the same per-item progress cursor without creating or commenting on the issue.
+      await context.eventPublisher.publishDraftUpdate({
+        draftId: context.draftId, step: 'execution', status: 'in_progress',
+        data: { createdCount: context.results.length, totalCount: context.totalCount, failedCount: context.failures.length,
+          lastCreatedIssue: { number: existing.number, url: existing.url, title: existing.title }, reused: true },
+      });
+      continue;
+    }
+    await context.beforeCreate();
     const issue = await publishPlanTask({ ...context, task: planJson[i], taskIndex: i });
     if (issue) {
       // Update the task with issue information
@@ -211,16 +126,53 @@ async function publishPlanTasks(context: Omit<Parameters<typeof publishPlanTask>
   }
 }
 
-export async function executeDraft(draftId: string, userId: string, correlationId?: string): Promise<ExecutionResult> {
+/** A confirmed GitHub issue is still an uncertain publication when its local tracking row is absent. */
+async function recordUntrackedIssues(
+  trx: Knex.Transaction, draft: TaskDraft, plan: PlanTask[], failures: PublishFailure[],
+): Promise<Set<number>> {
+  const rows = await trx('plan_issues').where({ draft_id: draft.draft_id }).select('issue_number', 'repository');
+  const untracked = new Set<number>();
+  for (const [taskIndex, task] of plan.entries()) {
+    if (task.issue_number === undefined) continue;
+    const matches = rows.filter(row => row.issue_number === task.issue_number);
+    if (matches.length === 1 && matches[0].repository === draft.repository) continue;
+    untracked.add(taskIndex);
+    failures.push({
+      taskIndex, taskId: task.id, title: task.title, creationRejected: false,
+      error: `GitHub issue #${task.issue_number} was created, but its local tracking could not be recorded. Inspect the linked issue before publishing again.`,
+    });
+  }
+  return untracked;
+}
+
+async function resolveExecutionClaim(draftId: string, userId: string, correlationId: string | undefined,
+  admittedClaim: ExecutionPublicationClaim | undefined): Promise<ExecutionPublicationClaim | { alreadyExecuted: true; status: string } | undefined> {
+  if (admittedClaim) return admittedClaim;
+  // The legacy asynchronous entrypoint supplied a correlation id; it must not
+  // be mistaken for a deliberate new publication or infer a replacement lease.
+  if (correlationId !== undefined) throw new DraftPublicationError(409,
+    'The publication no longer owns this plan. Inspect its issues before publishing again.', 'PUBLICATION_CLAIM_LOST');
+  const current = await db<TaskDraft>('task_drafts').where({ draft_id: draftId }).first('status');
+  if (current?.status === 'executing') return undefined;
+  return claimDraftPublication(db, draftId, userId, { token: randomUUID(), deliberateRepublish: true });
+}
+
+export async function executeDraft(draftId: string, userId: string, correlationId?: string, admittedClaim?: ExecutionPublicationClaim): Promise<ExecutionResult> {
   const correlatedLogger = correlationId ? logger.withCorrelation(correlationId) : logger;
   const eventPublisher = getEventPublisher();
 
   correlatedLogger.info({ draftId }, 'Starting draft execution');
 
   let validatedData;
+  let claim: ExecutionPublicationClaim | undefined;
   try {
-    validatedData = await validateAndPrepareDraft(draftId, userId, correlatedLogger);
+    const admitted = await resolveExecutionClaim(draftId, userId, correlationId, admittedClaim);
+    if (admitted && 'alreadyExecuted' in admitted && admitted.alreadyExecuted) return { success: true, alreadyExecuted: true };
+    claim = admitted;
+    validatedData = await validateAndPrepareDraft(draftId, userId, claim);
   } catch (error) {
+    // A retired publisher must not emit a failure for the plan's newer revision.
+    if (error instanceof DraftPublicationError && error.code === 'PUBLICATION_CLAIM_LOST') throw error;
     // Emit failure event if validation fails
     await eventPublisher.publishDraftUpdate({
       draftId,
@@ -233,7 +185,7 @@ export async function executeDraft(draftId: string, userId: string, correlationI
     throw error;
   }
 
-  const { draft, planJson, owner, repoName, contextConfig } = validatedData;
+  const { draft, planJson, owner, repoName, contextConfig, reused } = validatedData;
   const totalCount = planJson.length;
 
   // Emit initial progress event
@@ -275,20 +227,16 @@ export async function executeDraft(draftId: string, userId: string, correlationI
 
   await publishPlanTasks({
     octokit, owner, repoName, draftId, repository: draft.repository, contextConfig, planJson, totalCount,
-    results, failures, eventPublisher, correlatedLogger, correlationId,
+    results, failures, eventPublisher, correlatedLogger, correlationId, reused,
+    beforeCreate: async () => claim ? assertExecutionPublicationClaim(db, draftId, userId, claim) : undefined,
   });
 
-  const updatedConfig = buildExecutionContextConfig(contextConfig, results, failures);
-  // A new publication writes its own links: an earlier read-back no longer vouches for the stored dependencies.
-  delete updatedConfig[DEPENDENCY_LINKS_READBACK_KEY];
-
-  // Prerequisites resolve to issue numbers only once every issue exists.
-  await recordPlanIssueDependencies(draftId, planJson);
+  let dependencyLinks: PlanDependencyLinksResult | null | undefined;
 
   // Second pass: link each issue on GitHub as blocked by its prerequisites.
   // Best effort; failures are recorded per link and never fail the publication.
   try {
-    const dependencyLinks = await syncPlanDependencyLinks({
+    dependencyLinks = await syncPlanDependencyLinks({
       request: (route, parameters) => octokit.request(route, parameters),
       owner,
       repo: repoName,
@@ -296,25 +244,40 @@ export async function executeDraft(draftId: string, userId: string, correlationI
       issueNumbers: planJson.map(task => task.issue_number),
       issueIds: new Map(results.flatMap(issue => issue.id === undefined ? [] : [[issue.number, issue.id] as [number, number]])),
       logger: correlatedLogger,
+      beforeIssue: async () => { if (claim) await assertExecutionPublicationClaim(db, draftId, userId, claim); },
     });
-    if (dependencyLinks) updatedConfig.dependencyLinks = dependencyLinks;
-    else delete updatedConfig.dependencyLinks;
   } catch (linkError) {
     correlatedLogger.warn({ draftId, err: (linkError as Error).message }, 'Failed to sync GitHub dependency links');
   }
 
-  // The context was read when the publication began: a deferred-generation setting saved meanwhile
-  // (turning the automation off) and the chain's marker are kept as they are now, not restored from it.
-  await db!.transaction(async trx => {
-    const current = await lockPlanRow<{ context_config?: unknown }>(trx, draftId, ['context_config']);
-    await trx('task_drafts')
-      .where({ draft_id: draftId })
-      .update({
-        status: 'executed',
-        plan_json: JSON.stringify(planJson),
-        context_config: JSON.stringify(withCurrentDeferredConfig(updatedConfig as Record<string, unknown>, current?.context_config)),
-        updated_at: trx.fn.now()
-      });
+  // The publication owns only its results and dependency receipt. Merge them into the
+  // latest context so a setting or tracking issue saved during publication is not lost.
+  const trackingFailures = await db!.transaction(async trx => {
+    const current = claim ? await assertExecutionPublicationClaim(trx, draftId, userId, claim)
+      : await lockPlanRow<{ context_config?: unknown }>(trx, draftId, ['context_config']);
+    if (!current) throw new Error('Draft no longer exists');
+    const untracked = await recordUntrackedIssues(trx, draft, planJson, failures);
+    const updatedConfig = buildExecutionContextConfig(parseContextConfig(current.context_config as TaskDraft['context_config']), results, failures);
+    delete updatedConfig[DEPENDENCY_LINKS_READBACK_KEY];
+    if (dependencyLinks) updatedConfig.dependencyLinks = dependencyLinks;
+    else delete updatedConfig.dependencyLinks;
+    if (claim && 'token' in claim) delete updatedConfig.restPublicationAttempt;
+    // Only the terminal transaction for this exact deferred claim proves its issue calls are complete.
+    delete updatedConfig[PUBLICATION_RECEIPT_KEY];
+    if (claim && 'deferred' in claim) updatedConfig[PUBLICATION_RECEIPT_KEY] = { ...claim.deferred };
+    // Prerequisites resolve to issue numbers once the new and reused issues are known.
+    const trackedPlan = planJson.map((task, index) => untracked.has(index) ? { ...task, issue_number: undefined } : task);
+    await recordPlanIssueDependencies(draftId, trackedPlan, trx);
+    await trx('task_drafts').where({ draft_id: draftId }).update({
+      status: untracked.size ? 'failed' : 'executed', plan_json: JSON.stringify(planJson),
+      context_config: JSON.stringify(updatedConfig), updated_at: trx.fn.now(),
+    });
+    return untracked.size;
+  }).catch((error: unknown) => {
+    if (error instanceof DraftPublicationError) throw error;
+    // A DB error may contain a full SQL statement with plan/context values. The user
+    // needs to know the remote work is uncertain, not see that raw statement.
+    throw new Error('Publication could not record its GitHub issue results. Inspect GitHub and plan links before publishing again.', { cause: error });
   });
 
   // Issues published after an epic plan started join its tracking issue (no-op without one).
@@ -324,9 +287,11 @@ export async function executeDraft(draftId: string, userId: string, correlationI
   await eventPublisher.publishDraftUpdate({
     draftId,
     step: 'execution',
-    status: failures.length === totalCount ? 'failed' : 'completed',
+    status: trackingFailures || failures.length === totalCount ? 'failed' : 'completed',
+    ...(trackingFailures ? { draftStatus: 'failed' as const } : {}),
     data: {
-      createdCount: results.length,
+      createdCount: results.length - trackingFailures,
+      ...(trackingFailures ? { error: 'GitHub issues were created but some local tracking could not be recorded. Inspect the linked issues before publishing again.' } : {}),
       totalCount,
       failedCount: failures.length,
       results: results.map(r => ({
@@ -339,9 +304,11 @@ export async function executeDraft(draftId: string, userId: string, correlationI
 
   correlatedLogger.info({
     draftId,
-    issuesCreated: results.length,
+    issuesCreated: results.length - reused.size,
+    issuesReused: reused.size,
     issuesFailed: failures.length
-  }, 'Draft execution completed');
+  }, trackingFailures ? 'Draft publication requires tracking reconciliation' : 'Draft execution completed');
 
+  // The result records known remote issues even when the publication needs local reconciliation.
   return { success: results.length > 0, results };
 }

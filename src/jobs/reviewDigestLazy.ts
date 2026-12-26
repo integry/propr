@@ -3,7 +3,7 @@
  * on first use, so this file adds no @propr/core imports to its importers'
  * static module graph, and a digest failure never fails a run.
  */
-import type { FileChange, RepositoryValidationResult, ReviewConfig, ReviewDigest } from '@propr/core';
+import type { ReviewDigestChange, RepositoryValidationResult, ReviewConfig, ReviewDigest } from '@propr/core';
 import type { Logger } from 'pino';
 
 type WarnLogger = Pick<Logger, 'warn'>;
@@ -13,7 +13,7 @@ type CurrentState = (taskId: string) => Promise<string | undefined>;
  * The issue run's diff from its starting commit. Empty (no digest) without a
  * commit or a pinned starting commit, or when the diff cannot be read.
  */
-export async function readReviewDigestChanges(worktreePath: string, diffBase: string | undefined, hasCommit: boolean, correlatedLogger: WarnLogger): Promise<FileChange[]> {
+export async function readReviewDigestChanges(worktreePath: string, diffBase: string | undefined, hasCommit: boolean, correlatedLogger: WarnLogger): Promise<ReviewDigestChange[]> {
     if (!diffBase || !hasCommit) return [];
     try {
         return await (await import('./reviewDigestRun.js')).readRunChanges(worktreePath, diffBase);

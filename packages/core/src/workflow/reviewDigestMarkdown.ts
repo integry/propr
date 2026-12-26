@@ -133,11 +133,14 @@ function riskSection(digest: ReviewDigest): string[] {
         lines.push(...listed.map(file => fileLine(file, tier)));
         if (count > listed.length) lines.push(`  - …and ${(count - listed.length).toLocaleString('en-US')} more`);
     }
-    const { count, entries } = digest.newDependencies;
+    const { count, entries, incomplete } = digest.newDependencies;
     if (count) {
         const listed = entries.slice(0, MAX_LISTED_DEPENDENCIES).map(entry => `${codeSpan(entry.name)} in ${codeSpan(entry.manifest)}`);
         const more = count > listed.length ? `, …and ${(count - listed.length).toLocaleString('en-US')} more` : '';
         lines.push('', `**New dependencies** (${count.toLocaleString('en-US')}): ${listed.join(', ')}${more}`);
+    }
+    if (incomplete) {
+        lines.push('', '**New dependency coverage incomplete:** Some changed manifests could not be fully examined. Additional dependencies may be present.');
     }
     return lines;
 }
@@ -196,11 +199,12 @@ export function renderReviewDigest(digest: ReviewDigest | null | undefined, link
 export function summarizeReviewDigest(digest: ReviewDigest): string {
     const tiers = REVIEW_RISK_TIERS.map(tier => `${digest.tiers[tier].count} ${tier}`).join(', ');
     const dependencies = digest.newDependencies.count ? `; ${plural(digest.newDependencies.count, 'new dependency').replace(/dependencys$/, 'dependencies')}` : '';
+    const dependencyCoverage = digest.newDependencies.incomplete ? '; new dependency coverage incomplete' : '';
     const validation = digest.validation ? `; validation ${digest.validation.overall}` : '';
     const criteria = digest.acceptanceCoverage
         ? '; acceptance criteria coverage incomplete'
         : digest.acceptanceCriteria?.length
             ? `; ${digest.acceptanceCriteria.filter(result => result.status === 'met').length}/${digest.acceptanceCriteria.length} acceptance criteria met`
             : '';
-    return `Review digest: ${plural(digest.size.files, 'file')} (${lineCounts(digest.size)}): ${tiers} risk${dependencies}${validation}${criteria}`;
+    return `Review digest: ${plural(digest.size.files, 'file')} (${lineCounts(digest.size)}): ${tiers} risk${dependencies}${dependencyCoverage}${validation}${criteria}`;
 }

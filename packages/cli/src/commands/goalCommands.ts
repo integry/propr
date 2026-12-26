@@ -9,6 +9,7 @@
  */
 
 import { Command, type ErrorOptions, type ParseOptionsResult } from "commander";
+import { identifierArgument, parseIdentifier } from "../utils/identifierArguments.js";
 import { createConfigManager } from "../config/index.js";
 import { parsePositiveInteger, resolveOptionalProject, resolveProject, ProjectResolutionError } from "../utils/index.js";
 import { classifyApiError, LOGIN_REQUIRED_ERROR } from "../utils/apiErrorPresentation.js";
@@ -654,7 +655,8 @@ const CONTROL_SPECS: ControlSpec[] = [
 
 function addControlCommand(goal: Command, spec: ControlSpec): void {
   goal
-    .command(`${spec.action} <goal-id>`)
+    .command(spec.action)
+    .addArgument(identifierArgument("<goal-id>"))
     .description(`Request to ${spec.action} a goal (acceptance is not provider confirmation)`)
     .option("--idempotency-key <key>", "Reuse a key to retry this exact request safely")
     .option("-j, --json", "Output the version 1 goal-control JSON document")
@@ -762,7 +764,7 @@ Examples:
     .option("-p, --project <project>", "Target repository (owner/repo); defaults to the configured project")
     .option("-f, --file <path>", "Read the objective from a file")
     .option("--stdin", "Read the objective from standard input")
-    .option("-a, --agent <agent>", "Agent ID or alias (defaults to the only goal-capable agent)")
+    .option("-a, --agent <agent>", "Agent ID or alias (defaults to the only goal-capable agent)", parseIdentifier)
     .option("-m, --model <model>", "Model (defaults to the agent's default model)")
     .option("-s, --strategy <strategy>", "Launch strategy: direct or orchestrate", "direct")
     .option("-b, --base-branch <branch>", "Base branch for the goal's pull request")
@@ -970,7 +972,8 @@ an answer; the blocker clears only when the provider confirms it.
     });
 
   goal
-    .command("inspect <goal-id>")
+    .command("inspect")
+    .addArgument(identifierArgument("<goal-id>"))
     .description("Show a goal's requested and observed state, narration, progress, checkpoints, inputs, model, failures and PRs")
     .option("-j, --json", "Output the version 1 goal-detail JSON document")
     .addHelpText("after", `
@@ -998,7 +1001,9 @@ current provider task and does not mean the goal is done.
     });
 
   goal
-    .command("input <goal-id> [message...]")
+    .command("input")
+    .addArgument(identifierArgument("<goal-id>"))
+    .argument("[message...]")
     .description("Send a correction or question to a goal (queued for the next provider boundary)")
     .option("-f, --file <path>", "Read the message from a file")
     .option("--stdin", "Read the message from standard input")
@@ -1070,7 +1075,9 @@ Examples:
     });
 
   goal
-    .command("continue <goal-id> [message...]")
+    .command("continue")
+    .addArgument(identifierArgument("<goal-id>"))
+    .argument("[message...]")
     .description("Continue a goal that failed, completed or was cancelled, optionally with more instructions")
     .option("--model <model>", "Model for the continued run")
     .option("-f, --file <path>", "Read the message from a file")
@@ -1123,7 +1130,8 @@ Examples:
     });
 
   goal
-    .command("inputs <goal-id>")
+    .command("inputs")
+    .addArgument(identifierArgument("<goal-id>"))
     .description("Show the delivery history of inputs sent to a goal, newest first")
     .option("-l, --limit <limit>", "Page size (1-100)", "20")
     .option("--offset <offset>", "Number of inputs to skip", "0")
@@ -1172,7 +1180,8 @@ States:
     });
 
   goal
-    .command("wait <goal-id>")
+    .command("wait")
+    .addArgument(identifierArgument("<goal-id>"))
     .description("Wait, with a finite deadline, for a confirmed goal state or a new durable goal event")
     .option("--until <condition>", `Condition: ${GOAL_WAIT_CONDITIONS.join(", ")} (default: any new event)`)
     .option("--after-cursor <cursor>", "Only count events after this cursor (from an earlier wait)")
@@ -1270,7 +1279,9 @@ Examples:
   for (const spec of CONTROL_SPECS) addControlCommand(goal, spec);
 
   goal
-    .command("model <goal-id> <model>")
+    .command("model")
+    .addArgument(identifierArgument("<goal-id>"))
+    .argument("<model>")
     .description("Request a model change for a goal (applied at the next provider boundary)")
     .option("--idempotency-key <key>", "Reuse a key to retry this exact request safely")
     .option("-j, --json", "Output the version 1 goal-control JSON document")

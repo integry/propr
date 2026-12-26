@@ -18,6 +18,7 @@ import {
 } from './analyticsAggregates.js';
 import { loadAutonomy, loadDeliveryMetrics } from './analyticsDelivery.js';
 import { createAnalyticsCache, type AnalyticsCache } from './analyticsCache.js';
+import { loadProcessingTimes, loadTaskStatuses } from './analyticsTaskHistory.js';
 import { loadRepositoryTaskStats } from './analyticsRepositoryStats.js';
 
 /** Periods the dashboard's historical stats section can request. */
@@ -45,16 +46,6 @@ interface StatsRoutesDeps {
 interface DailyCountRow {
   date: string;
   count: number;
-}
-
-interface StatusDistributionRow {
-  state: string;
-  count: number;
-}
-
-interface AvgProcessingTimeRow {
-  date: string;
-  avg_minutes: number | null;
 }
 
 interface CountRow {
@@ -126,50 +117,8 @@ export function createStatsRoutes(deps: StatsRoutesDeps) {
         ? activityDays(summary.dailyCounts, dailyRuns, analyticsWindow)
         : recordedActivityDays(summary.dailyCounts, dailyRuns);
 
-      // Status distribution from latest task_history entries
-      const statusDistributionQuery = db('task_history as h')
-        .join(
-          db('task_history')
-            .select('task_id')
-            .max('timestamp as max_ts')
-            .groupBy('task_id')
-            .as('latest'),
-          function(this: Knex.JoinClause) {
-            this.on('h.task_id', '=', 'latest.task_id')
-                .andOn('h.timestamp', '=', 'latest.max_ts');
-          }
-        )
-        .select('h.state')
-        .count('* as count')
-        .groupBy('h.state');
-      if (analyticsWindow) {
-        statusDistributionQuery.join('tasks as t', 't.task_id', 'h.task_id');
-        whereCreatedWithin(statusDistributionQuery, 't.created_at', analyticsWindow);
-      }
-      const statusDistribution = await statusDistributionQuery as unknown as StatusDistributionRow[];
-
-      // Average processing time by day (for completed tasks)
-      const avgProcessingTimeQuery = db('tasks as t')
-        .join('task_history as h_start', function(this: Knex.JoinClause) {
-          this.on('t.task_id', '=', 'h_start.task_id')
-              .andOnIn('h_start.state', ['processing', 'claude_execution']);
-        })
-        .join('task_history as h_end', function(this: Knex.JoinClause) {
-          this.on('t.task_id', '=', 'h_end.task_id')
-              .andOnIn('h_end.state', ['completed', 'failed']);
-        })
-        .select(
-          db.raw("date(t.created_at) as date"),
-          db.raw("avg((julianday(h_end.timestamp) - julianday(h_start.timestamp)) * 24 * 60) as avg_minutes")
-        );
-      if (analyticsWindow) {
-        whereCreatedWithin(avgProcessingTimeQuery, 't.created_at', analyticsWindow);
-      } else {
-        avgProcessingTimeQuery.where('t.created_at', '>=', thirtyDaysAgoStr);
-      }
-      const avgProcessingTime = await avgProcessingTimeQuery
-        .groupByRaw('date(t.created_at)')
-        .orderBy('date', 'asc') as unknown as AvgProcessingTimeRow[];
+      const statusDistribution = await loadTaskStatuses(db, analyticsWindow);
+      const avgProcessingTime = await loadProcessingTimes(db, analyticsWindow, thirtyDaysAgoStr);
 
       res.json({
         dailyCounts: dailyCounts.map((row) => ({

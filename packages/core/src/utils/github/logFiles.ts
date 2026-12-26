@@ -9,7 +9,7 @@ import type { DetailedUsageStats, ClaudeResult as TokenCalcClaudeResult } from '
 import { formatSubscriptionUsage } from './formatSubscriptionUsage.js';
 import type { SubscriptionUsageMetrics } from './formatSubscriptionUsage.js';
 import { describeAgentTermination, resolveAgentTerminationReason } from '../../agents/termination.js';
-import { committedFilesList, isUnfinishedRun, rewriteWorkspaceLinks, unfinishedRunWarning } from '@propr/shared';
+import { committedFilesList, githubTaskNavigation, isUnfinishedRun, rewriteWorkspaceLinks, unfinishedRunWarning } from '@propr/shared';
 import { sanitizeAgentReport } from '../../agents/agentReportSanitizer.js';
 import { redactVisualPreviewPaths } from '../../services/visualPreviewPaths.js';
 import { redactSecrets } from '../secretRedaction.js';
@@ -385,8 +385,9 @@ function buildUnfinishedSummarySection(claudeResult: ClaudeResult, noCodeChanges
  * Where to read the run in detail. Log file paths, session ids and conversation
  * excerpts are internal to the worker and stay on the task page.
  */
-function buildTaskLinkSection(taskUrl: string | undefined): string {
-    return taskUrl ? `[View task](${taskUrl}) for the run's logs and conversation.\n\n` : '';
+function buildTaskLinkSection(taskUrl: string | undefined, includeBadge: boolean): string {
+    const navigation = githubTaskNavigation(taskUrl, 'View task');
+    return navigation ? `${navigation.text} for the run's logs and conversation.\n\n${includeBadge ? `${navigation.badge}\n\n` : ''}` : '';
 }
 
 export interface CompletionCommentParts {
@@ -416,7 +417,7 @@ export async function generateCompletionCommentParts(
     const timestamp = new Date().toISOString();
     const result: ClaudeResult = (claudeResultInput as ClaudeResult) || { success: false };
     const execution = await buildExecutionDetails(result, issueRef, timestamp);
-    const logs = buildTaskLinkSection(options.taskUrl);
+    const logs = buildTaskLinkSection(options.taskUrl, options.publishedAs === 'issue_comment');
     try {
         await createLogFiles(result, issueRef);
     } catch (logError) {
