@@ -305,6 +305,7 @@ export { generatePlan, refinePlan, normalizeRefinedPlan, RefinementOutputError, 
 export type { GeneratePlanOptions, RefinePlanOptions, RefinePlanResult, RefinePlanEstimation, GenerateContextPreviewOptions, PreviewResult, PreviewStats, SmartFileSelection, TaskDraftConfig, Granularity } from './services/taskPlanningService.js';
 export type { IncompleteRefinedTask, NormalizedRefinedPlan, RefinementOutputDetails, RefinementOutputFailureReason } from './services/taskPlanningService.js';
 export { parseExistingContextConfig } from './services/planning/previewUtils.js';
+export { lockEditableContextPreviewDraft } from './services/planning/previewPersistence.js';
 export { pauseDraft, resumeDraft, isDraftPaused, getDraftPauseState } from './services/taskPlanning/draftPauseResume.js';
 export type { PauseResumeResult } from './services/taskPlanning/draftPauseResume.js';
 export { estimateLlmDuration, estimateUsagePercent } from './utils/llmEstimation.js';
@@ -312,6 +313,7 @@ export type { EstimationResult, EstimationOptions } from './utils/llmEstimation.
 export type { Base64Image, ContextRepository } from './services/planning/planningTypes.js';
 export { updateTrace, parseGenerationTrace, buildDraftUpdateTraceSnapshot, sanitizeDraftUpdateStepData } from './services/planning/traceService.js';
 export { executeDraft, ensureEpicPR, generateEpicBranchName, isEpicBranch, EPIC_BRANCH_PATTERN } from './services/taskExecutionService.js';
+export { claimDraftPublication, failDraftPublication, reviseDraftPublication, assertDraftPublicationEditable, DraftPublicationError } from './services/taskExecutionPublication.js';
 export type { IssueLink, ExecutionResult, EpicPRResult, EnsureEpicPROptions } from './services/taskExecutionService.js';
 export { validateAttachmentBaseUrlConfig } from './services/taskExecutionHelpers.js';
 export { AttachmentService } from './services/attachmentService.js';

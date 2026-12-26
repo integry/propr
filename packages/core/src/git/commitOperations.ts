@@ -72,7 +72,11 @@ function selectedCheckpointPaths(files: FileStatusResult[], include: string[] | 
     // a rename into a deletion by filtering out a generated runtime destination.
     const omitted = new Set(changes.filter(({ paths }) => paths.some(file => exclude.has(file) || isGeneratedRuntimePath(file)))
         .flatMap(({ paths }) => paths));
-    const selected = requested.filter(({ paths }) => !paths.some(file => omitted.has(file)));
+    // A staged addition deleted in the worktree has no path in HEAD or on disk.
+    // Reset cancels that addition; adding its old pathspec would fail. Keep it
+    // in the changed counts above so an explicit include is still a valid scope.
+    const selected = requested.filter(({ file, paths }) => !(file.index === 'A' && file.working_dir === 'D')
+        && !paths.some(name => omitted.has(name)));
     for (const { file, paths } of selected) {
         // A recreated source or removed destination is no longer the same
         // logical rename in the working tree. Refuse an ambiguous checkpoint

@@ -163,6 +163,8 @@ export interface PreviewResult {
 
 export interface GenerateContextPreviewOptions {
   draftId: string;
+  /** Authenticated owner captured by HTTP preview admission; internal callers can use the current owner. */
+  userId?: string;
   prompt: string;
   baseBranch: string;
   granularity: Granularity;
