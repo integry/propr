@@ -1,7 +1,7 @@
 import { reservedAccountAlias } from '@propr/shared';
 import { savedSelectionLabel } from '../../utils/accountGroupLabel';
 import UnavailableSelectionOption from '../../components/ui/UnavailableSelectionOption';
-import React from 'react';
+import React, { useContext } from 'react';
 // CI trigger
 import { Brain, ClipboardCheck, Cpu } from 'lucide-react';
 import { DEFAULT_REVIEW_GUIDANCE } from '@propr/shared';
@@ -19,6 +19,7 @@ import { buildReasoningLevelSelectOptions, formatReasoningLevelOption } from './
 import ReviewContextSettings from './ReviewContextSettings';
 import { pathWithActiveHostedTunnelFlow } from '../../config/runtimeConfig';
 import { SettingsCheckboxField, SettingsField, SettingsSection } from './SettingsLayout';
+import { REVIEW_PANEL_SIZE_ANCHOR, REVIEW_PANEL_SIZE_FIELD, SettingsFieldJumpContext } from './settingsFieldJump';
 import { SETTINGS_CONTROL } from './settingsStyles';
 
 interface AIModelSelectionSettings {
@@ -390,31 +391,36 @@ function buildFallbackSummarizationOptions(
   return [selectedOption, ...options];
 }
 
-function ReviewPanelToggle({
-  usePanel,
-  panelSize,
-  onSettingChange,
-}: {
+function ReviewPanelToggle({ usePanel, panelSize, onSettingChange }: {
   usePanel: boolean;
   panelSize: number;
   onSettingChange: (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => void;
 }) {
+  const jump = useContext(SettingsFieldJumpContext);
+  const params = new URLSearchParams(typeof window === 'undefined' ? '' : window.location.search);
+  params.set('tab', 'ultrafix');
+  const href = pathWithActiveHostedTunnelFlow(`/settings?${params}#${REVIEW_PANEL_SIZE_ANCHOR}`, typeof window === 'undefined' ? '' : window.location.hostname);
   return (
-    <>
-      <SettingsCheckboxField
-        id="pr_review_use_panel"
-        name="pr_review_use_panel"
-        label="Use multi-agent review panel"
-        helperText="Run plain /review commands with multiple distinct reviewers using the configured review panel (reviewer count, pool, and author exclusion)."
-        checked={usePanel}
-        onChange={onSettingChange}
-      />
+    <SettingsCheckboxField
+      id="pr_review_use_panel"
+      name="pr_review_use_panel"
+      label="Use multi-agent review panel"
+      helperText="Run plain /review commands with multiple distinct reviewers using the configured review panel (reviewer count, pool, and author exclusion)."
+      checked={usePanel}
+      onChange={onSettingChange}
+    >
       {usePanel && panelSize < 2 && (
-        <p className="max-w-2xl text-[12px] leading-5 text-amber-700">
-          Reviewers per cycle is currently set to 1 under Ultrafix settings. Set it to 2 or more to run a multi-agent panel on /review.
+        <p className="mt-1.5 max-w-2xl text-[12px] leading-5 text-amber-700 [overflow-wrap:anywhere]">
+          Reviewers per cycle is currently set to 1. Set it to 2 or more in{' '}
+          <a href={href} className="font-medium underline underline-offset-2 hover:text-amber-900 focus-visible:outline-teal-600"
+            onClick={event => {
+              if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && jump?.(REVIEW_PANEL_SIZE_FIELD)) event.preventDefault();
+            }}>
+            Ultrafix &amp; escalation → Reviewers per cycle
+          </a>{' '}to run a multi-agent panel on /review.
         </p>
       )}
-    </>
+    </SettingsCheckboxField>
   );
 }
 

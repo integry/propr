@@ -56,6 +56,8 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
 interface SettingsFieldProps {
   label: string;
   htmlFor: string;
+  /** Optional non-editable deep-link target for this setting. */
+  anchorId?: string;
   helperText?: React.ReactNode;
   children: React.ReactNode;
   className?: string;
@@ -64,11 +66,12 @@ interface SettingsFieldProps {
 export const SettingsField: React.FC<SettingsFieldProps> = ({
   label,
   htmlFor,
+  anchorId,
   helperText,
   children,
   className
 }) => (
-  <div data-search-title={label} data-search-detail={typeof helperText === 'string' ? helperText : undefined} className={`${SETTINGS_FIELD} ${className || ''}`}>
+  <div id={anchorId} tabIndex={anchorId ? -1 : undefined} role={anchorId ? 'group' : undefined} aria-label={anchorId ? `Setting: ${label}` : undefined} data-search-title={label} data-search-detail={typeof helperText === 'string' ? helperText : undefined} className={`${SETTINGS_FIELD} ${className || ''}`}>
     <label className={SETTINGS_LABEL} htmlFor={htmlFor}>{label}</label>
     <div className="mt-1.5">{children}</div>
     {helperText && <p className={SETTINGS_HELPER}>{helperText}</p>}
