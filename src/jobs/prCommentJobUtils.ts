@@ -18,7 +18,7 @@ import { buildFollowupFailureCommentBody } from './prCommentFailureComment.js';
 import { getFixEnvironmentRepairInstructions } from './environmentRepairPrompt.js';
 import { extractModelLabelToken } from './prModelLabelUtils.js';
 import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
-import { formatGitHubActor, REPOSITORY_RELATIVE_SUMMARY_PATHS, type ReasoningLevel } from '@propr/shared';
+import { formatGitHubActor, githubTaskNavigationBlock, REPOSITORY_RELATIVE_SUMMARY_PATHS, type ReasoningLevel } from '@propr/shared';
 import { releasePRProcessingLock } from './prProcessingLock.js';
 import { DISPOSABLE_CHECKOUT_CLEANUP } from './prGitOperations.js';
 import { releaseFollowupCiSuspensionsForTask } from './followupCiSuspension.js';
@@ -75,22 +75,18 @@ export interface CombinedCommentResult {
 }
 
 export function buildCombinedComment(unprocessedComments: UnprocessedComment[]): CombinedCommentResult {
-    let combinedCommentBody: string;
-    let combinedBodyHtml: string | undefined;
-    let commentAuthors: string[] = [];
-
     if (unprocessedComments.length === 1) {
-        combinedCommentBody = unprocessedComments[0].body;
-        combinedBodyHtml = unprocessedComments[0].body_html;
-        commentAuthors = [unprocessedComments[0].author];
-    } else {
-        combinedCommentBody = unprocessedComments.map((comment, index) => `**Comment ${index + 1}** (by ${formatGitHubActor(comment.author)}):\n${comment.body}`).join('\n\n---\n\n');
-        // Combine HTML content too (for signed image URLs)
-        const htmlParts = unprocessedComments.filter(c => c.body_html).map(c => c.body_html);
-        combinedBodyHtml = htmlParts.length > 0 ? htmlParts.join('\n') : undefined;
-        commentAuthors = [...new Set(unprocessedComments.map(c => c.author))];
+        const [comment] = unprocessedComments;
+        return { combinedCommentBody: comment.body, combinedBodyHtml: comment.body_html, commentAuthors: [comment.author] };
     }
-    return { combinedCommentBody, combinedBodyHtml, commentAuthors };
+    const combinedCommentBody = unprocessedComments.map((comment, index) => `**Comment ${index + 1}** (by ${formatGitHubActor(comment.author)}):\n${comment.body}`).join('\n\n---\n\n');
+    // Combine HTML content too (for signed image URLs)
+    const htmlParts = unprocessedComments.filter(c => c.body_html).map(c => c.body_html);
+    return {
+        combinedCommentBody,
+        combinedBodyHtml: htmlParts.length > 0 ? htmlParts.join('\n') : undefined,
+        commentAuthors: [...new Set(unprocessedComments.map(c => c.author))],
+    };
 }
 
 export function extractModelFromLabels(labels: Array<{ name: string }>, currentLlm: string | null | undefined, pullRequestNumber: number, correlatedLogger: Logger): string | null {
@@ -205,7 +201,8 @@ export function buildStartingWorkCommentBody(authorsText: string, unprocessedCom
         ? `\n\n---\n_Processing comment ID${realComments.length > 1 ? 's' : ''}: ${realComments.map(c => String(c.id) + '✓').join(', ')}_`
         : '';
     const evidenceMarker = buildWorkEvidenceMarker('started', realComments.map(comment => comment.id));
-    return `🔄 **Starting work on follow-up changes** requested by ${authorsText}\n\nI'll analyze the ${unprocessedComments.length} request${plural} and implement the necessary changes.\n\n[View Task Progress](${taskUrl})${commentIdsSuffix}${evidenceMarker ? `\n${evidenceMarker}` : ''}`;
+    const navigation = githubTaskNavigationBlock(taskUrl, 'View Task Progress');
+    return `🔄 **Starting work on follow-up changes** requested by ${authorsText}\n\nI'll analyze the ${unprocessedComments.length} request${plural} and implement the necessary changes.${navigation ? `\n\n${navigation}` : ''}${commentIdsSuffix}${evidenceMarker ? `\n${evidenceMarker}` : ''}`;
 }
 
 export interface JobErrorOptions {
@@ -226,6 +223,7 @@ export interface JobErrorOptions {
 
 export class UsageLimitError extends Error {
     resetTimestamp?: number;
+    minimumRetryDelayMs?: number;
     constructor(message: string, resetTimestamp?: number) {
         super(message);
         this.name = 'UsageLimitError';
@@ -259,7 +257,7 @@ async function handleUsageLimitError(error: UsageLimitError, job: Job<CommentJob
     correlatedLogger.warn({ pullRequestNumber, resetTimestamp: error.resetTimestamp }, 'Claude usage limit hit during PR comment processing. Requeueing job.');
 
     const resetTimeUTC = error.resetTimestamp ? (error.resetTimestamp * 1000) : (Date.now() + 60 * 60 * 1000);
-    const delay = (resetTimeUTC - Date.now()) + REQUEUE_BUFFER_MS + Math.floor(Math.random() * REQUEUE_JITTER_MS);
+    const delay = Math.max(error.minimumRetryDelayMs ?? 0, (resetTimeUTC - Date.now()) + REQUEUE_BUFFER_MS + Math.floor(Math.random() * REQUEUE_JITTER_MS));
     const readableResetTime = formatResetTime(error.resetTimestamp);
 
     // Use deterministic jobId to prevent duplicate jobs if requeue is triggered multiple times

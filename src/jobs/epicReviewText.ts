@@ -3,10 +3,12 @@
  * seams and carried findings).
  */
 
+import { cappedText } from '@propr/shared';
+
 /** The text with whitespace collapsed to single spaces, cut to `max` characters plus `…` when longer. */
 export function collapseAndTruncate(text: string, max: number): string {
     const collapsed = text.replace(/\s+/g, ' ').trim();
-    return collapsed.length <= max ? collapsed : `${collapsed.slice(0, max).trimEnd()}…`;
+    return collapsed.length <= max ? collapsed : `${cappedText(collapsed, max).trimEnd()}…`;
 }
 
 /** `fn` over every item, with at most `limit` calls in flight; results keep the items' order. */

@@ -83,26 +83,16 @@ export async function scanGitFiles(
   const git = simpleGit(repoPath);
 
   try {
-    const output = await git.raw(['-c', 'safe.directory=*', 'ls-files', '--stage']);
-
-    if (!output.trim()) {
-      return [];
-    }
-
+    const output = await git.raw(['-c', 'safe.directory=*', 'ls-files', '--stage', '-z']);
     const files: GitFileInfo[] = [];
 
-    for (const line of output.split('\n')) {
-      if (!line.trim()) continue;
-
-      const match = line.match(/^\d+\s+([a-f0-9]+)\s+\d+\t(.+)$/);
-      if (!match) continue;
-
-      const [, blobHash, filePath] = match;
-
-      files.push({
-        path: filePath,
-        blobHash
-      });
+    // With -z Git leaves path bytes unquoted. Only the first tab separates
+    // metadata from the path; tabs, newlines and spaces in the path are literal.
+    for (const entry of output.split('\0')) {
+      const metadata = entry.match(/^\d+ ([a-f0-9]+) \d+\t/);
+      if (!metadata) continue;
+      const filePath = entry.slice(metadata[0].length);
+      if (filePath.length > 0) files.push({ path: filePath, blobHash: metadata[1] });
     }
 
     return files;

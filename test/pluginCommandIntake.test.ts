@@ -673,6 +673,21 @@ describe('plugin prompt command on an issue', () => {
         };
     };
 
+    test('a null author stops issue command intake before plugin resolution or a work claim', async () => {
+        const f = deps();
+        const resolver = mock.fn(defaultResolver);
+        setPluginCommandResolver(resolver);
+        try {
+            const event = issueComment('/example-notes cover the CLI');
+            Object.assign(event.comment, { user: null });
+            assert.deepEqual(await processIssueCommentCommand(event, 'corr-no-author', f.deps as never), { status: 'ignored', reason: 'filtered_author' });
+            assert.equal(resolver.mock.callCount(), 0);
+            assert.equal(f.deps.redis.set.mock.callCount(), 0);
+            assert.equal(f.enqueued.length, 0);
+            assert.equal(f.requests.length, 0);
+        } finally { restoreResolution(); }
+    });
+
     test('starts an implementation task: applies the processing label and queues the issue dispatch with the command', async () => {
         const f = deps();
         const event = issueComment('/example-notes cover the CLI');

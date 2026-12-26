@@ -5,6 +5,8 @@
 import type { Knex } from 'knex';
 import { db } from '../db/connection.js';
 import logger from '../utils/logger.js';
+import { RepoTodoValidationError, validateCreateCategory, validateCreateTodo, validateOrderIndex, validateReorderItems, validateUpdateCategory, validateUpdateTodo } from './repoTodoValidation.js';
+export { RepoTodoValidationError } from './repoTodoValidation.js';
 import type { RepoTodoCategoryRecord, RepoTodoRecord, RepoTodoCategory, RepoTodo, CreateCategoryParams, UpdateCategoryParams, CreateTodoParams, UpdateTodoParams, BatchReorderItem, CompleteTodosForIssueParams } from './repoTodosTypes.js';
 
 export type { RepoTodoCategoryRecord, RepoTodoRecord, RepoTodoCategory, RepoTodo, CreateCategoryParams, UpdateCategoryParams, CreateTodoParams, UpdateTodoParams, BatchReorderItem, CompleteTodosForIssueParams } from './repoTodosTypes.js';
@@ -16,6 +18,23 @@ function toCategoryDomain(record: RepoTodoCategoryRecord): RepoTodoCategory {
 
 function toTodoDomain(record: RepoTodoRecord): RepoTodo {
   return { todoId: record.todo_id, categoryId: record.category_id, content: record.content, orderIndex: record.order_index, isCompleted: Boolean(record.is_completed), linkedDraftId: record.linked_draft_id, linkedIssueRepository: record.linked_issue_repository ?? null, linkedIssueNumber: record.linked_issue_number ?? null, linkedTaskId: record.linked_task_id ?? null, createdAt: record.created_at, updatedAt: record.updated_at };
+}
+
+/** Legacy SQLite rows may contain text or fractional order values. Never append by concatenation or overflow. */
+async function nextOrderIndex(query: Knex.QueryBuilder): Promise<number> {
+  const row = await query.whereRaw("typeof(order_index) = 'integer'")
+    .whereBetween('order_index', [0, Number.MAX_SAFE_INTEGER]).max('order_index as maxOrder').first() as { maxOrder: number | null } | undefined;
+  const next = (row?.maxOrder ?? -1) + 1;
+  validateOrderIndex(next, 'orderIndex', true);
+  return next;
+}
+
+/** The one response deliberately does not distinguish an absent category from another owner's category. */
+async function assertOwnedCategory(trx: Knex.Transaction, userId: string, repository: string, { categoryId, field = 'categoryId' }: { categoryId?: string | null; field?: string }): Promise<void> {
+  if (categoryId === undefined || categoryId === null) return;
+  const owned = await trx<RepoTodoCategoryRecord>('repo_todo_categories').where({ category_id: categoryId, user_id: userId })
+    .andWhereRaw('repository = ? COLLATE NOCASE', [repository]).first('category_id');
+  if (!owned) throw new RepoTodoValidationError(field, 'is not available in this repository');
 }
 
 /** Get all categories for a user and repository, ordered by order_index. */
@@ -31,24 +50,25 @@ export async function getCategoriesForRepository(userId: string, repository: str
 
 /** Create a new category. */
 export async function createCategory(params: CreateCategoryParams): Promise<RepoTodoCategory> {
+  validateCreateCategory(params);
   try {
-    let orderIndex = params.orderIndex;
-    if (orderIndex === undefined) {
-      const maxResult = await db<RepoTodoCategoryRecord>('repo_todo_categories').where('user_id', params.userId).andWhereRaw('repository = ? COLLATE NOCASE', [params.repository]).max('order_index as maxOrder').first() as { maxOrder: number | null } | undefined;
-      orderIndex = ((maxResult?.maxOrder as number | null) ?? -1) + 1;
-    }
-    await db<RepoTodoCategoryRecord>('repo_todo_categories').insert({ category_id: params.categoryId, user_id: params.userId, repository: params.repository, name: params.name, order_index: orderIndex });
-    const record = await db<RepoTodoCategoryRecord>('repo_todo_categories').where('category_id', params.categoryId).first();
-    logger.debug({ categoryId: params.categoryId, repository: params.repository }, 'Category created');
-    return toCategoryDomain(record!);
+    return await db.transaction(async trx => {
+      const orderIndex = params.orderIndex ?? await nextOrderIndex(trx<RepoTodoCategoryRecord>('repo_todo_categories')
+        .where('user_id', params.userId).andWhereRaw('repository = ? COLLATE NOCASE', [params.repository]));
+      await trx<RepoTodoCategoryRecord>('repo_todo_categories').insert({ category_id: params.categoryId, user_id: params.userId, repository: params.repository, name: params.name, order_index: orderIndex });
+      const record = await trx<RepoTodoCategoryRecord>('repo_todo_categories').where('category_id', params.categoryId).first();
+      logger.debug({ categoryId: params.categoryId, repository: params.repository }, 'Category created');
+      return toCategoryDomain(record!);
+    });
   } catch (error) {
-    logger.error({ error: (error as Error).message, params }, 'Failed to create category');
+    if (!(error instanceof RepoTodoValidationError)) logger.error({ error: (error as Error).message, categoryId: params.categoryId }, 'Failed to create category');
     throw error;
   }
 }
 
 /** Update a category. */
 export async function updateCategory(categoryId: string, userId: string, updates: UpdateCategoryParams): Promise<RepoTodoCategory | null> {
+  validateUpdateCategory(updates);
   try {
     const updateData: Record<string, unknown> = { updated_at: db.fn.now() };
     if (updates.name !== undefined) updateData.name = updates.name;
@@ -67,8 +87,10 @@ export async function updateCategory(categoryId: string, userId: string, updates
 /** Delete a category and move its todos to uncategorized. */
 export async function deleteCategory(categoryId: string, userId: string): Promise<boolean> {
   try {
-    await db<RepoTodoRecord>('repo_todos').where('category_id', categoryId).andWhere('user_id', userId).update({ category_id: null, updated_at: db.fn.now() });
-    const deleted = await db<RepoTodoCategoryRecord>('repo_todo_categories').where('category_id', categoryId).andWhere('user_id', userId).del();
+    const deleted = await db.transaction(async (trx): Promise<number> => {
+      await trx<RepoTodoRecord>('repo_todos').where('category_id', categoryId).andWhere('user_id', userId).update({ category_id: null, updated_at: db.fn.now() });
+      return await trx<RepoTodoCategoryRecord>('repo_todo_categories').where('category_id', categoryId).andWhere('user_id', userId).del();
+    });
     logger.debug({ categoryId, deleted }, 'Category deleted');
     return deleted > 0;
   } catch (error) {
@@ -79,6 +101,7 @@ export async function deleteCategory(categoryId: string, userId: string): Promis
 
 /** Batch reorder categories. */
 export async function batchReorderCategories(userId: string, repository: string, items: BatchReorderItem[]): Promise<void> {
+  validateReorderItems(items);
   try {
     await db.transaction(async (trx) => {
       for (const item of items) {
@@ -116,41 +139,49 @@ export async function getTodo(todoId: string, userId: string): Promise<RepoTodo 
 
 /** Create a new todo. */
 export async function createTodo(params: CreateTodoParams): Promise<RepoTodo> {
+  validateCreateTodo(params);
   try {
-    let orderIndex = params.orderIndex;
-    if (orderIndex === undefined) {
-      const query = db<RepoTodoRecord>('repo_todos').where('user_id', params.userId).andWhereRaw('repository = ? COLLATE NOCASE', [params.repository]);
-      if (params.categoryId) query.andWhere('category_id', params.categoryId);
-      else query.whereNull('category_id');
-      const maxResult = await query.max('order_index as maxOrder').first() as { maxOrder: number | null } | undefined;
-      orderIndex = ((maxResult?.maxOrder as number | null) ?? -1) + 1;
-    }
-    await db<RepoTodoRecord>('repo_todos').insert({ todo_id: params.todoId, user_id: params.userId, repository: params.repository, category_id: params.categoryId ?? null, content: params.content, order_index: orderIndex, is_completed: false, linked_draft_id: null });
-    const record = await db<RepoTodoRecord>('repo_todos').where('todo_id', params.todoId).first();
-    logger.debug({ todoId: params.todoId, repository: params.repository }, 'Todo created');
-    return toTodoDomain(record!);
+    return await db.transaction(async trx => {
+      await assertOwnedCategory(trx, params.userId, params.repository, { categoryId: params.categoryId });
+      let orderIndex = params.orderIndex;
+      if (orderIndex === undefined) {
+        const query = trx<RepoTodoRecord>('repo_todos').where('user_id', params.userId).andWhereRaw('repository = ? COLLATE NOCASE', [params.repository]);
+        if (params.categoryId) query.andWhere('category_id', params.categoryId);
+        else query.whereNull('category_id');
+        orderIndex = await nextOrderIndex(query);
+      }
+      await trx<RepoTodoRecord>('repo_todos').insert({ todo_id: params.todoId, user_id: params.userId, repository: params.repository, category_id: params.categoryId ?? null, content: params.content, order_index: orderIndex, is_completed: false, linked_draft_id: null });
+      const record = await trx<RepoTodoRecord>('repo_todos').where('todo_id', params.todoId).first();
+      logger.debug({ todoId: params.todoId, repository: params.repository }, 'Todo created');
+      return toTodoDomain(record!);
+    });
   } catch (error) {
-    logger.error({ error: (error as Error).message, params }, 'Failed to create todo');
+    if (!(error instanceof RepoTodoValidationError)) logger.error({ error: (error as Error).message, todoId: params.todoId }, 'Failed to create todo');
     throw error;
   }
 }
 
 /** Update a todo. */
 export async function updateTodo(todoId: string, userId: string, updates: UpdateTodoParams): Promise<RepoTodo | null> {
+  validateUpdateTodo(updates);
   try {
-    const updateData: Record<string, unknown> = { updated_at: db.fn.now() };
-    if (updates.categoryId !== undefined) updateData.category_id = updates.categoryId;
-    if (updates.content !== undefined) updateData.content = updates.content;
-    if (updates.orderIndex !== undefined) updateData.order_index = updates.orderIndex;
-    if (updates.isCompleted !== undefined) updateData.is_completed = updates.isCompleted;
-    if (updates.linkedDraftId !== undefined) updateData.linked_draft_id = updates.linkedDraftId;
-    await db<RepoTodoRecord>('repo_todos').where('todo_id', todoId).andWhere('user_id', userId).update(updateData);
-    const record = await db<RepoTodoRecord>('repo_todos').where('todo_id', todoId).andWhere('user_id', userId).first();
-    if (!record) return null;
-    logger.debug({ todoId, updates }, 'Todo updated');
-    return toTodoDomain(record);
+    return await db.transaction(async trx => {
+      const existing = await trx<RepoTodoRecord>('repo_todos').where('todo_id', todoId).andWhere('user_id', userId).first('repository');
+      if (!existing) return null;
+      await assertOwnedCategory(trx, userId, existing.repository, { categoryId: updates.categoryId });
+      const updateData: Record<string, unknown> = { updated_at: db.fn.now() };
+      if (updates.categoryId !== undefined) updateData.category_id = updates.categoryId;
+      if (updates.content !== undefined) updateData.content = updates.content;
+      if (updates.orderIndex !== undefined) updateData.order_index = updates.orderIndex;
+      if (updates.isCompleted !== undefined) updateData.is_completed = updates.isCompleted;
+      if (updates.linkedDraftId !== undefined) updateData.linked_draft_id = updates.linkedDraftId;
+      await trx<RepoTodoRecord>('repo_todos').where('todo_id', todoId).andWhere('user_id', userId).update(updateData);
+      const record = await trx<RepoTodoRecord>('repo_todos').where('todo_id', todoId).andWhere('user_id', userId).first();
+      logger.debug({ todoId }, 'Todo updated');
+      return record ? toTodoDomain(record) : null;
+    });
   } catch (error) {
-    logger.error({ error: (error as Error).message, todoId, updates }, 'Failed to update todo');
+    if (!(error instanceof RepoTodoValidationError)) logger.error({ error: (error as Error).message, todoId }, 'Failed to update todo');
     throw error;
   }
 }
@@ -169,8 +200,16 @@ export async function deleteTodo(todoId: string, userId: string): Promise<boolea
 
 /** Batch reorder todos (supports moving between categories). */
 export async function batchReorderTodos(userId: string, repository: string, items: BatchReorderItem[]): Promise<void> {
+  validateReorderItems(items);
   try {
     await db.transaction(async (trx) => {
+      const verified = new Set<string>();
+      for (const [index, item] of items.entries()) {
+        if (item.categoryId && !verified.has(item.categoryId)) {
+          await assertOwnedCategory(trx, userId, repository, { categoryId: item.categoryId, field: `items[${index}].categoryId` });
+          verified.add(item.categoryId);
+        }
+      }
       for (const item of items) {
         const updateData: Record<string, unknown> = { order_index: item.orderIndex, updated_at: db.fn.now() };
         if (item.categoryId !== undefined) updateData.category_id = item.categoryId;
@@ -179,7 +218,7 @@ export async function batchReorderTodos(userId: string, repository: string, item
     });
     logger.debug({ userId, repository, itemCount: items.length }, 'Todos reordered');
   } catch (error) {
-    logger.error({ error: (error as Error).message, userId, repository }, 'Failed to reorder todos');
+    if (!(error instanceof RepoTodoValidationError)) logger.error({ error: (error as Error).message, userId, repository }, 'Failed to reorder todos');
     throw error;
   }
 }

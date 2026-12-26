@@ -58,7 +58,9 @@ RUN cd packages/local-setup && npm run build
 RUN cd packages/core && npm run build
 
 # Build TypeScript (main app)
-RUN npm run build
+RUN npm run build \
+    && node scripts/link-root-build-workspace-dependencies.mjs \
+    && node scripts/check-root-build-workspace-dependencies.mjs
 
 # Create necessary directories. Worktrees are chowned for agent containers, so
 # Git must trust everything under ProPR's folders, also after a restart.

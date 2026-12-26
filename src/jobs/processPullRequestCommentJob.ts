@@ -1,3 +1,4 @@
+import { taskPageUrl } from './taskPageUrl.js';
 /* eslint-disable max-lines -- admission, execution, failure settlement and handoff ownership share one PR lease lifecycle */
 import { formatGitHubActor, formatTaskTerminalReason, taskRunExtensionRequest } from '@propr/shared';
 import { pluginCommandRequestText, pluginCommandRunExtensionBase } from './pluginCommandTask.js';
@@ -273,10 +274,6 @@ function checkTerminalStateAfterExecution(currentState: { state: string } | null
     }
 }
 
-function getWebUiUrl(): string {
-    return process.env.WEB_UI_URL || process.env.FRONTEND_URL || 'https://gitfix.dev';
-}
-
 async function handleSkippedPRValidation(params: ExecuteProcessingParams, reason: string | undefined): Promise<JobResult> {
     const { context: { pullRequestNumber, correlatedLogger }, taskId, stateManager } = params;
     if (reason === 'pull_request_closed') {
@@ -322,7 +319,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
     llm = job.data.ultrafixMeta?.fixModel ?? resolvedLlm;
     const octokit = state.octokit, baseBranch = state.repositoryWorkflowBaseBranch = prData!.data.base.ref;
     const policy = await resolveAttemptRepositoryWorkflow(job.data, baseBranch, () => prepareRepositoryWorkflow({ octokit, repoOwner, repoName, baseBranch, correlationId }));
-    const taskUrl = `${getWebUiUrl()}/tasks/${encodeURIComponent(taskId)}`;
+    const taskUrl = taskPageUrl(taskId);
     // A fix request with nothing selected ends before admission, so it never holds repository capacity.
     const allComments = omitWithdrawnCiReports(await fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber), validation.withdrawnCiIds);
     const { isFixMode, fixSelection, resolution, selectedReviewComments, reviewCommentsSection } = await prepareFixReviewFeedback({

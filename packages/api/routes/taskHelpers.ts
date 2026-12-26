@@ -10,6 +10,7 @@ import { loadAttentionTaskIds } from './dashboardWorkQueries.js';
 import { narrowToTaskPage, type TaskSelection } from './taskGrouping.js';
 import { applyAssigneeSelection, loadPageAssignees, resolveAssigneeSelection, selectsNothing, type AssigneeSelection } from './taskAssignees.js';
 import { whereRepositoryMatches } from './repositoryPredicate.js';
+import { taskSearchPredicate } from './taskSearch.js';
 
 export interface TaskQuery {
   db: Knex;
@@ -102,14 +103,7 @@ function applyRunSelection(db: Knex, query: Knex.QueryBuilder, filters: Selectio
   if (filters.attentionTaskIds) query.whereIn('t.task_id', filters.attentionTaskIds);
   if (filters.assignee) applyAssigneeSelection(db, query, filters.assignee);
   if (filters.states) query.whereIn('h.state', filters.states);
-  if (filters.search) {
-    const searchTerm = `%${filters.search}%`;
-    query.where(function() {
-      this.where('t.repository', 'like', searchTerm)
-        .orWhere(db.raw('CAST(t.issue_number AS TEXT)'), 'like', searchTerm)
-        .orWhere('t.initial_job_data', 'like', searchTerm);
-    });
-  }
+  if (filters.search) query.where(taskSearchPredicate(db, filters.search));
   if (filters.reviewStates) query.whereIn('h.state', filters.reviewStates);
 }
 

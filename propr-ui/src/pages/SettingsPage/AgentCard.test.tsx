@@ -64,7 +64,12 @@ describe('AgentCard', () => {
         configuredVersion: null, effectiveVersion: null,
       },
     });
+    expect(screen.getByText('Dot worker setup', { exact: true })).not.toBeVisible();
+    expect(screen.getByRole('status')).toHaveTextContent('Needs setup');
+    fireEvent.click(screen.getByRole('button', { name: 'Expand my-dot-worker configuration and models' }));
     expect(screen.getByText('Dot worker setup', { exact: true })).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse my-dot-worker configuration and models' }));
+    expect(screen.getByText('Dot worker setup', { exact: true })).not.toBeVisible();
     expect(screen.queryByTestId('agent-cli-version-status')).not.toBeInTheDocument();
   });
 
