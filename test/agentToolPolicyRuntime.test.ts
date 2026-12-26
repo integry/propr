@@ -361,14 +361,16 @@ describe('Codex project trust on the pinned CLI', { skip: skipUnlessPinned('code
             buffer += chunk;
             for (let end = buffer.indexOf('\n'); end >= 0; end = buffer.indexOf('\n')) {
                 const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
-                let message: { id?: number; result?: { model?: string }; error?: unknown };
+                let message: { id?: number; result?: { model?: string; approvalPolicy?: string }; error?: unknown };
                 try { message = JSON.parse(line); } catch { continue; }
                 if (message.id === 1) {
                     child.stdin.write(`${JSON.stringify({ method: 'initialized' })}\n`);
                     child.stdin.write(`${JSON.stringify({ id: 2, method: 'thread/start', params: { cwd: workspace, approvalPolicy: 'never', sandbox: 'danger-full-access', serviceName: 'propr' } })}\n`);
                 } else if (message.id === 2) {
                     clearTimeout(timer); child.kill();
-                    if (message.error) reject(new Error(JSON.stringify(message.error))); else resolve(message.result?.model);
+                    if (message.error) reject(new Error(JSON.stringify(message.error)));
+                    else if (message.result?.approvalPolicy !== 'never') reject(new Error('Codex did not honor unattended approval policy'));
+                    else resolve(message.result.model);
                 }
             }
         });
@@ -412,7 +414,7 @@ test('Codex entrypoint adds --trust to codex exec only when asked and the instal
     try {
         for (const uid of ['1000', '0']) {
             const run = (bin: string, env: Record<string, string>, ...args: string[]) => spawnSync('bash', ['-c', `set -e\n${block}\nprintf '%s\\n' "$@"`, 'entrypoint', ...args], {
-                env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, PROPR_EXTENSION_EXCLUSIVE_MCP: '0', PROPR_TEST_UID: uid, PROPR_TEST_SU_EXEC: 'ok', ...env }, encoding: 'utf8',
+                env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, PROPR_EXTENSION_EXCLUSIVE_MCP: '0', PROPR_CODEX_TRUST_WORKSPACE: '0', PROPR_TEST_UID: uid, PROPR_TEST_SU_EXEC: 'ok', ...env }, encoding: 'utf8',
             }).stdout.trim().split('\n');
             assert.equal(spawnSync('bash', ['-c', 'id -u'], { env: { ...process.env, PATH: `${current}:${process.env.PATH}`, PROPR_TEST_UID: uid }, encoding: 'utf8' }).stdout.trim(), uid);
             assert.deepEqual(run(current, { PROPR_CODEX_TRUST_WORKSPACE: '1' }, ...task), ['codex', 'exec', '--trust', '--ephemeral', '--json', '-'], `uid ${uid}`);

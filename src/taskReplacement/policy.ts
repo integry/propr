@@ -74,6 +74,8 @@ const NON_TRANSIENT_PROVIDER_PATTERNS = [
     /invalid username or token/i,
     /credentials/i,
     /aborted by user/i,
+    // agy may wrap permanent errors in a "connection" or "network" failure.
+    /\bAGY_ERROR\b.*(?:unknown model|invalid model|unsupported model|model (?:\S+ )?not found|x509:|certificate verification failed|failed to verify certificate)/i,
     // The direct agent at its per-agent ceiling: a capacity wait, not a provider failure.
     /waiting for agent capacity/i,
 ];

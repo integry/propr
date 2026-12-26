@@ -73,8 +73,8 @@ describe('agent version management', () => {
         assert.strictEqual(AGENT_DEFAULTS.opencode.npmPackage, '@opencode/cli');
         assert.strictEqual(AGENT_CLI_PACKAGES.opencode, '@opencode/cli');
         assert.deepStrictEqual(AGENT_CLI_TAGS.opencode, ['latest', 'beta', 'dev']);
-        assert.strictEqual(AGENT_DEFAULTS.opencode.defaultCliVersion, '2.6.6');
-        assert.strictEqual(AGENT_DEFAULT_VERSIONS.opencode, '2.6.6');
+        assert.strictEqual(AGENT_DEFAULTS.opencode.defaultCliVersion, '2.6.7');
+        assert.strictEqual(AGENT_DEFAULT_VERSIONS.opencode, '2.6.7');
         assert.strictEqual(AGENT_IMAGE_NAME, 'propr/agent');
         assert.strictEqual(DEFAULT_AGENT_DOCKER_IMAGES.opencode, 'propr/agent:latest');
     });
@@ -104,8 +104,8 @@ describe('agent version management', () => {
         assert.ok((AGENT_TYPES as readonly string[]).includes('pi'));
         assert.strictEqual(AGENT_CLI_PACKAGES.pi, '@earendil-works/pi-coding-agent');
         assert.deepStrictEqual(AGENT_CLI_TAGS.pi, ['latest']);
-        assert.strictEqual(AGENT_DEFAULT_VERSIONS.pi, '1.11.0');
-        assert.strictEqual(getDefaultAgentCliVersionMatrix().pi, '1.11.0');
+        assert.strictEqual(AGENT_DEFAULT_VERSIONS.pi, '1.12.0');
+        assert.strictEqual(getDefaultAgentCliVersionMatrix().pi, '1.12.0');
     });
 
     test('resolves Pi versions against the scoped npm package', async () => {
@@ -114,25 +114,25 @@ describe('agent version management', () => {
             fetchedUrls.push(input.toString());
             return new Response(JSON.stringify({
                 name: '@earendil-works/pi-coding-agent',
-                'dist-tags': { latest: '1.11.1' },
+                'dist-tags': { latest: '1.12.0' },
                 versions: {
                     '1.11.0': { name: '@earendil-works/pi-coding-agent', version: '1.11.0' },
-                    '1.11.1': { name: '@earendil-works/pi-coding-agent', version: '1.11.1' }
+                    '1.12.0': { name: '@earendil-works/pi-coding-agent', version: '1.12.0' }
                 },
-                time: { '1.11.0': '2026-12-21T00:00:00.000Z', '1.11.1': '2026-12-24T00:00:00.000Z' }
+                time: { '1.11.0': '2026-12-21T00:00:00.000Z', '1.12.0': '2026-12-25T00:00:00.000Z' }
             }), { status: 200, headers: { 'content-type': 'application/json' } });
         }) as typeof fetch;
 
-        assert.strictEqual(await resolveVersion('pi', 'default'), '1.11.0');
-        assert.strictEqual(await resolveVersion('pi', 'tag', 'latest'), '1.11.1');
+        assert.strictEqual(await resolveVersion('pi', 'default'), '1.12.0');
+        assert.strictEqual(await resolveVersion('pi', 'tag', 'latest'), '1.12.0');
         assert.strictEqual(await resolveVersion('pi', 'specific', '1.11.0'), '1.11.0');
         assert.ok(fetchedUrls.length > 0);
         for (const url of fetchedUrls) assert.match(url, /\/@earendil-works%2Fpi-coding-agent$/);
 
         const available = await getAvailableVersions('pi');
         assert.strictEqual(available.packageName, '@earendil-works/pi-coding-agent');
-        assert.strictEqual(available.defaultVersion, '1.11.0');
-        assert.deepStrictEqual(available.availableTags, [{ tag: 'latest', version: '1.11.1' }]);
+        assert.strictEqual(available.defaultVersion, '1.12.0');
+        assert.deepStrictEqual(available.availableTags, [{ tag: 'latest', version: '1.12.0' }]);
     });
 
     test('the Pi CLI version is part of the unified bundle image tag', () => {
@@ -346,13 +346,13 @@ describe('agent version management', () => {
     test('returns OpenCode package tags and default version metadata', async () => {
         globalThis.fetch = (async () => new Response(JSON.stringify({
             name: '@opencode/cli',
-            'dist-tags': { latest: '2.6.6', beta: '0.0.0-beta-19507', dev: '0.0.0-dev-1359' },
+            'dist-tags': { latest: '2.6.7', beta: '0.0.0-beta-19507', dev: '0.0.0-dev-1359' },
             versions: {
-                '2.6.6': { name: '@opencode/cli', version: '2.6.6' },
+                '2.6.7': { name: '@opencode/cli', version: '2.6.7' },
                 '2.5.1': { name: '@opencode/cli', version: '2.5.1' }
             },
             time: {
-                '2.6.6': '2026-12-20T07:25:43.390Z',
+                '2.6.7': '2026-12-20T07:25:43.390Z',
                 '2.5.1': '2026-06-25T00:00:00.000Z'
             }
         }), {
@@ -364,9 +364,9 @@ describe('agent version management', () => {
 
         assert.strictEqual(metadata.agentType, 'opencode');
         assert.strictEqual(metadata.packageName, '@opencode/cli');
-        assert.strictEqual(metadata.defaultVersion, '2.6.6');
+        assert.strictEqual(metadata.defaultVersion, '2.6.7');
         assert.deepStrictEqual(metadata.availableTags, [
-            { tag: 'latest', version: '2.6.6' },
+            { tag: 'latest', version: '2.6.7' },
             { tag: 'beta', version: '0.0.0-beta-19507' },
             { tag: 'dev', version: '0.0.0-dev-1359' }
         ]);

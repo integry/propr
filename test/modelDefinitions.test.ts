@@ -323,7 +323,7 @@ test('GPT-6.3 Astra is the preferred Codex default', () => {
     assert.strictEqual(MODEL_INFO_MAP['gpt-6.3-astra']?.shortAlias, 'astra');
     assert.strictEqual(MODEL_INFO_MAP['gpt-6.3-astra']?.openRouterId, 'openai/gpt-6.3-astra');
     assert.strictEqual(MODEL_INFO_MAP['gpt-6.3-astra']?.minAgentVersion, '0.177.0');
-    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.179.0');
+    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.180.0');
 });
 
 test('GPT-6.2 Astra stays selectable as a legacy Codex model under its versioned alias and label', () => {
@@ -377,7 +377,7 @@ test('Pi Claude Opus/Sonnet 5.6 lead the Pi catalog; Pi Opus/Sonnet 5.5 stay as 
 });
 
 test('Pi CLI defaults agree and support every catalog model', () => {
-    assert.strictEqual(AGENT_DEFAULTS.pi.defaultCliVersion, '1.11.0');
+    assert.strictEqual(AGENT_DEFAULTS.pi.defaultCliVersion, '1.12.0');
     assert.strictEqual(AGENT_DEFAULTS.pi.defaultCliVersion, AGENT_DEFAULT_VERSIONS.pi);
     for (const { id, minAgentVersion } of PI_MODELS) {
         if (!minAgentVersion) continue;
@@ -412,7 +412,7 @@ test('Claude Code CLI default supports every catalog model', () => {
 });
 
 test('Codex CLI defaults agree and support every catalog model', () => {
-    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.179.0');
+    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.180.0');
     assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, AGENT_DEFAULT_VERSIONS.codex);
     for (const { id, minAgentVersion } of CODEX_MODELS) {
         if (!minAgentVersion) continue;
@@ -634,8 +634,8 @@ test('Vibe GLM models share defaults, names, labels, limits, and runtime version
         assert.strictEqual(MODEL_INFO_MAP[id].minAgentVersion, '2.25.8');
     }
     assert.strictEqual(AGENT_DEFAULTS.vibe.defaultModels[0], 'mistral-medium-3.5');
-    assert.strictEqual(AGENT_DEFAULTS.vibe.defaultCliVersion, '3.2.7');
-    assert.strictEqual(AGENT_DEFAULT_VERSIONS.vibe, '3.2.7');
+    assert.strictEqual(AGENT_DEFAULTS.vibe.defaultCliVersion, '3.2.9');
+    assert.strictEqual(AGENT_DEFAULT_VERSIONS.vibe, '3.2.9');
 });
 
 test('Antigravity offers one model entry with separate supported reasoning choices', () => {
