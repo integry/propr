@@ -114,10 +114,13 @@ test('adjusts the review context budget with the keyboard and saves the percenta
   await expect(page.locator('output#pr_review_context_budget_output')).toHaveText('80%');
   await expect(page.getByTestId('review-context-budget-allowance')).toContainText('≈ 758K tokens');
   await expect.poll(() => saved.at(-1)?.pr_review_context_budget_percent).toBe(80);
-  expect(saved.every(update => update.pr_review_max_context_tokens === 0)).toBe(true);
+  // A budget edit must no longer resend the untouched absolute cap (or
+  // any other setting). The fixture merges these patches just like the API.
+  for (const update of saved) expect(Object.keys(update)).toEqual(['pr_review_context_budget_percent']);
 
   await page.reload();
   await expect(page.getByRole('slider', { name: 'Review context budget' })).toHaveValue('80');
+  await expect(page.getByRole('note')).toHaveCount(0);
 });
 
 test('explains and explicitly removes a retained legacy token cap', async ({ page }) => {
@@ -129,8 +132,22 @@ test('explains and explicitly removes a retained legacy token cap', async ({ pag
   await expect(page.getByTestId('review-context-budget-allowance')).toContainText('(legacy cap)');
   await capture(page, 'review-context-budget-legacy-cap');
 
+  const slider = page.getByRole('slider', { name: 'Review context budget' });
+  await slider.focus();
+  await page.keyboard.press('ArrowLeft');
+  await expect.poll(() => saved.at(-1)).toEqual({ pr_review_context_budget_percent: 90 });
+  // Changing the percentage must preserve a nonzero cap, not silently
+  // remove or resubmit it. Verify the persisted values after reloading.
+  await page.reload();
+  await expect(slider).toHaveValue('90');
+  await expect(page.getByRole('note')).toContainText('A legacy absolute cap of 120,000 tokens is still in effect.');
+  await expect(page.getByTestId('review-context-budget-allowance')).toContainText('(legacy cap)');
+
   await page.getByRole('button', { name: 'Remove legacy cap' }).click();
-  await expect.poll(() => saved.at(-1)?.pr_review_max_context_tokens).toBe(0);
+  await expect.poll(() => saved.at(-1)).toEqual({ pr_review_max_context_tokens: 0 });
+  await expect(page.getByRole('note')).toHaveCount(0);
+  await page.reload();
+  await expect(slider).toHaveValue('90');
   await expect(page.getByRole('note')).toHaveCount(0);
 });
 

@@ -1,3 +1,4 @@
+import { validateModelSetting, type ReadStoredModelSetting } from './configModelSetting.js';
 import { db } from '@propr/core';
 import * as configManager from '@propr/core';
 import { extractSettingSaves, ConfigRouteError, buildMergedSettings, stripSpecializedSettings, loadPersistedSettingsRecord, type ConfigLockContext, type SettingSaveName } from './configHelpers.js';
@@ -81,6 +82,7 @@ export async function tokenOutlierSettingsResponse(configStore: typeof configMan
 }
 
 interface SettingsStore {
+  getConfig?: typeof configManager.getConfig;
   handleSettingsSaveSideEffects: typeof configManager.handleSettingsSaveSideEffects;
   loadSettings: typeof configManager.loadSettings;
   loadSettingsRecord?: () => Promise<Record<string, unknown>>;
@@ -211,7 +213,7 @@ function isPlainSettingsObject(value: unknown): value is Record<string, unknown>
   return prototype === Object.prototype || prototype === null;
 }
 
-async function normalizePrReviewContextSettings(settings: Record<string, unknown>): Promise<Record<string, unknown>> {
+async function normalizePrReviewContextSettings(settings: Record<string, unknown>, readStored: ReadStoredModelSetting): Promise<Record<string, unknown>> {
   if ('max_provider_replacements' in settings) {
     const value = settings.max_provider_replacements;
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > MAX_PROVIDER_REPLACEMENTS_LIMIT) {
@@ -224,20 +226,11 @@ async function normalizePrReviewContextSettings(settings: Record<string, unknown
 
   let normalized = settings;
   if ('pr_review_context_model' in settings) {
-    if (typeof settings.pr_review_context_model !== 'string') {
-      throw new ConfigRouteError(400, { error: 'pr_review_context_model must be a string' });
-    }
-    const model = settings.pr_review_context_model.trim();
-    if (model === '' && settings.pr_review_context_model.length > 0) {
-      throw new ConfigRouteError(400, { error: 'pr_review_context_model must not be whitespace-only; use an empty string to clear' });
-    }
-    const validation = await configManager.validatePrReviewModelValue(model);
-    if (!validation.valid) {
-      throw new ConfigRouteError(400, {
-        error: validation.error?.replaceAll('pr_review_model', 'pr_review_context_model'),
-      });
-    }
-    normalized = { ...settings, pr_review_context_model: model };
+    const checked = await validateModelSetting('pr_review_context_model', settings.pr_review_context_model, readStored);
+    if ('error' in checked) throw new ConfigRouteError(400, { error: checked.error });
+    normalized = { ...settings };
+    if ('unchanged' in checked) delete normalized.pr_review_context_model;
+    else normalized.pr_review_context_model = checked.value;
   }
 
   if ('pr_review_max_context_tokens' in settings && !isValidLegacyReviewMaxContextTokens(settings.pr_review_max_context_tokens)) {
@@ -266,7 +259,7 @@ async function saveNormalizedSettingsWithRollback({
   configStore = configManager,
   database = db,
   lock
-}: SaveSettingsRequest): Promise<SaveResponse> {
+}: SaveSettingsRequest, readStored: ReadStoredModelSetting): Promise<SaveResponse> {
   const {
     auto_followup_score_threshold,
     clean_branch_update_mode,
@@ -352,9 +345,12 @@ async function saveNormalizedSettingsWithRollback({
     agent_network_allow,
     agent_network_ignore_repository_allow,
     ...tokenOutlierFields
-  });
+  }, readStored);
 
   if (extracted.error) return { status: 400, body: { error: extracted.error } };
+  if (!Object.keys(otherSettings).length && !extracted.saves.length) {
+    return { status: 200, body: { success: true, settings: {}, noop: true } };
+  }
 
   try {
     await persistSettingsAtomically({
@@ -412,8 +408,14 @@ export async function saveSettingsWithRollback(request: SaveSettingsRequest): Pr
   }
 
   try {
-    const settings = await normalizePrReviewContextSettings(request.settings);
-    return await saveNormalizedSettingsWithRollback({ ...request, settings });
+    const store = request.configStore ?? configManager;
+    const readStored: ReadStoredModelSetting = async key => ({
+      value: key === 'pr_review_context_model' ? (await loadPersistedSettingsRecord(store))[key]
+        : await store.getConfig?.(key, undefined, { fresh: true }),
+      explicitListEdit: Object.keys(request.settings).length === 1,
+    });
+    const settings = await normalizePrReviewContextSettings(request.settings, readStored);
+    return await saveNormalizedSettingsWithRollback({ ...request, settings }, readStored);
   } catch (error) {
     if (error instanceof ConfigRouteError) return { status: error.status, body: error.body };
     throw error;

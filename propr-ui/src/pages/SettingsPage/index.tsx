@@ -45,7 +45,7 @@ const AdminSettingsPage: React.FC = () => {
     isReindexing,
     agentTankSettings,
     agentTankAvailable, agentTankUnavailableReason, agentTankCheckingStatus,
-    setSettings,
+    setSettings, setSettingDraft,
     setPrLabel,
     setNewWhitelistItem,
     setNewPrimaryLabel,
@@ -90,7 +90,7 @@ const AdminSettingsPage: React.FC = () => {
     } else {
       value = event.target.value;
     }
-    setSettings(previous => ({ ...previous, [settingName]: value }));
+    setSettingDraft(settingName, value);
   };
 
   if (loading) {
@@ -129,10 +129,10 @@ const AdminSettingsPage: React.FC = () => {
           agents={agents}
           catalogAgents={catalogAgents}
           onSettingChange={handleModelSelectionChange}
-          onReviewPromptChange={(event) => setSettings(previous => ({ ...previous, pr_review_prompt: event.target.value }))}
+          onReviewPromptChange={(event) => setSettingDraft('pr_review_prompt', event.target.value)}
           onReviewPromptBlur={triggerSettingsSave}
           onReviewContextEnabledChange={handleReviewContextEnabledChange}
-          onReviewContextBudgetPercentChange={(percent) => setSettings(previous => ({ ...previous, pr_review_context_budget_percent: percent }))}
+          onReviewContextBudgetPercentChange={(percent) => setSettingDraft('pr_review_context_budget_percent', percent)}
           onReviewContextBudgetPercentCommit={handleReviewContextBudgetPercentCommit}
           onRemoveLegacyReviewCap={handleRemoveLegacyReviewCap}
           onSummarizationModelChange={handleSummarizationModelChange}
@@ -311,7 +311,6 @@ const AdminSettingsPage: React.FC = () => {
         <AgentTankSection
           settings={agentTankSettings}
           onChange={handleAgentTankChange}
-          onBlur={triggerSettingsSave}
           isAvailable={agentTankAvailable} unavailableReason={agentTankUnavailableReason} isCheckingStatus={agentTankCheckingStatus}
         />
       )

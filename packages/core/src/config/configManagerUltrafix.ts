@@ -12,7 +12,7 @@ import {
 
 // --- PR Review Model ---
 
-export async function loadPrReviewModel(): Promise<string> {
+export async function loadPrReviewModel(options: { includeUnavailable?: boolean } = {}): Promise<string> {
     const model = await getConfig<string>('pr_review_model', '');
     if (typeof model !== 'string') {
         logger.warn({ stored_value: model }, 'Invalid pr_review_model in DB, using default');
@@ -22,6 +22,10 @@ export async function loadPrReviewModel(): Promise<string> {
         try {
             const result = await validatePrReviewModelValue(model);
             if (!result.valid) {
+                // Editors must show the configured selection so a later form
+                // echo cannot silently replace a retired model with default.
+                // Execution callers keep the existing safe fallback.
+                if (options.includeUnavailable && result.unavailableModel) return model;
                 logger.warn({ stored_value: model, reason: result.error }, 'Stored pr_review_model is no longer valid, using default');
                 return '';
             }

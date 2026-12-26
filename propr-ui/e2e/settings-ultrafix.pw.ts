@@ -57,3 +57,31 @@ test('ultrafix validation defaults to on_stall and saves another mode', async ({
   await page.reload();
   await expect(section.getByLabel('Validation before fixes')).toHaveValue('static');
 });
+
+
+// A retired model from an earlier catalog must remain configured until the
+// operator chooses to remove/replace it; unrelated controls never resubmit it.
+test('changing the implementation agent patches only that field despite a retired escalation model', async ({ page }) => {
+  const staleModel = 'claude:claude-fable-5-2';
+  await installSettingsFixture(page, {
+    ultrafix_escalation_enabled: true,
+    ultrafix_escalation_models: [staleModel, 'codex:gpt-6-astra'],
+  });
+  await page.goto('/settings?tab=models');
+  const agent = page.getByLabel('Default implementation agent');
+  await expect(agent).toHaveValue('claude');
+  const save = page.waitForRequest(request => request.url().endsWith('/api/config/settings') && request.method() === 'POST');
+  await agent.selectOption('codex');
+  expect((await save).postDataJSON().settings).toEqual({ default_agent_alias: 'codex' });
+  await expect(page.getByRole('status').filter({ hasText: 'All changes saved' })).toBeVisible();
+  await page.goto('/settings?tab=ultrafix');
+  const model = page.getByLabel('Escalation model 1', { exact: true });
+  await expect(model).toHaveValue(staleModel);
+  await expect(model.locator('option:checked')).toContainText('unavailable');
+  const repair = page.waitForRequest(request => request.url().endsWith('/api/config/settings') && request.method() === 'POST');
+  await page.getByRole('button', { name: 'Remove escalation model 1' }).click();
+  expect((await repair).postDataJSON().settings).toEqual({ ultrafix_escalation_models: ['codex:gpt-6-astra'] });
+  await expect(page.getByRole('status').filter({ hasText: 'All changes saved' })).toBeVisible();
+  await page.reload();
+  await expect(model).toHaveValue('codex:gpt-6-astra');
+});
