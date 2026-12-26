@@ -28,7 +28,7 @@ function FeedMedia({ event, preview, historical }: {
   const [playing, setPlaying] = useState(false);
   if (unavailable) return null;
   return (
-    <figure className="mt-3 overflow-hidden rounded-lg border border-hairline bg-slate-50">
+    <figure aria-label="Published visual previews" className="mt-3 overflow-hidden rounded-lg border border-hairline bg-slate-50">
       {preview.type === 'image'
         ? <PreviewImage preview={preview} className="block max-h-80 w-full bg-slate-50 object-contain" onUnavailable={() => setUnavailable(true)} />
         : playing

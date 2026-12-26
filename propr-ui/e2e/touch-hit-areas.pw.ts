@@ -117,11 +117,11 @@ test('Studio: issue links and the execution mode', async ({ browser }) => {
   await context.close();
 });
 
-test('Inbox: pull request reference links', async ({ browser }) => {
+test('Feed: pull request reference links', async ({ browser }) => {
   const { context, page } = await touchContext(browser);
   await stubInbox(page);
   await page.goto('/inbox');
-  await expectTappable(page.getByRole('link', { name: /PR #77 on GitHub/ }), 'Inbox PR link');
+  await expectTappable(page.getByRole('link', { name: /PR #77 on GitHub/ }), 'Feed PR link');
   await capture(page, 'touch-inbox-390');
   await context.close();
 });

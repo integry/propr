@@ -27,7 +27,7 @@ function FeedReference({ event, onOpen }: { event: Notification; onOpen: (id: st
   const prUrl = notificationPullRequestUrl(event);
   if (!reference) return null;
   return prUrl
-    ? <a href={prUrl} target="_blank" rel="noopener noreferrer" onClick={() => onOpen(event.id)} aria-label={`${reference.label} on GitHub`} className="rounded-sm hover:underline focus-visible:outline-teal-500"><ReferenceChip title={reference.title}>{reference.label}</ReferenceChip></a>
+    ? <a href={prUrl} target="_blank" rel="noopener noreferrer" onClick={() => onOpen(event.id)} aria-label={`${reference.label} on GitHub`} className="inline-flex flex-none items-center justify-center rounded-sm hover:underline focus-visible:outline-teal-500 touch:min-h-8 touch:min-w-8"><ReferenceChip title={reference.title}>{reference.label}</ReferenceChip></a>
     : <ReferenceChip title={reference.title}>{reference.label}</ReferenceChip>;
 }
 
