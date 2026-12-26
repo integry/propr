@@ -1,3 +1,5 @@
+import { buildAdminInput } from '../services/repositoryImageBuildSchemas.js';
+import { assertBuildReceiptAcceptance, cancelImageBuild, listImageBuild, queueImageBuild, readImageBuildReceipt } from '../services/repositoryImageBuildQueue.js';
 import { artifactDecisionInput } from '../openapi/routeDocsImageArtifact.js';
 import { assertApprovedArtifactSource, readArtifactTrust, verifyArtifactReceipt, verifyArtifactObjectProof } from '../services/repositoryImageArtifactReceipt.js';
 import { isTrustedApprovalOrigin } from '../authApprovalOrigin.js';
@@ -54,19 +56,19 @@ function fail(res: Response, error: unknown) {
   return res.status(503).json({ error: 'Repository image source verification is unavailable.' });
 }
 export function createRepositoryImageSourceRoutes({
-  frontendUrl = process.env.FRONTEND_URL, database = db, inspect = inspectImageSource, proveAccess = proveImageSourceAccess, loadArtifactTrust = readArtifactTrust,
+  frontendUrl = process.env.FRONTEND_URL, database = db, inspect = inspectImageSource, proveAccess = proveImageSourceAccess, loadArtifactTrust = readArtifactTrust, buildNow = Date.now,
 } = {}) {
   function origin(req: Request) {
     if ((req.method === 'POST' || req.get('origin') !== undefined) && !isTrustedApprovalOrigin(req.get('origin'), frontendUrl)) {
       throw new ImageSourceError(403, 'Use the configured ProPR frontend origin.');
     }
   }
-  async function discover(req: Request, id: string) {
+  async function discover(req: Request, id: string, capture?: (bytes: Buffer) => void) {
     const monitor = await monitored(database, id);
     const userIdentity = await proveAccess(req, monitor.name);
     let source: Candidate;
     try {
-      source = await inspect(monitor, userIdentity);
+      source = await inspect(monitor, userIdentity, undefined, capture);
     } catch (error) {
       // Even absence/error details must not disclose a repo after user authorization changed.
       if (!sameImageRepository(userIdentity, await proveAccess(req, monitor.name))) throw new ImageSourceError(403, 'Exact repository read access could not be verified.');
@@ -91,6 +93,53 @@ export function createRepositoryImageSourceRoutes({
     return actor;
   }
   return {
+    async readBuildRequest(req: Request, res: Response) {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        origin(req);
+        const id = entryId(req);
+        const build = await database.transaction(async tx => { await requireActor(req, tx); return listImageBuild(tx, id, buildNow()); });
+        res.json({ build });
+      } catch (e) { fail(res, e); }
+    },
+    async readBuildReceipt(req: Request, res: Response) {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        origin(req);
+        await requireActor(req, database);
+        const id = entryId(req);
+        const buildId = req.params.buildId;
+        if (typeof buildId !== 'string' || !/^[0-9a-f-]{36}$/.test(buildId)) throw new ImageSourceError(400, 'Invalid build ID.');
+        const preview = await discover(req, id);
+        const receipt = await database.transaction(async tx => {
+          await confirm(tx, req, id, preview);
+          return readImageBuildReceipt(tx, { monitoredId: id, buildId, source: preview.source, trust: loadArtifactTrust() });
+        });
+        res.json({ receipt, authorizesBuildOrLaunch: false });
+      } catch (e) { fail(res, e); }
+    },
+    async decideBuildRequest(req: Request, res: Response) {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        origin(req);
+        await requireActor(req, database);
+        const id = entryId(req);
+        const input = buildAdminInput.safeParse(req.body);
+        if (!req.is('application/json') || !input.success) throw new ImageSourceError(400, 'Invalid build request.');
+        const command = input.data;
+        let recipe: Buffer | undefined;
+        if (command.action === 'queue' && !loadArtifactTrust()) throw new ImageSourceError(503, 'Trusted repository image controller unavailable.');
+        const preview = command.action === 'queue' ? await discover(req, id, bytes => { recipe = bytes; }) : undefined;
+        const build = await database.transaction(async tx => {
+          const actor = await confirm(tx, req, id, preview);
+          if (command.action === 'cancel') return cancelImageBuild(tx, id, command.buildId, buildNow());
+          if (!preview || !recipe || preview.source.sourceKey !== command.sourceKey) throw new ImageSourceError(409, 'Reviewed source changed.');
+          return queueImageBuild(tx, { monitor: preview.monitor, actor, source: preview.source, recipe, sourceGeneration: command.sourceGeneration,
+            artifactGeneration: command.artifactGeneration, config: loadArtifactTrust(), now: buildNow() });
+        });
+        res.json({ build });
+      } catch (e) { fail(res, e); }
+    },
     async readArtifactDecision(req: Request, res: Response) {
       res.setHeader('Cache-Control', 'no-store');
       try {
@@ -130,7 +179,10 @@ export function createRepositoryImageSourceRoutes({
             if (!preview || approved?.action !== 'approve' || !approved.provenance) throw new ImageSourceError(409, 'No current source approval.');
             assertApprovedArtifactSource(command.receipt.payload, JSON.parse(approved.provenance) as Candidate,
               preview.source, { source: approved.generation, artifact: command.expectedGeneration });
-            provenance = { receipt: JSON.stringify(command.receipt), controller_key_fingerprint: fingerprint, source_generation: approved.generation };
+            await assertBuildReceiptAcceptance(tx, { monitoredId: id, buildId: command.buildId, source: preview.source,
+              trust: loadArtifactTrust(), receipt: command.receipt });
+            provenance = { receipt: JSON.stringify(command.receipt), controller_key_fingerprint: fingerprint,
+              source_generation: approved.generation, controller_build_id: command.buildId ?? null };
           }
           const inserted = await tx(artifactLedger).insert({ monitored_id: id, generation: command.expectedGeneration + 1,
             actor_id: actor, action: command.action, ...provenance }).onConflict(['monitored_id', 'generation']).ignore().returning('generation');

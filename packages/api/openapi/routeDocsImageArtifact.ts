@@ -6,7 +6,7 @@ import { signedArtifactReceiptSchema, artifactProofSchema } from '../services/re
 const manifest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 export const artifactDecisionInput = component('RepositoryImageArtifactDecisionInput', z.discriminatedUnion('action', [
   z.object({ action: z.literal('accept'), expectedGeneration: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER - 1),
-    outputManifestDigest: manifest, outputImageId: manifest, receipt: signedArtifactReceiptSchema, proof: artifactProofSchema }).strict(),
+    outputManifestDigest: manifest, outputImageId: manifest, buildId: z.uuid().optional().describe('Required for a monitored entry with any controller handoff history.'), receipt: signedArtifactReceiptSchema, proof: artifactProofSchema }).strict(),
   z.object({ action: z.literal('revoke'), expectedGeneration: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER - 1) }).strict(),
 ]));
 const state = component('RepositoryImageArtifactDecision', z.object({
@@ -16,7 +16,7 @@ const state = component('RepositoryImageArtifactDecision', z.object({
 }));
 const common = {
   tags: ['Agents'], pathParams: { id: 'Exact monitored repository entry ID.' },
-  description: 'Requires a durable instance administrator browser session. Accepts only independently signed controller receipts under the operator-pinned trust policy; does not establish image availability or enable an image to run.',
+  description: 'Requires a durable instance administrator browser session. Accepts only independently signed controller receipts under the operator-pinned trust policy; does not establish image availability or enable an image to run. Once a monitored entry has queued controller work, only its exact completed current build receipt is admissible; no pre-prepared fallback.',
 };
 export const IMAGE_ARTIFACT_ROUTE_DOCS: Readonly<Record<string, RouteDoc>> = {
   'GET /api/agent-runtime/repository-image-sources/:id/artifact-decision': { ...common,
