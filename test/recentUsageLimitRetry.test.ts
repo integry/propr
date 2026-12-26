@@ -158,11 +158,15 @@ async function handlePoolFailure(error: Error) {
 
 test('mixed Codex quota and Claude authentication failure reports both physical reasons and fails without a usage retry', async () => {
     const secret = 'sk-ant-' + 'A'.repeat(40);
-    const error = await exhaustedPool([{ error: codexLimitText }, new Error(`${authFailure}; ANTHROPIC_API_KEY=${secret}; https://fixture-user:synthetic-secret@example.invalid/`)]);
+    const colored = 'sk-ant-' + '\u001b[31m' + 'B'.repeat(40) + '\u001b[0m';
+    const normalizedColored = 'sk-ant-' + 'B'.repeat(40);
+    const error = await exhaustedPool([{ error: codexLimitText }, new Error(`${authFailure}; ANTHROPIC_API_KEY=${secret}; ANTHROPIC_API_KEY=${colored}; https://fixture-user:synthetic-secret@example.invalid/`)]);
     assert.match(error.message, /custom-primary:gpt-5-mini .*hit your usage limit/);
     assert.match(error.message, /custom-secondary:claude-opus-4-6 .*OAuth session expired/);
     assert.ok(!JSON.stringify(error).includes(secret));
     assert.ok(!error.message.includes(secret));
+    assert.ok(!error.message.includes(normalizedColored));
+    assert.ok(!JSON.stringify(error).includes(normalizedColored));
     assert.ok(!error.message.includes('synthetic-secret'));
     assert.equal(error.diagnostics[0].usageLimit?.provider, 'codex');
     assert.equal(error.diagnostics[1].usageLimit, undefined);
@@ -179,6 +183,7 @@ test('mixed Codex quota and Claude authentication failure reports both physical 
     assert.equal(result.comments[0].endpoint.startsWith('PATCH'), true);
     assert.match(result.comments[0].body, /OAuth session expired/);
     assert.ok(!result.comments[0].body.includes(secret));
+    assert.ok(!result.comments[0].body.includes(normalizedColored));
     assert.doesNotMatch(result.comments[0].body, /Processing Delayed/);
 });
 

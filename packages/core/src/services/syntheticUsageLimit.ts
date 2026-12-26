@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from 'node:util';
 import { AGENT_DISPLAY, agentFailureLine, type AgentType } from '@propr/shared';
 import { parseResetTimeDetails } from '../utils/scheduling.js';
 import { redactSecrets } from '../utils/secretRedaction.js';
@@ -45,7 +46,7 @@ interface PhysicalFailure {
 
 function actualFailureLine(value: PhysicalFailure): string {
   const raw = typeof value.error === 'string' ? value.error : typeof value.message === 'string' ? value.message : '';
-  return raw.length <= 4096 && !/[\r\n]/.test(raw) ? raw.trim().replace(/^error: /i, '') : '';
+  return raw.length <= 4096 && !/[\r\n]/.test(raw) ? stripVTControlCharacters(raw).trim().replace(/^error: /i, '') : '';
 }
 
 function isPhysicalUsageLimit(value: PhysicalFailure, line: string): boolean {
@@ -86,12 +87,17 @@ function explicitCodexReset(line: string): number | undefined {
   return date.getUTCDate() === dayNumber ? validReset(date.getTime() / 1000) : undefined;
 }
 
+function redactFailureText(raw: string): string {
+  // Strip terminal formatting before redaction so a token split by ANSI/OSC
+  // sequences cannot become a visible secret later. Do not truncate first.
+  return redactSecrets(stripVTControlCharacters(raw)).replace(/\b(?:https?|ssh):\/\/[^/\s@]+@/gi, match => match.slice(0, match.indexOf('://') + 3) + '[REDACTED]@');
+}
+
 /** The detail is safe to copy to another attempt/task notice, without retaining its raw error object. */
 export function safeMemberFailureReason(failure: unknown): string {
   const value = failure as { error?: unknown; message?: unknown } | null;
   const raw = typeof value?.error === 'string' ? value.error : typeof value?.message === 'string' ? value.message : 'Physical agent execution failed';
-  const redacted = redactSecrets(raw).replace(/\b(?:https?|ssh):\/\/[^/\s@]+@/gi, match => match.slice(0, match.indexOf('://') + 3) + '[REDACTED]@');
-  const line = agentFailureLine(redacted).replaceAll('`', "'");
+  const line = agentFailureLine(redactFailureText(raw)).replaceAll('`', "'");
   return /<!doctype html|<html\b/i.test(line) ? 'Provider returned an HTML error; see restricted logs' : line || 'Physical agent execution failed';
 }
 
@@ -111,7 +117,7 @@ export function usageLimitProviderLabel(error: Pick<UsageLimitRetry, 'providers'
 export function directUsageLimitRetry(error: unknown, allowLegacyMessage = false): UsageLimitRetry | undefined {
   const value = error as (Error & { resetTimestamp?: unknown; minimumRetryDelayMs?: unknown; rawErrorMessage?: unknown }) | null;
   if (!value || typeof value.message !== 'string' || value.name === 'SyntheticPoolExhaustedError' || isSyntheticPoolFailureMessage(value.message)) return undefined;
-  const directLine = value.message.trim().replace(/^(?:Agent execution failed|Task failed|Error): /i, '');
+  const directLine = stripVTControlCharacters(value.message).trim().replace(/^(?:Agent execution failed|Task failed|Error): /i, '');
   const legacy = allowLegacyMessage && directLine.length <= 4096 && !/[\r\n]/.test(directLine) && !CONTRADICTORY_FAILURE.test(directLine)
     && (KNOWN_LIMIT_LINE.test(directLine) || /^usage limit[.!]?$/i.test(directLine));
   if (value.name !== 'UsageLimitError' && !legacy) return undefined;
@@ -120,7 +126,7 @@ export function directUsageLimitRetry(error: unknown, allowLegacyMessage = false
   return { name: 'UsageLimitError', message: value.message,
     resetTimestamp: validReset(value.resetTimestamp), minimumRetryDelayMs: validMinimumDelay(value.minimumRetryDelayMs),
     ...(provider && { providers: [provider] }),
-    ...(typeof value.rawErrorMessage === 'string' && { rawErrorMessage: redactSecrets(value.rawErrorMessage) }),
+    ...(typeof value.rawErrorMessage === 'string' && { rawErrorMessage: redactFailureText(value.rawErrorMessage) }),
   };
 }
 
