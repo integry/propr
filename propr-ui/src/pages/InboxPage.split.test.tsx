@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { notificationSchema, type ActivityUpdatePayload, type Notification } from '@propr/shared';
 import { ToastProvider } from '../components/ui/Toast';
 import InboxPage from './InboxPage';
+vi.mock('./Feed/useFeedAttention', () => ({ useFeedAttention: () => ({ states: new Map(), checking: false, unavailable: 0 }) }));
 import { dismissNotification, listNotifications, markNotificationRead } from '../api/notificationApi';
 import { getFileChanges } from '../api/fileChangesApi';
 import { getTaskHistory, getTasks, postTaskFollowup } from '../api/proprApi';
@@ -573,11 +574,10 @@ describe('Inbox triage console', () => {
     vi.mocked(listNotifications).mockImplementation(async ({ cursor } = {}) => (cursor
       ? { notifications: [], unreadCount: 0, nextCursor: `${cursor}-next` }
       : { notifications: queue, unreadCount: 0, nextCursor: 'page-2' }));
-    renderInbox('/inbox?notification=far-back');
-    await screen.findByRole('article', { name: review.title });
-    expect(await screen.findByText('That notification isn’t in the loaded Inbox. Load more to look further back.')).toBeInTheDocument();
-    // The notice can render before the router's URL transition has committed.
-    await waitFor(() => expect(search().get('notification')).toBeNull());
+    // Let React commit all bounded page reads and the resulting router transition.
+    await act(async () => { renderInbox('/inbox?notification=far-back'); });
+    expect(screen.getByRole('article', { name: review.title })).toBeInTheDocument();
+    expect(search().get('notification')).toBeNull();
     expect(pane()).not.toBeInTheDocument();
     // Each Load more follows empty pages on its own; the lookup stops after its bounded number of them.
     const reads = vi.mocked(listNotifications).mock.calls.length;

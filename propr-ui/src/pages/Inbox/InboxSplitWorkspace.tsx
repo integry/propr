@@ -37,9 +37,9 @@ const InboxSplitWorkspace: React.FC<InboxSplitWorkspaceProps> = ({ list, verdict
   }, [open, onClose]);
 
   return (
-    <PanelGroup id="inbox-split-workspace" direction="horizontal" keyboardResizeBy={5} className="min-h-0 flex-1 bg-white" data-testid="inbox-split-workspace">
+    <PanelGroup id="inbox-split-workspace" direction="horizontal" keyboardResizeBy={5} className="min-h-0 flex-1 bg-canvas" data-testid="inbox-split-workspace">
       <Panel id="inbox-split-list" order={1} defaultSize={open ? 35 : 100} minSize={28}>
-        <div className="h-full min-h-0 min-w-0 overflow-y-auto bg-white" data-testid="inbox-split-list">
+        <div className="h-full min-h-0 min-w-0 overflow-y-auto bg-canvas" data-testid="inbox-split-list">
           {list}
         </div>
       </Panel>
@@ -49,7 +49,7 @@ const InboxSplitWorkspace: React.FC<InboxSplitWorkspaceProps> = ({ list, verdict
           <PanelResizeHandle
             id="inbox-split-resize-handle"
             className="group flex w-2 flex-none cursor-col-resize items-center justify-center border-l border-slate-200 bg-slate-50 transition-colors hover:bg-teal-50 focus-visible:outline-none focus-visible:bg-teal-50"
-            aria-label="Resize Inbox queue and triage verdict"
+            aria-label="Resize Feed queue and triage verdict"
             hitAreaMargins={{ coarse: 12, fine: 6 }}
           >
             <GripVertical size={12} className="text-slate-400 group-hover:text-teal-700" aria-hidden="true" />

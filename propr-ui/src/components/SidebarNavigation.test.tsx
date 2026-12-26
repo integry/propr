@@ -32,6 +32,13 @@ describe('SidebarNavigation', () => {
     expect(screen.getAllByRole('link', { current: 'page' })).toEqual([screen.getByRole('link', { name: destination })]);
   });
 
+  it('shows a discreet Feed unread dot with the full accessible count', () => {
+    render(<MemoryRouter><SidebarNavigation state={{ ...state, unreadCount: 329 }} permissions={{ canManageAgents: false, canManageMembers: false, canReadMcpLog: false }} /></MemoryRouter>);
+    expect(screen.getByRole('link', { name: 'Feed, 329 unread notifications' })).toHaveAttribute('href', '/inbox');
+    expect(screen.getByTestId('feed-unread-dot')).toBeInTheDocument();
+    expect(screen.queryByText('99+')).not.toBeInTheDocument();
+  });
+
   it('hides Plugins from everyone else', () => {
     renderSidebar(false);
     expect(screen.queryByRole('link', { name: /Plugins/ })).not.toBeInTheDocument();

@@ -70,7 +70,7 @@ const triageNotifications = [
     metadata: { completedImplementationTaskId: 'task-2498' },
     previewMedia: [{
       title: 'Inbox rows', description: 'The denser Inbox list.', type: 'image',
-      url: 'https://github.com/user-attachments/assets/inbox-rows',
+      url: '/api/preview-media/pulls/integry/propr/2498/inbox-rows',
     }],
     title: 'PR #2498 ready for review',
     body: 'Review deferred until the continuation pull request passes its exact-head checks.',
@@ -110,6 +110,7 @@ async function stubInbox(page: Page, items: readonly unknown[] = notifications):
     ? route.fulfill({ contentType: 'image/png', body: previewImage }) : route.abort());
   await page.route('**/api/**', async route => {
     const path = new URL(route.request().url()).pathname;
+    if (path.startsWith('/api/preview-media/')) return previewImage ? route.fulfill({ contentType: 'image/png', body: previewImage }) : route.abort();
     const dismissMatch = path.match(/^\/api\/notifications\/([^/]+)\/dismiss$/);
     if (dismissMatch) {
       const notification = (items as typeof notifications).find(item => item.id === decodeURIComponent(dismissMatch[1]))!;
@@ -179,57 +180,44 @@ test('touch swipe moves the card out without extra affordances or undo', async (
   });
   await expect(page.getByRole('article', { name: prTitle })).toHaveCount(1);
   await expect(page.getByText('Score 8/10 · 2 issues found', { exact: false })).toHaveCount(0);
+  await expect(page.getByText('Fixed 2 review findings in 3 files; tests pass.')).toBeInViewport();
   await expect(page.getByRole('button', { name: 'Undo' })).toHaveCount(0);
 });
 
 // 1280px and wider is the triage console; the single-column cases run just below it.
 const singleColumnDesktop = { width: 1279, height: 800 };
 
-test('desktop shows one newest-first list titled by PR, with only System collapsed apart', async ({ page }) => {
+test('desktop groups repeated PR updates, retains earlier activity, and dismisses individual events', async ({ page }) => {
   await page.setViewportSize(singleColumnDesktop);
   await stubInbox(page);
   await page.goto('/inbox');
-  await expect(page.getByText('Fixed 2 review findings in 3 files; tests pass.')).toBeVisible();
-  const systemToggle = page.getByRole('button', { name: 'System 1' });
-  await expect(systemToggle).toHaveAttribute('aria-expanded', 'false');
-  await expect(page.getByRole('article', { name: 'System component unhealthy: redis' })).toHaveCount(0);
-  await expect(page.getByRole('heading', { level: 2 })).toContainText(['System']);
-
   const articles = page.getByRole('article');
-  await expect(articles).toHaveCount(3);
-  const [review, fix, plan] = [articles.nth(0), articles.nth(1), articles.nth(2)];
+  await expect(articles).toHaveCount(2);
+  const review = articles.first();
   await expect(review).toHaveAccessibleName(prTitle);
   await expect(review).toContainText('Review completed');
   await expect(review.getByTitle('Pull request #81')).toHaveText('PR #81');
-  await expect(review.getByRole('img', { name: 'Unread · Score 8/10 · 2 issues' })).toBeVisible();
-  // Rows carry no commands at any width: they live in the verdict and on the run in Tasks.
-  await expect(review.getByRole('button')).toHaveText(['']);
+  await expect(page.getByRole('button', { name: 'System 1' })).toHaveAttribute('aria-expanded', 'false');
+  await page.getByRole('button', { name: /Show 1 earlier update/ }).click();
+  await expect(articles).toHaveCount(3);
+  const fix = articles.nth(1);
+  await expect(fix).toContainText('Fixed 2 review findings');
   await expect(fix).toContainText('Fix completed');
-  await expect(fix.getByRole('button')).toHaveText(['']);
-  await expect(plan).toHaveAccessibleName('Improve Inbox notifications');
-  await expect(plan.getByRole('button')).toHaveCount(1);
-  for (const article of await articles.all()) {
-    await expect(article).toHaveCSS('background-color', 'rgb(255, 255, 255)');
-    await expect(article).toHaveCSS('border-radius', '0px');
-    // Status, title and summary lines with the preview in the right rail, not a card per item.
-    expect((await article.boundingBox())!.height).toBeLessThanOrEqual(80);
-  }
-  await capture(page, 'inbox-cards-desktop.png');
-
-  const dismissButton = fix.getByRole('button', { name: `Dismiss ${prTitle}` });
-  await dismissButton.focus();
+  await expect(page.getByRole('button', { name: /^(Send \/|More commands)/ })).toHaveCount(0);
+  await capture(page, 'feed-expanded-desktop.png');
+  await fix.getByRole('button', { name: `Dismiss ${prTitle}` }).focus();
   await page.keyboard.press('Enter');
   await expect(articles).toHaveCount(2);
   await expect(page.getByText('Fixed 2 review findings in 3 files; tests pass.')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Undo' })).toHaveCount(0);
-  await expect(page.getByText('Notification dismissed.')).toHaveCount(0);
 });
 
 test('header offers a labelled Clear all with confirmation, and System sits in a grey band below the feed', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await stubInbox(page);
   await page.goto('/inbox');
-  await expect(page.getByText('Fixed 2 review findings in 3 files; tests pass.')).toBeVisible();
+  await expect(page.getByRole('article')).toHaveCount(2);
+  await page.getByText('Manage feed').click();
   await expect(page.getByRole('button', { name: /Refresh/ })).toHaveCount(0);
   const clearAll = page.getByRole('button', { name: 'Clear all' });
   await expect(clearAll).toHaveText('Clear all');
@@ -250,94 +238,68 @@ test('header offers a labelled Clear all with confirmation, and System sits in a
   await capture(page, 'inbox-header-system-desktop.png');
 });
 
-test('desktop rows stack title over summary, cluster time with the metadata, and end their text on one rail', async ({ page }) => {
+test('desktop Feed centers chronological cards with a full-width authorized preview', async ({ page }) => {
   await page.setViewportSize(singleColumnDesktop);
   await openTriageInbox(page);
   const ready = page.getByRole('article', { name: 'PR #2498 ready for review' });
   await expect(ready.getByRole('heading', { level: 3 })).toHaveText('Ready for review');
-  await expect(ready.getByTitle('Pull request #2498')).toHaveText('PR #2498');
-  await expect(ready.getByRole('button')).toHaveText(['']);
-  // The rail holds only the thumbnail, which still clears the dismiss button.
-  await expect(ready.getByRole('group', { name: 'Published visual previews' })).toBeVisible();
-  const railThumbnail = (await ready.getByTitle('Inbox rows').boundingBox())!;
-  const readyDismiss = (await ready.getByRole('button', { name: /^Dismiss/ }).boundingBox())!;
-  expect(railThumbnail.x + railThumbnail.width).toBeLessThanOrEqual(readyDismiss.x);
-
-  const clean = page.getByRole('article', { name: /^Dashboard cleanup/ });
-  await expect(clean.getByRole('button')).toHaveText(['']);
-  await expect(page.getByRole('article', { name: /^\[Epic\]/ }).getByRole('button')).toHaveText(['']);
-
-  const thumbnail = (await ready.getByTitle('Inbox rows').boundingBox())!;
-  expect([thumbnail.width, thumbnail.height]).toEqual([48, 32]);
-
-  const articles = await page.getByRole('article').all();
-  expect(articles).toHaveLength(5);
-  const titleEdges = new Set<number>();
-  for (const article of articles) {
-    const title = (await article.getByRole('heading', { level: 3 }).boundingBox())!;
-    const summary = (await article.locator('p').boundingBox())!;
-    const repository = (await article.getByTitle('integry/propr').boundingBox())!;
-    const time = (await article.locator('time').boundingBox())!;
-    // The summary sits on its own line under the title, not after it.
-    expect(summary.y).toBeGreaterThanOrEqual(title.y + title.height - 1);
-    // The time follows the repository in the left cluster instead of floating mid-row.
-    expect(time.x - (repository.x + repository.width)).toBeLessThan(24);
-    titleEdges.add(Math.round(title.x + title.width));
-    expect((await article.boundingBox())!.height).toBeLessThanOrEqual(80);
-  }
-  expect([...titleEdges]).toHaveLength(1);
-
-  const dismiss = clean.getByRole('button', { name: /^Dismiss/ });
-  const dismissBox = (await dismiss.boundingBox())!;
-  expect(dismissBox.width).toBe(24);
-  await expect(page.getByRole('button', { name: 'Clear all' })).toHaveCSS('border-top-width', '1px');
-  await capture(page, 'inbox-rail-desktop.png');
+  const preview = ready.getByRole('img', { name: 'Inbox rows' });
+  await expect(preview).toBeVisible();
+  const image = (await preview.boundingBox())!;
+  const card = (await ready.boundingBox())!;
+  expect(image.width).toBeGreaterThan(300);
+  expect(image.x + image.width).toBeLessThanOrEqual(card.x + card.width);
+  expect(card.width).toBeLessThanOrEqual(736);
+  await expect(page.getByRole('heading', { name: 'Today' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /^(Send \/|More commands)/ })).toHaveCount(0);
+  await capture(page, 'feed-desktop.png');
 });
 
-test('phones keep the chip, repository and preview on one line, with no commands and a clear dismiss target', async ({ page }) => {
+test('mobile Feed wraps text and preserves accessible controls and preview', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await openTriageInbox(page);
   const epic = page.getByRole('article', { name: /^\[Epic\]/ });
   await expect(epic.getByRole('heading', { level: 3 })).toBeVisible();
-  // Commands live in the verdict and on the run in Tasks, never in the list.
-  await expect(page.getByRole('button', { name: /^(Send \/|More commands)/ })).toHaveCount(0);
-
-  const status = (await epic.getByRole('img').boundingBox())!;
-  const time = (await epic.locator('time').boundingBox())!;
-  const chip = (await epic.getByTitle('Pull request #2511').boundingBox())!;
   const dismiss = (await epic.getByRole('button', { name: /^Dismiss/ }).boundingBox())!;
-  expect(Math.abs(time.y + time.height / 2 - (status.y + status.height / 2))).toBeLessThan(3);
-  // The PR chip and repository sit on their own line instead of squeezing line one.
-  expect(chip.y).toBeGreaterThan(time.y + 30);
-  await expect(epic.getByTitle('integry/propr')).toHaveText('propr', { useInnerText: true });
-  // Dismiss is a 32px target on line one that stays clear of the time.
-  expect([dismiss.width, dismiss.height]).toEqual([32, 32]);
-  expect(Math.abs(dismiss.y + dismiss.height / 2 - (time.y + time.height / 2))).toBeLessThan(3);
-  expect(dismiss.x - (time.x + time.width)).toBeGreaterThanOrEqual(8);
-
-  const ready = page.getByRole('article', { name: 'PR #2498 ready for review' });
-  const readyChip = (await ready.getByTitle('Pull request #2498').boundingBox())!;
-  const thumbnail = (await ready.getByTitle('Inbox rows').boundingBox())!;
-  expect(Math.abs(thumbnail.y + thumbnail.height / 2 - (readyChip.y + readyChip.height / 2))).toBeLessThan(3);
-  const readyRepository = ready.getByTitle('integry/propr');
-  expect(await readyRepository.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  expect(dismiss.width).toBeGreaterThanOrEqual(32);
+  expect(dismiss.height).toBeGreaterThanOrEqual(32);
+  await expect(epic.getByTitle('Pull request #2511')).toBeVisible();
+  await expect(epic.getByTitle('integry/propr')).toBeVisible();
+  await expect(epic.locator('time')).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-
-  // The long title wraps to a second line rather than cutting off after a few words.
-  const titleBox = (await epic.getByRole('heading', { level: 3 }).boundingBox())!;
-  expect(titleBox.height).toBeGreaterThan(30);
-  await capture(page, 'inbox-triage-mobile.png');
+  await expect(page.getByRole('img', { name: 'Inbox rows', exact: true })).toBeVisible();
+  await capture(page, 'feed-mobile.png');
 });
 
 test('a preview image that fails to load leaves no placeholder in the rail', async ({ page }) => {
   await page.setViewportSize(singleColumnDesktop);
   await stubInbox(page, triageNotifications);
-  await page.route('https://github.com/user-attachments/assets/**', route => route.abort());
+  await page.route('**/api/preview-media/**', route => route.abort());
   await page.goto('/inbox');
   const ready = page.getByRole('article', { name: 'PR #2498 ready for review' });
   await expect(ready.getByRole('heading', { level: 3 })).toBeVisible();
-  await expect(ready.getByRole('group', { name: 'Published visual previews' })).toBeHidden();
+  await expect(ready.locator('figure')).toHaveCount(0);
   await expect(ready.getByRole('img', { name: /image unavailable/ })).toHaveCount(0);
+});
+
+
+test('Feed does not request external or unrelated preview media', async ({ page }) => {
+  const ready = triageNotifications[0];
+  const items = [{ ...ready, previewMedia: [
+    { type: 'image', title: 'Unrelated repository', url: '/api/preview-media/pulls/another/project/2498/other' },
+    { type: 'image', title: 'Unrelated pull request', url: '/api/preview-media/pulls/integry/propr/9999/other' },
+    { type: 'image', title: 'External source', url: 'https://github.com/user-attachments/assets/fake' },
+  ] }];
+  await stubInbox(page, items);
+  const requested: string[] = [];
+  await page.route(/(?:\/api\/preview-media\/|github\.com\/user-attachments\/assets\/)/, route => {
+    requested.push(route.request().url());
+    return route.abort();
+  });
+  await page.goto('/inbox');
+  await expect(page.getByRole('heading', { name: 'Ready for review' })).toBeVisible();
+  await expect(page.getByRole('article').locator('figure')).toHaveCount(0);
+  expect(requested).toEqual([]);
 });
 
 for (const viewport of [singleColumnDesktop, { width: 390, height: 844 }]) {
@@ -363,6 +325,7 @@ for (const viewport of [singleColumnDesktop, { width: 390, height: 844 }]) {
     await page.goto('/inbox');
     const row = page.getByRole('article', { name: ready.title });
     await expect(row.getByRole('heading').getByRole('link')).toHaveAttribute('href', '/tasks/implementation-82');
+    await page.getByRole('button', { name: /Show 1 earlier update/ }).click();
     const fix = page.getByRole('article').filter({ hasText: 'Fixed 2 review findings in 3 files' });
     await expect(fix.getByRole('heading').getByRole('link')).toHaveAttribute('href', '/tasks/fix-task-81');
     const chip = row.getByRole('link', { name: 'PR #82 on GitHub' });
@@ -378,8 +341,7 @@ for (const viewport of [singleColumnDesktop, { width: 390, height: 844 }]) {
     // A click on the summary exercises the stretched title overlay. Keep a
     // document marker to distinguish client navigation from a full page load.
     await page.evaluate(() => { document.documentElement.dataset.navigationTest = 'preserved'; });
-    const box = (await row.locator('p').boundingBox())!;
-    await page.mouse.click(box.x + 20, box.y + box.height / 2);
+    await row.getByRole('heading').getByRole('link').click();
     await expect(page).toHaveURL(/\/tasks\/implementation-82$/);
     expect(await page.evaluate(() => document.documentElement.dataset.navigationTest)).toBe('preserved');
   });
@@ -405,6 +367,18 @@ async function stubTaskGroups(page: Page, groups: Record<string, ReturnType<type
     reads.push(`${runId}:${params.get('limit')}`);
     const tasks = Object.values(groups).find(runs => runs.some(run => run.id === runId)) ?? [];
     return route.fulfill({ json: { tasks, total: tasks.length ? 1 : 0, offset: 0, limit: 1, totalRuns: tasks.length } });
+  });
+  await page.route(/\/api\/tasks\/feed-state\?/, route => {
+    const params = new URL(route.request().url()).searchParams;
+    const repository = params.get('repository');
+    const ids = (params.get('ids') ?? '').split(',');
+    const states = ids.flatMap(anchorId => {
+      const runs = Object.values(groups).find(group => group.some(run => run.id === anchorId && run.repository === repository));
+      const head = runs?.[0];
+      return head ? [{ anchorId, headId: head.id, repository, status: head.status, prNumber: head.prNumber, issueNumber: null,
+        merged: false, planIssueStatus: null, reviewOutcome: null }] : [];
+    });
+    return route.fulfill({ json: { states } });
   });
   return reads;
 }
@@ -520,7 +494,7 @@ test('an older review shows the diff it reviewed but no /fix once a newer run of
   const verdict = page.getByRole('region', { name: 'Triage verdict' });
   await expect(verdict.getByRole('heading', { name: 'Review verdict: 2 findings (Score 6/10)' })).toBeVisible();
   await expect(verdict.getByText('+   return reviewedPage;')).toBeVisible();
-  expect(taskReads).toEqual(['task-2511:1']);
+  expect(taskReads).toContain('task-2511:1');
   expect(fileChangeReads).toEqual(['task-2511', 'impl-2511']);
   await expect(verdict.getByRole('button', { name: /^Send \// })).toHaveCount(0);
   await expect(verdict.getByRole('link', { name: /Inspect in Tasks/ })).toHaveAttribute('href', '/tasks/task-2511');
@@ -531,7 +505,9 @@ test('the phone Inbox shows the unread count and keeps Clear all confirmation in
   await page.setViewportSize({ width: 360, height: 800 });
   await stubInbox(page);
   await page.goto('/inbox');
-  await expect(page.getByText('2 unread', { exact: true })).toBeVisible();
+  await expect(page.getByRole('navigation', { name: 'Primary navigation' }).getByRole('link', { name: 'Feed, 2 unread notifications' })).toBeVisible();
+  await expect(page.getByText('Unread updates')).toBeVisible();
+  await page.getByText('Manage feed').click();
   const clear = page.getByRole('button', { name: 'Clear all' });
   await clear.click();
   const dialog = page.getByRole('dialog', { name: 'Clear all notifications?' });
@@ -539,7 +515,7 @@ test('the phone Inbox shows the unread count and keeps Clear all confirmation in
   await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(clear).toBeFocused();
-  await expect(page.getByRole('article')).toHaveCount(3);
+  await expect(page.getByRole('article')).toHaveCount(2);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
 });
 
@@ -551,10 +527,49 @@ test('on a tablet a long recap leaves the status, repository and timestamp reada
   const repository = review.getByTitle('integry/propr', { exact: true });
   for (const width of [1024, 640]) {
     await page.setViewportSize({ width, height: 768 });
-    for (const cell of [review.getByText('Review completed'), repository, review.locator('time')]) {
+    for (const cell of [review.getByText('Review completed', { exact: false }).first(), repository, review.locator('time')]) {
       await expect(cell).toBeVisible();
       expect(await cell.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
     }
     expect(await review.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
   }
+});
+
+test('attention uses current run state rather than unread or historical failure; type and repo filters remain local', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const active = triageItem('failed-active', 2, {
+    kind: 'task', severity: 'error', target: { type: 'task', repository: 'integry/propr', taskId: 'old-active', prNumber: 510 },
+    title: 'Retry the failed delivery', body: 'Temporary fixture failure', actions: ['dismiss'], readAt: minutesAgo(1),
+  });
+  const resolved = triageItem('failed-resolved', 3, {
+    kind: 'task', severity: 'error', target: { type: 'task', repository: 'integry/propr', taskId: 'old-resolved', prNumber: 511 },
+    title: 'Already fixed by a newer run', body: 'Historical fixture failure', actions: ['dismiss'],
+  });
+  const earlier = triageItem('failed-earlier', 8, {
+    kind: 'task', severity: 'error', target: { type: 'task', repository: 'integry/propr', taskId: 'old-active', prNumber: 510 },
+    title: 'Earlier attempt on delivery', body: 'Earlier fixture failure', actions: ['dismiss'],
+  });
+  await stubInbox(page, [active, resolved, earlier]);
+  await stubTaskGroups(page, {
+    510: [{ ...taskRun('new-active', 510, 'Retry failed', 1), status: 'failed' }, { ...taskRun('old-active', 510, 'Old failed', 8), status: 'failed' }],
+    511: [taskRun('new-resolved', 511, 'Fixed', 1), { ...taskRun('old-resolved', 511, 'Old failed', 3), status: 'failed' }],
+  });
+  await page.goto('/inbox');
+  await expect(page.getByRole('button', { name: 'Needs attention, 1 verified loaded groups' })).toBeVisible();
+  await expect(page.getByRole('article')).toHaveCount(2);
+  await page.getByRole('button', { name: 'Needs attention, 1 verified loaded groups' }).click();
+  await expect(page.getByRole('article')).toHaveCount(1);
+  const card = page.getByRole('article', { name: 'Retry the failed delivery' });
+  await expect(card).toContainText('Latest run failed');
+  await expect(card.getByRole('link', { name: 'View current run' })).toHaveAttribute('href', '/tasks/new-active');
+  await expect(page.getByRole('article', { name: 'Already fixed by a newer run' })).toHaveCount(0);
+  await page.getByRole('button', { name: /Show 1 earlier update/ }).click();
+  await expect(page.getByRole('article', { name: 'Earlier attempt on delivery' })).toBeVisible();
+  await page.getByLabel('Activity type').selectOption('review');
+  await expect(page.getByRole('heading', { name: 'No verified attention needed' })).toBeVisible();
+  await page.getByLabel('Activity type').selectOption('all');
+  await page.getByRole('button', { name: 'All activity' }).click();
+  await page.getByLabel('Repository', { exact: true }).selectOption('integry/propr');
+  await expect(page.getByRole('article', { name: 'Already fixed by a newer run' })).toBeVisible();
+  await capture(page, 'feed-verified-attention.png');
 });

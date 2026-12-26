@@ -39,8 +39,16 @@ async function fixture(page: Page) {
   await page.route('**/api/**', async route => {
     const path = new URL(route.request().url()).pathname;
     requests.push(path);
+    if (path.startsWith('/api/preview-media/pulls/acme/web/42/')) return image
+      ? route.fulfill({ contentType: 'image/png', body: image }) : route.abort();
     if (path === '/api/repos/media' && mediaState === 'error') return route.fulfill({ status: 503, json: { error: 'Media unavailable' } });
     const previewMedia = showMedia ? media : undefined;
+    // Feed receives the same-origin, completion-authorized API projection,
+    // never a direct GitHub attachment URL. Deliberately oversupply projected
+    // images to keep the one-preview client bound under test.
+    const notificationPreview = showMedia ? media.map((preview, index) => ({
+      ...preview, url: `/api/preview-media/pulls/acme/web/42/preview-${index}`,
+    })) : undefined;
     const responses: Record<string, unknown> = {
       '/api/auth/demo-mode': { demoMode: false },
       '/api/auth/user': { id: 'preview-user', login: 'preview', username: 'preview', displayName: 'Preview workspace', email: null, avatarUrl: null, role: 'member', permissions: [], authorizationSource: 'local' },
@@ -54,9 +62,11 @@ async function fixture(page: Page) {
         modelName: 'gpt-6-astra', llmProvider: 'codex', previewMedia }], total: 1 },
       '/api/stats/repositories': { repositories: [{ repository: 'acme/web', total: 1 }] },
       '/api/goals': { goals: [{ ...goal, previewMedia }] },
-      '/api/notifications': { notifications: [{ ...notification, previewMedia }, {
+      '/api/notifications': { notifications: [{ ...notification, previewMedia: notificationPreview }, {
         ...notification, id: 'attention-1', deduplicationKey: 'attention-1', metadata: undefined,
-        title: 'A separate PR needs attention', previewMedia,
+        target: { ...notification.target, prNumber: 43 },
+        action: { ...notification.action, href: 'https://github.com/acme/web/pull/43' },
+        title: 'A separate PR needs attention', body: 'PR #43 needs attention.', previewMedia: notificationPreview,
       }], unreadCount: 2, nextCursor: null },
       '/api/notifications/unread-count': { unreadCount: 2 },
       '/api/notifications/config': { push: { configured: false, vapidPublicKey: null } },
@@ -142,7 +152,7 @@ async function capture(page: Page, name: string) {
 }
 
 for (const width of [390, 1440]) {
-  test(`completion-derived PR Inbox preview at ${width}px`, async ({ page }) => {
+  test(`completion-derived PR Feed preview at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     const api = await fixture(page);
     await page.goto('/inbox');
@@ -150,7 +160,9 @@ for (const width of [390, 1440]) {
     const unrelated = page.getByRole('article').filter({ hasText: 'A separate PR needs attention' });
     await expect(completion.getByRole('img', { name: 'Task queue', exact: true })).toBeVisible();
     await expect(completion.locator('img')).toHaveCount(1);
+    await expect(completion.locator('[aria-label="Published visual previews"] img')).toHaveCount(1);
     await expect(unrelated.locator('img')).toHaveCount(0);
+    expect(api.requests.filter(request => request.startsWith('/api/preview-media/'))).toEqual(['/api/preview-media/pulls/acme/web/42/preview-0']);
     // The card opens the implementation task (wide screens through the triage verdict); the PR chip opens GitHub separately.
     const taskLink = completion.getByRole('link', { name: notification.title, exact: true });
     await expect(taskLink).toHaveAttribute('href', '/tasks/task-1');
@@ -158,7 +170,8 @@ for (const width of [390, 1440]) {
     const prLink = completion.getByRole('link', { name: 'PR #42 on GitHub', exact: true });
     await expect(prLink).toHaveAttribute('href', notification.action.href);
     await expect(prLink).toHaveAttribute('target', '_blank');
-    await expect(completion.getByRole('button')).toHaveCount(1);
+    await expect(completion.getByRole('button')).toHaveCount(2);
+    await expect(completion.getByRole('button', { name: `Mark read: ${notification.title}` })).toBeEnabled();
     if (width >= 1280) {
       await taskLink.click();
       const verdict = page.getByRole('region', { name: 'Triage verdict' });
@@ -176,7 +189,7 @@ for (const width of [390, 1440]) {
     await expect(page.locator('[aria-label="Published visual previews"]')).toHaveCount(0);
   });
 
-  test(`published media is responsive across rows, Inbox and repository tabs at ${width}px`, async ({ page }) => {
+  test(`published media is responsive across rows, Feed and repository tabs at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     const api = await fixture(page);
     await page.goto('/tasks');

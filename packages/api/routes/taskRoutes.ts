@@ -3,6 +3,7 @@ import { Request, Response } from 'express';
 import { Queue } from 'bullmq';
 import { getAuthenticatedOctokit, logger, syncTaskAssignees } from '@propr/core';
 import { ACTIVE_TASK_LIFECYCLE_STATES, parseTaskAssignmentFilter } from '@propr/shared';
+import { createFeedTaskStatesRoute } from './feedTaskStates.js';
 import { getTasksFromDb, type TaskQuery } from './taskHelpers.js';
 import { validateTaskId, validateStringLength, validatePositiveInteger } from './validation.js';
 import { repositoryScopeOrRespond, resolveRepositoryScope, type RepositoryScopeResolver } from '../repositoryScope.js';
@@ -113,6 +114,8 @@ export function createTaskRoutes(deps: TaskRoutesDeps) {
       res.status(500).json({ error: 'Internal server error' });
     }
   }
+
+  const getFeedStates = createFeedTaskStatesRoute(db, repositoryScope);
 
   async function revertChanges(req: Request, res: Response): Promise<void> {
     try {
@@ -313,5 +316,5 @@ export function createTaskRoutes(deps: TaskRoutesDeps) {
     }
   }
 
-  return { getTasks, revertChanges, getRevertPreview, deleteTask, ...createTaskFollowupRoutes(deps), ...createTaskFollowupRunRoutes(deps) };
+  return { getTasks, getFeedStates, revertChanges, getRevertPreview, deleteTask, ...createTaskFollowupRoutes(deps), ...createTaskFollowupRunRoutes(deps) };
 }

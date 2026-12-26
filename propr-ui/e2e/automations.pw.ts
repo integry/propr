@@ -241,7 +241,7 @@ test.describe('mobile creation sheet', () => {
             overflow: style.overflowX, ellipsis: style.textOverflow,
           };
         }));
-        expect(bounds.map(bound => bound.text)).toEqual(['Dashboard', 'Tasks', 'Create', 'Inbox', 'More']);
+        expect(bounds.map(bound => bound.text)).toEqual(['Dashboard', 'Tasks', 'Create', 'Feed', 'More']);
         for (const [index, bound] of bounds.entries()) {
           expect(bound.left, `${bound.text} left edge`).toBeGreaterThanOrEqual(bound.tabLeft);
           expect(bound.right, `${bound.text} right edge`).toBeLessThanOrEqual(bound.tabRight);

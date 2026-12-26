@@ -69,7 +69,7 @@ test('first Inbox navigation while offline shows the offline state and loads onc
   const listReads = await stubApi(page);
   await page.goto('/');
   const primaryNavigation = page.getByRole('navigation', { name: 'Primary navigation' });
-  const inboxLink = primaryNavigation.getByRole('link', { name: /^Inbox/ });
+  const inboxLink = primaryNavigation.getByRole('link', { name: /^Feed/ });
   await expect(inboxLink).toBeVisible();
   await warmInboxChunk(page);
   // Distinguishes client-side navigation from a document reload.
@@ -80,7 +80,7 @@ test('first Inbox navigation while offline shows the offline state and loads onc
   await inboxLink.tap();
 
   await expect(page).toHaveURL(/\/inbox$/);
-  await expect(page.getByRole('heading', { name: 'Inbox unavailable offline' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Feed unavailable offline' })).toBeVisible();
   await expect(page.getByText('Reconnect to see your latest notifications.')).toBeVisible();
   await expect(page.getByTestId('inbox-skeleton')).toHaveCount(0);
   await expect(page.getByText('You’re all caught up')).toHaveCount(0);
@@ -90,7 +90,7 @@ test('first Inbox navigation while offline shows the offline state and loads onc
 
   await context.setOffline(false);
   await expect(page.getByRole('article', { name: notification.title })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Inbox unavailable offline' })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Feed unavailable offline' })).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.dataset.navigationTest)).toBe('preserved');
   // One guarded read on reconnect, not one per trigger.
   await page.waitForTimeout(500);

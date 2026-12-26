@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 430
-    documented: 188
+    total: 431
+    documented: 189
     undocumented: 242
 servers:
   - url: "{origin}"
@@ -13423,6 +13423,55 @@ paths:
       x-propr-query-type: ListTasksQuery
       x-propr-auth: member
       x-legacy-error: true
+  /api/tasks/feed-state:
+    get:
+      operationId: getFeedTaskStates
+      summary: Read current Feed task states
+      description: One repository-scoped local projection of up to twenty requested runs. No presentation enrichment. Missing entries are not verified.
+      tags:
+        - Tasks
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: repository
+          in: query
+          required: true
+          description: One configured, accessible repository; all is not accepted.
+          schema:
+            type: string
+        - name: ids
+          in: query
+          required: true
+          description: Comma-separated run IDs; one to twenty.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Current task states
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeedTaskStates"
+        "400":
+          description: Invalid scope or task ids
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "404":
+          description: Repository not accessible
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-query-type: FeedTaskStatesQuery
+      x-propr-auth: member
+      x-legacy-error: true
   /api/tasks/revert:
     post:
       operationId: postApiTasksRevert
@@ -17333,6 +17382,59 @@ components:
         - revision
       additionalProperties: false
       description: Legacy profile selection; no longer accepted for new submissions.
+    FeedTaskStates:
+      type: object
+      properties:
+        states:
+          type: array
+          items:
+            type: object
+            properties:
+              anchorId:
+                type: string
+              repository:
+                type: string
+              headId:
+                type: string
+              status:
+                type: string
+              prNumber:
+                anyOf:
+                  - type: integer
+                  - type: "null"
+              issueNumber:
+                anyOf:
+                  - type: integer
+                  - type: "null"
+              merged:
+                type: boolean
+              planIssueStatus:
+                type:
+                  - string
+                  - "null"
+              reviewOutcome:
+                anyOf:
+                  - type: string
+                    enum:
+                      - clean
+                      - findings
+                      - reviewer_failed
+                  - type: "null"
+            required:
+              - anchorId
+              - repository
+              - headId
+              - status
+              - prNumber
+              - issueNumber
+              - merged
+              - planIssueStatus
+              - reviewOutcome
+            additionalProperties: false
+      required:
+        - states
+      additionalProperties: false
+      description: Bounded current local task state for requested, visible repository runs. Missing entries are unverified.
     FlyRollbackDatabase:
       oneOf:
         - type: object

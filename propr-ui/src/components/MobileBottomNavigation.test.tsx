@@ -88,23 +88,21 @@ describe('MobileBottomNavigation', () => {
     mockRefreshAgentTank.mockResolvedValue({ success: true });
   });
 
-  it('renders Dashboard, Tasks, Create, Inbox and More in order with the unread count', () => {
+  it('renders Dashboard, Tasks, Create, Feed and More in order with the unread count', () => {
     renderNavigation('/');
 
     const navigation = screen.getByRole('navigation', { name: 'Primary navigation' });
-    const destinations = within(navigation).getAllByText(/^(Dashboard|Tasks|Create|Inbox|More)$/);
+    const destinations = within(navigation).getAllByText(/^(Dashboard|Tasks|Create|Feed|More)$/);
 
-    expect(destinations.map(destination => destination.textContent)).toEqual([
-      'Dashboard',
-      'Tasks',
-      'Create',
-      'Inbox',
-      'More',
-    ]);
-    expect(within(navigation).getByText('7')).toBeInTheDocument();
+    expect(destinations.map(destination => destination.textContent)).toEqual(
+      ['Dashboard', 'Tasks', 'Create', 'Feed', 'More'],
+    );
+    expect(within(navigation).getByTestId('feed-unread-dot')).toBeInTheDocument();
+    expect(within(navigation).getByRole('link', { name: 'Feed, 7 unread notifications' })).toBeInTheDocument();
+    expect(within(navigation).queryByText('7')).not.toBeInTheDocument();
     expect(within(navigation).getByRole('link', { name: 'Dashboard' })).toHaveAttribute('aria-current', 'page');
     expect(within(navigation).getByRole('link', { name: 'Tasks' })).toHaveAttribute('href', '/tasks');
-    expect(within(navigation).getByRole('link', { name: /Inbox/ })).not.toHaveAttribute('aria-current');
+    expect(within(navigation).getByRole('link', { name: /Feed/ })).not.toHaveAttribute('aria-current');
     expect(within(navigation).queryByRole('link', { name: 'Repositories' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'More' })).not.toHaveAttribute('aria-current');
   });

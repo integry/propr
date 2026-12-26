@@ -210,7 +210,7 @@ describe('GlobalHeader desktop toolbar', () => {
 
     expect(within(toolbar).queryByText('The Octocat')).not.toBeInTheDocument();
     expect(within(toolbar).queryByRole('button', { name: 'Logout' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: 'Inbox' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Feed' })).not.toBeInTheDocument();
   });
 
   it('draws the caret inside the New Task button rather than beside it', () => {

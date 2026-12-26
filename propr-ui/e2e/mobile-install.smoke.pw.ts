@@ -102,9 +102,9 @@ for (const width of [320, 390]) {
     });
     await expect(createButton).toBeVisible();
     await expect(createButton).toBeDisabled();
-    await expect(mobileNavigation.getByRole('link', { name: /Inbox/ })).toBeVisible();
+    await expect(mobileNavigation.getByRole('link', { name: /Feed/ })).toBeVisible();
     await expect(mobileNavigation.getByRole('button', { name: 'More' })).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Feed' })).toBeVisible();
 
     const dimensions = await page.evaluate(() => ({
       viewportWidth: window.innerWidth,
@@ -121,6 +121,6 @@ test('restores desktop navigation above the mobile breakpoint', async ({ page })
 
   await expect(page.getByRole('navigation', { name: 'Primary navigation' })).toBeHidden();
   await expect(page.locator('header')).toBeVisible();
-  await expect(page.locator('aside').getByRole('link', { name: 'Inbox' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
+  await expect(page.locator('aside').getByRole('link', { name: 'Feed' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Feed' })).toBeVisible();
 });

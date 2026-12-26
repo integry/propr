@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { notificationSchema, type Notification, type NotificationUpdatePayload } from '@propr/shared';
 import { ToastProvider } from '../components/ui/Toast';
 import InboxPage from './InboxPage';
+vi.mock('./Feed/useFeedAttention', () => ({ useFeedAttention: () => ({ states: new Map(), checking: false, unavailable: 0 }) }));
 import {
   dismissAllNotifications,
   dismissNotification,
@@ -160,10 +161,11 @@ describe('Inbox page', () => {
     renderInbox();
 
     await screen.findByRole('heading', { level: 3, name: 'Improve Inbox notifications' });
-    // Count includes the collapsed System item, not just visible articles.
-    expect(screen.getByText('3 unread')).toBeVisible();
+    // Catch-up counts only the visible loaded activity; system remains collapsed.
+    expect(screen.getByText('Unread updates')).toBeVisible();
+    expect(screen.queryByText('3 unread')).not.toBeInTheDocument();
     expect(screen.queryByText('Esc', { selector: 'kbd' })).not.toBeInTheDocument();
-    expect(screen.getAllByRole('heading', { level: 2 }).map(heading => heading.textContent)).toEqual(['System1']);
+    expect(screen.getAllByRole('heading', { level: 2 }).map(heading => heading.textContent)).toEqual([expect.any(String), 'System1']);
     expect(screen.getAllByRole('article').map(article => article.getAttribute('aria-label'))).toEqual([
       'Improve Inbox notifications',
       'Add swipe dismissal',
@@ -205,7 +207,7 @@ describe('Inbox page', () => {
 
     const card = await screen.findByRole('article', { name: 'Stalled task' });
     expect(Array.from(card.querySelectorAll('button')).map(button => button.getAttribute('aria-label')))
-      .toEqual(['Dismiss Stalled task']);
+      .toEqual(['Mark read: Stalled task', 'Dismiss Stalled task']);
     expect(screen.getByRole('link', { name: /Stalled task/ })).toHaveAttribute('href', '/tasks/task-event-stalled');
   });
 
@@ -231,9 +233,11 @@ describe('Inbox page', () => {
 
     await screen.findByRole('article', { name: 'Review completed for PR #1724' });
     expect(screen.queryByRole('button', { name: /^(Send \/|More commands)/ })).not.toBeInTheDocument();
+    expect(screen.getAllByRole('article')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: /Show 1 earlier update/ }));
     for (const title of ['Review completed for PR #1724', 'Fix run completed for PR #1724']) {
       expect(Array.from(screen.getByRole('article', { name: title }).querySelectorAll('button'))
-        .map(button => button.getAttribute('aria-label'))).toEqual([`Dismiss ${title}`]);
+        .map(button => button.getAttribute('aria-label'))).toEqual([`Mark read: ${title}`, `Dismiss ${title}`]);
     }
     expect(postTaskFollowup).not.toHaveBeenCalled();
   });
@@ -259,7 +263,6 @@ describe('Inbox page', () => {
     expect(chip).toHaveAttribute('href', 'https://github.com/integry/propr/pull/1724');
     expect(chip).toHaveAttribute('target', '_blank');
     expect(chip).toHaveAttribute('rel', 'noopener noreferrer');
-    expect(chip).toHaveClass('relative', 'z-10');
   });
 
   test('uses an external row fallback only without a producer reference and marks chip opens read', async () => {
@@ -506,6 +509,7 @@ describe('Inbox page', () => {
     vi.mocked(dismissAllNotifications).mockReturnValue(clearRequest.promise);
     renderInbox();
 
+    fireEvent.click(await screen.findByText('Manage feed'));
     const clearAll = await screen.findByRole('button', { name: 'Clear all' });
     fireEvent.click(clearAll);
     expect(screen.getByRole('dialog', { name: 'Clear all notifications?' })).toHaveTextContent(/including ones not loaded yet/);
@@ -539,12 +543,13 @@ describe('Inbox page', () => {
     vi.mocked(dismissAllNotifications).mockRejectedValue(new Error('Network unavailable'));
     renderInbox();
 
+    fireEvent.click(await screen.findByText('Manage feed'));
     fireEvent.click(await screen.findByRole('button', { name: 'Clear all' }));
     fireEvent.click(screen.getByRole('button', { name: 'Clear Inbox' }));
 
     expect(await screen.findByText(/Couldn't clear the Inbox.*Network unavailable/)).toBeInTheDocument();
     expect(screen.getByText('Task remains visible')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Clear all' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Clear all', hidden: true })).toBeEnabled();
   });
 
   test('marks an unread card read while following its deep link', async () => {
@@ -698,6 +703,7 @@ describe('Inbox page', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
     await screen.findByText('Older page item');
     expect(screen.queryByRole('button', { name: /Refresh/ })).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByText('Manage feed'));
     expect(screen.getByRole('button', { name: 'Clear all' })).toHaveTextContent('Clear all');
     expect(screen.queryByText(/in one place/)).not.toBeInTheDocument();
 
@@ -752,7 +758,7 @@ describe('Inbox page', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Page failed');
     fireEvent.focus(window);
-    expect(screen.getByRole('button', { name: 'Clear all' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Clear all', hidden: true })).toBeEnabled();
     expect(screen.getByRole('alert')).toHaveTextContent('Page failed');
     await waitFor(() => expect(listNotifications).toHaveBeenCalledTimes(3));
     await act(async () => refreshRequest.resolve({ notifications: [notification], unreadCount: 1, nextCursor: 'cursor-1' }));
@@ -1024,7 +1030,7 @@ describe('Inbox page', () => {
       });
       renderInbox();
 
-      expect(await screen.findByRole('heading', { name: 'Inbox unavailable offline' })).toBeInTheDocument();
+      expect(await screen.findByRole('heading', { name: 'Feed unavailable offline' })).toBeInTheDocument();
       expect(screen.getByText('Reconnect to see your latest notifications.')).toBeInTheDocument();
       expect(screen.queryByTestId('inbox-skeleton')).not.toBeInTheDocument();
       expect(screen.queryByText('You’re all caught up')).not.toBeInTheDocument();
@@ -1035,7 +1041,7 @@ describe('Inbox page', () => {
 
       await goOnline();
       expect(await screen.findByRole('article', { name: 'Loaded after reconnect' })).toBeInTheDocument();
-      expect(screen.queryByRole('heading', { name: 'Inbox unavailable offline' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('heading', { name: 'Feed unavailable offline' })).not.toBeInTheDocument();
       await new Promise(resolve => setTimeout(resolve, 150));
       expect(listNotifications).toHaveBeenCalledTimes(1);
       expect(commitUnreadCount).toHaveBeenLastCalledWith(1);
@@ -1049,10 +1055,10 @@ describe('Inbox page', () => {
       await waitFor(() => expect(listNotifications).toHaveBeenCalledTimes(1));
       expect(screen.getByTestId('inbox-skeleton')).toBeInTheDocument();
       await goOffline();
-      expect(screen.getByRole('heading', { name: 'Inbox unavailable offline' })).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Feed unavailable offline' })).toBeInTheDocument();
 
       await act(async () => first.reject(new Error('Failed to fetch')));
-      expect(screen.getByRole('heading', { name: 'Inbox unavailable offline' })).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Feed unavailable offline' })).toBeInTheDocument();
 
       vi.mocked(listNotifications).mockResolvedValue({
         notifications: [item('event-b', 'Recovered notification')], unreadCount: 1, nextCursor: null,
@@ -1076,7 +1082,7 @@ describe('Inbox page', () => {
 
       expect(screen.getByRole('article', { name: 'Arrived late' })).toBeInTheDocument();
       expect(screen.getByText('You’re offline. Showing the notifications already loaded.')).toBeInTheDocument();
-      expect(screen.queryByRole('heading', { name: 'Inbox unavailable offline' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('heading', { name: 'Feed unavailable offline' })).not.toBeInTheDocument();
     });
 
     test('an empty Inbox read before going offline stays caught up rather than unavailable', async () => {
@@ -1086,7 +1092,7 @@ describe('Inbox page', () => {
       expect(await screen.findByText('You’re all caught up')).toBeInTheDocument();
       await goOffline();
       expect(screen.getByText('You’re all caught up')).toBeInTheDocument();
-      expect(screen.queryByRole('heading', { name: 'Inbox unavailable offline' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('heading', { name: 'Feed unavailable offline' })).not.toBeInTheDocument();
     });
 
     test('keeps loaded notifications while offline and reconciles them once on reconnect', async () => {

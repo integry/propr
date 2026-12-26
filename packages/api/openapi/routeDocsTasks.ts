@@ -3,6 +3,8 @@ import {
   DeleteTaskQuery,
   JsonObject,
   ListTasksQuery,
+  FeedTaskStates,
+  FeedTaskStatesQuery,
   NotificationUnreadCount,
   PullRequestReadiness,
   PullRequestReadinessQuery,
@@ -36,6 +38,12 @@ export const TASK_ROUTE_DOCS: Record<string, RouteDoc> = {
       400: { description: 'A filter or paging parameter is invalid.' },
       404: { description: '`REPOSITORY_NOT_ACCESSIBLE`: the repository filter names a repository that is not configured here, or that the caller cannot read on GitHub.' },
     },
+  },
+  'GET /api/tasks/feed-state': {
+    operationId: 'getFeedTaskStates', summary: 'Read current Feed task states', tags: ['Tasks'],
+    description: 'One repository-scoped local projection of up to twenty requested runs. No presentation enrichment. Missing entries are not verified.',
+    query: FeedTaskStatesQuery,
+    responses: { 200: { description: 'Current task states', schema: FeedTaskStates }, 400: { description: 'Invalid scope or task ids' }, 404: { description: 'Repository not accessible' } },
   },
   'GET /api/task/:taskId/history': {
     operationId: 'getTaskHistory',

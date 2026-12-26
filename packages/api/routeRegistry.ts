@@ -287,7 +287,7 @@ export function createOperationalRouteEntries(deps: OperationalRouteDeps): Route
     // Deprecated compatibility alias.
     ['post', '/api/agent-runs/:runId/reject', automationDefinitionRoutes.rejectRun],
     ['get', '/api/status', statusRoutes.getStatus],
-    ['get', '/api/tasks', taskRoutes.getTasks],
+    ['get', '/api/tasks', taskRoutes.getTasks], ['get', '/api/tasks/feed-state', taskRoutes.getFeedStates],
     ['get', '/api/tasks/revert-preview', taskRoutes.getRevertPreview],
     ['post', '/api/tasks/revert', taskRoutes.revertChanges],
     ['post', '/api/tasks/:taskId/followup', taskRoutes.postFollowup],

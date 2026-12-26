@@ -99,7 +99,7 @@ describe('demo viewer navigation', () => {
     render(<MemoryRouter><Layout><div>Page</div></Layout></MemoryRouter>);
 
     expect(screen.getByRole('link', { name: /Access/ })).toHaveAttribute('href', '/admin/members');
-    expect(screen.getByRole('link', { name: /Inbox/ })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Feed/ })).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Goals/ })).toBeInTheDocument();
   });
 
