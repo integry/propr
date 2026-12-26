@@ -1,3 +1,4 @@
+import { escapeLikePattern } from '@propr/shared';
 import { db } from '../../db/connection.js';
 
 // Inline type definitions to avoid circular dependency with summaryMiner.ts
@@ -42,8 +43,8 @@ export async function updateRepositoryStatus(
     if (lastIndexedHash) {
       updateData.last_indexed_hash = lastIndexedHash;
     }
-    if (lastIndexedCommitMessage) {
-      updateData.last_indexed_commit_message = lastIndexedCommitMessage;
+    if (lastIndexedCommitMessage !== undefined) {
+      updateData.last_indexed_commit_message = lastIndexedCommitMessage || null;
     }
   }
 
@@ -61,6 +62,33 @@ export async function updateRepositoryStatus(
     })
     .onConflict(['full_name', 'branch'])
     .merge(updateData);
+}
+
+/** Update icon metadata without reviving an already-stopped run. */
+export async function updateActiveIndexingIcon(fullName: string, branch: string, iconPath: string | null): Promise<boolean> {
+  const updated = await db('repositories').where({ full_name: fullName, branch, indexing_status: 'indexing' })
+    .update({ icon_path: iconPath, updated_at: db.fn.now() });
+  return updated === 1;
+}
+
+/** Finish only a run whose repository is still indexing. A Stop Indexing
+ * request may already have set this branch to idle while the worker awaited
+ * its final cancellation check, so a terminal write must be conditional. */
+export async function finishRepositoryIndexing(
+  fullName: string,
+  status: 'completed' | 'failed',
+  branch: string,
+  commitInfo?: { hash?: string; message?: string; iconPath?: string | null }
+): Promise<boolean> {
+  const updateData: Record<string, unknown> = { indexing_status: status, updated_at: db.fn.now() };
+  if (status === 'completed') {
+    updateData.last_indexed_at = db.fn.now();
+    if (commitInfo?.hash) updateData.last_indexed_hash = commitInfo.hash;
+    if (commitInfo?.message !== undefined) updateData.last_indexed_commit_message = commitInfo.message || null;
+    if (commitInfo?.iconPath !== undefined) updateData.icon_path = commitInfo.iconPath;
+  }
+  const updated = await db('repositories').where({ full_name: fullName, branch, indexing_status: 'indexing' }).update(updateData);
+  return updated === 1;
 }
 
 /**
@@ -98,7 +126,7 @@ export async function getDirectorySummary(dirPath: string, branch: string = 'HEA
  */
 export async function getRepositorySummaries(fullName: string, branch: string = 'HEAD'): Promise<FileSummaryResult[]> {
   return db('file_summaries')
-    .where('path', 'like', `${fullName}/%`)
+    .whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(fullName)}/%`, '\\'])
     .andWhere({ branch })
     .orderBy('path');
 }
@@ -108,13 +136,13 @@ export async function getRepositorySummaries(fullName: string, branch: string = 
  */
 export async function clearRepositorySummaries(fullName: string, branch: string = 'HEAD'): Promise<void> {
   await db('file_summaries')
-    .where('path', 'like', `${fullName}/%`)
+    .whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(fullName)}/%`, '\\'])
     .andWhere({ branch })
     .delete();
 
   await db('directory_summaries')
     .where(function() {
-      this.where('path', 'like', `${fullName}/%`).orWhere('path', fullName);
+      this.whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(fullName)}/%`, '\\']).orWhere('path', fullName);
     })
     .andWhere({ branch })
     .delete();

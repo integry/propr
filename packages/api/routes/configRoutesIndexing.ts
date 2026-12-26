@@ -51,7 +51,7 @@ export function createIndexingRoutes(deps: IndexingRoutesDeps) {
       }
 
       // Report the normalized branch the job was actually queued under so clients
-      // and status matching stay consistent when baseBranch is omitted/whitespace.
+      // and status matching stay consistent when baseBranch is omitted or empty.
       const effectiveBranch = result.baseBranch ?? 'HEAD';
 
       // Best-effort optimistic status for newly accepted jobs only.

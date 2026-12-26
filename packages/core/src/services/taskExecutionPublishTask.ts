@@ -8,7 +8,13 @@ import {
   type CreatedIssue,
 } from './githubIssueService.js';
 
-export interface PublishFailure { taskIndex: number; title: string; error: string }
+export interface PublishFailure {
+  taskIndex: number;
+  title: string;
+  error: string;
+  taskId?: string;
+  creationRejected?: boolean;
+}
 
 export interface PublishPlanTaskOptions {
   octokit: ProcessTaskOptions['octokit'];
@@ -73,7 +79,7 @@ export async function publishPlanTask(options: PublishPlanTaskOptions): Promise<
   }
 
   const error = result.error || 'Unknown error';
-  failures.push({ taskIndex, title: task.title, error });
+  failures.push({ taskIndex, title: task.title, error, taskId: task.id, creationRejected: result.creationRejected === true });
   correlatedLogger.warn({
     draftId,
     taskIndex: taskIndex + 1,

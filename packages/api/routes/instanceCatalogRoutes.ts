@@ -69,7 +69,7 @@ function catalogRepository(repository: RepoToMonitor): InstanceCatalogRepository
 }
 
 function repositoryKey(name: string, branch?: string): string {
-  return `${name}\0${branch?.trim() || 'HEAD'}`;
+  return `${name}\0${branch || 'HEAD'}`;
 }
 
 function catalogIndexingStatus(status: RepositoryIndexingStatus): RepositoryIndexingStatus {

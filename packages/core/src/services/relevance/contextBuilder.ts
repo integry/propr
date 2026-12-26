@@ -1,3 +1,4 @@
+import { escapeLikePattern } from '@propr/shared';
 import { db } from '../../db/connection.js';
 import { MODEL_LIMITS, TIKTOKEN_TO_CLAUDE_RATIO } from '../../config/modelLimits.js';
 import logger from '../../utils/logger.js';
@@ -29,6 +30,20 @@ export interface ContextBuildOptions {
   correlationId?: string;
   /** Repository full name (e.g., "owner/repo") to filter and strip from paths */
   repoName?: string;
+  /** Requested indexed branch; omitted means the default HEAD index. */
+  branch?: string;
+  /** One snapshot shared by the planner's candidate and smart context sections. */
+  summarySnapshot?: SummaryContextSnapshot;
+}
+
+export interface SummaryContextScope { repoName?: string; branch?: string }
+
+export interface SummaryContextSnapshot {
+  repoName?: string;
+  requestedBranch: string;
+  summaryBranch: string | null;
+  fileSummaries: FileSummaryRow[];
+  dirSummaries: DirectorySummaryRow[];
 }
 
 export interface SmartContextResult {
@@ -37,6 +52,8 @@ export interface SmartContextResult {
   dirSummaryCount: number;
   estimatedTokens: number;
   truncated: boolean;
+  requestedBranch: string;
+  summaryBranch: string | null;
 }
 
 // --- Constants ---
@@ -193,6 +210,58 @@ function tryAddDirEntry(state: ContextState, budgetChars: number, dir: Directory
   return false;
 }
 
+function normalizeSummaryBranch(branch?: string): string {
+  return typeof branch === 'string' && branch.length ? branch : 'HEAD';
+}
+
+function scopedSummaries(table: 'file_summaries' | 'directory_summaries', repoName?: string) {
+  const query = db(table);
+  return repoName ? query.whereRaw('?? LIKE ? ESCAPE ?', ['path', `${escapeLikePattern(repoName)}/%`, '\\']) : query;
+}
+
+async function rowsAtBranch(repoName: string | undefined, branch: string): Promise<Pick<SummaryContextSnapshot, 'fileSummaries' | 'dirSummaries'>> {
+  const [files, dirs] = await Promise.all([
+    scopedSummaries('file_summaries', repoName).andWhere({ branch }).select('path', 'branch', 'summary', 'commit_hash'),
+    scopedSummaries('directory_summaries', repoName).andWhere({ branch }).select('path', 'branch', 'summary', 'hash'),
+  ]);
+  // The SQL prefix is literal; GitHub repository names are case-insensitive,
+  // so strip the matching owner/repo prefix by length even for legacy spelling.
+  const prefixLength = repoName ? repoName.length + 1 : 0;
+  return {
+    fileSummaries: (files as FileSummaryRow[]).map(file => ({ ...file, path: file.path.slice(prefixLength) })),
+    dirSummaries: (dirs as DirectorySummaryRow[]).map(dir => ({ ...dir, path: dir.path.slice(prefixLength) })),
+  };
+}
+
+/** Resolve one indexed branch for both tables. Never fill gaps from a second branch. */
+export async function loadSummaryContextRows({ repoName, branch }: SummaryContextScope = {}): Promise<SummaryContextSnapshot> {
+  const requestedBranch = normalizeSummaryBranch(branch);
+  const requested = await rowsAtBranch(repoName, requestedBranch);
+  if (requested.fileSummaries.length || requested.dirSummaries.length) {
+    return { repoName, requestedBranch, summaryBranch: requestedBranch, ...requested };
+  }
+  const [fileBranches, dirBranches] = await Promise.all([
+    scopedSummaries('file_summaries', repoName).distinct('branch'),
+    scopedSummaries('directory_summaries', repoName).distinct('branch'),
+  ]);
+  const available = new Set<string>([...fileBranches, ...dirBranches]
+    .map(row => row.branch).filter(value => typeof value === 'string' && value !== requestedBranch && value.length > 0));
+  // HEAD denotes an indexed default branch. If it is unavailable, prefer
+  // conventional default names, otherwise select a deterministic single index.
+  const fallback = ['HEAD', 'main', 'master', 'trunk'].find(value => available.has(value)) ?? [...available].sort()[0];
+  if (!fallback) return { repoName, requestedBranch, summaryBranch: null, ...requested };
+  const rows = await rowsAtBranch(repoName, fallback);
+  const summaryBranch = rows.fileSummaries.length || rows.dirSummaries.length ? fallback : null;
+  return { repoName, requestedBranch, summaryBranch, ...rows };
+}
+
+/** Explicit provenance when the selected branch had no indexed summaries. */
+export function summaryFallbackNotice(snapshot: SummaryContextSnapshot): string {
+  return snapshot.summaryBranch && snapshot.summaryBranch !== snapshot.requestedBranch
+    ? `Note: summaries are from indexed branch ${JSON.stringify(snapshot.summaryBranch)} because requested branch ${JSON.stringify(snapshot.requestedBranch)} has no indexed summaries.\n`
+    : '';
+}
+
 // --- Main Export ---
 
 /**
@@ -206,7 +275,7 @@ function tryAddDirEntry(state: ContextState, budgetChars: number, dir: Directory
  * 4. If budget exceeded, fallback to directory summaries only
  */
 export async function buildSummaryContext(options: ContextBuildOptions = {}): Promise<SmartContextResult> {
-  const { modelId = 'default', tokenBudget, priorityPaths = [], correlationId, repoName } = options;
+  const { modelId = 'default', tokenBudget, priorityPaths = [], correlationId, repoName, branch, summarySnapshot } = options;
   const correlatedLogger = correlationId ? logger.withCorrelation(correlationId) : logger;
 
   // Calculate token budget - use explicit budget if provided, otherwise calculate from model limits
@@ -221,49 +290,23 @@ export async function buildSummaryContext(options: ContextBuildOptions = {}): Pr
 
   correlatedLogger.debug({ modelId, tokenBudget, budgetTokens, budgetChars, repoName }, 'Calculated context budget');
 
-  // Load summaries from database - filter by repo if specified
-  let fileSummaries: FileSummaryRow[];
-  let dirSummaries: DirectorySummaryRow[];
-
-  if (repoName) {
-    const repoPrefix = `${repoName}/`;
-    // Filter to only this repo and strip the prefix from paths
-    const rawFiles = await db('file_summaries')
-      .where('path', 'like', `${repoName}/%`)
-      .select('path', 'summary', 'commit_hash') as FileSummaryRow[];
-    fileSummaries = rawFiles.map(f => ({
-      ...f,
-      path: f.path.startsWith(repoPrefix) ? f.path.slice(repoPrefix.length) : f.path
-    }));
-
-    const rawDirs = await db('directory_summaries')
-      .where('path', 'like', `${repoName}/%`)
-      .select('path', 'summary', 'hash') as DirectorySummaryRow[];
-    dirSummaries = rawDirs.map(d => ({
-      ...d,
-      path: d.path.startsWith(repoPrefix) ? d.path.slice(repoPrefix.length) : d.path
-    }));
-  } else {
-    // Load all summaries (legacy behavior)
-    fileSummaries = await db('file_summaries').select('path', 'summary', 'commit_hash') as FileSummaryRow[];
-    dirSummaries = await db('directory_summaries').select('path', 'summary', 'hash') as DirectorySummaryRow[];
+  const requestedBranch = normalizeSummaryBranch(branch);
+  if (summarySnapshot && (summarySnapshot.repoName !== repoName || summarySnapshot.requestedBranch !== requestedBranch)) {
+    throw new Error('Summary snapshot does not match the requested repository and branch');
   }
-
-  if (fileSummaries.length === 0 && dirSummaries.length === 0) {
-    correlatedLogger.debug('No summaries found in database');
-    return {
-      context: '',
-      fileSummaryCount: 0,
-      dirSummaryCount: 0,
-      estimatedTokens: 0,
-      truncated: false
-    };
+  const snapshot = summarySnapshot ?? await loadSummaryContextRows({ repoName, branch });
+  const { fileSummaries, dirSummaries, summaryBranch } = snapshot;
+  const metadata = { requestedBranch, summaryBranch };
+  const notice = summaryFallbackNotice(snapshot);
+  if ((!fileSummaries.length && !dirSummaries.length) || notice.length > budgetChars) {
+    correlatedLogger.debug(metadata, 'No summaries available within context budget');
+    return { context: '', fileSummaryCount: 0, dirSummaryCount: 0, estimatedTokens: 0, truncated: notice.length > budgetChars, ...metadata };
   }
 
   // Initialize state and data for context building
   const state: ContextState = {
-    context: '',
-    currentChars: 0,
+    context: notice,
+    currentChars: notice.length,
     includedFiles: 0,
     includedDirs: 0,
     truncated: false,
@@ -282,6 +325,8 @@ export async function buildSummaryContext(options: ContextBuildOptions = {}): Pr
   processTier2PriorityPaths(state, data);
   processTier3FillRemaining(state, data);
 
+  // Do not emit a provenance-only section if no summaries fit.
+  if (state.includedFiles + state.includedDirs === 0) { state.context = ''; state.currentChars = 0; }
   const estimatedTokens = Math.ceil(state.currentChars / CHARS_PER_TOKEN);
 
   correlatedLogger.info({
@@ -289,7 +334,7 @@ export async function buildSummaryContext(options: ContextBuildOptions = {}): Pr
     dirSummaryCount: state.includedDirs,
     totalSummariesAvailable: fileSummaries.length + dirSummaries.length,
     estimatedTokens,
-    truncated: state.truncated
+    truncated: state.truncated, ...metadata
   }, 'Built smart context');
 
   return {
@@ -297,7 +342,7 @@ export async function buildSummaryContext(options: ContextBuildOptions = {}): Pr
     fileSummaryCount: state.includedFiles,
     dirSummaryCount: state.includedDirs,
     estimatedTokens,
-    truncated: state.truncated
+    truncated: state.truncated, ...metadata
   };
 }
 

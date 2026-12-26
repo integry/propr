@@ -241,6 +241,11 @@ export async function setupWorktreeRemote(worktreeGit: SimpleGit, parentGit: Sim
     }
 }
 
+/** Configured namespace used by getWorktreePath, without a new environment read. */
+export function getWorktreesRoot(): string {
+    return path.resolve(WORKTREES_BASE_PATH);
+}
+
 export function getWorktreePath(owner: string, repoName: string, worktreeDirName: string): string {
     return resolveRepositoryWorktreePath(WORKTREES_BASE_PATH, owner, repoName, worktreeDirName);
 }

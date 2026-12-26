@@ -6,6 +6,7 @@
  */
 
 import { Command } from "commander";
+import { parseIdentifier } from "../utils/identifierArguments.js";
 import { listLlmLogs, LlmLogEntry } from "../api/index.js";
 import { parsePositiveInteger, printOutput } from "../utils/index.js";
 import { presentApiError } from "../utils/apiErrorPresentation.js";
@@ -126,8 +127,8 @@ Examples:
     .option("--page <page>", "Page number for pagination", "1")
     .option("--success", "Show only successful executions")
     .option("--failed", "Show only failed executions")
-    .option("--agent <alias>", "Filter by agent alias")
-    .option("--draft <draftId>", "Filter by draft/plan ID")
+    .option("--agent <alias>", "Filter by agent alias", parseIdentifier)
+    .option("--draft <draftId>", "Filter by draft/plan ID", parseIdentifier)
     .option("-j, --json", "Output as JSON for programmatic use")
     .addHelpText("after", `
 Examples:

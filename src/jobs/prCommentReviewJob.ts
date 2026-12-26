@@ -1,6 +1,6 @@
 import { beginDotReviewRun } from './dotReviewOwnership.js';
 import { publishOwnedReviewReceipt } from './reviewPublicationOutcome.js';
-import { formatGitHubActor, formatTaskTerminalReason, reviewProcessorReceipt } from '@propr/shared';
+import { formatGitHubActor, formatTaskTerminalReason, githubTaskNavigationBlock, reviewProcessorReceipt } from '@propr/shared';
 import type { Logger } from 'pino';
 import type { Job } from 'bullmq';
 import { AgentRegistry, getActiveRunCostGuard, getAuthenticatedOctokit, getBotUsername, getModelName, RepositoryWorkflowPolicyError, retryConfigs, TaskStates, withRetry } from '@propr/core';
@@ -259,7 +259,8 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const modelList = assignments.map(a => `\`${getModelName(a.model)}\``).join(', ');
     const startedEvidence = buildWorkEvidenceMarker('started', realComments.map(comment => comment.id));
     // An Ultrafix review that waited for CI takes over the waiting comment, which later becomes "Review Complete".
-    state.startingWorkComment = await (await import('./ultrafixCiWaitNotice.js')).postReviewStartingComment({ octokit: state.octokit, redis: redisClient, owner: repoOwner, repo: repoName, pr: pullRequestNumber, adoptWaitNotice: Boolean(job.data.ultrafixMeta), correlatedLogger, body: `🔍 **Starting AI Code Review** requested by ${state.authorsText}\n\nAnalyzing the pull request with ${modelList}...\n\n[View Task Progress](${taskUrl})${commentIdsSuffix}${startedEvidence ? `\n${startedEvidence}` : ''}` });
+    const navigation = githubTaskNavigationBlock(taskUrl, 'View Task Progress');
+    state.startingWorkComment = await (await import('./ultrafixCiWaitNotice.js')).postReviewStartingComment({ octokit: state.octokit, redis: redisClient, owner: repoOwner, repo: repoName, pr: pullRequestNumber, adoptWaitNotice: Boolean(job.data.ultrafixMeta), correlatedLogger, body: `🔍 **Starting AI Code Review** requested by ${state.authorsText}\n\nAnalyzing the pull request with ${modelList}...${navigation ? `\n\n${navigation}` : ''}${commentIdsSuffix}${startedEvidence ? `\n${startedEvidence}` : ''}` });
 
     const workflow = resolvePrTaskWorkflow(job.data.commandMode, Boolean(job.data.ultrafixMeta));
     const titleContext = buildPrTaskTitleContext({ workflow, pullRequestNumber, prTitle: prData!.data.title, instructionText: job.data.commandInstructions, recentComments: allComments, prDescription: prData!.data.body, excludeCommentIds: state.unprocessedComments.map(comment => comment.id) });

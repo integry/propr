@@ -11,7 +11,9 @@ import {
   estimateLlmDuration,
   estimateTokens,
   getMessagesForRepository,
-  saveMessage,
+  saveMessagesForRepository,
+  ChatMessageConflictError,
+  type SaveMessageParams,
   deleteMessage as deleteMessageFromDb,
   clearMessagesForRepository,
   resolveConfiguredModel
@@ -31,19 +33,57 @@ interface RepoChatRequest {
   contextLevel?: number;
 }
 
-interface SaveMessagesRequest {
-  repository: string;
-  messages: Array<{
-    id: string;
-    role: 'user' | 'assistant';
-    content: string;
-    timestamp: number;
-    metadata?: {
-      estimatedDurationMs?: number;
-      actualDurationMs?: number;
-      isHistoricalEstimate?: boolean;
-    };
-  }>;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isDuration(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+type ValidatedMessage = Omit<SaveMessageParams, 'repository'>;
+
+type ValidatedMetadata = Pick<SaveMessageParams, 'estimatedDurationMs' | 'actualDurationMs' | 'isHistoricalEstimate'>;
+
+function validateMetadata(metadata: unknown, field: string): ValidatedMetadata | string {
+  if (metadata === undefined) return {};
+  if (!isRecord(metadata)) return `${field} must be an object`;
+  if (metadata.estimatedDurationMs !== undefined && !isDuration(metadata.estimatedDurationMs)) {
+    return `${field}.estimatedDurationMs must be a non-negative integer`;
+  }
+  if (metadata.actualDurationMs !== undefined && !isDuration(metadata.actualDurationMs)) {
+    return `${field}.actualDurationMs must be a non-negative integer`;
+  }
+  if (metadata.isHistoricalEstimate !== undefined && typeof metadata.isHistoricalEstimate !== 'boolean') {
+    return `${field}.isHistoricalEstimate must be a boolean`;
+  }
+  return {
+    estimatedDurationMs: metadata.estimatedDurationMs,
+    actualDurationMs: metadata.actualDurationMs,
+    isHistoricalEstimate: metadata.isHistoricalEstimate,
+  };
+}
+
+function validateMessage(value: unknown, index: number): ValidatedMessage | string {
+  const field = `messages[${index}]`;
+  if (!isRecord(value)) return `${field} must be an object`;
+  if (typeof value.id !== 'string' || value.id.trim().length === 0) return `${field}.id must be a non-empty string`;
+  if (value.role !== 'user' && value.role !== 'assistant') return `${field}.role must be user or assistant`;
+  if (typeof value.content !== 'string') return `${field}.content must be a string`;
+  if (typeof value.timestamp !== 'number' || !Number.isSafeInteger(value.timestamp) ||
+      !Number.isFinite(new Date(value.timestamp).getTime())) {
+    return `${field}.timestamp must be a valid epoch timestamp in milliseconds`;
+  }
+
+  const metadata = validateMetadata(value.metadata, `${field}.metadata`);
+  if (typeof metadata === 'string') return metadata;
+  return {
+    messageId: value.id,
+    role: value.role,
+    content: value.content,
+    timestamp: value.timestamp,
+    ...metadata,
+  };
 }
 
 export function createRepoChatRoutes() {
@@ -74,10 +114,15 @@ export function createRepoChatRoutes() {
    */
   async function saveMessages(req: Request, res: Response): Promise<void> {
     try {
-      const { repository, messages } = (req.body ?? {}) as SaveMessagesRequest;
+      const { repository, messages } = isRecord(req.body) ? req.body : {};
 
       if (!repository || typeof repository !== 'string') {
         res.status(400).json({ error: 'repository is required' });
+        return;
+      }
+
+      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) || repository.length > 255) {
+        res.status(400).json({ error: 'repository must be in owner/repo format' });
         return;
       }
 
@@ -86,24 +131,26 @@ export function createRepoChatRoutes() {
         return;
       }
 
-      // Save each message
-      for (const msg of messages) {
-        await saveMessage({
-          messageId: msg.id,
-          repository,
-          role: msg.role,
-          content: msg.content,
-          timestamp: msg.timestamp,
-          estimatedDurationMs: msg.metadata?.estimatedDurationMs,
-          actualDurationMs: msg.metadata?.actualDurationMs,
-          isHistoricalEstimate: msg.metadata?.isHistoricalEstimate,
-        });
+      const validated: ValidatedMessage[] = [];
+      for (let index = 0; index < messages.length; index++) {
+        const message = validateMessage(messages[index], index);
+        if (typeof message === 'string') {
+          res.status(400).json({ error: message });
+          return;
+        }
+        validated.push(message);
       }
 
-      res.json({ success: true, savedCount: messages.length });
+      await saveMessagesForRepository(repository, validated);
+      res.json({ success: true, savedCount: validated.length });
     } catch (error) {
-      console.error('Error saving chat messages:', error);
-      res.status(500).json({ error: error instanceof Error ? error.message : 'Internal server error' });
+      if (error instanceof ChatMessageConflictError) {
+        res.status(409).json({ error: error.message });
+        return;
+      }
+      // Never return a SQL error (or log the SQL and its chat content).
+      console.error('Error saving chat messages');
+      res.status(500).json({ error: 'Failed to save chat messages' });
     }
   }
 
@@ -198,6 +245,7 @@ export function createRepoChatRoutes() {
       const tokenBudget = getEffectiveTokenLimit(requestedModel, contextPercentage);
       const summaryResult = await buildSummaryContext({
         repoName: repository,
+        branch,
         correlationId,
         tokenBudget
       });

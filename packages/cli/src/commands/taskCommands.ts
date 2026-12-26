@@ -6,6 +6,7 @@
  */
 
 import { Command } from "commander";
+import { identifierArgument } from "../utils/identifierArguments.js";
 import { formatTaskAssignmentFilter, parseTaskAssignmentFilter } from "@propr/shared";
 import {
   ACTIVE_TASK_LIFECYCLE_STATES,
@@ -711,7 +712,8 @@ Examples:
 
   // task inspect
   task
-    .command("inspect [task-id]")
+    .command("inspect")
+    .addArgument(identifierArgument("[task-id]"))
     .description("Inspect active tasks, or the full details and run history for one task")
     .option("-s, --state <state>", "Fetch one authoritative lifecycle state instead of all active states")
     .option("--status <state>", "Alias for --state")
@@ -848,7 +850,8 @@ Examples:
 
   // task get
   task
-    .command("get <task-id>")
+    .command("get")
+    .addArgument(identifierArgument("<task-id>"))
     .description("Get detailed information about a specific task including history and metadata")
     .option("-j, --json", "Output as JSON for programmatic use")
     .addHelpText("after", `
@@ -903,7 +906,8 @@ Examples:
 
   // task stop
   task
-    .command("stop <task-id>")
+    .command("stop")
+    .addArgument(identifierArgument("<task-id>"))
     .description("Stop a running task (only works for active tasks)")
     .addHelpText("after", `
 Argument:
@@ -981,7 +985,8 @@ Example:
 
   // task delete
   task
-    .command("delete <task-id>")
+    .command("delete")
+    .addArgument(identifierArgument("<task-id>"))
     .description("Delete a task from the system permanently")
     .option("-f, --force", "Skip the confirmation prompt and allow deleting active tasks")
     .addHelpText("after", `
@@ -1089,7 +1094,9 @@ Examples:
 
   // task followup
   task
-    .command("followup <task-id> [body...]")
+    .command("followup")
+    .addArgument(identifierArgument("<task-id>"))
+    .argument("[body...]")
     .description("Post and queue a follow-up instruction for a task")
     .option("-f, --file <path>", "Read follow-up body from a file")
     .option("--stdin", "Read follow-up body from standard input")
@@ -1162,7 +1169,8 @@ Examples:
 
   // task revert
   task
-    .command("revert <repo> <pr> <commit> [commentId]")
+    .command("revert <repo> <pr> <commit>")
+    .addArgument(identifierArgument("[commentId]"))
     .description("Revert changes from a specific commit in a pull request")
     .option("-o, --owner <owner>", "Repository owner (required if repo is not in owner/repo format)")
     .option("--dry-run", "Preview the branch reset without queueing a revert task")

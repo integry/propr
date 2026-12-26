@@ -25,33 +25,46 @@ export async function observeStorage(instanceId: string, roots: StorageRoot[], o
     let bytes = 0;
     let partial = false;
     let found = false;
-    const visit = async (target: string, device?: number): Promise<void> => {
+    const measureFilesystem = async (device: number, pinnedPath: string): Promise<void> => {
+      if (filesystems.has(device)) return;
+      const capacity = await fs.statfs(pinnedPath);
+      filesystems.set(device, { id: `filesystem-${filesystems.size + 1}`, totalBytes: capacity.blocks * capacity.bsize, availableBytes: capacity.bavail * capacity.bsize });
+    };
+    const visit = async (target: string, parent: { device: number; pinnedPath: string }, rootEntry = false): Promise<void> => {
       if (++entries > maxEntries || Date.now() > deadline) { partial = true; return; }
       const stat = await fs.lstat(target);
-      if (stat.isSymbolicLink() || (device !== undefined && device !== stat.dev)) { partial = true; return; }
+      if (stat.isSymbolicLink() || (!rootEntry && parent.device !== stat.dev)) { partial = true; return; }
       const key = `${stat.dev}:${stat.ino}`;
       if (seen.has(key)) return;
-      if (!stat.isDirectory() && !stat.isFile()) { partial = true; return; }
-      // O_NOFOLLOW refuses substitution between lstat and open. Check inode after open.
-      const handle = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW | (stat.isDirectory() ? constants.O_DIRECTORY : constants.O_NONBLOCK));
+      if (stat.isFile()) {
+        // Metadata only: closing even an unrelated read-only descriptor of a
+        // database file can release this process's POSIX/SQLite locks.
+        seen.add(key);
+        found = true;
+        bytes += stat.blocks * 512;
+        // Only query capacity through a pinned directory on the same device.
+        // An explicitly configured file mount may have no such directory.
+        if (parent.device === stat.dev) await measureFilesystem(stat.dev, parent.pinnedPath);
+        else if (!filesystems.has(stat.dev)) partial = true;
+        return;
+      }
+      if (!stat.isDirectory()) { partial = true; return; }
+      // O_DIRECTORY prevents opening a regular file even if it replaced the directory.
+      // O_NOFOLLOW refuses symlink substitution; check inode after open.
+      const handle = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
       try {
         const pinned = await handle.stat();
         if (stat.dev !== pinned.dev || stat.ino !== pinned.ino) { partial = true; return; }
         seen.add(key);
         found = true;
         bytes += stat.blocks * 512;
-        if (!filesystems.has(stat.dev)) {
-          const capacity = await fs.statfs(`/proc/self/fd/${handle.fd}`);
-          filesystems.set(stat.dev, { id: `filesystem-${filesystems.size + 1}`, totalBytes: capacity.blocks * capacity.bsize, availableBytes: capacity.bavail * capacity.bsize });
-        }
-        if (stat.isDirectory()) {
-          const pinnedPath = `/proc/self/fd/${handle.fd}`;
-          const directory = await fs.opendir(pinnedPath);
-          for await (const entry of directory) {
-            if (entries >= maxEntries || Date.now() > deadline) { partial = true; break; }
-            try { await visit(path.join(pinnedPath, entry.name), stat.dev); }
-            catch { partial = true; }
-          }
+        const pinnedPath = `/proc/self/fd/${handle.fd}`;
+        await measureFilesystem(stat.dev, pinnedPath);
+        const directory = await fs.opendir(pinnedPath);
+        for await (const entry of directory) {
+          if (entries >= maxEntries || Date.now() > deadline) { partial = true; break; }
+          try { await visit(path.join(pinnedPath, entry.name), { device: stat.dev, pinnedPath }); }
+          catch { partial = true; }
         }
       } finally { await handle.close(); }
     };
@@ -60,9 +73,18 @@ export async function observeStorage(instanceId: string, roots: StorageRoot[], o
       continue;
     }
     try {
-      if (path.resolve(root.path) === path.parse(path.resolve(root.path)).root) throw new Error('unsafe_root');
-      await assertRealDirectory(path.dirname(path.resolve(root.path)));
-      await visit(root.path);
+      const absolute = path.resolve(root.path);
+      const parent = path.dirname(absolute);
+      if (absolute === path.parse(absolute).root) throw new Error('unsafe_root');
+      await assertRealDirectory(parent);
+      const parentStat = await fs.lstat(parent);
+      const handle = await fs.open(parent, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
+      try {
+        const pinned = await handle.stat();
+        if (parentStat.dev !== pinned.dev || parentStat.ino !== pinned.ino) throw new Error('unsafe_path');
+        const pinnedPath = `/proc/self/fd/${handle.fd}`;
+        await visit(path.join(pinnedPath, path.basename(absolute)), { device: pinned.dev, pinnedPath }, true);
+      } finally { await handle.close(); }
     } catch { partial = true; }
     mergeCategory(categories, { category: root.category, bytes: found ? bytes : null, state: partial ? (found ? 'partial' : 'unknown') : 'complete' });
   }

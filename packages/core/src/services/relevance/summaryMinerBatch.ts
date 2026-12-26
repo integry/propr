@@ -1,4 +1,7 @@
 import type { Logger } from 'pino';
+import { IndexingCancelledError } from './indexingCancellation.js';
+import { rethrowIndexingCancellation, withIndexingCancellation } from './summaryMinerCancellation.js';
+import { SUMMARIZATION_RETRY, SUMMARIZATION_FALLBACK_RETRY } from './summaryMinerRetry.js';
 import { Agent, type AnalyzeOptions } from '../../agents/types.js';
 import { isQuotaExhaustionError, withRetry, type RetryOptions } from '../../utils/retryHandler.js';
 import { saveBatchSummaries, logFileBatchCall, type SummaryResult } from './summaryMinerBatchPersistence.js';
@@ -13,25 +16,6 @@ export { DEFAULT_INSTRUCTIONS, parseBatchResponse } from './summaryMinerBatchHel
 export type { BatchFile } from './summaryMinerBatchHelpers.js';
 
 const CHARS_PER_TOKEN_ESTIMATE = 3;
-const SUMMARIZATION_RETRY_BASE_DELAY_MS = process.env.NODE_ENV === 'test' ? 0 : 2000;
-
-const SUMMARIZATION_RETRY: RetryOptions = {
-  maxAttempts: 3,
-  baseDelay: SUMMARIZATION_RETRY_BASE_DELAY_MS,
-  maxDelay: 15000,
-  exponentialBase: 2,
-  retryableErrors: ['SUMMARIZATION_INVALID_RESPONSE'],
-};
-
-// The fallback model is given a single attempt: the requirement is to retry the
-// quota-limited batch once with the fallback, not to re-run the fallback itself.
-const SUMMARIZATION_FALLBACK_RETRY: RetryOptions = {
-  maxAttempts: 1,
-  baseDelay: SUMMARIZATION_RETRY_BASE_DELAY_MS,
-  maxDelay: 15000,
-  exponentialBase: 2,
-  retryableErrors: ['SUMMARIZATION_INVALID_RESPONSE'],
-};
 
 interface ProcessSingleBatchOptions {
   fullName: string; batch: BatchFile[];
@@ -42,6 +26,7 @@ interface ProcessSingleBatchOptions {
   fallbackAgentAliasSetting?: string; branch: string;
   routingSession?: SyntheticRoutingSession;
   fallbackRoutingSession?: SyntheticRoutingSession;
+  checkCancelled?: () => Promise<void>;
 }
 
 export interface ProcessSingleBatchResult {
@@ -88,6 +73,7 @@ export async function processSingleBatch(options: ProcessSingleBatchOptions): Pr
   const estimatedOutputTokens = batch.length * 120;
   let success = false;
   let errorMessage: string | undefined;
+  let cancellation: IndexingCancelledError | undefined;
   let agentUsed = agent;
   let modelLogged = modelUsed;
   let fallbackUsed = false;
@@ -106,6 +92,7 @@ export async function processSingleBatch(options: ProcessSingleBatchOptions): Pr
       fallbackRoutingSession,
       onFallbackAttempt: () => { fallbackAttempted = true; },
       costTracker,
+      checkCancelled: options.checkCancelled,
     });
     agentUsed = summaries.agentUsed;
     modelLogged = summaries.modelLogged;
@@ -113,10 +100,12 @@ export async function processSingleBatch(options: ProcessSingleBatchOptions): Pr
     fallbackPrimaryAgentAlias = summaries.primaryAgentAlias;
     fallbackAgentAlias = summaries.fallbackAgentAlias;
     routingMetadata = summaries.routingMetadata;
-    await saveBatchSummaries({ fullName, batch, summaries: summaries.results, modelUsed: modelLogged, branch });
+    await options.checkCancelled?.();
+    await saveBatchSummaries({ fullName, batch, summaries: summaries.results, modelUsed: modelLogged, branch, checkCancelled: options.checkCancelled });
     success = true;
     log.debug({ savedCount: summaries.results.length }, 'Saved batch summaries');
   } catch (error) {
+    if (error instanceof IndexingCancelledError) cancellation = error;
     errorMessage = (error as Error).message;
     stopProcessing = error instanceof SummarizationCooldownRecordedError;
     if (fallbackAttempted && fallbackAgent) {
@@ -137,6 +126,7 @@ export async function processSingleBatch(options: ProcessSingleBatchOptions): Pr
     estimatedOutputTokens, durationMs, success, errorMessage, routingMetadata,
     costUsd: trackedProviderCost(costTracker)
   });
+  if (cancellation) throw cancellation;
   return {
     success,
     fallbackUsed,
@@ -157,7 +147,7 @@ async function analyzeBatchWithFallback(
     const results = await analyzeBatchWithAgent({
       prompt, batch, agent, model: modelUsed, context: `batch_summarization:${fullName}`, fullName,
       customPrompt: options.customPrompt,
-      routingSession: options.routingSession, costTracker: options.costTracker,
+      routingSession: options.routingSession, costTracker: options.costTracker, checkCancelled: options.checkCancelled,
     });
     // Clearing quota-failure bookkeeping is best-effort: a transient runtime-state
     // read/write error here must not discard a batch the LLM summarized successfully.
@@ -175,6 +165,7 @@ async function analyzeBatchWithFallback(
       fallbackUsed: false,
     };
   } catch (primaryError) {
+    await rethrowIndexingCancellation(primaryError, options.checkCancelled);
     return analyzeBatchAfterPrimaryFailure(
       primaryError, primaryAgentAliasSetting || agent.config.alias, options
     );
@@ -254,7 +245,7 @@ async function analyzeBatchAfterPrimaryFailure(
       fullName,
       customPrompt: options.customPrompt,
       retryOptions: SUMMARIZATION_FALLBACK_RETRY,
-      routingSession: fallbackRoutingSession, costTracker: options.costTracker,
+      routingSession: fallbackRoutingSession, costTracker: options.costTracker, checkCancelled: options.checkCancelled,
     });
     if (!syntheticRouteUnavailable) {
       await clearSummarizationCooldown(fullName, branch, {
@@ -279,6 +270,7 @@ async function analyzeBatchAfterPrimaryFailure(
       fallbackAgentAlias: fallbackAgentAliasSetting
     };
   } catch (fallbackError) {
+    await rethrowIndexingCancellation(fallbackError, options.checkCancelled);
     if (syntheticRouteUnavailable) throw fallbackError;
     await recordCooldownAfterFallbackFailure({
       error: fallbackError, fullName, branch, agent,
@@ -321,7 +313,7 @@ async function analyzeBatchWithInvalidResponseFallback(
     fullName,
     customPrompt: options.customPrompt,
     retryOptions: SUMMARIZATION_FALLBACK_RETRY,
-    routingSession: fallbackRoutingSession, costTracker: options.costTracker,
+    routingSession: fallbackRoutingSession, costTracker: options.costTracker, checkCancelled: options.checkCancelled,
   });
   await recordPrimarySummarizationResponseFailure({
     primaryAgentAlias,
@@ -391,10 +383,11 @@ async function analyzeBatchWithAgent(options: {
   retryOptions?: RetryOptions;
   routingSession?: SyntheticRoutingSession;
   costTracker?: ProviderCostTracker;
+  checkCancelled?: () => Promise<void>;
 }): Promise<SummaryResult[]> {
   const {
     prompt, batch, agent, model, context, fullName, customPrompt,
-    retryOptions = SUMMARIZATION_RETRY, routingSession, costTracker
+    retryOptions = SUMMARIZATION_RETRY, routingSession, costTracker, checkCancelled
   } = options;
   const summariesByPath = new Map<string, SummaryResult>();
   let pendingBatch = batch;
@@ -413,9 +406,9 @@ async function analyzeBatchWithAgent(options: {
         metadata: { phase: 'batch_summarization', fileCount: activeBatch.length },
         suppressLlmLog: true
       };
-      const analysisResult = await analyzeWithProviderCost(costTracker, () => routingSession
+      const analysisResult = await withIndexingCancellation(checkCancelled, () => analyzeWithProviderCost(costTracker, () => routingSession
         ? routingSession.analyze(activePrompt, analyzeOptions)
-        : agent.analyze(activePrompt, analyzeOptions), !!routingSession);
+        : agent.analyze(activePrompt, analyzeOptions), !!routingSession));
       if (!analysisResult.success) {
         throw new Error(analysisResult.error || 'Summarization agent analysis failed');
       }

@@ -1,4 +1,5 @@
 import { afterEach } from 'node:test';
+import { registerSqliteTextSearch, type SqliteTextSearchConnection } from '../../../core/src/db/sqliteTextSearch.js';
 import knex, { Knex } from 'knex';
 
 const databases: Knex[] = [];
@@ -8,7 +9,16 @@ afterEach(async () => {
 });
 
 export async function createTaskListTestDatabase(): Promise<Knex> {
-  const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true,
+    pool: {
+      afterCreate(connection: SqliteTextSearchConnection, done: (error: Error | null, connection?: SqliteTextSearchConnection) => void) {
+        try {
+          registerSqliteTextSearch(connection);
+          done(null, connection);
+        } catch (error) { done(error as Error); }
+      },
+    },
+  });
   databases.push(database);
   await database.schema.createTable('tasks', table => {
     table.string('task_id').primary();

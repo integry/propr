@@ -259,6 +259,17 @@ describe('useRepositoryManagement', () => {
     });
   });
 
+  it('adds an exact Unicode branch without conflating it with the existing plain branch', async () => {
+    mockGetRepoConfig.mockResolvedValue({ repos_to_monitor: [
+      { id: 'repo-main', name: 'integry/propr', enabled: true, baseBranch: 'main' },
+    ] });
+    const { result } = renderHook(() => useRepositoryManagement());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => { result.current.handleAddRepo('integry/propr', '', 'main\u00a0', false); });
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1));
+    expect(mockUpdateRepoConfig.mock.calls[0][0].map(repo => repo.baseBranch)).toEqual(['main', 'main\u00a0']);
+  });
+
   it('preserves enabled automatic CI follow-up when adding another branch unchecked', async () => {
     mockGetRepoConfig.mockResolvedValue({
       repos_to_monitor: [

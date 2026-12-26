@@ -69,3 +69,17 @@ describe('instance catalog planner model', () => {
     assert.ok(Array.isArray(body.agents));
   });
 });
+
+
+test('indexing status lists only the configured exact Unicode branch', async () => {
+  const name = 'owner/repo';
+  const branch = 'main\u00a0';
+  const routes = createInstanceCatalogRoutes({ services: {
+    loadRepositories: async () => [{ id: 'fixture', name, enabled: true, baseBranch: branch }],
+    loadIndexingStatuses: async () => ['main', branch].map(branch => ({ full_name: name, branch, indexing_status: 'completed',
+      last_indexed_at: null, last_indexed_hash: branch, last_indexed_commit_message: null, icon_path: null })),
+  } });
+  let body: unknown;
+  await routes.getRepositoryIndexingStatus({} as Request, { json(value: unknown) { body = value; } } as Response);
+  assert.deepEqual((body as { repositories: Array<{ branch: string }> }).repositories.map(status => status.branch), [branch]);
+});

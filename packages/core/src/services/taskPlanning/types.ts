@@ -4,6 +4,7 @@
 
 import type { Plan, PlanItem } from '../../claude/prompts/plannerPrompts.js';
 import type { Attachment } from '../attachmentService.js';
+import type { SummaryContextSnapshot } from '../relevance/contextBuilder.js';
 import type {
   GenerationTrace, Granularity, TaskDraftConfig, MinimalLogger, Base64Image, ContextRepository
 } from '../planning/index.js';
@@ -200,6 +201,7 @@ export interface ContextGenerationParams {
   };
   relevantFilePaths: string[];
   candidateSummaries: { path: string; summary: string }[];
+  summarySnapshot: SummaryContextSnapshot;
   budgets: TokenBudgetResult;
   base64Images: Base64Image[];
   textSourceSection?: string;

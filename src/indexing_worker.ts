@@ -2,7 +2,6 @@ import { checkRuntimeQueueLayout } from '@propr/core';
 import 'dotenv/config';
 import { Job, Worker } from 'bullmq';
 import type { Logger } from 'pino';
-import { simpleGit } from 'simple-git';
 import { createWorker, INDEXING_QUEUE_NAME, indexingQueue, runMigrations } from '@propr/core';
 import type { IndexingJobData, JobResult } from '@propr/core';
 import { logger, startEgressProxySweeper, startIdleShutdownListener } from '@propr/core';
@@ -10,7 +9,7 @@ import { runWithNetworkPolicy } from './jobs/networkEgress.js';
 import { enforceInstanceNetworkPolicyOutsideRuns } from './jobs/networkEgressSafetyNet.js';
 import { generateCorrelationId } from '@propr/core';
 import { db } from '@propr/core';
-import { indexRepo, updateRepositoryStatus } from '@propr/core';
+import { indexRepo, finishRepositoryIndexing, isIndexingCancelled, resolveIndexingRevision } from '@propr/core';
 import { loadSummarizationSettings, loadMonitoredReposRaw } from '@propr/core';
 import type { RepoToMonitor } from '@propr/core';
 import { ensureRepoCloned, getRepoUrl, getAuthenticatedOctokit, fetchLatestChanges } from '@propr/core';
@@ -259,24 +258,20 @@ async function processRepositoryForIndexing(
     if (!fetchResult.success) {
         log.warn(
             { repository: repoName, branch, error: fetchResult.error },
-            'Failed to fetch latest changes, will continue with existing local state'
+            'Failed to fetch tracked branch; will retry on next scan'
         );
-    } else {
-        log.info({ repository: repoName, branch }, 'Successfully fetched latest changes before indexing check');
+        return;
     }
+    log.info({ repository: repoName, branch }, 'Successfully fetched latest changes before indexing check');
 
-    // Get the hash of the configured branch (not just HEAD, since same repo can track different branches)
-    // This hash should now reflect the freshly fetched remote state
-    let currentHash: string | undefined;
+    // Use the execution-time resolver here too; never queue an unresolved ref
+    // as if the mutable local checkout were the tracked branch.
+    let currentHash: string;
     try {
-        const git = simpleGit(repoPath);
-        // Use origin refs to get the remote branch state, not the local checkout state.
-        // For 'HEAD', use origin/HEAD (the remote's default branch), not local HEAD
-        // (which is whatever branch happens to be checked out locally).
-        const refToResolve = branch === 'HEAD' ? 'origin/HEAD' : `origin/${branch}`;
-        currentHash = (await git.raw(['-c', 'safe.directory=*', 'rev-parse', refToResolve])).trim();
+        currentHash = (await resolveIndexingRevision(repoPath, branch)).hash;
     } catch (hashError) {
-        log.warn({ repository: repoName, branch, error: (hashError as Error).message }, 'Failed to get branch hash');
+        log.warn({ repository: repoName, branch, error: (hashError as Error).message }, 'Failed to get branch hash; will retry on next scan');
+        return;
     }
 
     const decision = shouldIndexRepository(repoStatus, currentHash);
@@ -381,7 +376,9 @@ async function startIndexingWorkerService(options: IndexingWorkerOptions = {}): 
                 'Indexing job failed, marking repository as failed'
             );
             try {
-                await updateRepositoryStatus(job.data.repository, 'failed', branch);
+                if (!await isIndexingCancelled(job.data.repository, branch)) {
+                    await finishRepositoryIndexing(job.data.repository, 'failed', branch);
+                }
             } catch (updateError) {
                 logger.error(
                     { repository: job.data.repository, branch, error: (updateError as Error).message },

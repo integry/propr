@@ -8,6 +8,8 @@
  */
 
 import { Command } from "commander";
+import { parseIdentifier } from "../utils/identifierArguments.js";
+import { requireNonBlankId } from "../utils/identifiers.js";
 import {
   REPOSITORY_EVENT_ALL_TYPES,
   REPOSITORY_EVENT_DOMAINS,
@@ -65,7 +67,7 @@ export function parseEventQuery(options: EventOptions, repository: string): Repo
     domains: domains as RepositoryEventDomain[] | undefined,
     types,
     pullRequest: options.pr === undefined ? undefined : parsePositiveInteger(options.pr, "--pr"),
-    planId: options.plan,
+    planId: options.plan === undefined ? undefined : requireNonBlankId(options.plan, "Plan ID"),
     limit,
   };
 }
@@ -113,7 +115,7 @@ function addFilterOptions(command: Command): Command {
     .option("--domain <domains>", "Only these domains")
     .option("--type <types>", "Only these event types")
     .option("--pr <number>", "Only events of this pull request")
-    .option("--plan <planId>", "Only events of this plan")
+    .option("--plan <planId>", "Only events of this plan", parseIdentifier)
     .option("-l, --limit <n>", `Most events per request (max ${REPOSITORY_EVENT_LIST_MAX_LIMIT})`)
     .option("--follow", "Keep reading on the returned cursor until interrupted")
     .option("-j, --json", "Output raw JSON");
