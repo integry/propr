@@ -8,13 +8,13 @@ interface IdentifyStaleFilesOptions {
   fullReindex?: boolean;
 }
 
-export async function identifyStaleFiles(
+export async function identifyStaleFiles<T extends GitFileInfo>(
   fullName: string,
-  gitFiles: GitFileInfo[],
+  gitFiles: T[],
   log: Logger,
   options: IdentifyStaleFilesOptions
 ): Promise<{
-  filesToProcess: GitFileInfo[];
+  filesToProcess: T[];
   filesToDelete: string[];
 }> {
   const { branch, fullReindex } = options;

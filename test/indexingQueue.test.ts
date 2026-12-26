@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { beforeEach, mock, test } from 'node:test';
+import { normalizeSummarizationBranch } from '../packages/core/src/config/configManagerSummarizationState.js';
 
 let status: string | undefined = 'completed';
 let writes: string[] = [];
@@ -8,9 +9,15 @@ let enqueueError: Error | undefined;
 let statusError: Error | undefined;
 let statusAfterFetch: string | undefined;
 let fetchError: Error | undefined;
+let fetchFailure: string | undefined;
 let statusBeforeReject: string | undefined;
 let payloads: { fullReindex: boolean; baseBranch: string }[] = [];
 let expectedBranch = 'release';
+let correlationCounter = 0;
+let existingJobs: Array<{ data: { repository: string; baseBranch: string } }> = [];
+let fetchedBranches: Array<string | undefined> = [];
+let preparedBranches: Array<string | undefined> = [];
+let cooldownBranches: string[] = [];
 
 const db = Object.assign((table: string) => {
   assert.equal(table, 'repositories');
@@ -37,10 +44,10 @@ const db = Object.assign((table: string) => {
 mock.module('@propr/core', {
   namedExports: {
     loadSummarizationSettings: async () => ({ enabled: true, agent_alias: 'test' }),
-    normalizeSummarizationBranch: (branch?: string) => branch || 'HEAD',
-    getSummarizationCooldown: async () => null,
+    normalizeSummarizationBranch,
+    getSummarizationCooldown: async (_repository: string, branch: string) => { cooldownBranches.push(branch); return null; },
     getIndexingQueue: async () => ({
-      getJobs: async () => [],
+      getJobs: async () => existingJobs,
       add: async (_name: string, data: { fullReindex: boolean; baseBranch: string }) => {
         payloads.push(data);
         assert.equal(status, 'indexing', 'queued work must already be marked indexing');
@@ -53,12 +60,14 @@ mock.module('@propr/core', {
         return { id: 'index-test' };
       },
     }),
-    generateCorrelationId: () => 'test',
-    ensureRepoCloned: async () => '/tmp/index-test',
+    generateCorrelationId: () => `test-${++correlationCounter}`,
+    ensureRepoCloned: async ({ baseBranch }: { baseBranch?: string }) => { preparedBranches.push(baseBranch); return '/tmp/index-test'; },
     getRepoUrl: () => 'https://example.com/owner/repo',
     getAuthenticatedOctokit: async () => ({ auth: async () => ({ token: 'fixture' }) }),
-    fetchLatestChanges: async () => {
+    fetchLatestChanges: async ({ branch }: { branch?: string }) => {
+      fetchedBranches.push(branch);
       if (fetchError) throw fetchError;
+      if (fetchFailure) return { success: false, error: fetchFailure };
       if (statusAfterFetch) status = statusAfterFetch;
       return { success: true };
     },
@@ -73,7 +82,7 @@ mock.module('@propr/core', {
   },
 });
 
-const { queueIndexingJob } = await import('../packages/api/routes/indexingQueueHelpers.js');
+const { queueIndexingJob, queueResummarizationForAllRepos } = await import('../packages/api/routes/indexingQueueHelpers.js');
 
 beforeEach(() => {
   status = 'completed';
@@ -83,9 +92,15 @@ beforeEach(() => {
   statusError = undefined;
   statusAfterFetch = undefined;
   fetchError = undefined;
+  fetchFailure = undefined;
   statusBeforeReject = undefined;
   payloads = [];
   expectedBranch = 'release';
+  correlationCounter = 0;
+  existingJobs = [];
+  fetchedBranches = [];
+  preparedBranches = [];
+  cooldownBranches = [];
 });
 
 for (const terminal of ['completed', 'failed']) {
@@ -166,3 +181,65 @@ for (const name of ['RepositoryRepairRequiredError', 'RepositoryPreparationBusyE
     assert.deepEqual(payloads, []);
   });
 }
+
+
+test('a failed tracked branch fetch does not enqueue or modify indexing status', async () => {
+  fetchFailure = 'Remote default branch is not advertised';
+  const result = await queueIndexingJob('owner/repo', true, 'release');
+  assert.deepEqual(result, { success: false, error: `Failed to fetch tracked branch: ${fetchFailure}` });
+  assert.deepEqual(writes, []);
+  assert.deepEqual(payloads, []);
+});
+
+
+for (const branch of ['main\u00a0', 'main\u2028inside', '\u00a0']) {
+  test(`explicit Unicode ref ${JSON.stringify(branch)} stays exact through queue, status, preparation and cooldown`, async () => {
+    expectedBranch = branch;
+    existingJobs = ['main', 'HEAD'].map(baseBranch => ({ data: { repository: 'owner/repo', baseBranch } }));
+    const result = await queueIndexingJob('owner/repo', false, branch);
+    assert.equal(result.success, true);
+    assert.equal(result.baseBranch, branch);
+    assert.deepEqual(preparedBranches, [branch]);
+    assert.deepEqual(fetchedBranches, [branch]);
+    assert.deepEqual(cooldownBranches, [branch]);
+    assert.deepEqual(payloads.map(data => data.baseBranch), [branch]);
+    assert.equal(status, 'completed');
+    existingJobs.push({ data: { repository: 'owner/repo', baseBranch: branch } });
+    assert.equal((await queueIndexingJob('owner/repo', false, branch)).success, false);
+    assert.equal(payloads.length, 1);
+  });
+}
+
+test('only an absent or empty indexing branch selects HEAD', () => {
+  assert.equal(normalizeSummarizationBranch(undefined), 'HEAD');
+  assert.equal(normalizeSummarizationBranch(''), 'HEAD');
+  assert.equal(normalizeSummarizationBranch(' '), ' ', 'invalid explicit ASCII whitespace must reach ref validation, not default');
+});
+
+
+test('bulk reindex keeps distinct refs even when job ID readable parts sanitize alike', async () => {
+  const branches = ['main\u00a0', 'main\u2028'];
+  const queued: Array<{ branch: string; id: string }> = [];
+  const prepared: Array<string | undefined> = [];
+  const fetched: Array<string | undefined> = [];
+  const queue = {
+    getJobs: async () => [{ data: { repository: 'owner/repo', baseBranch: 'main' } }],
+    add: async (_name: string, data: { baseBranch: string }, opts: { jobId: string }) => {
+      queued.push({ branch: data.baseBranch, id: opts.jobId });
+    },
+  };
+  const result = await queueResummarizationForAllRepos({ deps: {
+    loadMonitoredReposRaw: async () => ['main', ...branches].map(baseBranch => ({ name: 'owner/repo', enabled: true, baseBranch, id: baseBranch })),
+    getIndexingQueue: async () => queue as never,
+    getAuthenticatedOctokit: async () => ({ auth: async () => ({ token: 'fixture' }) }) as never,
+    getSummarizationCooldown: async () => null,
+    ensureRepoCloned: async ({ baseBranch }) => { prepared.push(baseBranch); return '/tmp/index-test'; },
+    fetchLatestChanges: async ({ branch }) => { fetched.push(branch); return { success: true, repoPath: '/tmp/index-test' }; },
+    getRepoUrl: () => 'https://example.com/owner/repo',
+  } });
+  assert.deepEqual(result, { queued: 2, skippedCooldown: 0, skippedAlreadyQueued: 1, failedClone: 0 });
+  assert.deepEqual(prepared, branches);
+  assert.deepEqual(fetched, branches);
+  assert.deepEqual(queued.map(job => job.branch), branches);
+  assert.equal(new Set(queued.map(job => job.id)).size, 2);
+});

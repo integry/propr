@@ -15,7 +15,7 @@ import type { RouteMethod } from '../routeRegistry.js';
  * - `browserSession`: a browser session cookie only (HTML consent pages).
  * - `fleetSecret`: the hosted Fleet control secret (`x-propr-fleet-secret`).
  */
-export type RouteAuth = 'member' | 'public' | 'instanceToken' | 'mcp' | 'dotWorker' | 'webhook' | 'browserSession' | 'fleetSecret' | 'extensionGrant';
+export type RouteAuth = 'member' | 'public' | 'instanceToken' | 'mcp' | 'dotWorker' | 'webhook' | 'browserSession' | 'fleetSecret' | 'extensionGrant' | 'controllerSignature';
 
 export interface RegisteredRoute {
   method: RouteMethod;

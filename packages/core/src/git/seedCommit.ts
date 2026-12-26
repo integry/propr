@@ -65,12 +65,17 @@ export async function listRemoteRefs(repoUrl: string, authToken: string): Promis
     const git = createHooklessGit();
     configureGitAuthentication(git, authToken);
     try {
-        const output = (await git.raw(['ls-remote', repoUrl])).trim();
+        // Only Git's record delimiters are removable; Unicode whitespace may
+        // be part of a valid advertised ref (including the last ref in output).
+        const output = (await git.raw(['ls-remote', repoUrl])).replace(/\r?\n$/, '');
         const refs = new Set<string>();
-        if (output) for (const line of output.split('\n')) {
-            const match = /^[0-9a-f]{40}(?:[0-9a-f]{24})?\t([^\s]+)$/.exec(line);
-            if (!match) throw new Error('Invalid remote reference listing');
-            refs.add(match[1]);
+        if (output) for (const line of output.split(/\r?\n/)) {
+            const [hash, ref, extra] = line.split('\t');
+            if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(hash) || !ref || extra !== undefined ||
+                [...ref].some(char => char.charCodeAt(0) <= 32 || char.charCodeAt(0) === 127 || char === '\uFFFD')) {
+                throw new Error('Invalid remote reference listing');
+            }
+            refs.add(ref);
         }
         return refs;
     } catch (error) {

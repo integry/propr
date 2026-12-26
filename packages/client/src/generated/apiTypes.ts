@@ -3050,6 +3050,8 @@ export type RepositoryImageArtifactDecisionInput = {
   expectedGeneration: number;
   outputManifestDigest: string;
   outputImageId: string;
+  /** Required for a monitored entry with any controller handoff history. */
+  buildId?: string;
   receipt: {
     payload: {
       version: 1;
@@ -3091,6 +3093,167 @@ export type RepositoryImageArtifactDecisionInput = {
 } | {
   action: "revoke";
   expectedGeneration: number;
+};
+
+export interface RepositoryImageBuildReceipt {
+  receipt: {
+    payload: {
+      version: 1;
+      instanceScope: string;
+      runner: "docker";
+      platform: "linux/amd64" | "linux/arm64";
+      baseManifestDigest: string;
+      baseImageId: string;
+      builderPolicyDigest: string;
+      monitoredRepositoryId: string;
+      repositoryId: string;
+      repositoryNodeId: string;
+      installationId: string;
+      baseBranch: string;
+      sourceGeneration: number;
+      artifactGenerationFence: number;
+      sourceKey: string;
+      sourceDigest: string;
+      approvedCommit: string;
+      approvedTree: string;
+      approvedBlob: string;
+      context: "dockerfile-only";
+      contextDigest: string;
+      artifactManifestDigest: string;
+      artifactImageId: string;
+    };
+    signature: string;
+  };
+  authorizesBuildOrLaunch: false;
+}
+
+export type RepositoryImageBuildRequestInput = {
+  action: "queue";
+  sourceGeneration: number;
+  sourceKey: string;
+  artifactGeneration: number;
+} | {
+  action: "cancel";
+  buildId: string;
+};
+
+export interface RepositoryImageBuildRequestStatus {
+  build: {
+    buildId: string;
+    state: "queued" | "claimed" | "acked" | "completed" | "failed" | "cancelled" | "expired";
+    createdAtMs: number;
+    deadlineAtMs: number;
+    authorizesBuildOrLaunch: false;
+  } | null;
+}
+
+export interface RepositoryImageControllerInput {
+  instanceScope: string;
+  nonce: string;
+  sentAtMs: number;
+  command: {
+    action: "claim";
+  } | {
+    action: "ack";
+    buildId: string;
+    leaseId: string;
+  } | {
+    action: "fail";
+    buildId: string;
+    leaseId: string;
+  } | {
+    action: "complete";
+    buildId: string;
+    leaseId: string;
+    receipt: {
+      payload: {
+        version: 1;
+        instanceScope: string;
+        runner: "docker";
+        platform: "linux/amd64" | "linux/arm64";
+        baseManifestDigest: string;
+        baseImageId: string;
+        builderPolicyDigest: string;
+        monitoredRepositoryId: string;
+        repositoryId: string;
+        repositoryNodeId: string;
+        installationId: string;
+        baseBranch: string;
+        sourceGeneration: number;
+        artifactGenerationFence: number;
+        sourceKey: string;
+        sourceDigest: string;
+        approvedCommit: string;
+        approvedTree: string;
+        approvedBlob: string;
+        context: "dockerfile-only";
+        contextDigest: string;
+        artifactManifestDigest: string;
+        artifactImageId: string;
+      };
+      signature: string;
+    };
+    proof: {
+      base: {
+        manifestBase64: string;
+        configBase64: string;
+      };
+      output: {
+        manifestBase64: string;
+        configBase64: string;
+      };
+    };
+  };
+  signature: string;
+}
+
+export type RepositoryImageControllerOutput = {
+  build: {
+    buildId: string;
+    leaseId: string;
+    ackDeadlineMs: number;
+    recipeBase64: string;
+    binding: {
+      approved: {
+        repositoryId: string;
+        repositoryNodeId: string;
+        installationId: string;
+        baseBranch: string;
+        monitoredRepositoryId: string;
+        repository: string;
+        path: ".propr/Dockerfile";
+        commit: string;
+        tree: string;
+        blob: string;
+        sourceDigest: string;
+        sourceKey: string;
+        reviewUrl: string;
+      };
+      monitorName: string;
+      configuredBranch: string | null;
+      sourceGeneration: number;
+      artifactGeneration: number;
+      trust: {
+        instanceScope: string;
+        runner: "docker";
+        platform: "linux/amd64" | "linux/arm64";
+        baseManifestDigest: string;
+        baseImageId: string;
+        builderPolicyDigest: string;
+      };
+      fingerprint: string;
+    };
+  } | null;
+} | {
+  buildId: string;
+  state: "acked";
+  deadlineAtMs: number;
+} | {
+  buildId: string;
+  state: "queued" | "claimed" | "acked" | "completed" | "failed" | "cancelled" | "expired";
+  createdAtMs: number;
+  deadlineAtMs: number;
+  authorizesBuildOrLaunch: false;
 };
 
 export interface RepositoryImageSourceDecision {

@@ -31,6 +31,10 @@ function exactEntry(tree: { sha: string; truncated: boolean; tree: GitEntry[] },
   if (matches.length !== 1 || !GIT_SHA.test(matches[0].sha ?? '')) return invalid();
   return matches[0] as GitEntry & { sha: string };
 }
+function requireRecipeFile(file: GitEntry) {
+  if (file.type !== 'blob' || !['100644', '100755'].includes(file.mode ?? '') ||
+      !Number.isInteger(file.size) || file.size! < 1 || file.size! > MAX_BYTES) return invalid();
+}
 function verifyBlob(blob: { sha: string; encoding: string; size: number | null; content: string }, file: GitEntry) {
   if (blob.sha !== file.sha || blob.encoding !== 'base64' || blob.size !== file.size || blob.content.length > 2 * MAX_BYTES) return invalid();
   const encoded = blob.content.replace(/[\r\n]/g, '');
@@ -40,7 +44,7 @@ function verifyBlob(blob: { sha: string; encoding: string; size: number | null; 
   let text: string;
   try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return invalid(); }
   if (text.includes('\0')) return invalid();
-  return createHash('sha256').update(bytes).digest('hex');
+  return bytes;
 }
 export type ImageMonitor = Pick<RepoToMonitor, 'id' | 'name' | 'baseBranch' | 'enabled'>;
 export function enabledImageMonitor(rows: readonly ImageMonitor[], id: string): ImageMonitor {
@@ -51,7 +55,7 @@ export function enabledImageMonitor(rows: readonly ImageMonitor[], id: string): 
 }
 
 /** No contents endpoint, symlink dereference, default/tag fallback, archive, checkout, or running repository code. */
-export async function inspectImageSource(monitor: ImageMonitor, userIdentity: ImageRepositoryIdentity, client?: Octokit) {
+export async function inspectImageSource(monitor: ImageMonitor, userIdentity: ImageRepositoryIdentity, client?: Octokit, capture?: (bytes: Buffer) => void) {
   if (!userIdentity?.repositoryId || !userIdentity.repositoryNodeId) throw new ImageSourceError(403, 'Exact repository read access could not be verified.');
   const api = client ?? await getAuthenticatedOctokit();
   enabledImageMonitor([monitor], monitor.id);
@@ -97,10 +101,10 @@ export async function inspectImageSource(monitor: ImageMonitor, userIdentity: Im
   const dir = await treeEntry(record.tree.sha, '.propr');
   if (dir.type !== 'tree' || dir.mode !== '040000') return invalid();
   const file = await treeEntry(dir.sha, 'Dockerfile');
-  if (file.type !== 'blob' || !['100644', '100755'].includes(file.mode ?? '') ||
-      !Number.isInteger(file.size) || file.size! < 1 || file.size! > MAX_BYTES) return invalid();
+  requireRecipeFile(file);
   const blob = (await api.request('GET /repos/{owner}/{repo}/git/blobs/{file_sha}', { ...args, file_sha: file.sha })).data;
-  const sourceDigest = verifyBlob(blob, file);
+  const reviewedBytes = verifyBlob(blob, file);
+  const sourceDigest = createHash('sha256').update(reviewedBytes).digest('hex');
   if (JSON.stringify(await identity()) !== JSON.stringify(scope) || await head() !== commit) {
     throw new ImageSourceError(409, 'The monitored branch changed during inspection. Retry.');
   }
@@ -109,6 +113,7 @@ export async function inspectImageSource(monitor: ImageMonitor, userIdentity: Im
   const sourceKey = createHash('sha256').update(JSON.stringify([
     'propr/image-source-only/v1', monitor.id, scope.repositoryId, scope.repositoryNodeId, scope.installationId, scope.baseBranch, path, sourceDigest,
   ])).digest('hex');
+  capture?.(reviewedBytes);
   return { repositoryId: scope.repositoryId, repositoryNodeId: scope.repositoryNodeId, installationId: scope.installationId, baseBranch: scope.baseBranch, monitoredRepositoryId: monitor.id, repository: monitor.name, path, commit,
     tree: record.tree.sha, blob: file.sha, sourceDigest, sourceKey,
     reviewUrl: `https://github.com/${monitor.name}/blob/${commit}/${path}` };
