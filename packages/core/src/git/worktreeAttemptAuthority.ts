@@ -3,6 +3,9 @@ import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { Knex } from 'knex';
 import { resolveRepositoryWorktreePath } from './repositoryPaths.js';
+import { DURABLE_ISSUE_WORKTREE_OWNER_PREFIX, durableWorktreeRuntimeIdentity, issueDurableWorktreeAdmission, snapshotDurableWorktreeClaim, verifyDurableWorktreeAdmission, verifyDurableWorktreeClaim, type DurableIssueWorktreeAdmission, type DurableIssueWorktreeClaim } from '../queue/issueDispatchWorktreeClaimProof.js';
+
+export type { DurableIssueWorktreeAdmission } from '../queue/issueDispatchWorktreeClaimProof.js';
 
 const OWNERS = 'worktree_authority_owners';
 const PATHS = 'worktree_authority_paths';
@@ -82,6 +85,18 @@ async function serialized<T>(db: Knex, action: (tx: Knex.Transaction) => Promise
         return action(tx);
     });
 }
+/** Only primitive, immutable fields cross async authority boundaries. */
+function snapshotFence(owner: WorktreeOwnerFence): WorktreeOwnerFence {
+    const { generation, runtimeIdentity, kind } = owner;
+    return Object.freeze({ generation, runtimeIdentity, kind });
+}
+function snapshotLocation(location: { root: string; candidate: string }) {
+    const { root, candidate } = location;
+    return Object.freeze({ root, candidate });
+}
+function isDurableOwner(owner: WorktreeOwnerFence): boolean {
+    return owner.runtimeIdentity.startsWith(DURABLE_ISSUE_WORKTREE_OWNER_PREFIX);
+}
 function identity(owner: WorktreeOwnerFence) {
     return { generation: owner.generation, runtime_identity: owner.runtimeIdentity, kind: owner.kind };
 }
@@ -102,23 +117,51 @@ async function createOwner(tx: Knex.Transaction, kind: OwnerKind, runtimeIdentit
  * Nested calls use the original returned fence rather than starting a new owner.
  */
 export async function beginWorktreeOwner(db: Knex, kind: ProducerKind, runtimeIdentity: string): Promise<WorktreeOwnerFence | null> {
-    if (!['attempt', 'goal', 'handoff'].includes(kind)) return null;
+    if (!['attempt', 'goal', 'handoff'].includes(kind) || !validIdentity(runtimeIdentity) || runtimeIdentity.startsWith(DURABLE_ISSUE_WORKTREE_OWNER_PREFIX)) return null;
     return serialized(db, async tx => {
         if (await tx<OwnerRow>(OWNERS).where({ kind: 'removal' }).whereNull('stop_receipt').first()) return null;
         return createOwner(tx, kind, runtimeIdentity, 'unknown');
     });
 }
 
+/** The only enrollment path for staged durable child owners. */
+export async function beginDurableIssueWorktreeOwner(db: Knex, input: DurableIssueWorktreeClaim): Promise<{ owner: WorktreeOwnerFence; admission: DurableIssueWorktreeAdmission } | null> {
+    const claim = snapshotDurableWorktreeClaim(input.owner, input.processIdentity);
+    const owner = await serialized(db, async tx => {
+        if (!await verifyDurableWorktreeClaim(tx, claim, false)
+            || await tx<OwnerRow>(OWNERS).where({ kind: 'removal' }).whereNull('stop_receipt').first()) return null;
+        return createOwner(tx, 'attempt', durableWorktreeRuntimeIdentity(claim), 'unknown');
+    });
+    return owner ? { owner, admission: issueDurableWorktreeAdmission(db, owner, claim) } : null;
+}
+
 /** Commit the pin BEFORE filesystem use. A nested use of the exact same path/fence is idempotent. */
 export async function reserveWorktreePath(db: Knex, owner: WorktreeOwnerFence, root: string, candidate: string): Promise<boolean> {
+    return reserveAdmittedWorktreePath(db, owner, { root, candidate });
+}
+
+export async function reserveAdmittedWorktreePath(db: Knex, owner: WorktreeOwnerFence,
+    location: { root: string; candidate: string }, admission?: DurableIssueWorktreeAdmission): Promise<boolean> {
+    const fence = snapshotFence(owner);
+    const { root, candidate } = snapshotLocation(location);
     return serialized(db, async tx => {
+        if (fence.kind === 'removal' || !await active(tx, fence)) return false;
+        if (isDurableOwner(fence)) {
+            if (!admission || !await verifyDurableWorktreeAdmission(db, tx, fence, admission)) return false;
+        } else if (admission) return false;
         const target = reservationPath(root, candidate);
-        if (!target || owner.kind === 'removal' || !await active(tx, owner)) return false;
+        if (!target) return false;
         const existing = await tx<PathRow>(PATHS).where({ path_key: target.path_key }).first();
-        if (existing) return existing.generation === owner.generation && existing.relative_path === target.relative_path;
-        await tx<PathRow>(PATHS).insert({ ...target, generation: owner.generation });
+        if (existing) return existing.generation === fence.generation && existing.relative_path === target.relative_path;
+        await tx<PathRow>(PATHS).insert({ ...target, generation: fence.generation });
         return true;
     });
+}
+
+/** Revalidate the exact active owner and its admission before further host work. */
+export async function checkWorktreeOwnerAdmission(db: Knex, owner: WorktreeOwnerFence, admission: DurableIssueWorktreeAdmission): Promise<boolean> {
+    const fence = snapshotFence(owner);
+    return serialized(db, async tx => Boolean(await active(tx, fence)) && await verifyDurableWorktreeAdmission(db, tx, fence, admission));
 }
 
 /**
@@ -129,14 +172,16 @@ export async function reserveWorktreePath(db: Knex, owner: WorktreeOwnerFence, r
  */
 export async function confirmExactWorktreeCoverage(db: Knex, owner: WorktreeOwnerFence,
     inventory: ReadonlyArray<{ root: string; candidate: string }>): Promise<boolean> {
+    const fence = snapshotFence(owner);
+    const locations = Object.freeze(inventory.map(snapshotLocation));
     return serialized(db, async tx => {
-        if (owner.kind === 'removal' || !await active(tx, owner) || inventory.length === 0) return false;
-        const targets = inventory.map(entry => reservationPath(entry.root, entry.candidate));
+        if (fence.kind === 'removal' || isDurableOwner(fence) || !await active(tx, fence) || locations.length === 0) return false;
+        const targets = locations.map(entry => reservationPath(entry.root, entry.candidate));
         if (targets.some(target => target === null)) return false;
-        const existing = await tx<PathRow>(PATHS).where({ generation: owner.generation });
+        const existing = await tx<PathRow>(PATHS).where({ generation: fence.generation });
         const exact = new Map(targets.map(target => [target!.path_key, target!.relative_path]));
-        if (exact.size !== inventory.length || exact.size !== existing.length || existing.some(row => exact.get(row.path_key) !== row.relative_path)) return false;
-        await tx<OwnerRow>(OWNERS).where(identity(owner)).update({ coverage: 'exact' });
+        if (exact.size !== locations.length || exact.size !== existing.length || existing.some(row => exact.get(row.path_key) !== row.relative_path)) return false;
+        await tx<OwnerRow>(OWNERS).where(identity(fence)).update({ coverage: 'exact' });
         return true;
     });
 }
@@ -149,8 +194,10 @@ export async function confirmExactWorktreeCoverage(db: Knex, owner: WorktreeOwne
  */
 export async function tryClaimWorktreeRemovalReservation(db: Knex, runtimeIdentity: string,
     location: { root: string; candidate: string }, verifyInventory?: VerifyWorktreeInventory): Promise<WorktreeOwnerFence | null> {
+    if (!validIdentity(runtimeIdentity) || runtimeIdentity.startsWith(DURABLE_ISSUE_WORKTREE_OWNER_PREFIX)) return null;
+    const { root, candidate } = snapshotLocation(location);
     return serialized(db, async tx => {
-        const target = reservationPath(location.root, location.candidate);
+        const target = reservationPath(root, candidate);
         if (!target || await tx<OwnerRow>(OWNERS).where({ coverage: 'unknown' }).whereNull('stop_receipt').first()
             || await tx<PathRow>(PATHS).where({ path_key: target.path_key }).first()
             || !verifyInventory || await verifyInventory(tx, target.relative_path) !== true) return null;
@@ -162,9 +209,12 @@ export async function tryClaimWorktreeRemovalReservation(db: Knex, runtimeIdenti
 }
 
 async function verifiedReceipt(owner: WorktreeOwnerFence, verifyStopped: VerifyWorktreeStopped): Promise<string | null> {
-    const proof = await verifyStopped(owner);
-    return proof && proof.generation === owner.generation && proof.runtimeIdentity === owner.runtimeIdentity
-        && proof.kind === owner.kind && validIdentity(proof.receipt) ? proof.receipt : null;
+    // The verifier never receives the internal fence used for comparisons or writes.
+    const proof = await verifyStopped(snapshotFence(owner));
+    if (!proof) return null;
+    const { generation, runtimeIdentity, kind, receipt } = proof;
+    return generation === owner.generation && runtimeIdentity === owner.runtimeIdentity
+        && kind === owner.kind && validIdentity(receipt) ? receipt : null;
 }
 
 /**
@@ -174,21 +224,26 @@ async function verifiedReceipt(owner: WorktreeOwnerFence, verifyStopped: VerifyW
  */
 export async function retireWorktreeOwner(db: Knex, owner: WorktreeOwnerFence, verifyStopped: VerifyWorktreeStopped): Promise<boolean> {
     assertRootConnection(db);
-    const receipt = await verifiedReceipt(owner, verifyStopped);
+    const fence = snapshotFence(owner);
+    // Staged durable owners lack an audited host/runtime stop and release protocol.
+    if (isDurableOwner(fence)) return false;
+    const receipt = await verifiedReceipt(fence, verifyStopped);
     if (!receipt) return false;
     return serialized(db, async tx => {
-        if (!await active(tx, owner) || await tx<OwnerRow>(OWNERS).where({ stop_receipt: receipt }).first()) return false;
-        await tx<PathRow>(PATHS).where({ generation: owner.generation }).delete();
-        await tx<OwnerRow>(OWNERS).where(identity(owner)).update({ stop_receipt: receipt });
+        if (!await active(tx, fence) || await tx<OwnerRow>(OWNERS).where({ stop_receipt: receipt }).first()) return false;
+        await tx<PathRow>(PATHS).where({ generation: fence.generation }).delete();
+        await tx<OwnerRow>(OWNERS).where(identity(fence)).update({ stop_receipt: receipt });
         return true;
     });
 }
 
 /** Explicit transfer without an unpinned window; old owner must be exactly covered and stopped. */
-export async function transferStoppedWorktreePaths(db: Knex, from: WorktreeOwnerFence, to: WorktreeOwnerFence,
+export async function transferStoppedWorktreePaths(db: Knex, source: WorktreeOwnerFence, destination: WorktreeOwnerFence,
     verifyStopped: VerifyWorktreeStopped): Promise<boolean> {
     assertRootConnection(db);
-    if (from.kind === 'removal' || to.kind === 'removal' || from.generation === to.generation) return false;
+    const from = snapshotFence(source); const to = snapshotFence(destination);
+    if (from.kind === 'removal' || to.kind === 'removal' || from.generation === to.generation
+        || isDurableOwner(from) || isDurableOwner(to)) return false;
     const receipt = await verifiedReceipt(from, verifyStopped);
     if (!receipt) return false;
     return serialized(db, async tx => {

@@ -213,3 +213,52 @@ test('transaction clients cannot return uncommitted authority or invoke stop ver
     assert.equal(await retireWorktreeOwner(peer, claim, stopped), true);
     await pin(db, owner, 'nested');
 });
+
+test('ordinary coverage uses detached fence and inventory coordinates captured at call entry', async t => {
+    const { db, at, root, begin, pin } = await fixture(t);
+    const owner = await begin(db, 'fixture-coverage-snapshot');
+    await pin(db, owner, 'original');
+    const editableOwner = { ...owner };
+    const entry = { root, candidate: at('original') };
+    const inventory = [entry];
+    const confirmation = confirmExactWorktreeCoverage(db, editableOwner, inventory);
+    // The calling workflow may reuse/edit its local values while awaiting I/O.
+    editableOwner.runtimeIdentity = 'edited-local-label';
+    entry.candidate = at('later');
+    inventory.push({ root, candidate: at('later') });
+    assert.equal(await confirmation, true);
+    assert.equal((await db('worktree_authority_owners').where({ generation: owner.generation }).first()).coverage, 'exact');
+    assert.equal((await db('worktree_authority_paths').where({ generation: owner.generation }).first()).relative_path, 'owner/repo/original');
+});
+
+test('ordinary stop verifier sees a separate frozen identity and retirement uses the original call values', async t => {
+    const { db, begin, pin } = await fixture(t);
+    const owner = await begin(db, 'fixture-retire-snapshot');
+    await pin(db, owner, 'original');
+    const editableOwner = { ...owner };
+    const retirement = retireWorktreeOwner(db, editableOwner, async observed => {
+        assert.notEqual(observed, editableOwner);
+        assert.ok(Object.isFrozen(observed));
+        assert.deepEqual(observed, owner);
+        await Promise.resolve();
+        return stopped(observed);
+    });
+    editableOwner.runtimeIdentity = 'edited-local-label';
+    assert.equal(await retirement, true);
+    assert.equal((await db('worktree_authority_owners').where({ generation: owner.generation }).first()).stop_receipt, `stopped-${owner.generation}`);
+    assert.equal(await db('worktree_authority_paths').where({ generation: owner.generation }).first(), undefined);
+});
+
+test('ordinary removal reservation captures coordinates before asynchronous inventory verification', async t => {
+    const { db, root, at } = await fixture(t);
+    const location = { root, candidate: at('original') };
+    assert.equal(await claimRemoval(db, 'durable-issue:fixture-removal', location, async () => true), null);
+    const reservation = claimRemoval(db, 'fixture-removal-snapshot', location, async (_tx, relative) => {
+        assert.equal(relative, 'owner/repo/original');
+        return true;
+    });
+    location.candidate = at('later');
+    const owner = await reservation;
+    assert.ok(owner);
+    assert.equal((await db('worktree_authority_paths').where({ generation: owner.generation }).first()).relative_path, 'owner/repo/original');
+});

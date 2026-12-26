@@ -15,7 +15,7 @@ export async function finishPublicationDeferral(input: {
     } finally {
         const { cleanupWorktreeIfExists } = await import('./issueJobPostProcessing.js');
         await cleanupWorktreeIfExists({
-            worktreeInfo, localRepoPath: localRepoPath || '', claudeResult, postProcessingResult: null,
+            retainReservedWorktree: !!context.lifecycle?.worktreeAuthority, worktreeInfo, localRepoPath: localRepoPath || '', claudeResult, postProcessingResult: null,
             jobId: context.jobId, issueRef: context.issueRef, correlatedLogger: context.correlatedLogger,
         });
     }

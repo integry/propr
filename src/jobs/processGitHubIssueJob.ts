@@ -23,6 +23,7 @@ import {
   executeWorktreeOperations, markTaskComplete
 } from './issueJob/index.js';
 import type { FinishIssueUpdates, IssueExecutionLifecycle } from './issueJob/types.js';
+import { withStagedIssueAuthority } from './issueJob/worktreeAuthority.js';
 import type { GitHubToken, CurrentIssueData, JobContext } from './issueJob/index.js';
 
 import {
@@ -359,6 +360,7 @@ async function processIssueWithAdmission(
     if (isAgentCapacityRefusal(error)) throw error;
     return handleIssueProcessingError(error, { job, context, octokit, claudeResult: null });
   }
+  const worktreeAuthority = context.lifecycle?.worktreeAuthority;
   return runWithJobAgentCapacity(agentCapacity, () => withRepositoryWorkflowAdmission({
     workflow: context.repositoryWorkflow, repoOwner: issueRef.repoOwner, repoName: issueRef.repoName,
     redisClient, taskId, stateManager, correlatedLogger, job,
@@ -406,8 +408,8 @@ async function processIssueWithAdmission(
       const repoUrl = getRepoUrl(issueRef);
 
       try {
-        await ensureGitRepository(correlatedLogger);
-        localRepoPath = await ensureRepoCloned({ repoUrl, owner: issueRef.repoOwner, repoName: issueRef.repoName, authToken: githubToken.token });
+        await withStagedIssueAuthority(worktreeAuthority, () => ensureGitRepository(correlatedLogger));
+        localRepoPath = await withStagedIssueAuthority(worktreeAuthority, () => ensureRepoCloned({ repoUrl, owner: issueRef.repoOwner, repoName: issueRef.repoName, authToken: githubToken.token }));
         await job.updateProgress(50);
 
         const worktreeResult = await executeWorktreeOperations({
@@ -422,7 +424,7 @@ async function processIssueWithAdmission(
 
       } finally {
         // A pull request found or recreated here decides the run's outcome.
-        if (!issuePublication) postProcessingResult = await performFinalValidation({ finishIssueUpdates, claudeResult: claudeResult || undefined, worktreeInfo, issueRef, octokit, postProcessingResult, commitResult, repoValidation, AI_PROCESSING_TAG, AI_DONE_TAG, localRepoPath: localRepoPath || '', jobId, correlationId, correlatedLogger, taskId, stateManager, currentIssueData, PR_LABEL: context.PR_LABEL, modelName: context.modelName }) ?? postProcessingResult;
+        if (!issuePublication) postProcessingResult = await withStagedIssueAuthority(worktreeAuthority, () => performFinalValidation({ retainReservedWorktree: !!worktreeAuthority, finishIssueUpdates, claudeResult: claudeResult || undefined, worktreeInfo, issueRef, octokit, postProcessingResult, commitResult, repoValidation, AI_PROCESSING_TAG, AI_DONE_TAG, localRepoPath: localRepoPath || '', jobId, correlationId, correlatedLogger, taskId, stateManager, currentIssueData, PR_LABEL: context.PR_LABEL, modelName: context.modelName })) ?? postProcessingResult;
       }
 
       if (issuePublication) return finishPublicationDeferral({ job, context, issuePublication, worktreeInfo, localRepoPath, claudeResult });

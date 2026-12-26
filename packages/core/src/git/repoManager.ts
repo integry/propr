@@ -5,7 +5,7 @@ import { assertCloneDestinationAbsent, reserveCloneDestination } from './cloneDe
 import { registerRepositoryCache } from '../storage/registry.js';
 import { SimpleGit } from 'simple-git';
 import type { Knex } from 'knex';
-import { reserveWorktreePath, type WorktreeOwnerFence } from './worktreeAttemptAuthority.js';
+import { reserveAdmittedWorktreePath, type WorktreeOwnerFence, type DurableIssueWorktreeAdmission } from './worktreeAttemptAuthority.js';
 import fs from 'fs-extra';
 import path from 'path';
 import { Octokit } from '@octokit/core';
@@ -352,9 +352,8 @@ interface IssueWorktreePlan {
 }
 
 /** Internal staged caller must carry the fence of its exact admitted attempt. */
-interface IssueWorktreeAuthority {
-    database: Knex;
-    owner: WorktreeOwnerFence;
+export interface IssueWorktreeAuthority {
+    database: Knex; owner: WorktreeOwnerFence; admission?: DurableIssueWorktreeAdmission;
 }
 type ReservedIssueWorktree = { plan: IssueWorktreePlan; authority: IssueWorktreeAuthority };
 
@@ -379,7 +378,7 @@ export async function createWorktreeForIssue(localRepoPath: string, issueInfo: I
 }
 
 async function reserveIssueDestination({ plan, authority }: ReservedIssueWorktree): Promise<void> {
-    if (!await reserveWorktreePath(authority.database, authority.owner, getWorktreesRoot(), plan.worktreePath)) {
+    if (!await reserveAdmittedWorktreePath(authority.database, authority.owner, { root: getWorktreesRoot(), candidate: plan.worktreePath }, authority.admission)) {
         throw new Error('Issue worktree authority reservation refused; checkout was not acquired');
     }
 }
@@ -399,7 +398,7 @@ export async function createReservedWorktreeForIssue(localRepoPath: string, issu
     }
     const stagedOptions = { ...options, reuseBranch: null };
     const reserved = { plan: planIssueWorktree(issueInfo, stagedOptions.modelName),
-        authority: { database: authority.database, owner: { ...authority.owner } } };
+        authority: { ...authority, owner: { ...authority.owner } } };
     return repositoryStorageLifecycle.use(async () => {
         await reserveIssueDestination(reserved);
         return withRepositoryPreparation(createHooklessGit(localRepoPath), () => createWorktreeForIssueInternal(localRepoPath, issueInfo, stagedOptions, reserved));

@@ -8,6 +8,9 @@ const pushBranch = mock.fn(noOp);
 const recordPushedBranch = mock.fn(noOp);
 const log = { debug() {}, info() {}, warn() {}, error() {} };
 let branchName = 'propr/42-fix';
+const legacyCreator = mock.fn(async () => ({ worktreePath: `/worktrees/${branchName}`, branchName }));
+const reservedCreator = mock.fn(async (..._args: unknown[]) => ({ worktreePath: `/worktrees/${branchName}`, branchName }));
+const assertAuthority = mock.fn(async (..._args: unknown[]) => undefined);
 
 await mock.module('../src/jobs/issueJob/config.js', { namedExports: { redisClient: {} } });
 await mock.module('@propr/core', { namedExports: {
@@ -16,7 +19,7 @@ await mock.module('@propr/core', { namedExports: {
     drainIssueUpdatesToPullRequest: async () => [], directIssueUpdateToPullRequest: noOp,
     isAuthorizedIssueUpdateComment: async () => false, resolveIssueUpdateOrder: noOp, pollIssueUpdates: noOp,
     materializeSubmissionAttachments: noOp, redactSecrets: noOp, resolveAgentTerminationReason: noOp, sanitizeAgentReport: noOp,
-    createWorktreeForIssue: async () => ({ worktreePath: `/worktrees/${branchName}`, branchName }),
+    createWorktreeForIssue: legacyCreator, createReservedWorktreeForIssue: reservedCreator, assertDurableIssueWorktreeAuthority: assertAuthority,
     pushBranch,
     TaskStates: { CANCELLED: 'cancelled', COMPLETED: 'completed' },
     updateFileChangesFromWorktree: async () => [],
@@ -52,12 +55,12 @@ function thread() {
     return { comments, octokit: { request } };
 }
 
-function startRun(octokit: unknown, taskId: string, replacementBranch?: string) {
+function startRun(octokit: unknown, taskId: string, replacementBranch?: string, lifecycle?: unknown) {
     return assert.rejects(executeWorktreeOperations({
         job: { updateProgress: noOp },
         context: {
             issueRef: { repoOwner: 'owner', repoName: 'repo', number: 42, replacementBranch }, agentAlias: 'claude', modelName: 'opus',
-            taskId, jobId: `job-${taskId}`, correlatedLogger: log, stateManager: { getTaskState: async () => null },
+            lifecycle, taskId, jobId: `job-${taskId}`, correlatedLogger: log, stateManager: { getTaskState: async () => null },
             AI_PROCESSING_TAG: 'AI-processing', AI_DONE_TAG: 'AI-done', PR_LABEL: 'propr',
         },
         octokit,
@@ -102,4 +105,18 @@ test('a replacement records an existing published branch only when the worktree 
     assert.equal(recordPushedBranch.mock.callCount(), 1);
     assert.deepEqual(recordPushedBranch.mock.calls[0].arguments.slice(1), ['reused', 'propr/42-existing']);
     assert.equal(pushBranch.mock.callCount(), 0);
+});
+
+
+test('actual issue worktree operations select the reserved creator only for an in-memory admitted lifecycle', async () => {
+    const { octokit } = thread();
+    const legacyCount = legacyCreator.mock.callCount();
+    reservedCreator.mock.resetCalls(); assertAuthority.mock.resetCalls();
+    const authority = { owner: { generation: 'fixture-generation', runtimeIdentity: 'fixture-runtime', kind: 'attempt' }, admission: Object.freeze({}) };
+    await startRun(octokit, 'staged-fixture', undefined, { worktreeAuthority: authority });
+    assert.equal(legacyCreator.mock.callCount(), legacyCount);
+    assert.equal(reservedCreator.mock.callCount(), 1);
+    assert.equal(reservedCreator.mock.calls[0].arguments[3], authority);
+    assert.ok(assertAuthority.mock.callCount() >= 3, 'host boundaries revalidate the admitted owner');
+    assert.ok(assertAuthority.mock.calls.every(call => call.arguments[0] === authority));
 });
