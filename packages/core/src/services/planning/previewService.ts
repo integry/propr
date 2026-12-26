@@ -16,6 +16,7 @@ import { regenerateContext } from './contextRegeneration.js';
 import { estimateUsagePercent } from '../../utils/llmEstimation.js';
 import { getOpenRouterId } from '../../config/modelAliases.js';
 import { truncateToSentences } from './sentenceTruncation.js';
+import { lockEditableContextPreviewDraft } from './previewPersistence.js';
 import {
   computeContentHash,
   parseDraftAttachments,
@@ -334,7 +335,7 @@ export async function generateContextPreview(options: GenerateContextPreviewOpti
   const correlatedLogger = correlationId ? logger.withCorrelation(correlationId) : logger;
 
   // Generate key for in-flight tracking
-  const inFlightKey = getInFlightKey({ draftId, prompt, baseBranch, compress, files });
+  const inFlightKey = `${options.userId ?? ''}:${getInFlightKey({ draftId, prompt, baseBranch, compress, files })}`;
 
   // Check if there's already an in-flight request for this draft with same content
   const existingRequest = inFlightPreviews.get(inFlightKey);
@@ -371,8 +372,11 @@ async function generateContextPreviewInternal(options: GenerateContextPreviewOpt
   if (!db) throw new PlanningFailedError('Database not available');
   correlatedLogger.info({ draftId, baseBranch, granularity, contextModel, generationModel, targetTokenLimit, maxTokenLimit }, 'Starting context preview generation');
 
-  const draft = await db<TaskDraft>('task_drafts').where({ draft_id: draftId }).first();
-  if (!draft) throw new PlanningFailedError(`Draft not found: ${draftId}`);
+  const draft = await db.transaction(async trx => {
+    const owner = await trx('task_drafts').where({ draft_id: draftId }).first('user_id');
+    if (!owner) throw new PlanningFailedError(`Draft not found: ${draftId}`);
+    return (await lockEditableContextPreviewDraft(trx, draftId, options.userId ?? owner.user_id)).draft;
+  });
 
   await updateTrace(draftId, 'relevance', 'pending');
   await updateTrace(draftId, 'context', 'pending');
@@ -483,12 +487,15 @@ async function generateContextPreviewInternal(options: GenerateContextPreviewOpt
     warnings: previewResult.warnings
   };
 
-  await db('task_drafts').where({ draft_id: draftId }).update({
-    initial_prompt: prompt,
-    name: truncateToSentences(prompt),
-    context_config: JSON.stringify({ baseBranch, granularity, contextLevel, compress, manualFiles, autoFiles: autoFilePaths, contextRepositories, excludedFiles, contextCache: cacheMetadata, lastPreview, lastPreviewRequestId: previewRequestId }),
-    generated_context: fullContext,
-    updated_at: db.fn.now()
+  await db.transaction(async trx => {
+    const { config } = await lockEditableContextPreviewDraft(trx, draftId, draft.user_id);
+    // The preview owns only its result and preview configuration, not settings, publication evidence or newer operations.
+    const merged = { ...config, baseBranch, granularity, contextLevel, compress, manualFiles, autoFiles: autoFilePaths,
+      contextRepositories, excludedFiles, contextCache: cacheMetadata, lastPreview, lastPreviewRequestId: previewRequestId, lastPreviewError: undefined };
+    await trx('task_drafts').where({ draft_id: draftId }).update({
+      initial_prompt: prompt, name: truncateToSentences(prompt), context_config: JSON.stringify(merged),
+      generated_context: fullContext, updated_at: trx.fn.now(),
+    });
   });
 
   return previewResult;

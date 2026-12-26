@@ -60,6 +60,7 @@ const helpers = await import('../src/services/taskExecutionHelpers.js');
 await mock.module('../src/services/taskExecutionHelpers.js', { namedExports: { ...helpers, generateAndSaveTaskTitle: async () => undefined } });
 
 const deferred = await import('../src/services/taskPlanning/planDeferredGeneration.js');
+const publication = await import('../src/services/taskExecutionPublication.js');
 const { deliverPendingEvent } = await import('../src/services/taskPlanning/planDeferredGenerationMarker.js');
 const prerequisites = await import('../src/services/taskPlanning/planPrerequisites.js');
 const waiting = await import('../src/services/taskPlanning/planWaitingStart.js');
@@ -171,6 +172,8 @@ test('generate_and_start: the plan is generated, published through executeDraft 
     assert.deepEqual(createdIssues.map(issue => issue.title), ['First task', 'Second task']);
     const issues = (await database('plan_issues').where({ draft_id: B }).orderBy('id').select('issue_number')).map(issue => issue.issue_number);
     assert.deepEqual(issues, [101, 102]);
+    assert.deepEqual(await publication.claimDraftPublication(database, B, OWNER, { token: 'repeat' }), { alreadyExecuted: true, status: 'executed' });
+    assert.equal(createdIssues.length, 2);
     assert.equal(started.length, 1, 'started once');
     assert.equal(started[0].request.source, 'mcp');
     assert.equal(started[0].request.origin, 'generate_and_start');
@@ -263,6 +266,135 @@ test('a publish failure stops the chain with one notification naming the publish
     assert.equal(sent.length, 1);
     assert.match(sent[0].body, /publish step failed/);
     assert.equal(deferred.readPlanDeferredGeneration((await plan()).context_config).progress?.failedStep, 'publish');
+});
+
+test('a verified stopped deferred publication can retry definitively rejected tasks without rearming its start', async () => {
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+    failIssueCreation = true;
+    await land();
+    const config = JSON.parse((await plan()).context_config);
+    assert.equal(config.deferredGeneration.publicationStopped, true);
+    assert.equal(config.executionFailures.length, 2);
+    assert.ok(config.executionFailures.every((failure: { creationRejected: boolean }) => failure.creationRejected));
+    assert.equal(createdIssues.length, 0);
+    failIssueCreation = false;
+    const claim = await publication.claimDraftPublication(database, B, OWNER, { token: 'manual-known-rejected-retry' });
+    assert.equal(claim.alreadyExecuted, false);
+    if (claim.alreadyExecuted) throw new Error('Expected verified partial retry claim');
+    const { executeDraft } = await import('../src/services/taskExecutionService.js');
+    assert.equal((await executeDraft(B, OWNER, 'manual-known-rejected-retry', claim)).success, true);
+    assert.equal(createdIssues.length, 2);
+    await deferred.advanceReadyDeferredPlans({ database, log });
+    assert.equal(started.length, 0);
+    assert.equal((await plan()).status, 'executed');
+});
+
+test('a publication that creates GitHub issues but fails local tracking stops the deferred start honestly', async () => {
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+    await database.raw("CREATE TRIGGER fixture_fail_deferred_tracking BEFORE INSERT ON plan_issues WHEN NEW.draft_id = 'bbbbbbbb-2222-4222-8222-222222222222' BEGIN SELECT RAISE(ABORT, 'fixture tracking failure'); END");
+    try { await land(); } finally { await database.raw('DROP TRIGGER fixture_fail_deferred_tracking'); }
+    const row = await plan();
+    assert.equal(row.status, 'failed');
+    assert.equal(createdIssues.length, 2, 'GitHub created the issues');
+    assert.equal(started.length, 0, 'untracked issues cannot start');
+    const config = JSON.parse(row.context_config);
+    assert.deepEqual(config.executionResults.map((issue: { number: number }) => issue.number), [101, 102]);
+    assert.equal(config.executionFailures.length, 2);
+    assert.match(config.executionFailures[0].error, /GitHub issue #101 was created/);
+    const sent = await notifications();
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].body, /GitHub issue #101 was created/);
+    assert.equal(deferred.readPlanDeferredGeneration(row.context_config).progress?.failedStep, 'publish');
+    await deferred.advanceReadyDeferredPlans({ database, log });
+    assert.equal(createdIssues.length, 2, 'nothing is republished after reconciliation is required');
+    assert.equal(started.length, 0);
+});
+
+test('a deferred publication that lost local tracking and final receipt cannot republish until verified stopped revision', async () => {
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+    await database.raw("CREATE TRIGGER fixture_fail_deferred_tracking BEFORE INSERT ON plan_issues WHEN NEW.draft_id = 'bbbbbbbb-2222-4222-8222-222222222222' BEGIN SELECT RAISE(ABORT, 'fixture tracking failure'); END");
+    await database.raw("CREATE TRIGGER fixture_fail_deferred_receipt BEFORE UPDATE ON task_drafts WHEN NEW.draft_id = 'bbbbbbbb-2222-4222-8222-222222222222' AND json_type(NEW.context_config, '$.executionResults') = 'array' BEGIN SELECT RAISE(ABORT, 'fixture final receipt failure'); END");
+    try { await land(); }
+    finally {
+        await database.raw('DROP TRIGGER fixture_fail_deferred_tracking');
+        await database.raw('DROP TRIGGER fixture_fail_deferred_receipt');
+    }
+    const row = await plan();
+    assert.equal(row.status, 'review');
+    assert.equal(createdIssues.length, 2);
+    assert.equal(started.length, 0);
+    assert.equal((await database('plan_issues').where({ draft_id: B })).length, 0);
+    const config = JSON.parse(row.context_config);
+    assert.equal(config.executionResults, undefined);
+    assert.equal(config.deferredPublicationReceipt, undefined, 'a rolled-back outcome has no receipt');
+    const marker = config.deferredGeneration;
+    assert.equal(marker.step, 'stopped');
+    assert.equal(marker.failedStep, 'publish');
+    assert.equal(marker.publicationStopped, true, 'the publisher returned before the stopped proof was stored');
+    assert.match(marker.reason, /Publication could not record its GitHub issue results/);
+    const staleClaim = { deferred: { runId: marker.runId, publishingAt: marker.publishingAt } };
+    await assert.rejects(publication.claimDraftPublication(database, B, OWNER, { token: 'bare-retry' }),
+        (error: unknown) => error instanceof publication.DraftPublicationError && error.status === 409);
+    await assert.rejects(database.transaction(trx => publication.assertDraftPublicationEditable(trx, B, OWNER, { contextConfig: {}, planJson: ITEMS })),
+        (error: unknown) => error instanceof publication.DraftPublicationError && error.status === 409);
+    assert.equal(createdIssues.length, 2, 'neither attempted replacement nor bare retry publishes again');
+
+    assert.deepEqual(await publication.reviseDraftPublication(database, B, OWNER), { previousStatus: 'review', issuesDetached: 0 });
+    const revised = JSON.parse((await plan()).context_config);
+    assert.equal(revised.deferredGeneration, undefined);
+    assert.equal(deferred.readPlanDeferredGeneration(revised).onPrerequisitesLanded, 'none');
+    assert.equal(revised.maxPlanCostUsd, 20, 'execution settings survive deliberate revision');
+    await deferred.advanceReadyDeferredPlans({ database, log });
+    const { executeDraft } = await import('../src/services/taskExecutionService.js');
+    await assert.rejects(executeDraft(B, OWNER, marker.runId, staleClaim), /no longer owns this plan/);
+    await assert.rejects(executeDraft(B, OWNER, marker.runId), /no longer owns this plan/);
+    assert.equal((await plan()).status, 'review');
+    assert.equal(createdIssues.length, 2, 'old callback and sweep cannot publish again');
+});
+
+test('an older deferred publication callback cannot adopt a renewed claim with the same run id', async () => {
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+    const config = JSON.parse((await plan()).context_config);
+    const old = { runId: 'same-run', publishingAt: '2026-01-01T00:00:00.000Z' };
+    await database('task_drafts').where({ draft_id: B }).update({
+        status: 'executing', plan_json: JSON.stringify(ITEMS),
+        context_config: JSON.stringify({ ...config, deferredGeneration: { ...old, publishingAt: '2026-01-01T00:01:00.000Z', step: 'publishing' } }),
+    });
+    const { executeDraft } = await import('../src/services/taskExecutionService.js');
+    await assert.rejects(executeDraft(B, OWNER, old.runId, { deferred: old }), /no longer owns this plan/);
+    await assert.rejects(executeDraft(B, OWNER, old.runId), /no longer owns this plan/);
+    assert.equal(createdIssues.length, 0);
+    assert.equal((await plan()).status, 'executing');
+});
+
+test('legacy stopped or lease-recovered deferred publication does not prove that the callback stopped', async () => {
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+    const config = JSON.parse((await plan()).context_config);
+    for (const marker of [
+        { runId: 'legacy', step: 'stopped', failedStep: 'publish', reason: 'Uncertain outcome' },
+        { runId: 'lease-only', step: 'stopped', failedStep: 'publish', publishedIssues: [101], reason: 'Interrupted' },
+        { step: 'stopped', failedStep: 'publish' },
+    ]) {
+        await database('task_drafts').where({ draft_id: B }).update({
+            status: 'review', plan_json: JSON.stringify(ITEMS), context_config: JSON.stringify({ ...config, deferredGeneration: marker }),
+        });
+        await assert.rejects(publication.claimDraftPublication(database, B, OWNER, { token: 'retry' }),
+            (error: unknown) => error instanceof publication.DraftPublicationError && error.status === 409);
+        await assert.rejects(publication.reviseDraftPublication(database, B, OWNER),
+            (error: unknown) => error instanceof publication.DraftPublicationError && error.status === 409);
+        assert.deepEqual(JSON.parse((await plan()).context_config).deferredGeneration, marker);
+    }
+    // Even definite receipts from a prior attempt cannot authorize a different unverified
+    // stopped callback, whose lost response may have created another issue already.
+    await database('task_drafts').where({ draft_id: B }).update({
+        status: 'failed', plan_json: JSON.stringify(ITEMS),
+        context_config: JSON.stringify({ ...config, deferredGeneration: { runId: 'unverified', step: 'stopped', failedStep: 'publish' },
+            executionResults: [], executionFailures: ITEMS.map((item, taskIndex) => ({ taskId: item.id, taskIndex, title: item.title,
+                error: 'Prior definite rejection', creationRejected: true })) }),
+    });
+    await assert.rejects(publication.claimDraftPublication(database, B, OWNER, { token: 'unverified-retry' }),
+        (error: unknown) => error instanceof publication.DraftPublicationError && error.status === 409);
+    assert.equal(createdIssues.length, 0);
 });
 
 test('a preflight error after generation: the issues are published, nothing starts, one notification names the preflight errors', async () => {
@@ -399,12 +531,14 @@ test('a stop after executeDraft committed and before the published step was reco
     await recordPlanLanding({ draftId: A, baseBranch: null, epicPrNumber: null, mergeSha: null }, { database, log });
     // The publication claim as the chain takes it, then the real executeDraft commits (`executed`): the process stops before the marker update.
     const config = JSON.parse((await plan()).context_config);
+    const claim = { runId: 'run-stopped', publishingAt: new Date().toISOString() };
     await database('task_drafts').where({ draft_id: B }).update({
         status: 'executing', plan_json: JSON.stringify(ITEMS),
-        context_config: JSON.stringify({ ...config, deferredGeneration: { runId: 'run-stopped', step: 'publishing' } }),
+        context_config: JSON.stringify({ ...config, deferredGeneration: { ...claim, step: 'publishing' } }),
     });
     const { executeDraft } = await import('../src/services/taskExecutionService.js');
-    await executeDraft(B, OWNER, 'run-stopped');
+    await executeDraft(B, OWNER, claim.runId, { deferred: claim });
+    assert.deepEqual(JSON.parse((await plan()).context_config).deferredPublicationReceipt, claim);
     assert.equal((await plan()).status, 'executed');
     assert.equal((await progress())?.step, 'publishing');
     const outcomes = await deferred.advanceReadyDeferredPlans({ database, log });
@@ -427,6 +561,81 @@ async function interruptedPublication(claimedAt: number): Promise<void> {
     });
 }
 const lapsed = () => Date.now() + deferred.DEFERRED_PUBLICATION_LEASE_MS + 1000;
+
+for (const staleFailure of [false, true]) {
+    test(`independent issue status recomputation cannot settle an unfinished publication (${staleFailure ? 'stale failure receipt' : 'no receipt'})`, async () => {
+        await interruptedPublication(Date.now());
+        const config = JSON.parse((await plan()).context_config);
+        if (staleFailure) {
+            await database('task_drafts').where({ draft_id: B }).update({ context_config: JSON.stringify({ ...config,
+                executionResults: [], executedAt: '2026-01-01T00:00:00.000Z',
+                executionFailures: [{ taskId: 'two', title: 'Second task', error: 'Prior rejected issue', creationRejected: true }],
+                deferredPublicationReceipt: { runId: config.deferredGeneration.runId, publishingAt: '2026-01-01T00:00:00.000Z' },
+            }) });
+        }
+        // The publisher has created its first issue (of two), but not committed the outcome.
+        createdIssues.push({ title: 'First task', labels: ['propr-planned'] });
+        await database('plan_issues').insert({ draft_id: B, repository: 'acme/app', issue_number: 101, status: 'under_review' });
+        const { checkAndUpdateDraftStatus } = await import('../src/services/taskPlanning/draftStatus.js');
+        await checkAndUpdateDraftStatus(B);
+        assert.equal((await plan()).status, 'pr_created');
+        await database('plan_issues').where({ draft_id: B, issue_number: 101 }).update({ status: 'closed' });
+        await checkAndUpdateDraftStatus(B);
+        assert.equal((await plan()).status, 'executed', 'the real status updater reached executed without a publication commit');
+        const before = await plan();
+        assert.equal((await deferred.advanceReadyDeferredPlans({ database, log }))[B], 'in_progress');
+        assert.deepEqual(await plan(), before, 'the sweep does not publish, stop, or authorize a new claim');
+        assert.equal(started.length, 0);
+        assert.equal(createdIssues.length, 1);
+        assert.deepEqual(await notifications(), []);
+        assert.equal((await progress())?.step, 'publishing');
+        await assert.rejects(publication.reviseDraftPublication(database, B, OWNER), /cannot be safely resumed/);
+    });
+}
+
+test('a legacy failed publication with old results but no exact terminal receipt remains unresolved', async () => {
+    await interruptedPublication(Date.now());
+    const config = JSON.parse((await plan()).context_config);
+    // Legacy marker and prior result fields are not evidence that the publisher stopped.
+    const marker = { runId: config.deferredGeneration.runId, step: 'publishing' };
+    await database('task_drafts').where({ draft_id: B }).update({ status: 'failed', context_config: JSON.stringify({ ...config,
+        deferredGeneration: marker, executionResults: [], executedAt: '2026-01-01T00:00:00.000Z',
+        executionFailures: [{ taskId: 'one', title: 'First task', error: 'Prior rejected issue', creationRejected: true }],
+    }) });
+    const before = await plan();
+    assert.equal((await deferred.advanceReadyDeferredPlans({ database, log }))[B], 'in_progress');
+    assert.deepEqual(await plan(), before);
+    await assert.rejects(publication.reviseDraftPublication(database, B, OWNER), /cannot be safely resumed/);
+    assert.equal(createdIssues.length, 0);
+    assert.equal(started.length, 0);
+    assert.deepEqual(await notifications(), []);
+});
+
+test('a committed failed tracking receipt can be settled by the sweep without a callback or duplicate issues', async () => {
+    await interruptedPublication(Date.now());
+    const { deferredGeneration: marker } = JSON.parse((await plan()).context_config);
+    const claim = { runId: marker.runId, publishingAt: marker.publishingAt };
+    const { executeDraft } = await import('../src/services/taskExecutionService.js');
+    await database.raw("CREATE TRIGGER fixture_fail_swept_tracking BEFORE INSERT ON plan_issues WHEN NEW.draft_id = 'bbbbbbbb-2222-4222-8222-222222222222' BEGIN SELECT RAISE(ABORT, 'fixture tracking failure'); END");
+    try { await executeDraft(B, OWNER, claim.runId, { deferred: claim }); }
+    finally { await database.raw('DROP TRIGGER fixture_fail_swept_tracking'); }
+    const committed = await plan();
+    assert.equal(committed.status, 'failed');
+    assert.equal(JSON.parse(committed.context_config).deferredGeneration.step, 'publishing');
+    assert.deepEqual(JSON.parse(committed.context_config).deferredPublicationReceipt, claim);
+    assert.equal((await deferred.advanceReadyDeferredPlans({ database, log }))[B], 'publish_failed');
+    const settled = JSON.parse((await plan()).context_config);
+    assert.equal(settled.deferredGeneration.publicationStopped, true);
+    assert.equal(settled.deferredGeneration.step, 'stopped');
+    assert.equal(settled.executionFailures.length, 2);
+    assert.equal(createdIssues.length, 2);
+    assert.equal(started.length, 0);
+    assert.equal((await notifications()).length, 1);
+    await publication.reviseDraftPublication(database, B, OWNER);
+    assert.equal(JSON.parse((await plan()).context_config).deferredPublicationReceipt, undefined);
+    await deferred.advanceReadyDeferredPlans({ database, log });
+    assert.equal(createdIssues.length, 2, 'deliberate revision does not automatically rearm');
+});
 
 test('F4: a stop after the publication claim and before executeDraft began is published and started once the claim lapses', async () => {
     await interruptedPublication(Date.now());
@@ -674,8 +883,8 @@ test('a publication whose outcome another process recorded and moved on is not o
     waiting.setPlanStartRunner(null);
     const { executeDraft } = await import('../src/services/taskExecutionService.js');
     let movedOn: Record<string, unknown> | null = null;
-    deferred.setDeferredGenerationDependencies({ publish: async (draftId, userId, correlationId) => {
-        const result = await executeDraft(draftId, userId, correlationId);
+    deferred.setDeferredGenerationDependencies({ publish: async (draftId, userId, correlationId, claim) => {
+        const result = await executeDraft(draftId, userId, correlationId, claim);
         // Another process's sweep saw the committed publication, recorded it and stored the start before this publisher returned.
         const config = JSON.parse((await plan()).context_config);
         movedOn = { ...config.deferredGeneration, step: 'start_requested', requestedAt: new Date().toISOString() };

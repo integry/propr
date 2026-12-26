@@ -41,6 +41,16 @@ const MAX_PAYLOAD_BYTES = 3_500;
 const LOCAL_DEPLOYMENT_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 const CLAIMABLE_AT_SQL = "CASE WHEN job.status = 'retryable' "
   + 'THEN job.next_retry_at ELSE job.created_at END';
+// Match the exact recipient, not just the event: another recipient may still
+// need the alert. Always read live Inbox timestamps rather than a snapshot.
+function handledReceiptSql(job: 'job' | 'push_delivery_jobs'): string {
+  return `EXISTS (
+    SELECT 1 FROM notification_user_states AS handled
+    WHERE handled.event_id = ${job}.event_id AND handled.user_id = ${job}.user_id
+      AND (handled.read_at IS NOT NULL OR handled.dismissed_at IS NOT NULL)
+  )`;
+}
+
 
 type TimestampInput = string | number | Date;
 
@@ -535,6 +545,7 @@ export class WebPushDispatcher {
           'settings.quiet_hours_end',
           'settings.timezone',
         )
+        .whereRaw(`NOT ${handledReceiptSql('job')}`)
         .orderByRaw(`${CLAIMABLE_AT_SQL} ASC`)
         .orderBy('job.job_id', 'asc')
         .limit(scanSize);
@@ -576,12 +587,22 @@ export class WebPushDispatcher {
   }
 
   private async cancelIneligibleJobs(): Promise<void> {
-    const jobIds = await this.database('push_delivery_jobs_requiring_cancellation')
-      .select('job_id')
-      .limit(this.batchSize * DEFAULT_SCAN_MULTIPLIER) as Array<{ job_id: string }>;
-    if (jobIds.length === 0) return;
+    // Use the same SQLite clock and lease rules as the existing cancellation
+    // view/transition trigger. Never cancel an active provider request's lease.
+    // The subquery and update run as one statement to avoid racing a claim.
+    const inactiveJobs = this.database('push_delivery_jobs as job').select('job.job_id')
+      .whereIn('job.job_id', this.database('push_delivery_jobs_requiring_cancellation').select('job_id'))
+      .orWhere(handled => {
+        handled.whereRaw(handledReceiptSql('job'))
+          .andWhere(cancellable => {
+            cancellable.whereIn('job.status', ['pending', 'retryable'])
+              .orWhere(expired => expired.where('job.status', 'processing')
+                .whereRaw("job.lease_expires_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"));
+          });
+      })
+      .limit(this.batchSize * DEFAULT_SCAN_MULTIPLIER);
     await this.database('push_delivery_jobs')
-      .whereIn('job_id', jobIds.map(row => row.job_id))
+      .whereIn('job_id', inactiveJobs)
       .update({
         status: 'cancelled',
         next_retry_at: null,
@@ -597,6 +618,7 @@ export class WebPushDispatcher {
     const claimToken = this.generateId();
     const rows = await this.database('push_delivery_jobs')
       .where({ job_id: jobId })
+      .whereRaw(`NOT ${handledReceiptSql('push_delivery_jobs')}`)
       .whereExists(function claimable() {
         this.select(this.client.raw('1'))
           .from('push_delivery_claimable_jobs as claimable')
@@ -653,6 +675,8 @@ export class WebPushDispatcher {
         'recipient.push_enabled': true,
         'preference.push_enabled': true,
       })
+      .whereNull('recipient.read_at')
+      .whereNull('recipient.dismissed_at')
       .whereNull('subscription.revoked_at')
       .whereNotNull('subscription.p256dh_key')
       .whereNotNull('subscription.auth_key')
@@ -678,6 +702,8 @@ export class WebPushDispatcher {
         claim_token: claimed.claim_token,
       })
       .andWhere('lease_expires_at', '>', renewedAt)
+      // The Inbox may have changed during asynchronous payload preparation.
+      .whereRaw(`NOT ${handledReceiptSql('push_delivery_jobs')}`)
       .update({ lease_expires_at: leaseExpiresAt });
     return renewed === 1;
   }

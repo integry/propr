@@ -110,13 +110,43 @@ describe('scheduling utilities', () => {
             );
         });
 
-        it('should return future time (tomorrow if past)', () => {
-            // This test verifies the reset time is always in the future
-            const result = parseResetTimeFromMessage('resets 1am (UTC)');
-            assert.ok(result !== null, 'Should return a timestamp');
-            const resultMs = result * 1000;
-            const nowMs = Date.now();
-            assert.ok(resultMs > nowMs, 'Result should be in the future');
+        it('keeps a just-elapsed time-only reset rather than moving it to tomorrow', () => {
+            const reset = Date.UTC(2026, 11, 25, 0, 30);
+            for (const elapsed of [0, 7_000, 3 * 60_000, 5 * 60_000]) {
+                assert.strictEqual(parseResetTimeFromMessage('Limit reached · resets 12:30am (UTC)', reset + elapsed), reset / 1000);
+            }
+            assert.strictEqual(parseResetTimeFromMessage('resets 12:30am (UTC)', reset + 5 * 60_000 + 1), reset / 1000 + 86_400);
+        });
+
+        it('uses the previous local day within the grace across midnight and preserves a future rollover', () => {
+            const now = Date.UTC(2026, 11, 25, 0, 1, 7);
+            assert.strictEqual(parseResetTimeFromMessage('resets 11:58pm (UTC)', now), Date.UTC(2026, 11, 24, 23, 58) / 1000);
+            assert.strictEqual(parseResetTimeFromMessage('resets 12:30am (UTC)', Date.UTC(2026, 11, 24, 23, 59)), Date.UTC(2026, 11, 25, 0, 30) / 1000);
+            const rigaMidnight = Date.UTC(2026, 11, 24, 22, 1, 7);
+            assert.strictEqual(parseResetTimeFromMessage('resets 11:58pm (Europe/Riga)', rigaMidnight), Date.UTC(2026, 11, 24, 21, 58) / 1000);
+            assert.strictEqual(parseResetTimeFromMessage('resets 12:30am (Europe/Riga)', rigaMidnight), Date.UTC(2026, 11, 24, 22, 30) / 1000);
+        });
+
+        it('measures elapsed grace in real time across DST transitions', () => {
+            // 1:55am EST is five real minutes before 3:00am EDT.
+            assert.strictEqual(parseResetTimeFromMessage('resets 1:55am (America/New_York)', Date.UTC(2026, 2, 8, 7)), Date.UTC(2026, 2, 8, 6, 55) / 1000);
+            // After the fall-back hour, 2:05am EST is seven UTC hours and five minutes.
+            assert.strictEqual(parseResetTimeFromMessage('resets 2:05am (America/New_York)', Date.UTC(2026, 10, 1, 7, 7)), Date.UTC(2026, 10, 1, 7, 5) / 1000);
+            // During the repeated hour, 1:30am has two actual UTC instants;
+            // the next day's reset must not win merely because the first passed.
+            assert.strictEqual(parseResetTimeFromMessage('resets 1:30am (America/New_York)', Date.UTC(2026, 10, 1, 5, 30, 7)), Date.UTC(2026, 10, 1, 5, 30) / 1000);
+            assert.strictEqual(parseResetTimeFromMessage('resets 1:30am (America/New_York)', Date.UTC(2026, 10, 1, 5, 50)), Date.UTC(2026, 10, 1, 6, 30) / 1000);
+            assert.strictEqual(parseResetTimeFromMessage('resets 1:30am (America/New_York)', Date.UTC(2026, 10, 1, 6, 30, 7)), Date.UTC(2026, 10, 1, 6, 30) / 1000);
+        });
+
+        it('preserves dated resets and selects only the reported hit limit across elapsed and future clauses', () => {
+            const now = Date.UTC(2026, 11, 25, 0, 30, 7);
+            const elapsed = Date.UTC(2026, 11, 25, 0, 30) / 1000;
+            const weekly = Date.UTC(2026, 11, 26, 12) / 1000;
+            assert.strictEqual(parseResetTimeFromMessage('resets Dec 25, 12:30am (UTC)', now), elapsed);
+            assert.strictEqual(parseResetTimeFromMessage('Session limit hit · resets 12:30am (UTC) · Weekly 80% · resets Dec 26, 12pm (UTC)', now), elapsed);
+            assert.strictEqual(parseResetTimeFromMessage('Session 99% · resets 12:30am (UTC) · Weekly limit hit · resets Dec 26, 12pm (UTC)', now), weekly);
+            assert.strictEqual(parseResetTimeFromMessage('Session 100% · resets 12:30am (UTC) · Weekly 100% · resets Dec 26, 12pm (UTC)', now), weekly);
         });
     });
 

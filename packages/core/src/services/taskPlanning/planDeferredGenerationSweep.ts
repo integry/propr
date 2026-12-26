@@ -50,8 +50,8 @@ export async function advanceReadyDeferredPlans(options: DeferredGenerationOptio
                 .where('context_config', 'like', `%"step":"generated"%`).orWhere('context_config', 'like', `%"step":"generating"%`)))
             .orWhere(draft => draft.where('status', 'executed').where(step => step
                 .where('context_config', 'like', `%"step":"published"%`).orWhere('context_config', 'like', `%"step":"publishing"%`)))
-            // A publication whose process may have stopped (reconciled once its claim's lease lapses).
-            .orWhere(draft => draft.where('status', 'executing').where('context_config', 'like', `%"step":"publishing"%`))
+            // A publication interrupted before or after its final (possibly failed) receipt.
+            .orWhere(draft => draft.whereIn('status', ['executing', 'failed']).where('context_config', 'like', `%"step":"publishing"%`))
             // A requested start that ran, was refused or was withdrawn after the chain stopped watching it.
             .orWhere(draft => draft.whereNull('pending_start').where('context_config', 'like', `%"step":"start_requested"%`))))));
     const outcomes: Record<string, DeferredGenerationOutcome> = {};

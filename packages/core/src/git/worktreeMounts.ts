@@ -3,10 +3,11 @@ import { promisify } from 'node:util';
 import logger from '../utils/logger.js';
 import type { AgentRunLiveness } from '../agents/runtime/types.js';
 import { resolveRepositoryWorktreeRoot } from './repositoryPaths.js';
+import { classifyDockerWorktreeMounts, type WorktreeMount } from './worktreeMountClassification.js';
+export type { WorktreeMount } from './worktreeMountClassification.js';
 
 const execFileAsync = promisify(execFile);
 
-export type WorktreeMount = string | { source: string; service: boolean };
 type DockerQuery = (command: string, args: string[], options: { timeout: number }) => Promise<{ exitCode: number | null; stdout: string; stderr: string }>;
 
 // Keep mount inspection independent of agent execution, queues and their timers.
@@ -21,21 +22,47 @@ const queryDocker: DockerQuery = async (command, args, options) => {
     }
 };
 
+const CONTAINER_ID = /^[a-f0-9]{64}$/;
+const DISAPPEARED_CONTAINER = /^(?:Error(?: response from daemon)?:\s*)?No such (?:object|container):\s*([a-f0-9]{64})$/;
+
+function dockerLines(output: string): string[] {
+    return output.split(/\r?\n/).filter(line => line.length > 0);
+}
+
+/** Remove each exact immutable ID once; a foreign or duplicated observation is not liveness evidence. */
+function accountForContainer(remaining: Set<string>, id: string | undefined): void {
+    if (!id || !CONTAINER_ID.test(id) || !remaining.delete(id)) throw new Error('docker inspect returned an unexpected or duplicate container ID');
+}
+
 /** Host paths mounted into running containers. Throws when Docker can't be read. */
 export async function runningContainerMountSources(executeDockerCommand: DockerQuery = queryDocker): Promise<WorktreeMount[]> {
     const listed = await executeDockerCommand('docker', ['ps', '-q', '--no-trunc'], { timeout: 15_000 });
-    if (listed.exitCode !== 0) throw new Error(`docker ps failed: ${listed.stderr.trim()}`);
-    const ids = listed.stdout.split('\n').map(id => id.trim()).filter(Boolean);
+    if (listed.exitCode !== 0 || listed.stderr.trim()) throw new Error(`docker ps failed: ${listed.stderr.trim()}`);
+    const ids = dockerLines(listed.stdout);
+    const remaining = new Set(ids);
+    if (remaining.size !== ids.length || ids.some(id => !CONTAINER_ID.test(id))) throw new Error('docker ps returned invalid or duplicate container IDs');
     if (ids.length === 0) return [];
     const inspected = await executeDockerCommand('docker', [
-        'inspect', '--format', '{{json .Config.Cmd}}\t{{json .Config.Labels}}\t{{json .Mounts}}', ...ids,
+        'inspect', '--format', '{{.Id}}\t{{json .Config.Cmd}}\t{{json .Config.Labels}}\t{{json .Mounts}}', ...ids,
     ], { timeout: 30_000 });
-    // A container can exit between ps and inspect; any other failure is unknown liveness.
-    if (inspected.exitCode !== 0 && !/No such (object|container)/i.test(inspected.stderr)) {
+
+    // A container can exit between ps and inspect. Accept only the explicit
+    // CLI no-such-container error naming one exact listed immutable ID.
+    const errors = dockerLines(inspected.stderr).map(line => line.trim());
+    if (inspected.exitCode === 1 && errors.length > 0) {
+        for (const line of errors) {
+            const missing = DISAPPEARED_CONTAINER.exec(line)?.[1];
+            if (!missing) throw new Error(`docker inspect failed: ${inspected.stderr.trim()}`);
+            accountForContainer(remaining, missing);
+        }
+    } else if (inspected.exitCode !== 0 || errors.length > 0) {
         throw new Error(`docker inspect failed: ${inspected.stderr.trim()}`);
     }
-    return inspected.stdout.split('\n').filter(line => line.trim()).flatMap(line => {
-        const [commandJson, labelsJson, mountsJson] = line.split('\t');
+    const mounts = dockerLines(inspected.stdout).flatMap(line => {
+        const fields = line.split('\t');
+        if (fields.length !== 4) throw new Error('Invalid Docker inspection row');
+        const [id, commandJson, labelsJson, mountsJson] = fields;
+        accountForContainer(remaining, id);
         const command: unknown = JSON.parse(commandJson);
         const labels = JSON.parse(labelsJson) as Record<string, string> | null;
         const mounts = JSON.parse(mountsJson) as Array<{ Source: string }>;
@@ -44,12 +71,10 @@ export async function runningContainerMountSources(executeDockerCommand: DockerQ
         const services = ['daemon', 'worker', 'indexing-worker', 'api'];
         const service = services.includes(labels?.['propr.service'] ?? '')
             || services.includes(labels?.['com.docker.compose.service'] ?? '');
-        void command; // Parse/validate the complete Docker response even with label identity.
-        return mounts.map(mount => {
-            if (typeof mount.Source !== 'string') throw new Error('Invalid Docker mount source');
-            return { source: mount.Source, service };
-        });
+        return classifyDockerWorktreeMounts(command, labels, mounts, service);
     });
+    if (remaining.size > 0) throw new Error('docker inspect returned incomplete mount information');
+    return mounts;
 }
 
 

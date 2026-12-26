@@ -10,6 +10,7 @@
  * {@link GoalMutationUncertainError} with the key needed to retry safely.
  */
 
+import { encodeId } from "../utils/identifiers.js";
 import type {
   AutomationAutonomyMode,
   AutomationCapability,
@@ -140,11 +141,11 @@ async function resolveClient(options: AutomationApiOptions): Promise<ApiClient> 
 }
 
 function definitionPath(id: string, suffix = ""): string {
-  return `/api/automation-definitions/${encodeURIComponent(id)}${suffix}`;
+  return `/api/automation-definitions/${encodeId(id, "Automation ID")}${suffix}`;
 }
 
 function runPath(runId: string, suffix = ""): string {
-  return `/api/automation-runs/${encodeURIComponent(runId)}${suffix}`;
+  return `/api/automation-runs/${encodeId(runId, "Automation run ID")}${suffix}`;
 }
 
 function pageParams(page: { limit?: number; offset?: number }): Record<string, number | undefined> {

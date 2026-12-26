@@ -321,6 +321,18 @@ The SQLite database in `data/` is the primary application state; `.env`, the Git
 
 ## Updating
 
+### Existing BullMQ v5 deployments
+
+:::warning[BullMQ 5 to 6: coordinated upgrade required]
+
+ProPR 0.9.4 uses BullMQ v5; 0.9.5 uses v6. Before using either update path
+below, follow the [coordinated Redis queue upgrade](./bullmq-upgrade.md).
+Every deployment must stop all queue producers and consumers and take
+verified Redis and SQLite snapshots, including instances without agent-run
+admission. Do not mix v5 and v6 or point v5 at v6-written data.
+
+:::
+
 ### CLI update path
 
 Update the CLI package, then restart the stack. The CLI manifest pins exact
@@ -356,10 +368,6 @@ Stop the running launcher (Ctrl-C, or stop its container — it stops and remove
 
 ---
 
-In both cases, persistent state in `data/`, `repos/`, and the Redis volume is unaffected.
+For compatible updates, both paths retain persistent state in `data/`, `repos/`, and the Redis volume. The BullMQ major-version upgrade still requires the coordinated procedure above.
 
 For ongoing care — backups, troubleshooting, queue resets, and tuning — see [Maintenance And Troubleshooting](./maintenance.md).
-
-### Existing BullMQ v5 deployments
-
-Before starting a release that uses BullMQ v6, follow the [coordinated Redis queue upgrade](./bullmq-upgrade.md). Do not roll producers or workers independently.

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { after, afterEach, test } from 'node:test';
 import type { Request, Response } from 'express';
+import { registerSqliteTextSearch, type SqliteTextSearchConnection } from '../../core/src/db/sqliteTextSearch.js';
 import knex, { type Knex } from 'knex';
 import { parseTaskAssignmentFilter, type TaskAssignmentFilter } from '@propr/shared';
 import { unscopedRepositoryResolver } from './repositoryScopeTestHelpers.js';
@@ -48,7 +49,16 @@ const FORMER_OCTOCAT = '17';
  *  - `stale-5`: acme/widget#5, assigned to the account that used to be `octocat`.
  */
 async function createDatabase(): Promise<Knex> {
-  const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true,
+    pool: {
+      afterCreate(connection: SqliteTextSearchConnection, done: (error: Error | null, connection?: SqliteTextSearchConnection) => void) {
+        try {
+          registerSqliteTextSearch(connection);
+          done(null, connection);
+        } catch (error) { done(error as Error); }
+      },
+    },
+  });
   databases.push(database);
   await database.schema.createTable('tasks', table => {
     table.string('task_id').primary();

@@ -108,7 +108,11 @@ function indentedCodeEnd(text: string, start: number, containers: readonly Conta
         const previous = containedRest(text.slice(text.lastIndexOf('\n', start - 2) + 1, start - 1), containers);
         if (previous !== null && !INDENTED_CODE_FOLLOWS_RE.test(previous)) return -1;
     }
-    let end = start;
+    // `rest` already describes the opening line inside its containers. A list
+    // marker on that line is not the indentation used by continuation lines.
+    let end = text.indexOf('\n', start);
+    if (end === -1) return text.length;
+    end += 1;
     while (end < text.length) {
         const line = lineAt(text, end);
         const next = containedRest(line, containers);
