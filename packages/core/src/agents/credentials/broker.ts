@@ -6,6 +6,7 @@ import {
     CredentialStoreLeaseRevokedError, withCredentialStoreLock, type CredentialStoreLease, type CredentialStoreLockOptions,
 } from './credentialStoreLock.js';
 import { noteStagedClaudeLogin } from './claudeRunLogin.js';
+import { hasCompleteClaudeOAuthLogin } from './claudeCredentialRefresh.js';
 import { isLegacyOpenCodeDatabase, isLegacyOpenCodeStoreFile, isManagedOpenCodeLogin, refreshOpenCodeLogin } from './openCodeLoginDatabase.js';
 import { mergePiCredentialRefreshes } from './piCredentialRefresh.js';
 import { parseDotenv } from './dotenv.js';
@@ -89,7 +90,7 @@ export type CredentialWriteBackOutcome =
     | 'written'
     /** Another writer changed the canonical copy, but the run's copy is newer: written back. */
     | 'written-newer'
-    /** Another writer changed the canonical copy more recently: kept. */
+    /** The canonical copy is newer, or the returned credential is not an acceptable refresh: kept. */
     | 'kept-canonical'
     /** The operator replaced or removed the credential after the run was staged: kept. */
     | 'kept-operator-change';
@@ -123,6 +124,8 @@ export const MAX_RETURNED_CREDENTIAL_BYTES = 1024 * 1024;
 /** Write-back attempts per store; a revoked attempt re-acquires the lock and re-decides from the then-current canonical file. */
 const MAX_WRITE_BACK_ATTEMPTS = 3;
 
+// Fingerprints of complete file bytes for change detection, not password
+// verifiers. Preserve the digest format used by durable Fly recovery metadata.
 const sha256 = (content: Buffer): string => createHash('sha256').update(content).digest('hex');
 
 export function openCodeDatabaseInUse(root: string, prefix = ''): boolean {
@@ -402,10 +405,11 @@ export class CredentialBroker {
      * declared outputs are considered; a file the run deleted is never
      * propagated. Each store is updated under its lock: when the canonical
      * file still matches what the run received the refreshed copy is written,
-     * otherwise the more recently modified copy wins, unless the operator
-     * replaced or removed the file after the run was staged: that change is
-     * kept, and a removed file is not recreated. A write-back whose lock
-     * was taken over as stale before it published re-acquires the lock and
+     * otherwise the more recently modified copy wins. A returned Claude OAuth
+     * file with either token missing or malformed is never written. An operator
+     * replacement or removal after staging is kept, and a removed file is not
+     * recreated. A write-back whose lock was taken over as stale before it
+     * published re-acquires the lock and
      * decides again against the then-current canonical file.
      */
     async commit(bundle: CredentialBundle, returned: readonly ReturnedCredentialFile[]): Promise<CredentialWriteBackResult[]> {
@@ -473,15 +477,21 @@ export class CredentialBroker {
             writeCanonical(store.canonicalRoot, { ...file, content: merged }, mode, { lease, onBeforePublish: this.options.onBeforePublish });
             return 'written';
         }
-        if (currentHash === store.baseline[file.path]) {
-            writeCanonical(store.canonicalRoot, file, mode, { lease, onBeforePublish: this.options.onBeforePublish });
-            return 'written';
-        }
+        return this.writeBackRegularFile(store, file, { current, currentHash, mode }, lease);
+    }
+
+    private writeBackRegularFile(store: CredentialStoreBundle, file: ReturnedCredentialFile, snapshot: {
+        current: BoundedFileRead | undefined; currentHash: string | null; mode: number;
+    }, lease: CredentialStoreLease): CredentialWriteBackOutcome {
+        const { current, currentHash, mode } = snapshot;
+        const matchesBaseline = currentHash === store.baseline[file.path];
         // An operator change after staging is never overridden on recency: the
         // run's token belongs to the replaced or removed login.
-        if (operatorMutatedSince(store.operatorMutations, readOperatorMutations(store.canonicalRoot), file.path)) return 'kept-operator-change';
-        if (current && current.stat.mtimeMs >= file.mtimeMs) return 'kept-canonical';
+        if (!matchesBaseline && operatorMutatedSince(store.operatorMutations, readOperatorMutations(store.canonicalRoot), file.path)) return 'kept-operator-change';
+        if (!matchesBaseline && current && current.stat.mtimeMs >= file.mtimeMs) return 'kept-canonical';
+        if (store.provider === 'claude' && store.store === 'config' && file.path === '.credentials.json'
+            && !hasCompleteClaudeOAuthLogin(file.content)) return 'kept-canonical';
         writeCanonical(store.canonicalRoot, file, mode, { lease, onBeforePublish: this.options.onBeforePublish });
-        return 'written-newer';
+        return matchesBaseline ? 'written' : 'written-newer';
     }
 }
