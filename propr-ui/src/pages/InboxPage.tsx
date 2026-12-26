@@ -11,7 +11,7 @@ import { InboxBanners, InboxList, InboxState, InboxSystemSection } from './Inbox
 import { compareNewestFirst, isSystemNotification } from './inboxUtils';
 import { useInboxNotifications, type InboxNotificationsState } from './useInboxNotifications';
 import { FeedEmpty, FeedFilters, FeedList } from './Feed/FeedView';
-import { groupFeedEvents, matchesFeedGroup, type FeedKindFilter, type FeedView } from './Feed/feedModel';
+import { feedRepositoryOptions, groupFeedEvents, matchesFeedGroup, type FeedKindFilter, type FeedView } from './Feed/feedModel';
 import { attentionKeys } from './Feed/feedAttention';
 import { useFeedAttention } from './Feed/useFeedAttention';
 import { PageHeading } from '../components/ui/PageHeading';
@@ -66,7 +66,7 @@ function useFeed(inbox: InboxNotificationsState) {
   const [kind, setKind] = useState<FeedKindFilter>('all');
   const [repository, setRepository] = useState('all');
   const groups = useMemo(() => groupFeedEvents(inbox.notifications), [inbox.notifications]);
-  const repositories = useMemo(() => [...new Set(groups.filter(group => group.entity !== 'system').map(group => group.repository))].sort(), [groups]);
+  const repositories = useMemo(() => feedRepositoryOptions(groups), [groups]);
   const scoped = useMemo(() => groups.filter(group => matchesFeedGroup(group, repository, kind, 'all', new Set())), [groups, repository, kind]);
   const { states, checking, unavailable } = useFeedAttention(scoped, inbox.isOnline);
   const attention = useMemo(() => attentionKeys(scoped, states), [scoped, states]);

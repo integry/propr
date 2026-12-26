@@ -17,6 +17,10 @@ export type FeedView = 'all' | 'unread' | 'attention';
 
 const identity = (parts: readonly unknown[]): string => JSON.stringify(parts);
 
+// GitHub owner/name is case-insensitive; task IDs, branches and other subject IDs are not.
+export const feedRepoKey = (repository: string): string => repository.trim().toLowerCase();
+const repoIdentity = (repository: string, ...parts: unknown[]): string => identity([feedRepoKey(repository), ...parts]);
+
 function targetTaskId(event: Notification): string | undefined {
   if (event.target.type === 'task' || event.target.type === 'review') return event.target.taskId;
   const taskId = event.metadata?.completedImplementationTaskId;
@@ -42,8 +46,8 @@ function subjectPrAliases(events: readonly Notification[]): Map<string, Set<numb
     const taskId = targetTaskId(event), pr = targetPrNumber(event);
     if (pr === undefined) continue;
     const subjects = [
-      ...(taskId ? [identity([event.target.repository, 'task', taskId])] : []),
-      ...(event.target.type === 'task' && event.target.issueNumber !== undefined ? [identity([event.target.repository, 'issue', event.target.issueNumber])] : []),
+      ...(taskId ? [repoIdentity(event.target.repository, 'task', taskId)] : []),
+      ...(event.target.type === 'task' && event.target.issueNumber !== undefined ? [repoIdentity(event.target.repository, 'issue', event.target.issueNumber)] : []),
     ];
     for (const key of subjects) {
       const options = aliases.get(key) ?? new Set<number>();
@@ -62,19 +66,19 @@ function groupIdentity(event: Notification, aliases: ReturnType<typeof subjectPr
   }
   const repository = target.repository;
   const taskId = targetTaskId(event);
-  const known = taskId ? aliases.get(identity([repository, 'task', taskId])) : undefined;
+  const known = taskId ? aliases.get(repoIdentity(repository, 'task', taskId)) : undefined;
   const knownIssue = target.type === 'task' && target.issueNumber !== undefined
-    ? aliases.get(identity([repository, 'issue', target.issueNumber])) : undefined;
+    ? aliases.get(repoIdentity(repository, 'issue', target.issueNumber)) : undefined;
   const candidates = new Set([...(known ?? []), ...(knownIssue ?? [])]);
   const pr = targetPrNumber(event) ?? (candidates.size === 1 ? [...candidates][0] : undefined);
-  if (pr !== undefined) return { key: identity([repository, 'pr', pr]), repository, entity: 'pr', reference: pr };
+  if (pr !== undefined) return { key: repoIdentity(repository, 'pr', pr), repository, entity: 'pr', reference: pr };
   if (target.type === 'task') {
-    if (target.issueNumber !== undefined) return { key: identity([repository, 'issue', target.issueNumber]), repository, entity: 'issue', reference: target.issueNumber };
-    return { key: identity([repository, 'task', target.taskId]), repository, entity: 'task' };
+    if (target.issueNumber !== undefined) return { key: repoIdentity(repository, 'issue', target.issueNumber), repository, entity: 'issue', reference: target.issueNumber };
+    return { key: repoIdentity(repository, 'task', target.taskId), repository, entity: 'task' };
   }
-  if (target.type === 'plan') return { key: identity([repository, 'plan', target.draftId]), repository, entity: 'plan' };
-  if (target.type === 'indexing') return { key: identity([repository, 'indexing', target.branch ?? null]), repository, entity: 'indexing' };
-  return { key: identity([repository, event.id]), repository, entity: 'task' };
+  if (target.type === 'plan') return { key: repoIdentity(repository, 'plan', target.draftId), repository, entity: 'plan' };
+  if (target.type === 'indexing') return { key: repoIdentity(repository, 'indexing', target.branch ?? null), repository, entity: 'indexing' };
+  return { key: repoIdentity(repository, event.id), repository, entity: 'task' };
 }
 
 export function groupFeedEvents(events: readonly Notification[]): FeedGroup[] {
@@ -94,8 +98,18 @@ export function groupFeedEvents(events: readonly Notification[]): FeedGroup[] {
   return [...groups.values()];
 }
 
+/** Groups are newest-first; retain that spelling as the label, not as the selection key. */
+export function feedRepositoryOptions(groups: readonly FeedGroup[]): { value: string; label: string }[] {
+  const labels = new Map<string, string>();
+  for (const group of groups) {
+    const key = feedRepoKey(group.repository);
+    if (group.entity !== 'system' && !labels.has(key)) labels.set(key, group.repository);
+  }
+  return [...labels.keys()].sort().map(value => ({ value, label: labels.get(value)! }));
+}
+
 export function matchesFeedGroup(group: FeedGroup, repository: string, kind: FeedKindFilter, view: FeedView, attention: ReadonlySet<string>): boolean {
-  return (repository === 'all' || group.repository === repository)
+  return (repository === 'all' || feedRepoKey(group.repository) === feedRepoKey(repository))
     && (kind === 'all' || group.events.some(event => event.kind === kind))
     && (view === 'all' || view === 'unread' && group.unread > 0 || view === 'attention' && attention.has(group.key));
 }

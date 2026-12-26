@@ -19,7 +19,7 @@ interface FilterProps {
   setKind: (kind: FeedKindFilter) => void;
   repository: string;
   setRepository: (repo: string) => void;
-  repositories: readonly string[];
+  repositories: readonly { value: string; label: string }[];
   count: number;
   checking: boolean;
   unavailable: number;
@@ -39,7 +39,7 @@ export function FeedFilters({ view, setView, kind, setKind, repository, setRepos
         <span className="sr-only sm:not-sr-only">Repository</span>
         <select aria-label="Repository" value={repository} onChange={event => setRepository(event.target.value)} className="min-h-9 w-full min-w-0 max-w-full rounded-lg sm:w-auto border border-hairline bg-white px-2 text-sm text-slate-700 focus-visible:outline-teal-600">
           <option value="all">All repositories</option>
-          {repositories.map(repo => <option key={repo} value={repo}>{repo}</option>)}
+          {repositories.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
         </select>
       </label>
       <label className="flex min-w-0 max-w-full items-center gap-2 text-xs font-medium text-muted">

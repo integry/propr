@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { notificationSchema } from '@propr/shared';
 import type { FeedTaskState } from './feedAttention';
-import { attentionKeys, attentionRequest, currentTaskAttention, UNVERIFIED } from './feedAttention';
-import { feedDayLabel, groupFeedEvents, matchesFeedGroup } from './feedModel';
+import { attentionKeys, attentionRequest, currentPlanAttention, currentTaskAttention, UNVERIFIED } from './feedAttention';
+import { feedDayLabel, feedRepositoryOptions, groupFeedEvents, matchesFeedGroup } from './feedModel';
 
 const event = (id: string, time: string, taskId: string, repository = 'demo/project', prNumber?: number) => notificationSchema.parse({
   id, deduplicationKey: id, title: id, body: 'Synthetic task', kind: 'task', severity: 'error', target: { type: 'task', taskId, repository, ...(prNumber ? { prNumber } : { issueNumber: 7 }) }, occurredAt: time, createdAt: time,
@@ -23,6 +23,30 @@ describe('Feed subjects and current decisions', () => {
     expect(pr.unread).toBe(2);
     expect(matchesFeedGroup(pr, 'demo/project', 'task', 'unread', new Set())).toBe(true);
     expect(matchesFeedGroup(pr, 'demo/other', 'all', 'all', new Set())).toBe(false);
+  });
+
+  it('combines case variants of one repository without combining different owners', () => {
+    const groups = groupFeedEvents([
+      event('pr', latest, 'same-task', 'Acme/Widget', 12),
+      event('issue', older, 'same-task', 'acme/widget'),
+      event('neighbor', older, 'same-task', 'Other/Widget', 12),
+    ]);
+    expect(groups).toHaveLength(2);
+    expect(groups[0]).toMatchObject({ repository: 'Acme/Widget', entity: 'pr', reference: 12, unread: 2 });
+    expect(groups[0].events.map(item => item.id)).toEqual(['pr', 'issue']);
+    expect(matchesFeedGroup(groups[0], 'acme/widget', 'all', 'all', new Set())).toBe(true);
+    expect(matchesFeedGroup(groups[1], 'acme/widget', 'all', 'all', new Set())).toBe(false);
+  });
+
+  it('keeps stable filter keys with the latest display spelling and verifies only the matching plan', () => {
+    const plan = notificationSchema.parse({ ...event('plan', latest, 'unused'), kind: 'plan',
+      target: { type: 'plan', repository: 'Acme/Widget', draftId: 'draft-1' }, actions: ['refine'] });
+    const groups = groupFeedEvents([plan, event('old', older, 'task-a', 'acme/widget')]);
+    expect(feedRepositoryOptions(groups)).toEqual([{ value: 'acme/widget', label: 'Acme/Widget' }]);
+    const request = attentionRequest(groups[0])!;
+    const draft = { draft_id: 'draft-1', repository: 'ACME/widget', initial_prompt: '', status: 'review' as const, attachments: [], created_at: latest };
+    expect(currentPlanAttention(request, draft)).toMatchObject({ attention: true });
+    expect(currentPlanAttention(request, { ...draft, repository: 'Other/Widget' })).toBe(UNVERIFIED);
   });
 
   it('groups an earlier issue attempt only when its explicit same-repository issue link resolves uniquely', () => {

@@ -2,7 +2,7 @@ import type { PlannerDraft } from '../../api/plannerTypes';
 import type { ProprApi } from '@propr/client';
 export type FeedTaskState = ProprApi.FeedTaskStates['states'][number];
 import { notificationReviewOutcome } from '../inboxUtils';
-import { feedTaskId, type FeedGroup } from './feedModel';
+import { feedRepoKey, feedTaskId, type FeedGroup } from './feedModel';
 
 export interface AttentionRequest {
   key: string;
@@ -42,13 +42,13 @@ export function attentionRequest(group: FeedGroup): AttentionRequest | null {
   const taskId = feedTaskId(group);
   const draftId = latest.target.type === 'plan' ? latest.target.draftId : undefined;
   if (!taskId && !draftId) return null;
-  return { key: group.key, repository: group.repository, entity: group.entity, reference: group.reference,
+  return { key: group.key, repository: feedRepoKey(group.repository), entity: group.entity, reference: group.reference,
     taskId, draftId, latestId: latest.id, latestSeverity: latest.severity,
     planDecision: latest.actions.includes('approve_execute') || latest.actions.includes('refine') };
 }
 
 function matchesTaskSubject(request: AttentionRequest, state: FeedTaskState): boolean {
-  if (!request.taskId || state.anchorId !== request.taskId || state.repository.trim().toLowerCase() !== request.repository.trim().toLowerCase()) return false;
+  if (!request.taskId || state.anchorId !== request.taskId || feedRepoKey(state.repository) !== feedRepoKey(request.repository)) return false;
   if (request.entity === 'pr') return state.prNumber === request.reference;
   if (request.entity === 'issue') return state.issueNumber === request.reference;
   return request.entity === 'task';
@@ -56,7 +56,7 @@ function matchesTaskSubject(request: AttentionRequest, state: FeedTaskState): bo
 
 export function currentTaskAttention(request: AttentionRequest, state: FeedTaskState | null): FeedCurrentState {
   if (!state || !matchesTaskSubject(request, state)) return UNVERIFIED;
-  const base = { identity: JSON.stringify([state.repository.trim().toLowerCase(), state.headId]), taskId: state.headId };
+  const base = { identity: JSON.stringify([feedRepoKey(state.repository), state.headId]), taskId: state.headId };
   if (state.merged) return { ...base, attention: false, label: 'Merged' };
   if (request.entity === 'issue' && ['merged', 'closed'].includes(state.planIssueStatus?.toLowerCase() ?? '')) {
     return { ...base, attention: false, label: 'Issue merged or closed' };
@@ -87,8 +87,8 @@ function taskOutcome(head: FeedTaskState): FeedCurrentState {
 }
 
 export function currentPlanAttention(request: AttentionRequest, draft: PlannerDraft | null): FeedCurrentState {
-  if (!draft || draft.draft_id !== request.draftId || draft.repository !== request.repository) return UNVERIFIED;
-  const identity = JSON.stringify([request.repository, 'plan', draft.draft_id]);
+  if (!draft || draft.draft_id !== request.draftId || feedRepoKey(draft.repository) !== feedRepoKey(request.repository)) return UNVERIFIED;
+  const identity = JSON.stringify([feedRepoKey(request.repository), 'plan', draft.draft_id]);
   if (draft.status === 'review' && request.planDecision) return { identity, attention: true, label: 'Plan awaiting review' };
   if (draft.status === 'failed' && request.latestSeverity === 'error') return { identity, attention: true, label: 'Plan failed' };
   return { identity, attention: false, label: 'Plan status updated' };
