@@ -22,7 +22,7 @@ test('real MCP catalog and shared persistence reject stale repository and agent 
   let pauseRepoRead = 0, pauseAgentRead = false;
   let loaded = barrier(), resume = barrier();
   const boundary = await mock.module('@propr/core', { namedExports: { ...core,
-    loadMonitoredReposRaw: async () => { const snapshot = await core.loadMonitoredReposRaw(); if (pauseRepoRead && --pauseRepoRead === 0) { loaded.release(); await resume.promise; } return snapshot; },
+    loadMonitoredReposRaw: async (...args: Parameters<typeof core.loadMonitoredReposRaw>) => { const snapshot = await core.loadMonitoredReposRaw(...args); if (!args[1] && pauseRepoRead && --pauseRepoRead === 0) { loaded.release(); await resume.promise; } return snapshot; },
     loadAgents: async () => { const snapshot = await core.loadAgents(); if (pauseAgentRead) { pauseAgentRead = false; loaded.release(); await resume.promise; } return snapshot; },
   } });
   const registry = core.AgentRegistry.getInstance();
