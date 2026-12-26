@@ -128,7 +128,7 @@ export async function regenerateContext(params: RegenerateContextParams): Promis
   const contextResult = await generateContext({ repoPath: worktreePath, filesToInclude: undefined, priorityFiles, tokenLimit: previewTokenLimit, compress, correlationId, modelId: generationModel });
 
   const smartSummaryBudget = Math.floor(previewTokenLimit * 0.1);
-  const smartSummaryResult = await buildSummaryContext({ tokenBudget: smartSummaryBudget, priorityPaths: combinedFiles, repoName: draft.repository as string, correlationId });
+  const smartSummaryResult = await buildSummaryContext({ tokenBudget: smartSummaryBudget, priorityPaths: combinedFiles, repoName: draft.repository as string, branch: baseBranch, correlationId });
 
   await updateTrace(draftId, 'context', 'completed', {
     includedFiles: contextResult.includedFiles,

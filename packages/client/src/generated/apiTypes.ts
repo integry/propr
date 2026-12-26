@@ -3051,6 +3051,63 @@ export interface RepositoryEventWait {
   timeoutSeconds: number;
 }
 
+export interface RepositoryImageArtifactDecision {
+  generation: number;
+  lastDecision: "accept" | "revoke" | null;
+  actorId: string | null;
+  decidedAt: string | null;
+  authorizesBuildOrLaunch: false;
+  sourceGeneration: number | null;
+}
+
+export type RepositoryImageArtifactDecisionInput = {
+  action: "accept";
+  expectedGeneration: number;
+  outputManifestDigest: string;
+  outputImageId: string;
+  receipt: {
+    payload: {
+      version: 1;
+      instanceScope: string;
+      runner: "docker";
+      platform: "linux/amd64" | "linux/arm64";
+      baseManifestDigest: string;
+      baseImageId: string;
+      builderPolicyDigest: string;
+      monitoredRepositoryId: string;
+      repositoryId: string;
+      repositoryNodeId: string;
+      installationId: string;
+      baseBranch: string;
+      sourceGeneration: number;
+      artifactGenerationFence: number;
+      sourceKey: string;
+      sourceDigest: string;
+      approvedCommit: string;
+      approvedTree: string;
+      approvedBlob: string;
+      context: "dockerfile-only";
+      contextDigest: string;
+      artifactManifestDigest: string;
+      artifactImageId: string;
+    };
+    signature: string;
+  };
+  proof: {
+    base: {
+      manifestBase64: string;
+      configBase64: string;
+    };
+    output: {
+      manifestBase64: string;
+      configBase64: string;
+    };
+  };
+} | {
+  action: "revoke";
+  expectedGeneration: number;
+};
+
 export interface RepositoryImageSourceDecision {
   generation: number;
   lastDecision: "approve" | "revoke" | null;
