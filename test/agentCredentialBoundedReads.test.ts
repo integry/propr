@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { mock, test } from 'node:test';
 
+import { fixtureClaudeOAuthLogin } from './fixtures/claudeOAuthLogin.js';
+
 const { CredentialBroker, CredentialBrokerError, MAX_RETURNED_CREDENTIAL_BYTES } = await import('../packages/core/src/agents/credentials/broker.ts');
 const { collectStagedCredentials } = await import('../packages/core/src/agents/credentials/hostCredentialStaging.ts');
 
@@ -96,12 +98,12 @@ test('a store file growing after its size check stops the copy at the store limi
 });
 
 test('a canonical token grown past the store limit is not read whole at write-back', async () => {
-    const root = makeStore({ '.credentials.json': 'v0' });
+    const root = makeStore({ '.credentials.json': fixtureClaudeOAuthLogin('v0') });
     const writer = broker({ maxBytes: 4096 });
     const bundle = writer.materialize([{ id: 'claude-config', provider: 'claude', store: 'config', canonicalRoot: root }]);
     const canonical = path.join(root, '.credentials.json');
     fs.truncateSync(canonical, 1024 * 1024 * 1024); // another tool replaced it with something huge
-    const commit = () => writer.commit(bundle, [{ storeId: 'claude-config', path: '.credentials.json', content: Buffer.from('v1'), mtimeMs: Date.now() }]);
+    const commit = () => writer.commit(bundle, [{ storeId: 'claude-config', path: '.credentials.json', content: Buffer.from(fixtureClaudeOAuthLogin('v1')), mtimeMs: Date.now() }]);
     const { bytesRead, wholeFileReads } = await readsOf(canonical, () => assert.rejects(commit(),
         (error: unknown) => error instanceof CredentialBrokerError && /exceeds the per-run copy limit/.test((error as Error).message)));
     assert.equal(bytesRead + wholeFileReads, 0);

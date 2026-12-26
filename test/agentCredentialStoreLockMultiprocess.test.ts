@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { fixtureClaudeOAuthLogin } from './fixtures/claudeOAuthLogin.js';
 
 const { credentialStoreLockPath, inspectCredentialStoreLock } = await import('../packages/core/src/agents/credentials/credentialStoreLock.ts');
 
@@ -108,7 +109,10 @@ test('a writer suspended before publishing cannot overwrite the newer token of t
         const store = path.join(scratch, 'store');
         const workDir = path.join(scratch, 'work');
         for (const dir of [lockRoot, store, workDir]) fs.mkdirSync(dir);
-        fs.writeFileSync(path.join(store, '.credentials.json'), 'v0', { mode: 0o600 });
+        const baseline = fixtureClaudeOAuthLogin('v0');
+        const olderLogin = fixtureClaudeOAuthLogin('v-older');
+        const newerLogin = fixtureClaudeOAuthLogin('v-newer');
+        fs.writeFileSync(path.join(store, '.credentials.json'), baseline, { mode: 0o600 });
         const shared = [lockRoot, store, workDir];
         const marker = (name: string) => fs.existsSync(path.join(workDir, name));
         const waitFor = async (name: string) => {
@@ -121,15 +125,15 @@ test('a writer suspended before publishing cannot overwrite the newer token of t
         // Both runs started from v0. "old" refreshed earlier; it checked the canonical
         // baseline and prepared its replacement, then stays suspended before the rename
         // until "newer" has taken its lock over as stale and committed.
-        const old = runContender([...shared, 'old', 'v-older', String(base + 10_000)],
+        const old = runContender([...shared, 'old', olderLogin, String(base + 10_000)],
             { CONTENDER_STALE_MS: '300', CONTENDER_PUBLISH_AFTER: 'newer' }, writeBackContender, brokerModule);
         await waitFor('publishing-old');
-        assert.equal(fs.readFileSync(path.join(store, '.credentials.json'), 'utf8'), 'v0', 'nothing published yet');
-        const newer = runContender([...shared, 'newer', 'v-newer', String(base + 20_000)], { CONTENDER_STALE_MS: '300' }, writeBackContender, brokerModule);
+        assert.equal(fs.readFileSync(path.join(store, '.credentials.json'), 'utf8'), baseline, 'nothing published yet');
+        const newer = runContender([...shared, 'newer', newerLogin, String(base + 20_000)], { CONTENDER_STALE_MS: '300' }, writeBackContender, brokerModule);
         await Promise.all([old, newer]);
 
         assert.deepEqual(result('newer'), ['written'], 'the newer run took the stale lock over and wrote its token');
-        assert.equal(fs.readFileSync(path.join(store, '.credentials.json'), 'utf8'), 'v-newer', 'the superseded writer overwrote the newer token');
+        assert.equal(fs.readFileSync(path.join(store, '.credentials.json'), 'utf8'), newerLogin, 'the superseded writer overwrote the newer token');
         // The superseded writer re-acquired the lock and found a newer canonical token.
         assert.deepEqual(result('old'), ['kept-canonical']);
         assert.deepEqual(fs.readdirSync(store), ['.credentials.json'], 'no publication directory or prepared replacement is left in the store');
