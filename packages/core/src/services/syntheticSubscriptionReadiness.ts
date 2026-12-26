@@ -1,7 +1,7 @@
 import type { SyntheticModelMember, SyntheticUsageLimits } from '@propr/shared';
 import { SubscriptionUsageWaitError, type SubscriptionTelemetryState, type SyntheticMemberDiagnostic, type SyntheticUsageSnapshot, type SyntheticUsageSnapshotProvider, type SyntheticUsageWait } from './syntheticRoutingTypes.js';
 
-type UsageAdmission = { headroom: number; accountScope?: string } | { refusal: string; state?: SubscriptionTelemetryState };
+type UsageAdmission = { headroom: number; accountScope?: string } | { refusal: string; state?: SubscriptionTelemetryState; quota?: { resetTimestamp?: number } };
 
 export async function inspectSubscriptionLimits(
   member: Pick<SyntheticModelMember, 'directAgentAlias' | 'usageLimits'>,
@@ -20,7 +20,7 @@ export async function inspectSubscriptionLimits(
   }
   if (snapshot.directAgentAlias !== member.directAgentAlias) return { refusal: 'usage data belongs to another account', state: 'wrong_account' };
 
-  if (exactModel && snapshot.exhaustedModels?.some(scope => exhaustedScopeMatches(scope, exactModel))) return { refusal: 'model-specific usage cap reached' };
+  if (exactModel && snapshot.exhaustedModels?.some(scope => exhaustedScopeMatches(scope, exactModel))) return { refusal: 'model-specific usage cap reached', quota: {} };
   if (exactModel && !snapshot.accountScope) return { refusal: 'verified physical account identity unavailable', state: 'unknown' };
   const usage = assessSubscriptionWindows(limits, snapshot);
   return exactModel && 'headroom' in usage ? { ...usage, accountScope: snapshot.accountScope } : usage;
@@ -38,7 +38,11 @@ export function assessSubscriptionWindows(limits: SyntheticUsageLimits, snapshot
       missing ??= window;
       continue;
     }
-    if (percent >= max) return { refusal: window + ' usage cap reached' };
+    if (percent >= max) {
+      const sessionOnly = window === 'session' && (limits.weeklyMaxPercent === undefined || (snapshot.weeklyPercent !== undefined && snapshot.weeklyPercent < limits.weeklyMaxPercent));
+      const reset = sessionOnly ? snapshot.sessionResetsAt?.getTime() : undefined;
+      return { refusal: window + ' usage cap reached', quota: { resetTimestamp: reset !== undefined && Number.isFinite(reset) && reset > 0 ? Math.floor(reset / 1000) : undefined } };
+    }
     headrooms.push((max - percent) / max);
   }
   // One measured refusal is decisive even if another window is missing.

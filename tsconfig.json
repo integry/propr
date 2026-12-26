@@ -20,6 +20,7 @@
       "@propr/core/diagnostics": ["packages/core/src/diagnostics/index.ts"],
       "@propr/core/fly-machines": ["packages/core/src/agents/runtime/fly/api.ts"],
       "@propr/core/mcp": ["packages/core/src/services/mcp/index.ts"],
+      "@propr/core/usage-limits": ["packages/core/src/services/usageLimits.ts"],
       "@propr/shared": ["packages/shared/src/index.ts"]
     }
   },

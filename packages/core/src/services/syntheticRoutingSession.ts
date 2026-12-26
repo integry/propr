@@ -3,17 +3,33 @@ import { getModelHardLimit } from '../config/modelLimits.js';
 import { estimateAnalysisTokens, type PrepareAnalysis } from './syntheticAnalysisRequest.js';
 import { estimateTaskRequiredTokens } from './syntheticTaskTokens.js';
 import type { SyntheticRoutingService } from './syntheticRoutingService.js';
-import { resultFailure, addKnownCost, analysisAttemptCost, isUnspentAnalysisStop, isNonRetryableSyntheticFailure, withAnalysisSpend,
+import { physicalUsageLimit, safeMemberFailureReason, type MemberUsageLimit } from './syntheticUsageLimit.js';
+import { addKnownCost, analysisAttemptCost, isUnspentAnalysisStop, isNonRetryableSyntheticFailure, withAnalysisSpend,
   type BeginSyntheticRoutingOptions, type RestrictedDotInvocation, type SyntheticPhysicalSelection } from './syntheticRoutingTypes.js';
 
 function stopAfterFailure(s: SyntheticPhysicalSelection, error: unknown): boolean {
   return !s.synthetic || s.accountGroup === true || isNonRetryableSyntheticFailure(error);
 }
+interface MemberFailureIdentity {
+  agentId: string;
+  directAlias: string;
+  model: string;
+  provider: Agent['config']['type'];
+}
+
+interface MemberFailure {
+  reason: string;
+  agent: Agent;
+  identity?: Readonly<MemberFailureIdentity>;
+  usageLimit?: MemberUsageLimit;
+}
+
 export class SyntheticRoutingSession {
   private current?: SyntheticPhysicalSelection;
+  private currentIdentity?: Readonly<MemberFailureIdentity>;
   private lastFailedSelection?: SyntheticPhysicalSelection;
   private readonly attemptedMemberIds = new Set<string>();
-  private readonly attemptFailures = new Map<string, string>();
+  private readonly attemptFailures = new Map<string, MemberFailure>();
   private executionAttemptCount = 0;
   private readonly physicalAgentEligibility?: (agent: Agent) => boolean;
   private pinnedMemberId?: string;
@@ -83,17 +99,33 @@ export class SyntheticRoutingSession {
     try { this.current = await this.service.select(this, preparedPoolId); }
     finally { this.pinnedMemberId = undefined; this.pinnedAccountScope = undefined; this.deferOnCapacity = false; }
     if (this.current.memberId) this.attemptedMemberIds.add(this.current.memberId);
+    const config = this.current.physicalAgent.config;
+    this.currentIdentity = config?.id && config.type ? Object.freeze({ agentId: config.id, provider: config.type,
+      directAlias: this.current.physicalAgentAlias, model: this.current.physicalModel }) : undefined;
     return this.current;
   }
 
-  private failCurrent(reason: string): void {
-    if (this.current?.memberId) this.attemptFailures.set(this.current.memberId, reason);
+  private failCurrent(failure: unknown, invoked = true): void {
+    if (this.current?.memberId) this.attemptFailures.set(this.current.memberId, {
+      reason: safeMemberFailureReason(failure), agent: this.current.physicalAgent,
+      identity: this.currentIdentity,
+      usageLimit: invoked && this.currentIdentity ? physicalUsageLimit(failure, this.currentIdentity.provider) : undefined,
+    });
     if (this.current?.synthetic) this.lastFailedSelection = this.current;
     this.current = undefined;
   }
 
   failureReason(memberId: string): string | undefined {
-    return this.attemptFailures.get(memberId);
+    return this.attemptFailures.get(memberId)?.reason;
+  }
+
+  /** An edited member/login must not inherit the previous physical attempt’s quota refusal. */
+  failureUsageLimit(memberId: string, alias: string, model: string, agent: Agent | undefined): MemberUsageLimit | undefined {
+    const failed = this.attemptFailures.get(memberId);
+    const identity = failed?.identity;
+    if (!failed || !identity || !agent?.config.enabled) return undefined;
+    return failed.agent === agent && identity.agentId === agent.config.id && identity.directAlias === alias
+      && identity.model === model && failed.usageLimit?.provider === agent.config.type ? failed.usageLimit : undefined;
   }
 
   /** Start a distinct logical call with the same virtual request and constraint. */
@@ -151,12 +183,12 @@ export class SyntheticRoutingSession {
         spentAttempts += cost.spent ? 1 : 0;
         providerCostUsd = addKnownCost(providerCostUsd, cost.providerCostUsd);
         if (result.success || stopAfterFailure(selection, result)) return result.providerCostUsd === providerCostUsd ? result : { ...result, providerCostUsd };
-        this.failCurrent(resultFailure(result).message);
+        this.failCurrent(result);
       } catch (error) {
         if (isUnspentAnalysisStop(error, invoked)) throw withAnalysisSpend(error, spentAttempts, providerCostUsd);
         if (stopAfterFailure(selection, error)) throw error;
         if (invoked) { spentAttempts += 1; providerCostUsd = undefined; }
-        this.failCurrent((error as Error).message);
+        this.failCurrent(error, invoked);
       }
     }
   }
@@ -189,12 +221,11 @@ export class SyntheticRoutingSession {
           },
         });
         if (result.success) return result;
-        const failure = resultFailure(result);
         if (stopAfterFailure(selection, result)) return result;
-        this.failCurrent(failure.message);
+        this.failCurrent(result);
       } catch (error) {
         if (stopAfterFailure(selection, error)) throw error;
-        this.failCurrent((error as Error).message);
+        this.failCurrent(error);
       }
     }
   }

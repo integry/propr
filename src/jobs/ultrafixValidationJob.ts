@@ -1,3 +1,4 @@
+import { usageLimitRetry } from '@propr/core/usage-limits';
 /**
  * The validation step of an Ultrafix loop, run by the `/validate` job
  * (prCommentValidateJob.ts) when the job carries `ultrafixMeta`.
@@ -12,7 +13,7 @@
  */
 
 import type { Job } from 'bullmq';
-import { TaskStates, UsageLimitError, redactSecrets, type CommentJobData, type JobResult } from '@propr/core';
+import { TaskStates, redactSecrets, type CommentJobData, type JobResult } from '@propr/core';
 import type { WorkerStateManager } from '@propr/core';
 import type { Redis } from 'ioredis';
 import type { Logger } from 'pino';
@@ -81,7 +82,7 @@ export async function continueAfterUltrafixValidation(
  */
 function ownedByJobHandling(error: unknown): boolean {
     const message = (error as Error | null)?.message ?? '';
-    return isAgentCapacityRefusal(error) || error instanceof UsageLimitError
+    return isAgentCapacityRefusal(error) || !!usageLimitRetry(error)
         || (error as Error | null)?.name === 'RepositoryWorkflowCapacityError'
         || /aborted by user/i.test(message);
 }

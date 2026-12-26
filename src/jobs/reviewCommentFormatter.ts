@@ -1,3 +1,4 @@
+import { isSyntheticPoolFailureMessage } from '@propr/core/usage-limits';
 import type { OmittedCoverage } from './epicCoverageOmissions.js';
 /**
  * Review comment formatter helpers.
@@ -425,6 +426,7 @@ export function reviewFailureDetail(errorMessage: string | undefined): string | 
     const text = errorMessage?.slice(0, 2000).trim();
     if (!text || /^unknown error\.?$/i.test(text)) return undefined;
     if (text === DOT_REVIEW_UNCLAIMED_MESSAGE) return DOT_REVIEW_UNCLAIMED_MESSAGE;
+    if (isSyntheticPoolFailureMessage(text)) return 'The configured agent pool is unavailable; see individual member failures in task logs';
     if (isClaudeLoginExpiredFailure(text)) return CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE;
     const status = /\b(?:HTTP|API Error:)\s*(?:HTTP\s+)?([45]\d{2})\b/i.exec(stripUpstreamPageTitles(text))?.[1];
     if (status) return `API Error: HTTP ${status}`;
@@ -438,7 +440,7 @@ export function reviewFailureDetail(errorMessage: string | undefined): string | 
 
 /** One sentence saying why a reviewer call failed; never empty. */
 export function describeReviewFailure(errorMessage: string | undefined): string {
-    if (isClaudeLoginExpiredFailure(errorMessage)) return CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE;
+    if (!isSyntheticPoolFailureMessage(errorMessage) && isClaudeLoginExpiredFailure(errorMessage)) return CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE;
     const detail = reviewFailureDetail(errorMessage);
     if (!detail) return 'The provider call failed without an error message.';
     return `The provider call failed: ${/[.!?…]$/.test(detail) ? detail : `${detail}.`}`;

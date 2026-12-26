@@ -1,3 +1,4 @@
+import { usageLimitRetry } from '@propr/core/usage-limits';
 import { runWithNetworkPolicy } from './networkEgress.js';
 import type { Job } from 'bullmq';
 import type { Logger } from 'pino';
@@ -10,7 +11,6 @@ import {
     recordAgentRunActingMutations,
     TaskStates,
     transitionAgentRun,
-    UsageLimitError,
     type AgentRunGate,
     type AgentRunJobData,
     type AgentRunTransitionPatch,
@@ -285,7 +285,7 @@ export function createAgentActionProcessor(overrides: Partial<AgentActionProcess
     /** Fails the acting run and its task, unless the run already ended another way. */
     async function failRunAndTask(context: ActionContext, error: unknown): Promise<JobResult> {
         const { runId, taskId, log, correlationId } = context;
-        const usageLimit = error instanceof UsageLimitError;
+        const usageLimit = !!usageLimitRetry(error);
         const reason = usageLimit ? AGENT_RUN_USAGE_LIMIT_REASON : (error as Error).message;
         log[error instanceof AgentRunReportError ? 'warn' : 'error']({ runId, taskId, err: error }, 'Agent run acting step failed');
         const failed = await failActingRun(runId, reason, log, mutationsPatch(context));

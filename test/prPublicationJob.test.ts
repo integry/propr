@@ -1,4 +1,5 @@
 import { parentExecutionMarker, parentScopeFromCommentJob, runWithAgentAdmissionParent, currentAgentAdmissionNesting } from '../packages/core/src/agents/agentRunNesting.js';
+import { SyntheticPoolExhaustedError } from '../packages/core/src/services/syntheticRoutingTypes.js';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -876,6 +877,26 @@ test('ownership loss observed while confirming the usage-limit retry stops publi
     assert.ok(events.includes('cleanup'), 'the lease is still released');
     assert.ok(!events.includes('cleanup-worktree'), "the successor's retained worktree is not detached");
 });
+
+// The outer job must agree with the real handler's structured decision: a
+// mixed pool throws its normal failure, while a quota-only delay is a requeue.
+for (const allQuota of [false, true]) {
+    test(`PR worker reports ${allQuota ? 'requeued' : 'failed'} after synthetic pool exhaustion`, async () => {
+        agentError = new SyntheticPoolExhaustedError('pool', 'smart', 'fixture-call', [
+            { memberId: 'first', directAgentAlias: 'primary', model: 'gpt-5-mini', eligible: false, reason: "attempt failed: You've hit your usage limit", usageLimit: { provider: 'codex' } },
+            { memberId: 'second', directAgentAlias: 'fallback', model: 'claude-opus-4-6', eligible: false,
+                reason: allQuota ? 'attempt failed: Claude usage limit reached' : 'attempt failed: OAuth session expired',
+                ...(allQuota ? { usageLimit: { provider: 'claude' as const } } : {}) },
+        ]);
+        if (allQuota) {
+            const result = await processPullRequestCommentJob(job() as never);
+            assert.equal(result.status, 'requeued');
+            assert.equal(result.reason, 'usage_limit');
+        } else await assert.rejects(processPullRequestCommentJob(job() as never), /OAuth session expired/);
+        assert.deepEqual(handledTaskIds, ['task-1']);
+        assert.ok(events.includes('cleanup'));
+    });
+}
 
 for (const mode of ['review', 'fix']) {
     test(`goal ${mode} executes and checks capacity under its explicit parent`, async () => {

@@ -1,3 +1,4 @@
+import { usageLimitRetry, isSyntheticPoolFailureMessage } from '@propr/core/usage-limits';
 import type { PullRequestReference } from './prContinuation.js';
 import { loadOriginalContributionDiscussion } from './prContributionDiscussion.js';
 import { hasQueuedPRCommentPickup } from './prCommentQueuedPickup.js';
@@ -5,8 +6,7 @@ import type { Logger } from 'pino';
 import type { Job } from 'bullmq';
 import type { Redis } from 'ioredis';
 import {
-    generateCorrelationId, handleError, getAuthenticatedOctokit, cleanupWorktree,
-    formatResetTime, recordLLMMetrics, issueQueue, TaskStates, getDefaultModel, getModelName,
+    generateCorrelationId, handleError, getAuthenticatedOctokit, cleanupWorktree, recordLLMMetrics, issueQueue, TaskStates, getDefaultModel, getModelName,
     resolveModelAlias, getPendingPrCommentsKey,
     buildVisualPreviewPrompt, describeAgentTermination, resolveAgentTerminationReason,
     sanitizeAgentReport, getPushFailure, formatPushFailureMarkdown,
@@ -23,7 +23,7 @@ import { releasePRProcessingLock } from './prProcessingLock.js';
 import { DISPOSABLE_CHECKOUT_CLEANUP } from './prGitOperations.js';
 import { releaseFollowupCiSuspensionsForTask } from './followupCiSuspension.js';
 import type { CiSuspensionOctokit } from './followupCiSuspensionRuns.js';
-import { schedulePRCommentUsageLimitRetry } from './prCommentUsageLimitRecovery.js';
+import { handlePRCommentUsageLimitError } from './prCommentUsageLimit.js';
 import { automaticRetryFailureMetadata } from './prCommentAutomaticRetry.js';
 import { normalFailureHandoffMarkers } from './followupHandoffMarker.js';
 import type { FollowupHandoffRecord } from './followupHandoffStore.js';
@@ -55,8 +55,6 @@ export function toClaudeResult(response: ClaudeCodeResponse): ClaudeResult {
     };
 }
 
-const REQUEUE_BUFFER_MS = parseInt(process.env.REQUEUE_BUFFER_MS || String(5 * 60 * 1000), 10);
-const REQUEUE_JITTER_MS = parseInt(process.env.REQUEUE_JITTER_MS || String(2 * 60 * 1000), 10);
 const MODEL_LABEL_PATTERN = process.env.MODEL_LABEL_PATTERN || '^llm-(.+)$';
 
 interface PRComment {
@@ -252,46 +250,6 @@ async function postCancellationComment(params: CancellationCommentParams): Promi
     }
 }
 
-async function handleUsageLimitError(error: UsageLimitError, job: Job<CommentJobData>, options: JobErrorOptions): Promise<void> {
-    const { pullRequestNumber, repoOwner, repoName, authorsText, octokit, correlatedLogger } = options;
-    correlatedLogger.warn({ pullRequestNumber, resetTimestamp: error.resetTimestamp }, 'Claude usage limit hit during PR comment processing. Requeueing job.');
-
-    const resetTimeUTC = error.resetTimestamp ? (error.resetTimestamp * 1000) : (Date.now() + 60 * 60 * 1000);
-    const delay = Math.max(error.minimumRetryDelayMs ?? 0, (resetTimeUTC - Date.now()) + REQUEUE_BUFFER_MS + Math.floor(Math.random() * REQUEUE_JITTER_MS));
-    const readableResetTime = formatResetTime(error.resetTimestamp);
-
-    // Use deterministic jobId to prevent duplicate jobs if requeue is triggered multiple times
-    const llmSlug = (job.data.llm || 'default').replace(/[^a-zA-Z0-9-]/g, '-');
-    const branchSlug = (job.data.branchName || 'main').replace(/[^a-zA-Z0-9-]/g, '-').slice(0, 30);
-    const requeueJobId = `pr-comments-batch-${repoOwner}-${repoName}-${pullRequestNumber}-${llmSlug}-${branchSlug}-ratelimit-retry`;
-
-    if ((await options.stateManager.getTaskState(options.taskId))?.state === TaskStates.CANCELLED) return;
-    const retryComments = options.retryComments ?? job.data.comments ?? [];
-    // Throws when the handoff cannot durably record the retry's ownership: the
-    // retry is then never added, and the failure propagates past the handoff's
-    // error settlement so recovery remains the claim's only owner.
-    await options.checkpointUsageLimitRetry?.('scheduling');
-    const durableRetryJobId = await schedulePRCommentUsageLimitRetry(job, retryComments, requeueJobId, Math.max(0, delay));
-
-    if ((await options.stateManager.getTaskState(options.taskId))?.state === TaskStates.CANCELLED) {
-        await (await issueQueue.getJob(durableRetryJobId))?.remove();
-        return;
-    }
-    // The retry job now owns the claimed comments; recovery must not requeue them.
-    await options.checkpointUsageLimitRetry?.('scheduled');
-    if (octokit) {
-        try {
-            await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
-                owner: repoOwner, repo: repoName, issue_number: pullRequestNumber,
-                body: `${options.publicationStatus ? options.publicationStatus + '\n\n' : ''}⌛ **Processing Delayed:** Claude's usage limit was reached while processing requests from ${authorsText}.\n\nThe job has been automatically rescheduled and will restart ${readableResetTime}.\n\n---\n*Job ID: ${durableRetryJobId} will run again after delay.*`
-            });
-        } catch (commentError) {
-            correlatedLogger.error({ error: (commentError as Error).message }, 'Failed to post usage limit delay comment to PR.');
-        }
-    }
-
-}
-
 function ultrafixTerminalMetadata(job: Job<CommentJobData>, outcome: 'stopped' | 'failed'): Record<string, unknown> | undefined {
     if (!job.data.ultrafixMeta) return undefined;
     return {
@@ -317,7 +275,7 @@ async function handleGenericError(error: Error, job: Job<CommentJobData>, option
     const pushFailure = getPushFailure(error);
     // The push failure summary leads with the classification, unblock URL and recovery,
     // so it must not be cut at the generic 500-character limit.
-    const sanitizedMessage = sanitizeErrorMessage(error.message, pushFailure ? 4000 : undefined);
+    const sanitizedMessage = sanitizeErrorMessage(error.message, pushFailure || isSyntheticPoolFailureMessage(error.message) ? 4000 : undefined);
     await stateManager.updateTaskState(taskId, TaskStates.FAILED, { reason: pushFailure ? `PR comment processing failed: ${sanitizedMessage}` : 'PR comment processing failed', error: { message: sanitizedMessage, ...(pushFailure ? { category: 'git_operation' } : {}) },
         // Names this BullMQ attempt, so only the queue's own retry of it can resume the task.
         historyMetadata: { ...ultrafixTerminalMetadata(job, 'failed'), ...(pushFailure ? { pushFailure } : {}), ...automaticRetryFailureMetadata(job, taskId) } });
@@ -345,7 +303,7 @@ export async function handleJobError(error: Error, job: Job<CommentJobData>, opt
     const { repoOwner, repoName, octokit, startingWorkComment, correlatedLogger, stateManager, taskId } = options;
 
     const isUserCancelled = error.message?.includes('aborted by user');
-    const isUsageLimit = error.name === 'UsageLimitError' || error.message?.includes('usage limit');
+    const retry = usageLimitRetry(error, true);
 
     const TERMINAL_STATES: string[] = [TaskStates.COMPLETED, TaskStates.FAILED, TaskStates.CANCELLED];
     const currentState = await stateManager.getTaskState(taskId);
@@ -359,8 +317,8 @@ export async function handleJobError(error: Error, job: Job<CommentJobData>, opt
         return;
     }
 
-    if (isUsageLimit) {
-        await handleUsageLimitError(error as UsageLimitError, job, options);
+    if (retry) {
+        await handlePRCommentUsageLimitError(retry, job, options);
     } else if (isUserCancelled) {
         await handleUserCancellation(job, options, error.message);
     } else {

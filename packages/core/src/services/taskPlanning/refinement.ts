@@ -11,6 +11,7 @@ import { estimateTokens } from '../../utils/tokenCalculation.js';
 import { loadSettings } from '../../config/configManager.js';
 import { resolveConfiguredModel } from '../../config/configuredModel.js';
 import { AgentRegistry } from '../../agents/AgentRegistry.js';
+import { usageLimitRetry } from '../syntheticRoutingTypes.js';
 import { PlanningFailedError, getRawInputCharLimit, type MinimalLogger } from '../planning/index.js';
 import { incompletePlanItems, PLAN_FILE, PLAN_ORIGINAL_FILE, unreadableDocumentOriginal } from './planValidation.js';
 import { runPlanFileAgent } from './planFileAgent.js';
@@ -210,7 +211,7 @@ Make ${PLAN_FILE} hold only the restarted copy, as valid JSON, so that \`node va
 Run \`node validate-plan.mjs --document --salvage\` after each change and stop once it reports "valid": true.`;
 }
 
-const isUsageLimitError = (error: unknown) => (error as Error)?.name === 'UsageLimitError';
+const isUsageLimitError = (error: unknown) => !!usageLimitRetry(error);
 
 interface RefinementRepairContext {
   draftId?: string;

@@ -1,3 +1,4 @@
+import { isSyntheticPoolFailureMessage, usageLimitProviderLabel } from '@propr/core/usage-limits';
 import { createHash } from 'node:crypto';
 import type { Job } from 'bullmq';
 import type { Logger } from 'pino';
@@ -20,11 +21,7 @@ type Octokit = {
     request: <T = unknown>(endpoint: string, options: Record<string, unknown>) => Promise<T>;
 };
 
-export interface UsageLimitError extends Error {
-    resetTimestamp?: number;
-    rawErrorMessage?: string;
-    minimumRetryDelayMs?: number;
-}
+export type UsageLimitError = import('@propr/core/usage-limits').UsageLimitRetry;
 
 interface UsageLimitErrorOptions {
     octokit: Octokit;
@@ -93,7 +90,7 @@ export async function handleSimpleUsageLimitError(
     correlatedLogger: Logger,
     repository: string
 ): Promise<JobResult> {
-    correlatedLogger.warn({ repository, resetTimestamp: error.resetTimestamp }, 'Claude usage limit hit during processing. Requeueing job.');
+    correlatedLogger.warn({ repository, resetTimestamp: error.resetTimestamp, providers: usageLimitProviderLabel(error) }, 'Agent usage limit hit during processing. Requeueing job.');
     const delay = calculateUsageLimitDelay(error);
     await issueQueue.add(job.name, job.data, { delay: Math.max(0, delay) });
     return { status: 'requeued', repository, delay };
@@ -109,6 +106,8 @@ function formatRateLimitComment(error: UsageLimitError, retryTimestamp: number):
         : `approximately ${Math.ceil(hoursRemaining)} hour${Math.ceil(hoursRemaining) > 1 ? 's' : ''}`;
 
     return `⌛ **Rate Limit Reached**
+
+**Agent(s):** ${usageLimitProviderLabel(error)}
 
 **Error from agent:**
 > ${rawMessage}
@@ -187,8 +186,8 @@ export async function handleUsageLimitError(
         jobId,
         issueNumber: issueRef.number,
         resetTimestamp: error.resetTimestamp,
-        rawErrorMessage: error.rawErrorMessage
-    }, 'Claude usage limit hit during issue processing. Requeueing job with AI-waiting label.');
+        rawErrorMessage: error.rawErrorMessage, providers: usageLimitProviderLabel(error)
+    }, 'Agent usage limit hit during issue processing. Requeueing job with AI-waiting label.');
 
     const delay = calculateUsageLimitDelay(error);
     const retryTimestamp = Math.floor((Date.now() + delay) / 1000);
@@ -322,7 +321,7 @@ export async function handleGenericError(
             : categorizeError(error.message);
     const isUserCancelled = error.message?.includes('aborted by user');
 
-    const sanitizedMessage = sanitizeErrorMessage(error.message);
+    const sanitizedMessage = sanitizeErrorMessage(error.message, isSyntheticPoolFailureMessage(error.message) ? 4000 : undefined);
     correlatedLogger.error({
         jobId: job.id,
         issueNumber: issueRef.number,
@@ -390,7 +389,7 @@ async function postErrorComment(issueRef: IssueJobData, error: Error, options: P
             auth_error: 'This is an authentication issue. Please ensure the GitHub token has proper permissions.\n\n',
             network_error: 'This is a network connectivity issue. The system will automatically retry.\n\n'
         };
-        const sanitizedMessage = sanitizeErrorMessage(error.message);
+        const sanitizedMessage = sanitizeErrorMessage(error.message, isSyntheticPoolFailureMessage(error.message) ? 4000 : undefined);
         const sanitizedStack = error.stack ? sanitizeErrorMessage(error.stack) : sanitizedMessage;
         const retryNotice = error.name === 'RepositoryRepairRequiredError'
             ? 'Automatic retries stopped. Repair the repository cache, then request processing again.'

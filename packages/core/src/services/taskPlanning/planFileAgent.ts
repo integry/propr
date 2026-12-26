@@ -21,7 +21,7 @@ import { PlanningFailedError } from '../planning/index.js';
 import { AGENT_RUN_REFUSED_CODE, PlanImportInputError, PlanRunRefusedError } from '../planning/planningErrors.js';
 import { withHostWorkspace } from '../../agents/runtime/hostWorkspaceRequirement.js';
 import type { SyntheticRoutingSession } from '../syntheticRoutingService.js';
-import { isNonRetryableSyntheticFailure } from '../syntheticRoutingTypes.js';
+import { isNonRetryableSyntheticFailure, usageLimitRetry } from '../syntheticRoutingTypes.js';
 import { validateDotPlanOutput, type DotPlanInput } from './dotPlanWorkspace.js';
 import { PLAN_FILE, PLAN_ORIGINAL_FILE, PLAN_TASKS_DIR, PLAN_VALIDATOR_FILE, PLAN_VALIDATOR_SCRIPT, validatePlanTaskFiles, validatePlanText } from './planValidation.js';
 
@@ -271,7 +271,7 @@ export async function runPlanFileAgent<T = PlanItem[]>(options: PlanFileAgentOpt
       // Preserve terminal failures before inspecting output: an empty workspace
       // does not authorize retrying explicit cancellation or other terminal errors.
       // Usage limits also keep their identity for upstream requeueing.
-      if ((error as Error)?.name === 'UsageLimitError' || isNonRetryableSyntheticFailure(error)) throw error;
+      if (usageLimitRetry(error) || isNonRetryableSyntheticFailure(error)) throw error;
       // Refused before launch: no other attempt or the reply fallback can run where this one could not.
       if ((error as { code?: unknown })?.code === AGENT_RUN_REFUSED_CODE) throw new PlanRunRefusedError(`Plan ${purpose} could not run: ${(error as Error).message}`);
       let producedOutput: boolean;

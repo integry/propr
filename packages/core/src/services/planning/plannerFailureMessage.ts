@@ -1,4 +1,5 @@
 import { PlanImportInputError, PlannerTextSourceError, PlanRunRefusedError } from './planningErrors.js';
+import { isSyntheticPoolFailureMessage, syntheticUsageLimitRetry } from '../syntheticRoutingTypes.js';
 
 const RESTRICTED_PLANNER_FAILURE = 'Plan generation failed. Detailed diagnostics are available in server logs.';
 const SAFE_PLANNER_FAILURE_CLASSES: Array<{ pattern: RegExp; summary: string }> = [
@@ -20,6 +21,9 @@ export function getSafePlannerFailureMessage(error: unknown): string {
   if (refused) return refused.message;
   const detail = error instanceof Error ? error.message.trim() : '';
   if (!detail) return RESTRICTED_PLANNER_FAILURE;
+  if (isSyntheticPoolFailureMessage(detail)) return syntheticUsageLimitRetry(error)
+    ? 'Every active member of the plan generation pool reached a usage limit. Please try again later.'
+    : 'The configured plan generation pool is unavailable. Detailed diagnostics are available in server logs.';
   return SAFE_PLANNER_FAILURE_CLASSES.find(({ pattern }) => pattern.test(detail))?.summary
     ?? RESTRICTED_PLANNER_FAILURE;
 }

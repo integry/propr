@@ -138,3 +138,7 @@ An abbreviated two-tier document looks like this (synthetic agent and member IDs
 
 - [Agent Tank Usage Tracking](/docs/operations/agent-tank)
 - [Observability And Control](/docs/features/observability)
+
+### When all eligible members fail
+
+ProPR records each physical member's own failure. A synthetic pool is retried for a usage limit only when every enabled member was refused by its provider usage limit or a measured configured usage cap. Disabled members are ignored; unavailable, unverified, authentication-failed or otherwise failed members prevent a quota-only retry. A fresh retry can use the first member whose limit clears, so the earliest known reset (or the usual one-hour check for a confirmed limit with no reliable reset time) determines the wait. The notification names the actual limited providers, not the pool's display type. Native account groups keep their existing account-binding rules.

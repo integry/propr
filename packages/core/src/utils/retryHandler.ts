@@ -1,5 +1,6 @@
 import { GitHubRateLimitError } from '../auth/githubRateLimit.js';
 import logger from './logger.js';
+import { SyntheticPoolExhaustedError, syntheticUsageLimitRetry, syntheticPoolHasQuotaRefusal, isSyntheticPoolFailureMessage } from '../services/syntheticRoutingTypes.js';
 
 export interface RetryConfig {
     maxAttempts: number;
@@ -60,11 +61,13 @@ const TRANSIENT_RATE_LIMIT_PATTERNS = [
 ];
 
 export function isQuotaExhaustionError(error: Error | unknown): boolean {
+    if (error instanceof SyntheticPoolExhaustedError) return !!syntheticUsageLimitRetry(error);
     const errorText = collectErrorText(error);
     return errorText.some(isQuotaExhaustionText);
 }
 
 function isQuotaExhaustionText(text: string): boolean {
+    if (isSyntheticPoolFailureMessage(text)) return false;
     if (QUOTA_EXHAUSTION_PATTERNS.some(pattern => pattern.test(text))) {
         return true;
     }
@@ -88,6 +91,11 @@ function collectErrorText(error: unknown): string[] {
         }
         if (typeof value !== 'object' || depth > maxDepth || values.length >= maxValues) return;
         seen.add(value);
+        if (value instanceof SyntheticPoolExhaustedError) {
+            if (syntheticUsageLimitRetry(value)) values.push('usage limit');
+            return; // Individual diagnostic strings never classify the aggregate.
+        }
+        if ((value as { name?: unknown }).name === 'SyntheticPoolExhaustedError' || isSyntheticPoolFailureMessage((value as ErrorLike).message)) return;
 
         const record = value as ErrorLike & Record<string, unknown>;
         if (typeof record.message === 'string') values.push(record.message);
@@ -150,7 +158,10 @@ export function calculateDelay(
 export function isRetryableError(error: Error | unknown, config: RetryConfig): boolean {
     const err = (error ?? {}) as ErrorLike;
 
-    if (error instanceof GitHubRateLimitError || isQuotaExhaustionError(error)) {
+    // Mixed quota/auth failures must not loop through ordinary withRetry
+    // merely because one member said retry. Preserve ordinary transient
+    // retry classification for pools with no observed quota refusal.
+    if (error instanceof GitHubRateLimitError || syntheticPoolHasQuotaRefusal(error) || isQuotaExhaustionError(error)) {
         return false;
     }
 
