@@ -3,6 +3,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import type { CurrentUser, MonitoredRepo } from '../src/api/proprApi';
+import { repositoryConfigFixture } from './repository-config.fixture';
 
 const repositoryIconFixture = fileURLToPath(new URL('../public/logo.png', import.meta.url));
 
@@ -13,12 +14,13 @@ async function capturePreview(page: Page, name: string, clip?: { x: number; y: n
 }
 
 async function stubRepositoryApis(page: Page, canManage = true, initialRepos?: MonitoredRepo[]) {
-  let repos: MonitoredRepo[] = initialRepos ?? [
+  const repos: MonitoredRepo[] = initialRepos ?? [
     { id: 'propr', name: 'integry/propr', enabled: true, autoFollowupOnFailedCi: false, visualPreview: { enabled: true, types: ['image'] } },
     { id: 'sdk', name: 'integry/integration-sdk', enabled: true, baseBranch: 'main', visualPreview: { enabled: false, types: ['image'] } },
     { id: 'docs', name: 'integry/documentation', enabled: false, visualPreview: { enabled: true, types: ['image'] } },
   ];
   const writes: MonitoredRepo[][] = [];
+  const config = repositoryConfigFixture(repos, write => writes.push(write.repos_to_monitor));
   let chatLoads = 0;
   const indexingWrites: { path: string; body: unknown }[] = [];
   const improvementRequests: Record<string, unknown>[] = [];
@@ -46,18 +48,13 @@ async function stubRepositoryApis(page: Page, canManage = true, initialRepos?: M
         } satisfies CurrentUser;
         break;
       case '/api/config/repos':
-        if (route.request().method() === 'POST') {
-          repos = route.request().postDataJSON().repos_to_monitor;
-          writes.push(repos);
-        }
-        json = { success: true, repos_to_monitor: repos };
-        break;
+        return config.respond(route);
       case '/api/config/repos/trigger-indexing':
       case '/api/config/repos/stop-indexing':
         indexingWrites.push({ path, body: route.request().postDataJSON() });
         json = { success: true };
         break;
-      case '/api/instance/catalog': json = { repositories: repos, agents: [] }; break;
+      case '/api/instance/catalog': json = { repositories: config.repos, agents: [] }; break;
       case '/api/github/repos': json = { repos: [] }; break;
       case '/api/github/repos/integry/propr/workflows':
         json = { workflows: [
@@ -68,7 +65,7 @@ async function stubRepositoryApis(page: Page, canManage = true, initialRepos?: M
       case '/api/config/settings': json = { auto_resolve_merge_conflicts: true }; break;
       case '/api/user/repo-preferences': json = { preferences: { 'integry/propr': { starred: true } } }; break;
       case '/api/repositories/indexing-status':
-        json = { repositories: repos.map((repo, index) => ({
+        json = { repositories: config.repos.map((repo, index) => ({
           full_name: repo.name, branch: repo.baseBranch || 'HEAD', indexing_status: 'completed',
           last_indexed_at: new Date(Date.now() - (index + 1) * 3600000).toISOString(), last_indexed_hash: '8a6fe50123456789', last_indexed_commit_message: 'Update repository',
           icon_path: index < 2 ? 'public/logo.png' : null,
