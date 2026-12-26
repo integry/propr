@@ -46,7 +46,10 @@ interface PhysicalFailure {
 
 function actualFailureLine(value: PhysicalFailure): string {
   const raw = typeof value.error === 'string' ? value.error : typeof value.message === 'string' ? value.message : '';
-  return raw.length <= 4096 && !/[\r\n]/.test(raw) ? stripVTControlCharacters(raw).trim().replace(/^error: /i, '') : '';
+  // Analysis adapters wrap their actual failure field once; unwrap that fixed
+  // prefix (and the existing Error: prefix), never search arbitrary prose.
+  return raw.length <= 4096 && !/[\r\n]/.test(raw)
+    ? stripVTControlCharacters(raw).trim().replace(/^Analysis failed: /, '').replace(/^error: /i, '') : '';
 }
 
 function isPhysicalUsageLimit(value: PhysicalFailure, line: string): boolean {

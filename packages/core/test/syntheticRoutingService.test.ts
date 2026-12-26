@@ -18,6 +18,7 @@ import type {
 import { db as globalDatabase } from '../src/db/connection.js';
 import { ExecutionAbortedError } from '../src/claude/docker/dockerExecutionOwnership.js';
 import { isNonRetryableSyntheticFailure } from '../src/services/syntheticRoutingTypes.js';
+import { physicalUsageLimit } from '../src/services/syntheticUsageLimit.js';
 import { up as createSyntheticRoutingCursors } from '../src/db/migrations/20260830000000_create_synthetic_routing_cursors.js';
 
 import { AliasSpecificAgentTankSnapshotProvider } from '../src/services/syntheticUsageSnapshotProvider.js';
@@ -139,6 +140,19 @@ describe('synthetic failure classification', () => {
       assert.equal(isNonRetryableSyntheticFailure({ logs }), false, logs);
     }
     assert.equal(isNonRetryableSyntheticFailure({ toString: () => benignLogs[0] }), false, 'arbitrary object stringification is not an error report');
+  });
+
+  test('analysis adapter wrappers do not make quoted, contradictory or terminated failures quota evidence', () => {
+    const line = 'Analysis failed: Error: Usage limit reached';
+    for (const failure of [
+      { error: 'Analysis failed: the provider mentioned Usage limit reached' },
+      { error: 'Analysis failed: Analysis failed: Usage limit reached' },
+      { error: 'Analysis failed: Error: Usage limit reached: authentication failed' },
+      { error: 'Analysis failed: Error: Usage limit reached\nProvider logs follow' },
+      { error: line, terminationReason: 'user_cancelled' },
+      { error: line, status: 403 },
+      { error: 'Provider request failed', logs: line },
+    ]) assert.equal(physicalUsageLimit(failure, 'codex'), undefined, JSON.stringify(failure));
   });
 
   test('explicit terminal names, codes, reasons and error text still stop failover', () => {
@@ -589,6 +603,32 @@ describe('SyntheticRoutingService', () => {
       .begin({ requestedAgentAlias: 'pool' }).analyze('offline synthetic analysis fixture');
     assert.equal(result.success, true);
     assert.equal(result.response, 'small');
+    assert.equal(large.analyzeCalls.length, 1);
+    assert.equal(small.analyzeCalls.length, 1);
+  });
+
+  test('analysis exhaustion retains quota evidence and the earliest reset from physical adapter failure lines', async () => {
+    const db = await database();
+    const large = direct('large', 'claude-opus-4-6');
+    const small = direct('small', 'gpt-5-mini');
+    const sooner = Math.floor(Date.now() / 1000) + 3600;
+    const later = sooner + 3600;
+    large.analysisResults.push({ response: '', modelUsed: large.config.defaultModel, executionTimeMs: 1, success: false,
+      error: `Analysis failed: You've hit your usage limit. Resets at timestamp ${later}.` });
+    small.analysisResults.push({ response: '', modelUsed: small.config.defaultModel, executionTimeMs: 1, success: false,
+      error: `Analysis failed: Error: You've hit your usage limit. Resets at timestamp ${sooner}.` });
+    const routing = service(db, config({ priorityB: 100 }), [large, small]);
+    await assert.rejects(routing.begin({ requestedAgentAlias: 'pool' }).analyze('offline synthetic quota fixture'), error => {
+      assert.ok(error instanceof SyntheticPoolExhaustedError);
+      assert.deepEqual(error.diagnostics.map(item => item.usageLimit), [
+        { provider: 'claude', resetTimestamp: later, minimumRetryDelayMs: undefined },
+        { provider: 'codex', resetTimestamp: sooner, minimumRetryDelayMs: undefined },
+      ]);
+      assert.equal(error.usageLimitRetry?.pool, true);
+      assert.equal(error.usageLimitRetry?.resetTimestamp, sooner);
+      assert.deepEqual(error.usageLimitRetry?.providers, ['claude', 'codex']);
+      return true;
+    });
     assert.equal(large.analyzeCalls.length, 1);
     assert.equal(small.analyzeCalls.length, 1);
   });
