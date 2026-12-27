@@ -38,6 +38,8 @@ async function post(handler: (req: Request, res: Response) => Promise<void>, bod
     const response = {
         statusCode: 200,
         body: {} as Record<string, unknown>,
+        headers: {} as Record<string, string>,
+        setHeader(name: string, value: string) { this.headers[name.toLowerCase()] = value; },
         status(code: number) { this.statusCode = code; return this; },
         json(value: Record<string, unknown>) { this.body = value; },
     };

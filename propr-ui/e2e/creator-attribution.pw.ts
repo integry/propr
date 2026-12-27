@@ -105,7 +105,7 @@ async function stub(page: Page, creators: Creator[], todoCategories: (string | n
       '/api/notifications/unread-count': { unreadCount: 0 },
       '/api/notifications/preferences': { preferences: {}, quietHours: {}, badgeEnabled: false },
     };
-    return route.fulfill(pathname in responses ? { json: responses[pathname] } : { status: 503, json: { error: 'Unavailable in creator fixture' } });
+    return route.fulfill(pathname in responses ? { json: responses[pathname], ...(pathname === '/api/config/repos' ? { headers: { 'X-ProPR-Config-Revision': 'fixture-read' } } : {}) } : { status: 503, json: { error: 'Unavailable in creator fixture' } });
   });
 }
 

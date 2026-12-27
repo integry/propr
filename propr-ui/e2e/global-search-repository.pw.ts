@@ -36,7 +36,7 @@ async function stubApis(page: Page, viewport = { width: 1440, height: 900 }) {
       '/api/notifications/unread-count': { unreadCount: 0 },
     };
     return path in responses
-      ? route.fulfill({ json: responses[path] })
+      ? route.fulfill({ json: responses[path], ...(path === '/api/config/repos' ? { headers: { 'X-ProPR-Config-Revision': 'fixture-read' } } : {}) })
       : route.fulfill({ status: 503, json: { error: 'Optional API unavailable in global search test' } });
   });
 }

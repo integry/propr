@@ -1,6 +1,8 @@
 import { matchesMonitoredBranch } from '@propr/shared';
 import type * as configManager from '@propr/core';
 import type { RepoToMonitor } from '@propr/core';
+import type { Response } from 'express';
+import { configRevision } from './configRevision.js';
 import { preserveRepoSettings, withDefaultRepoOptions } from './configRepoValidation.js';
 
 type RepoConfigStore = Pick<typeof configManager, 'loadMonitoredReposRaw' | 'loadGitHubAttachmentCapacity'>;
@@ -38,7 +40,9 @@ export function appendMissingRepos(previous: RepoToMonitor[], candidates: RepoTo
 }
 
 export async function loadReposWithAttachmentCapacity(configStore: RepoConfigStore) {
-  const stored = await configStore.loadMonitoredReposRaw();
+  // The UI's revision is an optimistic-concurrency token. A stale cached
+  // list would prevent recovery after a 409 (or misrepresent a newer write).
+  const stored = await configStore.loadMonitoredReposRaw({ fresh: true });
   const repos = stored.map(withDefaultRepoOptions);
   const decorated = await Promise.all(repos.map(async repo => {
     const plan = repo.visualPreview?.githubAttachmentPlan ?? 'auto';
@@ -52,4 +56,11 @@ export async function loadReposWithAttachmentCapacity(configStore: RepoConfigSto
     };
   }));
   return { stored, decorated };
+}
+
+export function setRepositoryRevision(res: Response, snapshot: unknown): void {
+  res.setHeader('X-ProPR-Config-Revision', configRevision(snapshot));
+  // The existing origin validator still controls credentialed CORS.
+  res.setHeader('Access-Control-Expose-Headers', 'X-ProPR-Config-Revision');
+  res.setHeader('Cache-Control', 'no-store');
 }

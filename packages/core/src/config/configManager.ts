@@ -11,7 +11,7 @@ import { createManagedPreviewStorageClient } from '../services/previewStorage/ru
 import { loadGitHubAttachmentCapacity } from '../services/visualPreviewCapacityService.js';
 import logger from '../utils/logger.js';
 import { invalidateSettingsCache } from '../services/relevance/keywordExtractor.js';
-import { getConfig, getConfigStrict, saveConfig, type ConfigReadOptions } from './configStore.js';
+import { getConfig, getConfigStrict, getConfigWithClient, saveConfig, type ConfigReadOptions } from './configStore.js';
 import { loadInstanceAutoResolveMergeConflicts } from './mergeConflictSettings.js';
 import type { Knex } from 'knex';
 export {
@@ -202,8 +202,12 @@ export async function loadMonitoredReposStrict(): Promise<RepoToMonitor[]> {
  * Loads all monitored repos including disabled ones.
  * Returns the raw repo objects with enabled flags.
  */
-export async function loadMonitoredReposRaw(options?: ConfigReadOptions): Promise<RepoToMonitor[]> {
-    const rawRepos = await getConfig<RepoToMonitor[]>('repos_to_monitor', [], options);
+export async function loadMonitoredReposRaw(options?: ConfigReadOptions, client?: Knex | Knex.Transaction): Promise<RepoToMonitor[]> {
+    // Transactional callers must read the same persisted snapshot they will
+    // mutate, not a separate connection or the process-local read cache.
+    const rawRepos = client
+        ? await getConfigWithClient<RepoToMonitor[]>('repos_to_monitor', [], client, true)
+        : await getConfig<RepoToMonitor[]>('repos_to_monitor', [], options);
     logger.debug({ total_repos: rawRepos.length }, 'Successfully loaded all monitored repositories');
     return rawRepos;
 }

@@ -12,9 +12,11 @@ import {
   updateRepoConfig
 } from '../api/proprApi';
 import { triggerRepositoryIndexing } from '../api/repoIndexingApi';
-import { CommittedConfigWriteError } from '../api/apiClient';
+import { CommittedConfigWriteError, setAuthenticatedApiReadIdentity } from '../api/apiClient';
+import { StaleRepositoryConfigError } from '../api/configApi';
 
 const authState = vi.hoisted(() => ({
+  id: 'initial-account',
   permissions: ['instance.manage_settings']
 }));
 
@@ -91,10 +93,11 @@ describe('useRepositoryManagement', () => {
     socketState.subscribeToIndexingUpdates.mockReset();
     socketState.unsubscribeFromIndexingUpdates.mockReset();
     socketState.onIndexingUpdate.mockReset();
+    authState.id = 'initial-account';
     authState.permissions = ['instance.manage_settings'];
 
     mockGetRepoConfig.mockResolvedValue({
-      repos_to_monitor: [{ id: 'repo-1', name: 'integry/propr', enabled: true, baseBranch: 'release/2026' }]
+      revision: 'read-revision', repos_to_monitor: [{ id: 'repo-1', name: 'integry/propr', enabled: true, baseBranch: 'release/2026' }]
     });
     mockGetAvailableGithubRepos.mockResolvedValue({ repos: ['integry/propr'] });
     mockGetRepositoriesIndexingStatus.mockResolvedValue({
@@ -110,11 +113,12 @@ describe('useRepositoryManagement', () => {
     mockGetUserRepoPreferences.mockResolvedValue({});
     mockStopRepositoryIndexing.mockResolvedValue({ success: true });
     mockTriggerRepositoryIndexing.mockResolvedValue({ success: true });
-    mockUpdateRepoConfig.mockResolvedValue({ success: true, repos_to_monitor: [{ id: 'repo-1', name: 'integry/propr', enabled: true, baseBranch: 'release/2026' }] });
+    mockUpdateRepoConfig.mockResolvedValue({ success: true, revision: 'saved-revision', repos_to_monitor: [{ id: 'repo-1', name: 'integry/propr', enabled: true, baseBranch: 'release/2026' }] });
   });
 
   afterEach(() => {
     vi.clearAllMocks();
+    setAuthenticatedApiReadIdentity(null);
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -189,7 +193,7 @@ describe('useRepositoryManagement', () => {
 
   it('preserves loaded automatic CI follow-up state and defaults legacy entries off', async () => {
     mockGetRepoConfig.mockResolvedValue({
-      repos_to_monitor: [
+      revision: 'read-revision', repos_to_monitor: [
         { id: 'repo-1', name: 'integry/propr', enabled: true, autoFollowupOnFailedCi: true },
         { id: 'repo-2', name: 'integry/legacy', enabled: true }
       ]
@@ -207,7 +211,7 @@ describe('useRepositoryManagement', () => {
 
   it('synchronizes visual preview settings across repository branch entries', async () => {
     mockGetRepoConfig.mockResolvedValue({
-      repos_to_monitor: [
+      revision: 'read-revision', repos_to_monitor: [
         { id: 'repo-main', name: 'integry/propr', enabled: true, baseBranch: 'main' },
         { id: 'repo-release', name: 'INTEGRY/PROPR', enabled: true, baseBranch: 'release' },
         { id: 'repo-other', name: 'integry/other', enabled: true }
@@ -236,7 +240,7 @@ describe('useRepositoryManagement', () => {
 
   it('adds the selected automatic CI setting without changing existing repositories', async () => {
     mockGetRepoConfig.mockResolvedValue({
-      repos_to_monitor: [
+      revision: 'read-revision', repos_to_monitor: [
         { id: 'repo-1', name: 'integry/propr', enabled: true, autoFollowupOnFailedCi: false }
       ]
     });
@@ -260,7 +264,7 @@ describe('useRepositoryManagement', () => {
   });
 
   it('adds an exact Unicode branch without conflating it with the existing plain branch', async () => {
-    mockGetRepoConfig.mockResolvedValue({ repos_to_monitor: [
+    mockGetRepoConfig.mockResolvedValue({ revision: 'read-revision', repos_to_monitor: [
       { id: 'repo-main', name: 'integry/propr', enabled: true, baseBranch: 'main' },
     ] });
     const { result } = renderHook(() => useRepositoryManagement());
@@ -272,7 +276,7 @@ describe('useRepositoryManagement', () => {
 
   it('preserves enabled automatic CI follow-up when adding another branch unchecked', async () => {
     mockGetRepoConfig.mockResolvedValue({
-      repos_to_monitor: [
+      revision: 'read-revision', repos_to_monitor: [
         { id: 'repo-main', name: 'integry/propr', enabled: true, baseBranch: 'main', autoFollowupOnFailedCi: true }
       ]
     });
@@ -297,7 +301,7 @@ describe('useRepositoryManagement', () => {
 
   it('enables visual previews for every branch when adding a repository with previews selected', async () => {
     mockGetRepoConfig.mockResolvedValue({
-      repos_to_monitor: [
+      revision: 'read-revision', repos_to_monitor: [
         { id: 'repo-main', name: 'integry/propr', enabled: true, baseBranch: 'main', visualPreview: { enabled: false, types: ['video'], instructions: 'Capture mobile.' } },
         { id: 'repo-other', name: 'integry/other', enabled: true }
       ]
@@ -320,7 +324,7 @@ describe('useRepositoryManagement', () => {
 
   it('preserves enabled visual previews when adding another branch unchecked', async () => {
     mockGetRepoConfig.mockResolvedValue({
-      repos_to_monitor: [
+      revision: 'read-revision', repos_to_monitor: [
         { id: 'repo-main', name: 'integry/propr', enabled: true, baseBranch: 'main', visualPreview: { enabled: true, types: ['image'] } }
       ]
     });
@@ -341,7 +345,7 @@ describe('useRepositoryManagement', () => {
   });
 
   it('saves the selected preview types and trimmed instructions when adding a repository', async () => {
-    mockGetRepoConfig.mockResolvedValue({ repos_to_monitor: [] });
+    mockGetRepoConfig.mockResolvedValue({ revision: 'read-revision', repos_to_monitor: [] });
 
     const { result } = renderHook(() => useRepositoryManagement());
     await waitFor(() => expect(result.current.loading).toBe(false));
@@ -360,7 +364,7 @@ describe('useRepositoryManagement', () => {
 
   it('toggles automatic CI follow-up for one repository without changing others', async () => {
     mockGetRepoConfig.mockResolvedValue({
-      repos_to_monitor: [
+      revision: 'read-revision', repos_to_monitor: [
         { id: 'repo-1', name: 'integry/propr', enabled: true, autoFollowupOnFailedCi: true },
         { id: 'repo-2', name: 'integry/other', enabled: true, autoFollowupOnFailedCi: false }
       ]
@@ -378,7 +382,7 @@ describe('useRepositoryManagement', () => {
 
   it('round-trips the validation workflow selection and shares it across branch entries', async () => {
     mockGetRepoConfig.mockResolvedValue({
-      repos_to_monitor: [
+      revision: 'read-revision', repos_to_monitor: [
         {
           id: 'repo-main', name: 'integry/propr', enabled: true, baseBranch: 'main',
           cancelCiDuringFollowup: true, cancelCiDuringFollowupWorkflows: [' pr-build-check.yml ', 'PR-Build-Check.yml']
@@ -410,7 +414,7 @@ describe('useRepositoryManagement', () => {
 
   it('displays the whole repository-wide selection the worker may cancel, not just the first entry\u2019s', async () => {
     mockGetRepoConfig.mockResolvedValue({
-      repos_to_monitor: [
+      revision: 'read-revision', repos_to_monitor: [
         {
           id: 'repo-main', name: 'integry/propr', enabled: true, baseBranch: 'main',
           cancelCiDuringFollowup: true, cancelCiDuringFollowupWorkflows: ['a.yml']
@@ -433,7 +437,7 @@ describe('useRepositoryManagement', () => {
 
   it('preserves per-entry automatic CI follow-up state while displaying duplicate branches consistently', async () => {
     mockGetRepoConfig.mockResolvedValue({
-      repos_to_monitor: [
+      revision: 'read-revision', repos_to_monitor: [
         { id: 'repo-main', name: 'integry/propr', enabled: true, baseBranch: 'main', autoFollowupOnFailedCi: false },
         { id: 'repo-release', name: 'INTEGRY/PROPR', enabled: true, baseBranch: 'release', autoFollowupOnFailedCi: true },
         { id: 'repo-other', name: 'integry/other', enabled: true, autoFollowupOnFailedCi: false }
@@ -455,7 +459,7 @@ describe('useRepositoryManagement', () => {
 
   it('does not overwrite per-entry automatic CI follow-up state during an unrelated save', async () => {
     mockGetRepoConfig.mockResolvedValue({
-      repos_to_monitor: [
+      revision: 'read-revision', repos_to_monitor: [
         { id: 'repo-main', name: 'integry/propr', enabled: true, baseBranch: 'main', autoFollowupOnFailedCi: false },
         { id: 'repo-release', name: 'integry/propr', enabled: true, baseBranch: 'release', autoFollowupOnFailedCi: true }
       ]
@@ -473,7 +477,7 @@ describe('useRepositoryManagement', () => {
 
   it('defaults notifications on for legacy entries and writes the toggle to every branch entry', async () => {
     mockGetRepoConfig.mockResolvedValue({
-      repos_to_monitor: [
+      revision: 'read-revision', repos_to_monitor: [
         { id: 'repo-main', name: 'integry/propr', enabled: true, baseBranch: 'main' },
         { id: 'repo-release', name: 'INTEGRY/PROPR', enabled: true, baseBranch: 'release' },
         { id: 'repo-other', name: 'integry/other', enabled: true },
@@ -494,7 +498,7 @@ describe('useRepositoryManagement', () => {
 
   it('keeps notifications enabled unless every branch entry opts out', async () => {
     mockGetRepoConfig.mockResolvedValue({
-      repos_to_monitor: [
+      revision: 'read-revision', repos_to_monitor: [
         { id: 'repo-main', name: 'integry/propr', enabled: true, baseBranch: 'main', notificationsEnabled: false },
         { id: 'repo-release', name: 'integry/propr', enabled: true, baseBranch: 'release' },
         { id: 'repo-other', name: 'integry/other', enabled: true, notificationsEnabled: false }
@@ -527,7 +531,7 @@ describe('useRepositoryManagement', () => {
 
   it('persists new repositories with notifications enabled and new branches with the shared setting', async () => {
     mockGetRepoConfig.mockResolvedValue({
-      repos_to_monitor: [
+      revision: 'read-revision', repos_to_monitor: [
         { id: 'repo-main', name: 'integry/propr', enabled: true, baseBranch: 'main', notificationsEnabled: false }
       ]
     });
@@ -548,10 +552,185 @@ describe('useRepositoryManagement', () => {
     ]);
   });
 
+  it('composes rapid edits in order and advances the revision only after the previous commit', async () => {
+    const initial = [{ id: 'one', name: 'acme/one', enabled: true }, { id: 'two', name: 'acme/two', enabled: true }];
+    mockGetRepoConfig.mockResolvedValueOnce({ revision: 'r0', repos_to_monitor: initial });
+    let finish!: (value: Awaited<ReturnType<typeof updateRepoConfig>>) => void;
+    mockUpdateRepoConfig
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce({ success: true, revision: 'r2', repos_to_monitor: initial });
+    const { result } = renderHook(() => useRepositoryManagement());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    // Both events happen in one render, and must compose instead of each
+    // overwriting the other's optimistic snapshot.
+    act(() => {
+      result.current.handleToggleRepo('one');
+      result.current.handleToggleAutoCiFollowup('two');
+    });
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1));
+    expect(mockUpdateRepoConfig.mock.calls[0][1]).toBe('r0');
+    expect(result.current.saveStatus).toBe('saving');
+    expect(result.current.repos[0].enabled).toBe(false);
+    expect(result.current.repos[1].autoFollowupOnFailedCi).toBe(true);
+    await act(async () => finish({ success: true, revision: 'r1', repos_to_monitor: initial }));
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(2));
+    expect(mockUpdateRepoConfig.mock.calls[1][1]).toBe('r1');
+    expect(mockUpdateRepoConfig.mock.calls[1][0]).toMatchObject([
+      { id: 'one', enabled: false }, { id: 'two', autoFollowupOnFailedCi: true },
+    ]);
+    await waitFor(() => expect(result.current.saveStatus).toBe('saved'));
+  });
+
+  it('refreshes a stale list and discards queued edits without attaching the new token to old intent', async () => {
+    const one = { id: 'one', name: 'acme/one', enabled: true };
+    const external = { id: 'new', name: 'acme/new', enabled: true };
+    mockGetRepoConfig
+      .mockResolvedValueOnce({ revision: 'r0', repos_to_monitor: [one] })
+      .mockResolvedValueOnce({ revision: 'external', repos_to_monitor: [one, external] });
+    let fail!: (reason: unknown) => void;
+    mockUpdateRepoConfig.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+    const { result } = renderHook(() => useRepositoryManagement());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => {
+      result.current.handleToggleAutoCiFollowup('one');
+      result.current.handleAddRepo('acme/queued', '', '', false);
+    });
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1));
+    await act(async () => fail(new StaleRepositoryConfigError()));
+    await waitFor(() => expect(result.current.saveStatus).toBe('error'));
+    expect(result.current.repos.map(repo => repo.name)).toEqual(['acme/one', 'acme/new']);
+    expect(result.current.error).toContain('repeat your change');
+    expect(result.current.error).toContain('Queued edits were not applied');
+    expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1);
+    act(() => result.current.handleToggleAutoCiFollowup('one'));
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(2));
+    expect(mockUpdateRepoConfig.mock.calls[1][1]).toBe('external');
+    expect(mockUpdateRepoConfig.mock.calls[1][0].map(repo => repo.name)).toEqual(['acme/one', 'acme/new']);
+  });
+
+  it('blocks missing load revisions and does not stage an unsavable edit', async () => {
+    mockGetRepoConfig.mockResolvedValueOnce({ revision: null, repos_to_monitor: [] });
+    const { result } = renderHook(() => useRepositoryManagement());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.error).toContain('repository revision');
+    act(() => expect(result.current.handleAddRepo('acme/unsafe', '', '', false)).toBe(false));
+    expect(result.current.repos).toHaveLength(0);
+    expect(mockUpdateRepoConfig).not.toHaveBeenCalled();
+  });
+
+  it('reloads after a committed response without a revision and drops pending old-list changes', async () => {
+    const one = { id: 'one', name: 'acme/one', enabled: true };
+    mockGetRepoConfig
+      .mockResolvedValueOnce({ revision: 'r0', repos_to_monitor: [one] })
+      .mockResolvedValueOnce({ revision: 'r1', repos_to_monitor: [{ ...one, autoFollowupOnFailedCi: true }] });
+    let finish!: (value: Awaited<ReturnType<typeof updateRepoConfig>>) => void;
+    mockUpdateRepoConfig.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const { result } = renderHook(() => useRepositoryManagement());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => {
+      result.current.handleToggleAutoCiFollowup('one');
+      result.current.handleAddRepo('acme/queued', '', '', false);
+    });
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1));
+    await act(async () => finish({ success: true, revision: null, repos_to_monitor: [one] }));
+    await waitFor(() => expect(result.current.saveStatus).toBe('error'));
+    expect(result.current.error).toContain('queued changes were not applied');
+    expect(result.current.repos.map(repo => repo.name)).toEqual(['acme/one']);
+    expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps stale recovery blocked when the authoritative read fails', async () => {
+    const one = { id: 'one', name: 'acme/one', enabled: true };
+    mockGetRepoConfig.mockResolvedValueOnce({ revision: 'r0', repos_to_monitor: [one] })
+      .mockRejectedValueOnce(new Error('database unavailable'));
+    mockUpdateRepoConfig.mockRejectedValueOnce(new StaleRepositoryConfigError());
+    const { result } = renderHook(() => useRepositoryManagement());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => result.current.handleToggleAutoCiFollowup('one'));
+    await waitFor(() => expect(result.current.saveStatus).toBe('error'));
+    expect(result.current.error).toContain('Automatic refresh failed');
+    act(() => expect(result.current.handleAddRepo('acme/not-sent', '', '', false)).toBe(false));
+    expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1);
+    expect(result.current.repos.map(repo => repo.name)).toEqual(['acme/one']);
+  });
+
+  it('does not send waiting old-list changes after unmount', async () => {
+    const one = { id: 'one', name: 'acme/one', enabled: true };
+    mockGetRepoConfig.mockResolvedValueOnce({ revision: 'r0', repos_to_monitor: [one] });
+    let finish!: (value: Awaited<ReturnType<typeof updateRepoConfig>>) => void;
+    mockUpdateRepoConfig.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const { result, unmount } = renderHook(() => useRepositoryManagement());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => {
+      result.current.handleToggleAutoCiFollowup('one');
+      result.current.handleAddRepo('acme/queued', '', '', false);
+    });
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1));
+    unmount();
+    await act(async () => finish({ success: true, revision: 'r1', repos_to_monitor: [one] }));
+    expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1);
+  });
+
+  it('manual reloads wait for the in-flight write and fence every queued old-list edit', async () => {
+    const one = { id: 'one', name: 'acme/one', enabled: true };
+    const external = { id: 'two', name: 'acme/two', enabled: true };
+    mockGetRepoConfig.mockResolvedValueOnce({ revision: 'r0', repos_to_monitor: [one] })
+      .mockResolvedValueOnce({ revision: 'r2', repos_to_monitor: [one, external] });
+    let finish!: (value: Awaited<ReturnType<typeof updateRepoConfig>>) => void;
+    mockUpdateRepoConfig.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const { result } = renderHook(() => useRepositoryManagement());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => {
+      result.current.handleToggleAutoCiFollowup('one');
+      result.current.handleAddRepo('acme/queued', '', '', false);
+    });
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1));
+    let reloads!: Promise<void[]>;
+    act(() => { reloads = Promise.all([result.current.loadRepos(), result.current.loadRepos()]); });
+    expect(mockGetRepoConfig).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      finish({ success: true, revision: 'r1', repos_to_monitor: [one] });
+      await reloads;
+    });
+    expect(mockGetRepoConfig).toHaveBeenCalledTimes(2);
+    expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1);
+    expect(result.current.repos.map(repo => repo.name)).toEqual(['acme/one', 'acme/two']);
+    expect(result.current.error).toContain('repeat any unapplied changes');
+  });
+
+  it('a delayed write from another authenticated scope cannot authorize a queued write or replace the new page', async () => {
+    const old = { id: 'old', name: 'acme/old', enabled: true };
+    const current = { id: 'current', name: 'acme/current', enabled: true };
+    setAuthenticatedApiReadIdentity('account-a');
+    mockGetRepoConfig.mockResolvedValueOnce({ revision: 'old-r0', repos_to_monitor: [old] })
+      .mockResolvedValueOnce({ revision: 'current-r0', repos_to_monitor: [current] });
+    let finish!: (value: Awaited<ReturnType<typeof updateRepoConfig>>) => void;
+    mockUpdateRepoConfig.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const { result, rerender } = renderHook(() => useRepositoryManagement());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => {
+      result.current.handleToggleAutoCiFollowup('old');
+      result.current.handleAddRepo('acme/old-queued', '', '', false);
+    });
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1));
+    act(() => {
+      setAuthenticatedApiReadIdentity('account-b');
+      authState.id = 'account-b';
+      rerender();
+    });
+    await waitFor(() => expect(result.current.repos.map(repo => repo.name)).toEqual(['acme/current']));
+    await act(async () => finish({ success: true, revision: 'old-r1', repos_to_monitor: [old] }));
+    expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1);
+    act(() => result.current.handleToggleAutoCiFollowup('current'));
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(2));
+    expect(mockUpdateRepoConfig.mock.calls[1][1]).toBe('current-r0');
+    expect(mockUpdateRepoConfig.mock.calls[1][0].map(repo => repo.name)).toEqual(['acme/current']);
+  });
+
   it('reloads authoritative repositories before surfacing a committed-write warning', async () => {
     mockGetRepoConfig
-      .mockResolvedValueOnce({ repos_to_monitor: [{ id: 'repo-1', name: 'integry/propr', enabled: true, baseBranch: 'release/2026' }] })
-      .mockResolvedValueOnce({ repos_to_monitor: [{ id: 'repo-current', name: 'integry/propr', enabled: true, alias: 'server-current', baseBranch: 'release/2026' }] });
+      .mockResolvedValueOnce({ revision: 'read-revision', repos_to_monitor: [{ id: 'repo-1', name: 'integry/propr', enabled: true, baseBranch: 'release/2026' }] })
+      .mockResolvedValueOnce({ revision: 'read-revision', repos_to_monitor: [{ id: 'repo-current', name: 'integry/propr', enabled: true, alias: 'server-current', baseBranch: 'release/2026' }] });
     mockUpdateRepoConfig.mockRejectedValueOnce(new CommittedConfigWriteError(409, {
       committed: true,
       warning: 'Repositories were saved, but the lock was lost afterward.',
@@ -568,7 +747,7 @@ describe('useRepositoryManagement', () => {
 
   it('blocks a blind retry when committed repository state cannot be refreshed', async () => {
     mockGetRepoConfig
-      .mockResolvedValueOnce({ repos_to_monitor: [{ id: 'repo-1', name: 'integry/propr', enabled: true, baseBranch: 'release/2026' }] })
+      .mockResolvedValueOnce({ revision: 'read-revision', repos_to_monitor: [{ id: 'repo-1', name: 'integry/propr', enabled: true, baseBranch: 'release/2026' }] })
       .mockRejectedValueOnce(new Error('refresh unavailable'));
     mockUpdateRepoConfig.mockRejectedValueOnce(new CommittedConfigWriteError(500, { committed: true, error: 'Repositories were saved, but publication failed.' }));
     const { result } = renderHook(() => useRepositoryManagement());

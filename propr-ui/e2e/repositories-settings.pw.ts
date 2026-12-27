@@ -3,6 +3,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import type { CurrentUser, MonitoredRepo } from '../src/api/proprApi';
+import { repositoryConfigFixture, repositoryRevision, type RepositoryConfigFixture } from './repositoryRevision.fixture';
 
 const repositoryIconFixture = fileURLToPath(new URL('../public/logo.png', import.meta.url));
 
@@ -12,13 +13,12 @@ async function capturePreview(page: Page, name: string, clip?: { x: number; y: n
   await page.screenshot({ animations: 'disabled', path: `../.propr/previews/${name}.png`, clip });
 }
 
-async function stubRepositoryApis(page: Page, canManage = true, initialRepos?: MonitoredRepo[]) {
-  let repos: MonitoredRepo[] = initialRepos ?? [
+async function stubRepositoryApis(page: Page, canManage = true, initialRepos?: MonitoredRepo[], shared?: RepositoryConfigFixture, exposeRevision = true) {
+  const configuration = shared ?? repositoryConfigFixture(initialRepos ?? [
     { id: 'propr', name: 'integry/propr', enabled: true, autoFollowupOnFailedCi: false, visualPreview: { enabled: true, types: ['image'] } },
     { id: 'sdk', name: 'integry/integration-sdk', enabled: true, baseBranch: 'main', visualPreview: { enabled: false, types: ['image'] } },
     { id: 'docs', name: 'integry/documentation', enabled: false, visualPreview: { enabled: true, types: ['image'] } },
-  ];
-  const writes: MonitoredRepo[][] = [];
+  ]);
   let chatLoads = 0;
   const indexingWrites: { path: string; body: unknown }[] = [];
   const improvementRequests: Record<string, unknown>[] = [];
@@ -45,19 +45,13 @@ async function stubRepositoryApis(page: Page, canManage = true, initialRepos?: M
           authorizationSource: 'local',
         } satisfies CurrentUser;
         break;
-      case '/api/config/repos':
-        if (route.request().method() === 'POST') {
-          repos = route.request().postDataJSON().repos_to_monitor;
-          writes.push(repos);
-        }
-        json = { success: true, repos_to_monitor: repos };
-        break;
+      case '/api/config/repos': return configuration.respond(route, exposeRevision);
       case '/api/config/repos/trigger-indexing':
       case '/api/config/repos/stop-indexing':
         indexingWrites.push({ path, body: route.request().postDataJSON() });
         json = { success: true };
         break;
-      case '/api/instance/catalog': json = { repositories: repos, agents: [] }; break;
+      case '/api/instance/catalog': json = { repositories: configuration.repos, agents: [] }; break;
       case '/api/github/repos': json = { repos: [] }; break;
       case '/api/github/repos/integry/propr/workflows':
         json = { workflows: [
@@ -68,7 +62,7 @@ async function stubRepositoryApis(page: Page, canManage = true, initialRepos?: M
       case '/api/config/settings': json = { auto_resolve_merge_conflicts: true }; break;
       case '/api/user/repo-preferences': json = { preferences: { 'integry/propr': { starred: true } } }; break;
       case '/api/repositories/indexing-status':
-        json = { repositories: repos.map((repo, index) => ({
+        json = { repositories: configuration.repos.map((repo, index) => ({
           full_name: repo.name, branch: repo.baseBranch || 'HEAD', indexing_status: 'completed',
           last_indexed_at: new Date(Date.now() - (index + 1) * 3600000).toISOString(), last_indexed_hash: '8a6fe50123456789', last_indexed_commit_message: 'Update repository',
           icon_path: index < 2 ? 'public/logo.png' : null,
@@ -86,8 +80,59 @@ async function stubRepositoryApis(page: Page, canManage = true, initialRepos?: M
     }
     await route.fulfill({ json });
   });
-  return { writes, indexingWrites, improvementRequests, chatLoads: () => chatLoads };
+  return { writes: configuration.writes, indexingWrites, improvementRequests, chatLoads: () => chatLoads };
 }
+
+test('a stale browser tab reloads a repository added in another context before retrying an edit', async ({ browser, baseURL }) => {
+  const initial = [{ id: 'one', name: 'acme/one', enabled: true, autoFollowupOnFailedCi: false }];
+  const configuration = repositoryConfigFixture(initial);
+  const first = await browser.newPage({ baseURL, viewport: { width: 1440, height: 900 } });
+  const second = await browser.newPage({ baseURL, viewport: { width: 1440, height: 900 } });
+  try {
+    await stubRepositoryApis(first, true, undefined, configuration);
+    await stubRepositoryApis(second, true, undefined, configuration);
+    await Promise.all([first.goto('/repositories'), second.goto('/repositories')]);
+    await expect(first.getByRole('button', { name: 'Select acme/one', exact: true })).toBeVisible();
+    await expect(second.getByRole('button', { name: 'Select acme/one', exact: true })).toBeVisible();
+
+    await first.getByRole('button', { name: 'Select acme/one', exact: true }).click();
+    await second.getByRole('button', { name: '+ Add Repository' }).click();
+    const modal = second.getByRole('dialog', { name: 'Add Repository' });
+    await modal.getByLabel('Repository *').fill('acme/two');
+    await modal.getByRole('button', { name: 'Add Repository', exact: true }).click();
+    await expect.poll(() => configuration.repos.map(repo => repo.name)).toEqual(['acme/one', 'acme/two']);
+    await expect(second.getByText('Saved', { exact: true }).first()).toBeVisible();
+
+    const settings = first.getByRole('region', { name: 'Settings for acme/one', exact: true });
+    const automatic = settings.getByRole('checkbox', { name: /Automatic CI follow-up/i });
+    await settings.getByText('Auto CI follow-up', { exact: true }).click();
+    await expect(first.getByText('Repository configuration changed. Review the current list and repeat your change.', { exact: true }).first()).toBeVisible();
+    await expect(first.getByRole('button', { name: 'Select acme/two', exact: true })).toBeVisible();
+    await expect(automatic).not.toBeChecked();
+    expect(configuration.attempts.at(-1)?.expectedRevision).toBe(repositoryRevision(initial));
+    expect(configuration.writes).toHaveLength(1);
+
+    await settings.getByText('Auto CI follow-up', { exact: true }).click();
+    await expect.poll(() => configuration.writes.length).toBe(2);
+    expect(configuration.repos.map(repo => repo.name)).toEqual(['acme/one', 'acme/two']);
+    expect(configuration.repos[0].autoFollowupOnFailedCi).toBe(true);
+    expect(configuration.attempts.at(-1)?.expectedRevision).toBe(repositoryRevision(configuration.writes[0]));
+    await expect(first.getByText('Saved', { exact: true }).first()).toBeVisible();
+  } finally { await Promise.all([first.close(), second.close()]); }
+});
+
+test('missing repository revision never permits a whole-list mutation', async ({ page }) => {
+  const configuration = repositoryConfigFixture([{ id: 'one', name: 'acme/one', enabled: true }]);
+  await stubRepositoryApis(page, true, undefined, configuration, false);
+  await page.goto('/repositories');
+  await page.getByRole('button', { name: 'Select acme/one', exact: true }).click();
+  const automatic = page.getByRole('region', { name: 'Settings for acme/one' })
+    .getByRole('checkbox', { name: /Automatic CI follow-up/i });
+  await page.getByRole('region', { name: 'Settings for acme/one' }).getByText('Auto CI follow-up', { exact: true }).click();
+  await expect(automatic).not.toBeChecked();
+  await expect(page.getByText('Reload the current repository configuration before saving again.', { exact: true }).first()).toBeVisible();
+  expect(configuration.attempts).toHaveLength(0);
+});
 
 test('edits the Connect Plus inline policy for all repository branches', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });

@@ -1,6 +1,6 @@
 import { getIntegerSettingOrDefault, storedUltrafixValidation } from './configSettings.js';
 import { DEFAULT_GOAL_QUESTION_MAX_WAIT_MS, DEFAULT_MAX_PROVIDER_REPLACEMENTS, GOAL_QUESTION_MAX_WAIT_SETTING, MIN_GOAL_QUESTION_MAX_WAIT_MS, parseMaxProviderReplacements, parseUsageTipsSettings, DEFAULT_ULTRAFIX_VALIDATION_MODE } from '@propr/shared';
-import { assertConfigRevision, configRevision } from './configRevision.js';
+import { assertConfigRevision } from './configRevision.js';
 import { Request, Response } from 'express';
 import { RedisClientType } from 'redis';
 import * as configManager from '@propr/core';
@@ -14,11 +14,11 @@ import { createAgentsRoutes, validateDefaultAgentSetting } from './configRoutesA
 import { createProviderAccountGroupRoutes } from './configProviderAccountGroups.js';
 import { createSyntheticAgentConfigRoutes } from './configRoutesSyntheticAgents.js';
 import { agentNetworkSettingsResponse, agentWatchdogSettingsResponse, followupRequiresAssignmentResponse, reviewContextBudgetSettingsResponse, saveSettingsWithRollback, tokenOutlierSettingsResponse } from './configRoutesSettings.js';
-import { saveThenPublishConfigUpdate } from './configRoutesPersistence.js';
+import { publishCommittedConfigUpdate, saveThenPublishConfigUpdate } from './configRoutesPersistence.js';
 import type { AgentPreparationDeps } from './configRoutesAgentsTypes.js';
 import type { Knex } from 'knex';
 import { normalizeRepoConfig, preserveRepoSettings } from './configRepoValidation.js';
-import { appendMissingRepos, loadReposWithAttachmentCapacity } from './configRoutesRepos.js';
+import { appendMissingRepos, loadReposWithAttachmentCapacity, setRepositoryRevision } from './configRoutesRepos.js';
 interface ConfigRoutesDeps { redisClient: RedisClientType; configStore?: Partial<typeof configManager>; database?: Pick<Knex, 'transaction'>; agentPreparationDeps?: Partial<AgentPreparationDeps>; }
 interface JsonPostHandlerConfig<T> {
   lockKey: string;
@@ -156,7 +156,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
   async function getRepos(_req: Request, res: Response): Promise<void> {
     try {
       const { stored, decorated } = await loadReposWithAttachmentCapacity(configStore);
-      res.setHeader('X-ProPR-Config-Revision', configRevision(stored));
+      setRepositoryRevision(res, stored);
       res.json({ repos_to_monitor: decorated });
     } catch (error) {
       console.error('Error in /api/config/repos GET:', error);
@@ -191,36 +191,42 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
       validatedRepos.push(normalized.value);
     }
     const result = await withConfigLock(redisClient, 'config:repos:lock', async lock => {
-      const previousRepos = await configStore.loadMonitoredReposRaw({ fresh: true });
-      assertConfigRevision(expectedRevision, previousRepos);
-      let processedRepos: RepoToMonitor[];
-      if (addOnly) {
-        processedRepos = appendMissingRepos(previousRepos, validatedRepos, repos_to_monitor);
-        if (processedRepos === previousRepos) return { status: 200, body: { success: true, repos_to_monitor: previousRepos } };
-      } else {
-        processedRepos = preserveRepoSettings(previousRepos, validatedRepos, repos_to_monitor);
-      }
-      return saveThenPublishConfigUpdate({
-        save: async () => {
-          await database.transaction(async trx => {
-            const saved = await configStore.saveMonitoredRepos(processedRepos, trx);
-            if (saved === false) {
-              throw new ConfigRouteError(500, {
-                error: 'Repository configuration was not persisted. No update notification was published.'
-              });
-            }
-            await configStore.clearRemovedRepositoryIndexData(previousRepos, processedRepos, trx);
-            await lock.assertLockHeld();
+      // The persisted revision check, list normalization, write and index
+      // cleanup share one SQLite writer transaction. The Redis lock still
+      // fences other API processes and keeps publication ordered.
+      const mutation = await database.transaction(async trx => {
+        const previousRepos = await configStore.loadMonitoredReposRaw({ fresh: true }, trx);
+        assertConfigRevision(expectedRevision, previousRepos);
+        const processedRepos = addOnly
+          ? appendMissingRepos(previousRepos, validatedRepos, repos_to_monitor)
+          : preserveRepoSettings(previousRepos, validatedRepos, repos_to_monitor);
+        if (processedRepos === previousRepos) return { repos: previousRepos, changed: false };
+        await lock.assertLockHeld();
+        const saved = await configStore.saveMonitoredRepos(processedRepos, trx);
+        if (saved === false) {
+          throw new ConfigRouteError(500, {
+            error: 'Repository configuration was not persisted. No update notification was published.'
           });
-        },
+        }
+        await configStore.clearRemovedRepositoryIndexData(previousRepos, processedRepos, trx);
+        await lock.assertLockHeld();
+        // saveMonitoredRepos serializes this complete list verbatim; retain
+        // it as the response snapshot rather than reading another writer's
+        // list after committing.
+        return { repos: processedRepos, changed: true };
+      });
+      const successBody = { success: true, repos_to_monitor: mutation.repos };
+      if (!mutation.changed) return { status: 200, body: successBody };
+      return publishCommittedConfigUpdate({
         publish: () => publishConfigUpdate('repos_update'),
         lock,
         publicationContext: 'repos_update',
         committedErrorMessage: 'Repository configuration was saved, but publishing the config update notification failed. Persisted config may require a follow-up check.',
-        successBody: { success: true, repos_to_monitor: processedRepos }
+        successBody
       });
     });
     if (result.status === 200) {
+      setRepositoryRevision(res, result.body.repos_to_monitor);
       try {
         await logActivityHelper(`Updated monitored repositories list (${validatedRepos.length} repos)`, 'config-update', 'config_updated', req.user?.username);
       } catch (error) { console.error('Failed to log monitored repositories update activity:', error); }

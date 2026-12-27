@@ -27,8 +27,20 @@ async function postJson<T>(path: string, body: Record<string, unknown>): Promise
   return response.json();
 }
 
-export interface RepoConfigUpdateResponse extends RepoConfigResponse {
+export interface RepoConfigSnapshot extends RepoConfigResponse {
+  /** Opaque revision of the raw persisted list, not the decorated response. */
+  revision: string | null;
+}
+
+export interface RepoConfigUpdateResponse extends RepoConfigSnapshot {
   success: boolean;
+}
+
+export class StaleRepositoryConfigError extends Error {
+  constructor() {
+    super('Repository configuration changed. Review the current list and repeat your change.');
+    this.name = 'StaleRepositoryConfigError';
+  }
 }
 
 export interface GithubReposResponse {
@@ -57,9 +69,34 @@ export interface PrimaryProcessingLabelsResponse {
 
 type ConfigWriteResponse<T> = T & { success: boolean };
 
-export const getRepoConfig = (): Promise<RepoConfigResponse> => getJson('/api/config/repos');
-export const updateRepoConfig = (repos: MonitoredRepo[]): Promise<RepoConfigUpdateResponse> =>
-  postJson('/api/config/repos', { repos_to_monitor: repos });
+const repositoryRevision = (response: Response): string | null =>
+  response.headers.get('X-ProPR-Config-Revision')?.trim() || null;
+
+export const getRepoConfig = async (): Promise<RepoConfigSnapshot> => {
+  const response = await apiFetch(`${API_BASE_URL}/api/config/repos`, { credentials: 'include', cache: 'no-store' });
+  await handleApiResponse(response);
+  const data = await response.json() as RepoConfigResponse;
+  return { ...data, revision: repositoryRevision(response) };
+};
+
+export const updateRepoConfig = async (
+  repos: MonitoredRepo[], expectedRevision: string,
+): Promise<RepoConfigUpdateResponse> => {
+  // A whole-list write without the snapshot revision can delete another
+  // administrator's repositories. Never downgrade this client to that path.
+  if (!expectedRevision?.trim()) throw new Error('Cannot save without a repository revision. Reload this page and repeat the change.');
+  const response = await apiFetch(`${API_BASE_URL}/api/config/repos`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include',
+    body: JSON.stringify({ repos_to_monitor: repos, expectedRevision }),
+  });
+  if (response.status === 409) {
+    const body = await response.clone().json().catch(() => null);
+    if (body?.code === 'STALE_REVISION' && body.committed !== true) throw new StaleRepositoryConfigError();
+  }
+  await handleApiResponse(response);
+  const data = await response.json() as RepoConfigResponse & { success: boolean };
+  return { ...data, revision: repositoryRevision(response) };
+};
 export const getAvailableGithubRepos = (): Promise<GithubReposResponse> => getJson('/api/github/repos');
 export const getRepoBranches = (owner: string, repo: string): Promise<RepoBranchesResponse> =>
   getJson(`/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`);

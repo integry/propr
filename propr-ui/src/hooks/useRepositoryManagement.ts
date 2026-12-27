@@ -17,7 +17,8 @@ import { useSocket } from '../contexts/useSocket';
 import { IndexingUpdatePayload, trimGitBranchInput } from '@propr/shared';
 import { buildUpdatedStatus } from '../utils/indexingStatusHelpers';
 import { useCurrentUser, userHasPermission } from '../contexts/AuthContext';
-import { isCommittedConfigWriteError } from '../api/apiClient';
+import { getAuthenticatedApiReadScopeGeneration, isCommittedConfigWriteError } from '../api/apiClient';
+import { StaleRepositoryConfigError } from '../api/configApi';
 import {
   buildRepositoriesForDisplay,
   defaultVisualPreview,
@@ -106,6 +107,7 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
   // pending null into an administrator after the hook mounts.
   const currentUser = useCurrentUser();
   const canManageRepositories = userHasPermission(currentUser, 'instance.manage_settings');
+  const accountId = currentUser?.id;
   const [repos, setRepos] = useState<Repo[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -115,23 +117,52 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
   const [showHiddenRepos, setShowHiddenRepos] = useState<boolean>(false);
   const [_userRepoPrefs, setUserRepoPrefs] = useState<UserRepoPreferences>({});
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-  const configurationReloadRequiredRef = useRef(false);
+  const configurationReloadRequiredRef = useRef(true);
+  const revisionRef = useRef<string | null>(null);
+  const loadedApiScopeRef = useRef<number | null>(null);
+  const reposRef = useRef<Repo[]>([]);
+  // Each queued whole-list snapshot incorporates the preceding optimistic
+  // edits. Only a successful guarded save may advance its revision. An
+  // authoritative refresh invalidates all snapshots from that old list.
+  const saveTailRef = useRef<Promise<void>>(Promise.resolve());
+  const saveTailScopeRef = useRef<number | null>(null);
+  const saveSequenceRef = useRef(0);
+  const pendingSavesRef = useRef(new Map<number, number>());
   const pendingOptimisticUpdatesRef = useRef<Set<string>>(new Set());
   const terminalSocketUpdatesRef = useRef<Set<string>>(new Set());
   const reposRequestIdRef = useRef(0);
 
-  const loadRepos = useCallback(async () => {
-    const requestId = ++reposRequestIdRef.current;
+  const replaceRepos = useCallback((next: Repo[]) => {
+    reposRef.current = next;
+    setRepos(next);
+  }, []);
+
+  const isCurrentSnapshot = useCallback((requestId: number, scope: number) =>
+    requestId === reposRequestIdRef.current && scope === getAuthenticatedApiReadScopeGeneration(), []);
+
+  const invalidateSnapshot = useCallback(() => {
+    revisionRef.current = null;
+    loadedApiScopeRef.current = null;
+    configurationReloadRequiredRef.current = true;
+    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+    return ++reposRequestIdRef.current;
+  }, []);
+
+  const readRepos = useCallback(async (requestId: number, scope: number): Promise<boolean> => {
+    if (!isCurrentSnapshot(requestId, scope)) return false;
     try {
       setLoading(true);
       setError(null);
       const [repoData, prefs] = await Promise.all([
         canManageRepositories
-          ? getRepoConfig() as Promise<{ repos_to_monitor?: unknown[] }>
+          ? getRepoConfig()
           : getInstanceCatalog().then(catalog => ({ repos_to_monitor: catalog.repositories })),
         getUserRepoPreferences().catch(() => ({} as UserRepoPreferences))
       ]);
-      if (requestId !== reposRequestIdRef.current) return;
+      if (!isCurrentSnapshot(requestId, scope)) return false;
+      if (canManageRepositories && !Array.isArray(repoData.repos_to_monitor)) {
+        throw new Error('The server did not return a valid repository list.');
+      }
       const rawRepos = repoData.repos_to_monitor || [];
       setUserRepoPrefs(prefs);
       const seenKeys = new Set<string>();
@@ -178,16 +209,47 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
           seenKeys.add(key);
           return true;
         });
-      setRepos(parsedRepos);
+      replaceRepos(parsedRepos);
+      const revision = 'revision' in repoData && typeof repoData.revision === 'string' ? repoData.revision.trim() : '';
+      revisionRef.current = revision || null;
+      loadedApiScopeRef.current = scope;
+      if (canManageRepositories && !revisionRef.current) {
+        setSaveStatus('error');
+        throw new Error('Cannot save without a repository revision. Reload this page and repeat the change.');
+      }
       configurationReloadRequiredRef.current = false;
+      return true;
     } catch (err) {
-      if (requestId !== reposRequestIdRef.current) return;
+      if (!isCurrentSnapshot(requestId, scope)) return false;
       setError((err as Error).message || 'Failed to load repositories');
+      if (canManageRepositories) setSaveStatus('error');
       throw err;
     } finally {
-      if (requestId === reposRequestIdRef.current) setLoading(false);
+      if (isCurrentSnapshot(requestId, scope)) setLoading(false);
     }
-  }, [canManageRepositories]);
+  }, [canManageRepositories, isCurrentSnapshot, replaceRepos]);
+
+  const loadRepos = useCallback(async () => {
+    const scope = getAuthenticatedApiReadScopeGeneration();
+    // Snapshot invalidation clears the loaded revision, not the queue's
+    // account ownership: multiple same-account reloads must all await it.
+    const pending = saveTailScopeRef.current === scope ? saveTailRef.current : Promise.resolve();
+    const interruptedSave = [...pendingSavesRef.current.values()].includes(scope);
+    if (saveTailScopeRef.current !== scope) {
+      // An abandoned account's request must not hold up the new account.
+      saveTailRef.current = Promise.resolve();
+      saveTailScopeRef.current = scope;
+    }
+    const requestId = invalidateSnapshot();
+    // A same-account reload must not read before an already-started write
+    // completes. Queued old-list saves are fenced before waiting.
+    setLoading(true);
+    await pending;
+    if (await readRepos(requestId, scope) && isCurrentSnapshot(requestId, scope)) {
+      setSaveStatus(interruptedSave ? 'error' : 'idle');
+      if (interruptedSave) setError('The repository list was reloaded while saving. Review it and repeat any unapplied changes.');
+    }
+  }, [invalidateSnapshot, isCurrentSnapshot, readRepos]);
 
   const handleIndexingUpdate = useCallback((payload: IndexingUpdatePayload) => {
     const key = getRepoStatusKey(payload.repository, payload.branch);
@@ -256,9 +318,9 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
     void loadRepos().catch(() => undefined);
     void loadAvailableRepos();
     void loadIndexingStatuses();
-  }, [loadRepos, loadAvailableRepos, loadIndexingStatuses]);
+  }, [accountId, loadRepos, loadAvailableRepos, loadIndexingStatuses]);
 
-  useEffect(() => () => { reposRequestIdRef.current += 1; }, []);
+  useEffect(() => () => { invalidateSnapshot(); }, [invalidateSnapshot]);
 
   useEffect(() => {
     if (!isConnected) return;
@@ -271,49 +333,82 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
     return () => { unsubscribe(); };
   }, [onIndexingUpdate, handleIndexingUpdate]);
 
-  const performAutoSave = useCallback(async (reposToSave: Repo[]) => {
+  const refreshAfterSave = useCallback(async (message: string | null, scope: number) => {
+    const requestId = invalidateSnapshot();
+    try {
+      if (!await readRepos(requestId, scope)) return;
+      if (!isCurrentSnapshot(requestId, scope)) return;
+      setSaveStatus(message ? 'error' : 'saved');
+      setError(message);
+      if (!message) saveTimeoutRef.current = setTimeout(() => setSaveStatus('idle'), 3000);
+    } catch (error) {
+      if (!isCurrentSnapshot(requestId, scope)) return;
+      const details = error instanceof Error ? error.message : String(error);
+      setSaveStatus('error');
+      setError(`${message || 'The repository save completed.'} Automatic refresh failed (${details}). Reload this page before editing repositories again.`);
+    }
+  }, [invalidateSnapshot, isCurrentSnapshot, readRepos]);
+
+  const performAutoSave = useCallback((reposToSave: Repo[]): boolean => {
     if (!canManageRepositories) {
       setError('Administrator access is required to change repository configuration');
       return false;
     }
-    if (configurationReloadRequiredRef.current) {
+    const scope = getAuthenticatedApiReadScopeGeneration();
+    if (configurationReloadRequiredRef.current || !revisionRef.current || loadedApiScopeRef.current !== scope) {
       setSaveStatus('error');
       setError('Reload the current repository configuration before saving again.');
       return false;
     }
+    if (!reposToSave.some(repo => repo.enabled) && reposToSave.length > 0
+      && !window.confirm('No repositories are enabled. This will effectively disable ProPR monitoring. Continue?')) return false;
+
+    const requestId = reposRequestIdRef.current;
+    const sequence = ++saveSequenceRef.current;
+    pendingSavesRef.current.set(sequence, scope);
+    replaceRepos(reposToSave);
     if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
     setSaveStatus('saving');
     setError(null);
-    try {
-      const enabledRepos = reposToSave.filter(r => r.enabled);
-      if (enabledRepos.length === 0 && reposToSave.length > 0) {
-        if (!window.confirm('No repositories are enabled. This will effectively disable ProPR monitoring. Continue?')) {
-          setSaveStatus('idle');
-          return false;
+
+    saveTailRef.current = saveTailRef.current.then(async () => {
+      if (!isCurrentSnapshot(requestId, scope) || !revisionRef.current) return;
+      try {
+        const saved = await updateRepoConfig(reposToSave, revisionRef.current);
+        if (!isCurrentSnapshot(requestId, scope)) return;
+        if (!saved.revision) {
+          // A legacy/intermediary response may omit the new token even
+          // though the write committed. Never send another blind snapshot.
+          const queued = sequence !== saveSequenceRef.current;
+          await refreshAfterSave(queued ? 'Repositories were saved, but queued changes were not applied. Review the current list and repeat your changes.' : null, scope);
+          return;
         }
-      }
-      await updateRepoConfig(reposToSave);
-      setSaveStatus('saved');
-      saveTimeoutRef.current = setTimeout(() => setSaveStatus('idle'), 3000);
-      return true;
-    } catch (err) {
-      let reportedError = err instanceof Error ? err : new Error(String(err));
-      if (isCommittedConfigWriteError(err)) {
-        // The write is durable even though publication/lock finalization failed.
-        // Keep the save pending while replacing optimistic state from the server.
-        try {
-          await loadRepos();
-        } catch (refreshError) {
-          configurationReloadRequiredRef.current = true;
-          const refreshMessage = refreshError instanceof Error ? refreshError.message : String(refreshError);
-          reportedError = new Error(`${err.message} Automatic refresh failed (${refreshMessage}). Reload this page before editing repositories again.`);
+        revisionRef.current = saved.revision;
+        if (sequence === saveSequenceRef.current) {
+          setSaveStatus('saved');
+          saveTimeoutRef.current = setTimeout(() => setSaveStatus('idle'), 3000);
         }
+      } catch (error) {
+        if (!isCurrentSnapshot(requestId, scope)) return;
+        // A failed full-list save invalidates later optimistic snapshots
+        // too. Refresh before accepting any new edit, without retrying old
+        // intent or attaching a fresh revision to a stale list.
+        let message = error instanceof Error ? error.message : 'Failed to save repository configuration';
+        if (error instanceof StaleRepositoryConfigError) {
+          message = sequence === saveSequenceRef.current
+            ? 'Repository configuration changed. Review the current list and repeat your change.'
+            : 'Repository configuration changed. Queued edits were not applied. Review the current list and repeat your changes.';
+        } else if (isCommittedConfigWriteError(error)) {
+          if (sequence !== saveSequenceRef.current) message += ' Queued edits were not applied.';
+          message += ' Review the current list before repeating any unapplied changes.';
+        } else if (sequence !== saveSequenceRef.current) {
+          message += ' Queued changes were not applied. Review the current list and repeat your changes.';
+        }
+        await refreshAfterSave(message, scope);
       }
-      setSaveStatus('error');
-      setError(reportedError.message || 'Failed to save repository configuration');
-      return false;
-    }
-  }, [canManageRepositories, loadRepos]);
+    }).finally(() => { pendingSavesRef.current.delete(sequence); });
+    return true;
+  }, [canManageRepositories, isCurrentSnapshot, refreshAfterSave, replaceRepos]);
 
   const handleStopIndexing = async (repoName: string, baseBranch?: string) => {
     if (!canManageRepositories) return;
@@ -350,16 +445,17 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
   };
 
   const handleAddRepo = (newRepo: string, newAlias: string, newBaseBranch: string, autoFollowupOnFailedCi: boolean, newVisualPreview = defaultVisualPreview()): boolean => {
+    const currentRepos = reposRef.current;
     if (!canManageRepositories || !newRepo) return false;
     const baseBranch = trimGitBranchInput(newBaseBranch);
-    const isDuplicate = repos.some(r => r.name === newRepo && (r.baseBranch || '') === baseBranch);
+    const isDuplicate = currentRepos.some(r => r.name === newRepo && (r.baseBranch || '') === baseBranch);
     if (isDuplicate) {
       const branchInfo = newBaseBranch ? ` with branch "${newBaseBranch}"` : ' with default branch';
       alert(`Repository "${newRepo}"${branchInfo} has already been added to the list.`);
       return false;
     }
     const repositoryKey = getRepositoryConfigKey(newRepo);
-    const existingVisualPreview = buildRepositoriesForDisplay(repos)
+    const existingVisualPreview = buildRepositoriesForDisplay(currentRepos)
       .find(repo => getRepositoryConfigKey(repo.name) === repositoryKey)?.visualPreview || defaultVisualPreview();
     // Visual preview settings are shared by every branch of a repository, so blank instructions keep the existing ones.
     const visualPreview = newVisualPreview.enabled
@@ -370,35 +466,35 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
         instructions: newVisualPreview.instructions?.trim() || existingVisualPreview.instructions
       })
       : existingVisualPreview;
-    const autoAssign = resolveRepositoryAutoAssign(repos, repositoryKey);
+    const autoAssign = resolveRepositoryAutoAssign(currentRepos, repositoryKey);
     const newEntry: Repo = {
       id: generateId(),
       name: newRepo,
       enabled: true,
       autoFollowupOnFailedCi,
       // Not in the Add Repository modal: new branches inherit the repository value.
-      cancelCiDuringFollowup: repos.some(repo =>
+      cancelCiDuringFollowup: currentRepos.some(repo =>
         getRepositoryConfigKey(repo.name) === repositoryKey && repo.cancelCiDuringFollowup
       ),
-      cancelCiDuringFollowupWorkflows: repos.find(repo =>
+      cancelCiDuringFollowupWorkflows: currentRepos.find(repo =>
         getRepositoryConfigKey(repo.name) === repositoryKey && repo.cancelCiDuringFollowupWorkflows.length > 0
       )?.cancelCiDuringFollowupWorkflows ?? [],
-      nonBlockingChecks: repos.find(repo =>
+      nonBlockingChecks: currentRepos.find(repo =>
         getRepositoryConfigKey(repo.name) === repositoryKey && repo.nonBlockingChecks.length > 0
       )?.nonBlockingChecks ?? [],
       // Not in the Add Repository modal: new repositories default on; new branches inherit.
-      notificationsEnabled: resolveRepositoryNotificationsEnabled(repos, repositoryKey),
+      notificationsEnabled: resolveRepositoryNotificationsEnabled(currentRepos, repositoryKey),
       // Not in the Add Repository modal: new repositories default off; new branches inherit.
       autoAssignPullRequests: autoAssign.enabled,
       autoAssignDefaultAssignee: autoAssign.defaultAssignee,
       autoAssignRequestReview: autoAssign.requestReview,
-      prTitleStatus: resolveRepositoryPrTitleStatus(repos, repositoryKey),
+      prTitleStatus: resolveRepositoryPrTitleStatus(currentRepos, repositoryKey),
       visualPreview,
       alias: newAlias.trim() || undefined,
       baseBranch: baseBranch || undefined
     };
     const newRepos = [
-      ...repos.map(repo => getRepositoryConfigKey(repo.name) === repositoryKey
+      ...currentRepos.map(repo => getRepositoryConfigKey(repo.name) === repositoryKey
         ? {
           ...repo,
           autoFollowupOnFailedCi: repo.autoFollowupOnFailedCi || autoFollowupOnFailedCi,
@@ -407,34 +503,32 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
         : repo),
       newEntry
     ];
-    setRepos(newRepos);
-    performAutoSave(newRepos);
-    return true;
+    return performAutoSave(newRepos);
   };
 
   const handleRemoveRepo = (repoId: string) => {
+    const currentRepos = reposRef.current;
     if (!canManageRepositories) return;
-    const newRepos = repos.filter(r => r.id !== repoId);
-    setRepos(newRepos);
+    const newRepos = currentRepos.filter(r => r.id !== repoId);
     performAutoSave(newRepos);
   };
 
   const handleToggleRepo = (repoId: string) => {
+    const currentRepos = reposRef.current;
     if (!canManageRepositories) return;
-    const newRepos = repos.map(repo => repo.id === repoId ? { ...repo, enabled: !repo.enabled } : repo);
-    setRepos(newRepos);
+    const newRepos = currentRepos.map(repo => repo.id === repoId ? { ...repo, enabled: !repo.enabled } : repo);
     performAutoSave(newRepos);
   };
 
   const toggleAutomation = (repoId: string, field: 'autoUltrafixOnOpen' | 'autoFollowupOnFailedCi') => {
+    const currentRepos = reposRef.current;
     if (!canManageRepositories) return;
-    const targetRepo = repos.find(repo => repo.id === repoId);
+    const targetRepo = currentRepos.find(repo => repo.id === repoId);
     if (!targetRepo) return;
     const repositoryKey = getRepositoryConfigKey(targetRepo.name);
     const matches = (repo: Repo) => getRepositoryConfigKey(repo.name) === repositoryKey;
-    const enabled = !repos.some(repo => matches(repo) && repo[field]);
-    const newRepos = repos.map(repo => matches(repo) ? { ...repo, [field]: enabled } : repo);
-    setRepos(newRepos);
+    const enabled = !currentRepos.some(repo => matches(repo) && repo[field]);
+    const newRepos = currentRepos.map(repo => matches(repo) ? { ...repo, [field]: enabled } : repo);
     performAutoSave(newRepos);
   };
 
@@ -442,110 +536,110 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
   const handleToggleAutoUltrafixOnOpen = (id: string) => toggleAutomation(id, 'autoUltrafixOnOpen');
 
   const handleToggleCancelCiDuringFollowup = (repoId: string) => {
+    const currentRepos = reposRef.current;
     if (!canManageRepositories) return;
-    const newRepos = toggleRepositoryCancelCiDuringFollowup(repos, repoId);
-    if (newRepos === repos) return;
-    setRepos(newRepos);
+    const newRepos = toggleRepositoryCancelCiDuringFollowup(currentRepos, repoId);
+    if (newRepos === currentRepos) return;
     performAutoSave(newRepos);
   };
 
   const handleUpdateCancelCiWorkflows = (repoId: string, workflows: string[]) => {
+    const currentRepos = reposRef.current;
     if (!canManageRepositories) return;
-    const newRepos = updateRepositoryCancelCiWorkflows(repos, repoId, workflows);
-    if (newRepos === repos) return;
-    setRepos(newRepos);
+    const newRepos = updateRepositoryCancelCiWorkflows(currentRepos, repoId, workflows);
+    if (newRepos === currentRepos) return;
     performAutoSave(newRepos);
   };
 
   const handleUpdateNonBlockingChecks = (repoId: string, checks: string[]) => {
+    const currentRepos = reposRef.current;
     if (!canManageRepositories) return;
-    const newRepos = updateRepositoryNonBlockingChecks(repos, repoId, checks);
-    if (newRepos === repos) return;
-    setRepos(newRepos);
+    const newRepos = updateRepositoryNonBlockingChecks(currentRepos, repoId, checks);
+    if (newRepos === currentRepos) return;
     performAutoSave(newRepos);
   };
 
   const handleToggleNotifications = (repoId: string) => {
+    const currentRepos = reposRef.current;
     if (!canManageRepositories) return;
-    const newRepos = toggleRepositoryNotifications(repos, repoId);
-    if (newRepos === repos) return;
-    setRepos(newRepos);
+    const newRepos = toggleRepositoryNotifications(currentRepos, repoId);
+    if (newRepos === currentRepos) return;
     performAutoSave(newRepos);
   };
 
   const handleUpdateBranchOverride = (repoId: string, value: boolean | null, field?: RepositoryBranchOverride) => {
+    const currentRepos = reposRef.current;
     if (!canManageRepositories) return;
-    const newRepos = updateRepositoryBranchOverride(repos, repoId, value, field);
-    if (newRepos === repos) return;
-    setRepos(newRepos);
+    const newRepos = updateRepositoryBranchOverride(currentRepos, repoId, value, field);
+    if (newRepos === currentRepos) return;
     performAutoSave(newRepos);
   };
 
   const handleToggleAutoAssign = (repoId: string) => {
+    const currentRepos = reposRef.current;
     if (!canManageRepositories) return;
-    const newRepos = toggleRepositoryAutoAssign(repos, repoId);
-    if (newRepos === repos) return;
-    setRepos(newRepos);
+    const newRepos = toggleRepositoryAutoAssign(currentRepos, repoId);
+    if (newRepos === currentRepos) return;
     performAutoSave(newRepos);
   };
 
   const handleUpdateAutoAssignTarget = (repoId: string, login: string | null) => {
+    const currentRepos = reposRef.current;
     if (!canManageRepositories) return;
-    const newRepos = updateRepositoryAutoAssignTarget(repos, repoId, login);
-    if (newRepos === repos) return;
-    setRepos(newRepos);
+    const newRepos = updateRepositoryAutoAssignTarget(currentRepos, repoId, login);
+    if (newRepos === currentRepos) return;
     performAutoSave(newRepos);
   };
 
   const handleToggleAutoAssignReview = (repoId: string) => {
+    const currentRepos = reposRef.current;
     if (!canManageRepositories) return;
-    const newRepos = toggleRepositoryAutoAssignReview(repos, repoId);
-    if (newRepos === repos) return;
-    setRepos(newRepos);
+    const newRepos = toggleRepositoryAutoAssignReview(currentRepos, repoId);
+    if (newRepos === currentRepos) return;
     performAutoSave(newRepos);
   };
 
   const handleTogglePrTitleStatus = (repoId: string) => {
+    const currentRepos = reposRef.current;
     if (!canManageRepositories) return;
-    const newRepos = toggleRepositoryPrTitleStatus(repos, repoId);
-    if (newRepos === repos) return;
-    setRepos(newRepos);
+    const newRepos = toggleRepositoryPrTitleStatus(currentRepos, repoId);
+    if (newRepos === currentRepos) return;
     performAutoSave(newRepos);
   };
 
   const handleUpdateVisualPreview = (repoId: string, settings: VisualPreviewSettings) => {
+    const currentRepos = reposRef.current;
     if (!canManageRepositories) return;
-    const newRepos = updateRepositoryVisualPreview(repos, repoId, settings);
-    if (newRepos === repos) return;
-    setRepos(newRepos);
+    const newRepos = updateRepositoryVisualPreview(currentRepos, repoId, settings);
+    if (newRepos === currentRepos) return;
     performAutoSave(newRepos);
   };
 
   const handleToggleStar = async (repoId: string) => {
-    const repo = repos.find(r => r.id === repoId);
+    const repo = reposRef.current.find(r => r.id === repoId);
     if (!repo) return;
     const newStarred = !repo.starred;
-    setRepos(prevRepos => prevRepos.map(r => r.id === repoId ? { ...r, starred: newStarred } : r));
+    replaceRepos(reposRef.current.map(r => r.id === repoId ? { ...r, starred: newStarred } : r));
     setUserRepoPrefs(prev => ({ ...prev, [repo.name]: { ...prev[repo.name], starred: newStarred } }));
     try {
       await updateUserRepoPreferences({ [repo.name]: { starred: newStarred } });
     } catch (err) {
-      setRepos(prevRepos => prevRepos.map(r => r.id === repoId ? { ...r, starred: !newStarred } : r));
+      replaceRepos(reposRef.current.map(r => r.id === repoId ? { ...r, starred: !newStarred } : r));
       setUserRepoPrefs(prev => ({ ...prev, [repo.name]: { ...prev[repo.name], starred: !newStarred } }));
       console.error('Failed to save starred preference:', err);
     }
   };
 
   const handleToggleHidden = async (repoId: string) => {
-    const repo = repos.find(r => r.id === repoId);
+    const repo = reposRef.current.find(r => r.id === repoId);
     if (!repo) return;
     const newHidden = !repo.hidden;
-    setRepos(prevRepos => prevRepos.map(r => r.id === repoId ? { ...r, hidden: newHidden } : r));
+    replaceRepos(reposRef.current.map(r => r.id === repoId ? { ...r, hidden: newHidden } : r));
     setUserRepoPrefs(prev => ({ ...prev, [repo.name]: { ...prev[repo.name], hidden: newHidden } }));
     try {
       await updateUserRepoPreferences({ [repo.name]: { hidden: newHidden } });
     } catch (err) {
-      setRepos(prevRepos => prevRepos.map(r => r.id === repoId ? { ...r, hidden: !newHidden } : r));
+      replaceRepos(reposRef.current.map(r => r.id === repoId ? { ...r, hidden: !newHidden } : r));
       setUserRepoPrefs(prev => ({ ...prev, [repo.name]: { ...prev[repo.name], hidden: !newHidden } }));
       console.error('Failed to save hidden preference:', err);
     }
