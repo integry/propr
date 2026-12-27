@@ -4,7 +4,9 @@ import { extractLlmFromLabels, getConfigStrict, getAuthenticatedOctokit, isAutoU
     withUltrafixLabelTransition, readPrOriginRegistry, autoUltrafixOpenIdentity, sameAutoUltrafixOpenIdentity, isAutoUltrafixActorAuthorized,
     findPlanIssueByRepoAndPR, getIssueQueue, type AutoUltrafixOpenReceipt } from '@propr/core';
 import { createDefaultState, getUltrafixAutomaticWorkEpoch } from './ultrafixOrchestrationService.js';
-import { enqueueNextStep, getUltrafixStepJobId } from './ultrafixLoopContinuationHelpers.js';
+import { enqueueNextStep } from './ultrafixLoopContinuationHelpers.js';
+import { getUltrafixStepJobId, matchesAutoOpenStep } from './ultrafixStepIdentity.js';
+import type { AutoOpenJob } from './autoUltrafixInitialAdmission.js';
 import type { UltrafixContinuationParams } from './ultrafixLoopContinuation.js';
 import { advanceAutoStartup, discardSupersededAutoStartup, readAutoStartup, reserveAutoUltrafixStartup, type AutoStartupSnapshot } from './autoUltrafixStartupStore.js';
 import { LIVE_QUEUE_JOB_STATES, recordUltrafixStepEnqueue } from './ultrafixStepEnqueueMarker.js';
@@ -45,7 +47,7 @@ async function eligible(identity: UltrafixPrRef, receipt: AutoUltrafixOpenReceip
         || hasLabel(data.labels, 'ultrafix') !== expectedLabel) return null;
     if (!await ownsStartup(receipt, data.base.repo, pr) || !await webhookStillAuthorized(receipt, data.body, data.labels)) return null;
     // Plan-controlled PRs and explicit /ultrafix retain their existing policy.
-    if (await findPlanIssueByRepoAndPR(live.repository, pr, { throwOnError: true })) return null;
+    if (await findPlanIssueByRepoAndPR(live.repository, pr, { throwOnError: true, caseInsensitiveRepository: true })) return null;
     if (!await isAutoUltrafixOnOpenEnabledForRepository(owner, repo)) return null;
     return data;
 }
@@ -165,7 +167,7 @@ async function hasExactLiveInitialJob(identity: UltrafixPrRef, snapshot: AutoSta
     const job = await queue.getJob(startup.jobId);
     const data = job?.data;
     if (!job || job.name !== 'processPullRequestComment' || !data || !('ultrafixMeta' in data)) return false;
-    if (data.ultrafixMeta?.autoOpenReceiptId !== startup.jobId || data.ultrafixMeta.workEpoch !== snapshot.state.workEpoch
+    if (data.ultrafixMeta?.autoOpenReceiptId !== startup.jobId || data.ultrafixMeta.autoOpenStepId !== startup.jobId || data.ultrafixMeta.workEpoch !== snapshot.state.workEpoch
         || data.repoOwner !== identity.owner || data.repoName !== identity.repo || data.pullRequestNumber !== identity.pr || data.commandMode !== 'review') return false;
     return (['paused', ...LIVE_QUEUE_JOB_STATES] as readonly string[]).includes(await job.getState());
 }
@@ -199,18 +201,21 @@ export async function reconcileAutoUltrafixStartup(identity: UltrafixPrRef, runt
     return true;
 }
 
-export async function authorizeOwnedInitialAutoUltrafixJob(job: { id?: string; data: { repoOwner: string; repoName: string; pullRequestNumber: number; ultrafixMeta?: { workEpoch?: number; autoOpenReceiptId?: string } } }, runtime: Runtime, reviewedHead?: string): Promise<boolean> {
+export async function authorizeOwnedInitialAutoUltrafixJob(job: AutoOpenJob, runtime: Runtime, reviewedHead?: string): Promise<boolean> {
     if (!job.data.ultrafixMeta) return true;
     const identity = { owner: job.data.repoOwner, repo: job.data.repoName, pr: job.data.pullRequestNumber };
+    const { ultrafixMeta: meta, commandMode } = job.data;
     const first = await readAutoStartup(runtime.redisClient, identity);
-    const meta = job.data.ultrafixMeta;
-    if (!first) return !meta.autoOpenReceiptId;
-    if (first.state.workEpoch !== (meta.workEpoch ?? 0)) return false;
-    if (first.state.reviewCount > 0) return job.id !== first.state.autoOpenStartup.jobId; // Later steps retain the established loop semantics.
+    if (!first) return !meta.autoOpenReceiptId && !meta.autoOpenStepId;
+    if (!first.state.active || !matchesAutoOpenStep(first.state, commandMode, meta)) return false;
+    // Once the first review was consumed, a replacement carrying its logical
+    // review:1 ID cannot masquerade as a continuation, even with a new job.id.
+    if (first.state.reviewCount > 0) return first.state.autoOpenStartup.phase === 'admitted' && currentSnapshot(runtime, identity, first);
     await reconcileAutoUltrafixStartup(identity, runtime);
     return withUltrafixLabelTransition(runtime.redisClient, identity, async assertHeld => {
         const snapshot = await readAutoStartup(runtime.redisClient, identity);
-        if (!snapshot || snapshot.state.workEpoch !== (meta.workEpoch ?? 0) || !snapshot.state.active || snapshot.state.autoOpenStartup.phase !== 'admitted') return false;
+        if (!snapshot || !snapshot.state.active || snapshot.state.autoOpenStartup.phase !== 'admitted'
+            || !matchesAutoOpenStep(snapshot.state, commandMode, meta)) return false;
         const octokit = await getAuthenticatedOctokit();
         if ((reviewedHead !== undefined && reviewedHead !== snapshot.state.autoOpenStartup.receipt.head)
             || !await eligible(identity, snapshot.state.autoOpenStartup.receipt, octokit, true)) {

@@ -371,6 +371,7 @@ function buildDeferredUltrafixMeta(
             sourceCommentId: state.sourceCommentId,
             sourceCommentType: state.sourceCommentType,
         }),
+        ...(state.autoOpenStartup && { autoOpenReceiptId: state.autoOpenStartup.jobId }),
         workEpoch,
     };
 }

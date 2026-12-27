@@ -20,7 +20,7 @@ import {
     loadState,
     saveRearmRetryUnlessClaimTaken,
 } from './ultrafixOrchestrationService.js';
-import type { UltrafixAction, UltrafixLoopState, UltrafixRearmRetry } from './ultrafixOrchestrationService.js';
+import type { UltrafixLoopState, UltrafixRearmRetry } from './ultrafixOrchestrationService.js';
 import type { ContinuationResult } from './ultrafixLoopContinuation.js';
 import { getDiskPressureWait, ULTRAFIX_DISK_PRESSURE_REASON } from './ultrafixDiskPressureWait.js';
 import type { ExpectedRearmRetry, RearmRetryClearOutcome, RearmRetrySaveOutcome } from './ultrafixDeferredContinuationStore.js';
@@ -41,14 +41,7 @@ const RESUME_RECHECK_TTL_MS = RESUME_CLAIM_TTL_MS * 2;
 /** Bound on back-to-back passes one trigger runs for re-check requests. */
 const MAX_RESUME_PASSES = 3;
 
-/**
- * Ordinal of the next step for `action` (completed steps of that action + 1).
- * A validation is numbered after the fix it precedes, so each cycle has its own.
- */
-export function getNextStepNumber(state: UltrafixLoopState, action: UltrafixAction): number {
-    const { reviewCount, fixCount } = getActionCounts(state);
-    return (action === 'review' ? reviewCount : fixCount) + 1;
-}
+export { getNextStepNumber } from './ultrafixStepIdentity.js';
 
 export function getUltrafixResumeClaimKey(owner: string, repo: string, pr: number): string {
     return `${RESUME_CLAIM_KEY_PREFIX}:${owner}:${repo}:${pr}`;

@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { getUltrafixStepJobId, withAutoOpenStepId } from './ultrafixStepIdentity.js';
 import { ultrafixInstructionText, type UltrafixOutcome } from '@propr/shared';
 import {
     generateCorrelationId,
@@ -172,27 +172,7 @@ export async function finishUltrafixLoop(input: {
     };
 }
 
-/**
- * Deterministic queue identity for one Ultrafix step. The epoch scopes it to the
- * owning automatic work and the step number separates later cycles in that epoch,
- * so concurrent resume triggers for the same step collapse into one job.
- *
- * The readable prefix is joined with `-`, which owner and repository names may
- * also contain (`acme-tools/web` vs `acme/tools-web`), so the suffix hashes the
- * structured tuple to keep one PR's step from matching another repository's.
- */
-export function getUltrafixStepJobId(
-    owner: string,
-    repo: string,
-    pullRequestNumber: number,
-    step: { action: UltrafixAction; workEpoch: number; stepNumber: number },
-): string {
-    const identity = createHash('sha256')
-        .update(JSON.stringify([owner, repo, pullRequestNumber, step.action, step.workEpoch, step.stepNumber]))
-        .digest('hex')
-        .slice(0, 32);
-    return `pr-comments-batch-${owner}-${repo}-${pullRequestNumber}-ultrafix-${step.action}-${step.workEpoch}-${step.stepNumber}-${identity}`;
-}
+export { getUltrafixStepJobId } from './ultrafixStepIdentity.js';
 
 function isDuplicateJobError(err: unknown): boolean {
     const error = err as { name?: string; message?: string } | null;
@@ -238,13 +218,15 @@ export async function enqueueNextStep(
     delayMs: number,
     stepNumber: number,
 ): Promise<boolean> {
-    const { owner, repo, pullRequestNumber, ultrafixMeta, correlatedLogger, beforeInitialAutoOpenAdd: beforeInitialAdd } = params;
+    const { owner, repo, pullRequestNumber, ultrafixMeta: sourceMeta, correlatedLogger, beforeInitialAutoOpenAdd: beforeInitialAdd } = params;
     const nextCorrelationId = generateCorrelationId();
     const jobId = getUltrafixStepJobId(owner, repo, pullRequestNumber, {
         action: nextAction,
-        workEpoch: ultrafixMeta?.workEpoch ?? 0,
+        workEpoch: sourceMeta?.workEpoch ?? 0,
         stepNumber,
     });
+    // Logical identity survives BullMQ recovery clones with a different physical job id.
+    const ultrafixMeta = withAutoOpenStepId(sourceMeta, jobId);
     const commandMode = nextAction;
     const requestedModels = nextAction === 'review' && ultrafixMeta?.reviewModel
         ? [ultrafixMeta.reviewModel]

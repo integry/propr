@@ -1117,6 +1117,31 @@ describe('stranded Ultrafix loop re-arming', () => {
         return redis;
     }
 
+    test('stranded initial automatic review re-arms with the exact original receipt and a new logical epoch step', async () => {
+        const redis = createRearmRedis();
+        const id = { owner: 'acme', repo: 'web', pr: 105 };
+        await redis.set('ultrafix:automatic-work-epoch:acme:web:105', '1');
+        const originalJobId = getUltrafixStepJobId('acme', 'web', 105, { action: 'review', workEpoch: 1, stepNumber: 1 });
+        await saveState(redis as never, { ...createDefaultState({ ...id, workEpoch: 1 }), lastAction: 'review', reviewCount: 0, fixCount: 0, cycleCount: 0,
+            autoOpenStartup: { receipt: { repository: 'acme/web', repositoryId: 21, pr: 105, prId: 405, head: 'a'.repeat(40), headRef: 'feature', baseRef: 'main', base: 'b'.repeat(40), source: 'webhook', actor: 'fixture', action: 'opened', deliveryId: 'original' }, jobId: originalJobId, phase: 'admitted', deadline: Date.now() + 1000 } });
+        await saveDeferredContinuation(redis as never, { ...id, nextAction: 'review', savedAt: new Date().toISOString(), reason: 'checks_not_passing', workEpoch: 1 });
+        await invalidateUltrafixAutomaticWork(redis as never, 'acme', 'web', 105);
+        const result = await resumeDeferredContinuation(id, redis as never, logger as never);
+        assert.equal(result.reason, 'stranded_loop_rearmed');
+        const [, data, options] = mockQueueAdd.mock.calls[0].arguments as unknown as [string, any, any];
+        assert.equal(data.ultrafixMeta.autoOpenReceiptId, originalJobId);
+        const expected = getUltrafixStepJobId('acme', 'web', 105, { action: 'review', workEpoch: 3, stepNumber: 1 });
+        assert.equal(data.ultrafixMeta.autoOpenStepId, expected);
+        assert.equal(options.jobId, expected);
+        assert.equal(data.comments[0].ultrafixMeta.autoOpenStepId, expected);
+        const owned = await loadState(redis as never, 'acme', 'web', 105); assert.ok(owned);
+        await saveState(redis as never, { ...owned, reviewCount: 1 });
+        const consumed = await continueUltrafixLoop({ owner: 'acme', repo: 'web', pullRequestNumber: 105, completedAction: 'review', ultrafixMeta: data.ultrafixMeta, redisClient: redis as never, correlatedLogger: logger as never, correlationId: 'stale-recovery' });
+        assert.equal(consumed.reason, 'ultrafix_superseded');
+        assert.equal((await loadState(redis as never, 'acme', 'web', 105))?.reviewCount, 1);
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+    });
+
     test('green checks re-arm a loop whose deferred continuation was cleared', async () => {
         const redis = await strandLoop(60);
         assert.equal(await loadDeferredContinuation(redis as never, 'acme', 'web', 60), null);

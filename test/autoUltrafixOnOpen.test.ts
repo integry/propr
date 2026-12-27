@@ -3,10 +3,13 @@ import { mock, test } from 'node:test';
 import { autoUltrafixOpenIdentity, sameAutoUltrafixOpenIdentity, type AutoUltrafixOpenReceipt } from '../packages/core/src/webhook/autoUltrafixOpenIdentity.js';
 import { createUltrafixRedis, withResumeIndex } from './fixtures/ultrafixRedisDouble.js';
 import { getUltrafixAutomaticWorkEpoch, invalidateUltrafixAutomaticWork } from '../src/jobs/ultrafixAutomaticWorkEpoch.js';
+import { getUltrafixStepJobId } from '../src/jobs/ultrafixStepIdentity.js';
 import { advanceAutoStartup, readAutoStartup, reserveAutoUltrafixStartup } from '../src/jobs/autoUltrafixStartupStore.js';
 import type { StartLoopOptions, UltrafixLoopState } from '../src/jobs/ultrafixOrchestrationService.js';
 
 const identity = { owner: 'org', repo: 'repo', pr: 12 };
+const stepId = (action: 'review' | 'fix' | 'validate', workEpoch: number, stepNumber: number) => getUltrafixStepJobId('org', 'repo', 12, { action, workEpoch, stepNumber });
+const firstJob = stepId('review', 1, 1);
 const head = 'a'.repeat(40), base = 'b'.repeat(40);
 const repository = { id: 21, full_name: 'org/repo', html_url: 'https://github.com/org/repo' };
 const createPull = () => ({ id: 123, number: 12, state: 'open', draft: false, head: { ref: 'feature', sha: head, repo: repository },
@@ -17,7 +20,7 @@ const log = { info: mock.fn(), warn: mock.fn(), error: mock.fn() } as never;
 let enabled = true, actor = true, planned = false, lookup: 'self' | 'foreign' | 'unknown' = 'self';
 let onLock = () => {}, beforeQueue = () => {}, labelLost = false, enqueueLost: 'accepted' | 'absent' | false = false;
 let labelWrites = 0, queueWrites = 0;
-const jobs = new Map<string, { name: string; data: { repoOwner: string; repoName: string; pullRequestNumber: number; commandMode: string; ultrafixMeta: { workEpoch: number; autoOpenReceiptId: string } }; getState: () => Promise<string> }>();
+const jobs = new Map<string, { name: string; data: { repoOwner: string; repoName: string; pullRequestNumber: number; commandMode: string; ultrafixMeta: { workEpoch: number; autoOpenReceiptId: string; autoOpenStepId: string } }; getState: () => Promise<string> }>();
 const request = mock.fn(async (route: string) => {
     if (route.startsWith('POST')) { labelWrites++; pull.labels.push({ name: 'ultrafix' }); if (labelLost) throw new Error('label ACK lost'); }
     return { data: pull };
@@ -26,7 +29,7 @@ const defaultState = (options: StartLoopOptions) => ({ ...options, goal: options
     lastAction: null, lastActionTimestamp: null, cycleCount: 0, reviewCount: 0, fixCount: 0, active: true, completionStatus: null, completionReason: null, finalScore: null, completedAt: null }) as UltrafixLoopState;
 mock.module('@propr/core', { namedExports: {
     autoUltrafixOpenIdentity, sameAutoUltrafixOpenIdentity, isAutoUltrafixActorAuthorized: () => actor,
-    readPrOriginRegistry: async () => () => lookup, findPlanIssueByRepoAndPR: async () => planned ? {} : null,
+    readPrOriginRegistry: async () => () => lookup, findPlanIssueByRepoAndPR: async (_repo: string, _pr: number, options: { throwOnError: boolean; caseInsensitiveRepository: boolean }) => { assert.deepEqual(options, { throwOnError: true, caseInsensitiveRepository: true }); return planned ? {} : null; },
     isAutoUltrafixOnOpenEnabledForRepository: async () => enabled, getConfigStrict: async () => false, extractLlmFromLabels: () => null,
     getAuthenticatedOctokit: async () => ({ request }), withUltrafixLabelTransition: async (_r: unknown, _i: unknown, run: (assertHeld: () => Promise<void>) => unknown) => { onLock(); return run(async () => {}); },
     isEpicBranch: (ref: string) => ref === 'epic', hasValidTriggerLabel: (labels: Array<{ name: string }>) => labels.some(label => label.name === 'AI'),
@@ -35,9 +38,9 @@ mock.module('@propr/core', { namedExports: {
 } });
 mock.module('../src/jobs/ultrafixOrchestrationService.js', { namedExports: { createDefaultState: defaultState, getUltrafixAutomaticWorkEpoch } });
 mock.module('../src/jobs/ultrafixLoopContinuationHelpers.js', { namedExports: {
-    getUltrafixStepJobId: () => 'first-job', enqueueNextStep: async (params: { ultrafixMeta: { workEpoch: number; autoOpenReceiptId: string }; beforeInitialAutoOpenAdd: () => Promise<void> }) => {
+    enqueueNextStep: async (params: { ultrafixMeta: { workEpoch: number; autoOpenReceiptId: string }; beforeInitialAutoOpenAdd: () => Promise<void> }) => {
         beforeQueue(); await params.beforeInitialAutoOpenAdd(); queueWrites++;
-        if (enqueueLost !== 'absent') jobs.set('first-job', { name: 'processPullRequestComment', data: { repoOwner: 'org', repoName: 'repo', pullRequestNumber: 12, commandMode: 'review', ultrafixMeta: params.ultrafixMeta }, getState: async () => 'waiting' });
+        if (enqueueLost !== 'absent') jobs.set(firstJob, { name: 'processPullRequestComment', data: { repoOwner: 'org', repoName: 'repo', pullRequestNumber: 12, commandMode: 'review', ultrafixMeta: { ...params.ultrafixMeta, autoOpenStepId: firstJob } }, getState: async () => 'waiting' });
         if (enqueueLost) throw new Error('enqueue ACK lost');
         return true;
     },
@@ -53,7 +56,7 @@ function fixture() {
     const params = { owner: 'org', repo: 'repo', pullRequestNumber: 12, ...runtime, correlationId: 'fixture', receipt: receipt() };
     const get = () => readAutoStartup(runtime.redisClient, identity);
     async function expire() { const snapshot = await get(); assert.ok(snapshot); snapshot.state.autoOpenStartup.deadline = 0; await redis.set('ultrafix:state:org:repo:12', JSON.stringify(snapshot.state)); }
-    const job = { id: 'first-job', data: { repoOwner: 'org', repoName: 'repo', pullRequestNumber: 12, ultrafixMeta: { workEpoch: 1, autoOpenReceiptId: 'first-job' } } };
+    const job = { id: firstJob, data: { repoOwner: 'org', repoName: 'repo', pullRequestNumber: 12, commandMode: 'review', ultrafixMeta: { workEpoch: 1, autoOpenReceiptId: firstJob, autoOpenStepId: firstJob } } };
     return { redis, runtime, params, get, expire, job };
 }
 
@@ -133,7 +136,7 @@ test('restart resumes only durable pre-mutation and confirmed-label phases, each
     for (const phase of ['reserved', 'label-confirmed'] as const) {
         const f = fixture();
         const state = defaultState({ ...identity, workEpoch: 1 });
-        assert.ok(await reserveAutoUltrafixStartup(f.runtime.redisClient, { ...state, autoOpenStartup: { receipt: receipt(), jobId: 'first-job', phase: 'reserved', deadline: Date.now() + 10000 } }));
+        assert.ok(await reserveAutoUltrafixStartup(f.runtime.redisClient, { ...state, autoOpenStartup: { receipt: receipt(), jobId: firstJob, phase: 'reserved', deadline: Date.now() + 10000 } }));
         if (phase === 'label-confirmed') {
             const snapshot = await f.get(); assert.ok(snapshot);
             pull.labels.push({ name: 'ultrafix' });
@@ -162,4 +165,35 @@ test('a labeled event cannot use a different live managed label after its exact 
     const f = fixture(); pull.labels.push({ name: 'old-trigger' });
     await autoUltrafixOnOpen({ ...f.params, receipt: { ...receipt(), action: 'labeled', triggerLabel: 'old-trigger' } });
     assert.equal(labelWrites, 0); assert.equal(queueWrites, 0);
+});
+
+
+test('two physical recovery clones preserve one logical first review; the consumed clone cannot bypass head or opt-out', async () => {
+    const f = fixture(); await autoUltrafixOnOpen(f.params);
+    const firstClone = { ...f.job, id: 'recovery-job-one' };
+    const secondClone = { ...f.job, id: 'recovery-job-two' };
+    assert.equal(await authorizeOwnedInitialAutoUltrafixJob(firstClone, f.runtime), true);
+    const completed = await f.get(); assert.ok(completed);
+    completed.state.reviewCount = 1; completed.state.lastAction = 'review';
+    await f.redis.set('ultrafix:state:org:repo:12', JSON.stringify(completed.state));
+    enabled = false; pull.head.sha = 'c'.repeat(40);
+    assert.equal(await authorizeOwnedInitialAutoUltrafixJob(secondClone, f.runtime), false);
+    const next = { id: 'later-fix-recovery', data: { ...f.job.data, commandMode: 'fix', ultrafixMeta: { ...f.job.data.ultrafixMeta, autoOpenStepId: stepId('fix', 1, 1) } } };
+    assert.equal(await authorizeOwnedInitialAutoUltrafixJob(next, f.runtime), true, 'legitimate later step retains normal ongoing-loop policy');
+    assert.equal(await authorizeOwnedInitialAutoUltrafixJob({ ...next, data: { ...next.data, ultrafixMeta: { ...next.data.ultrafixMeta, autoOpenStepId: 'forged' } } }, f.runtime), false);
+    completed.state.fixCount = 1; await f.redis.set('ultrafix:state:org:repo:12', JSON.stringify(completed.state));
+    assert.equal(await authorizeOwnedInitialAutoUltrafixJob(next, f.runtime), false, 'completed later step clone is also consumed');
+});
+
+test('a stranded first review rearmed under a new epoch keeps its original receipt and exact head gate', async () => {
+    const f = fixture(); await autoUltrafixOnOpen(f.params);
+    const state = await f.get(); assert.ok(state);
+    const nextEpoch = await invalidateUltrafixAutomaticWork(f.runtime.redisClient, 'org', 'repo', 12);
+    state.state.workEpoch = nextEpoch; await f.redis.set('ultrafix:state:org:repo:12', JSON.stringify(state.state));
+    const rearmed = { id: 'new-physical-id', data: { ...f.job.data, ultrafixMeta: { workEpoch: nextEpoch, autoOpenReceiptId: firstJob, autoOpenStepId: stepId('review', nextEpoch, 1) } } };
+    assert.equal(await authorizeOwnedInitialAutoUltrafixJob(f.job, f.runtime), false, 'old epoch rejected');
+    assert.equal(await authorizeOwnedInitialAutoUltrafixJob(rearmed, f.runtime), true);
+    pull.head.sha = 'c'.repeat(40);
+    assert.equal(await authorizeOwnedInitialAutoUltrafixJob(rearmed, f.runtime), false, 'rearm cannot exchange the exact original head');
+    assert.equal((await f.get())?.state.completionStatus, 'failed');
 });

@@ -1,3 +1,4 @@
+import { loadCurrentContinuationState } from './ultrafixContinuationState.js';
 import { withTerminalReviewer } from './ultrafixFinalReview.js';
 /**
  * Ultrafix Loop Continuation
@@ -18,7 +19,6 @@ import {
     type UltrafixCommandMeta,
 } from '@propr/core';
 import {
-    loadState,
     recordAction,
     clearUltrafixStateIfCurrent,
     determineNextAction,
@@ -346,28 +346,9 @@ export async function continueUltrafixLoop(
     } = params;
     const workEpoch = params.ultrafixMeta?.workEpoch ?? 0;
 
-    if (!await isUltrafixAutomaticWorkCurrent(
-        redisClient,
-        { owner, repo, pr: pullRequestNumber },
-        workEpoch,
-    )) {
-        return { continued: false, reason: 'ultrafix_superseded', outcome: 'stopped' };
-    }
-
-    // 1. Load current loop state
-    const state = await loadState(redisClient, owner, repo, pullRequestNumber);
-    const stateWorkEpoch = typeof state?.workEpoch === 'number' ? state.workEpoch : 0;
-    if (!state || !state.active || stateWorkEpoch !== workEpoch) {
-        correlatedLogger.info(
-            { pullRequestNumber, hasState: !!state },
-            'Ultrafix loop: no active loop state, skipping continuation',
-        );
-        return {
-            continued: false,
-            reason: state && stateWorkEpoch !== workEpoch ? 'ultrafix_superseded' : 'no_active_loop',
-            outcome: 'stopped',
-        };
-    }
+    const current = await loadCurrentContinuationState(params, workEpoch);
+    if ('result' in current) return current.result;
+    const { state } = current;
 
     // A blocked fix step changed nothing, so it is not a completed fix; another
     // cycle would hit the same blocker. Stop the loop with that reason.

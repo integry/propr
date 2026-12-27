@@ -273,6 +273,43 @@ describe('Ultrafix recovery on real Redis and BullMQ', () => {
         } finally { if (owned) await client.del(admission); }
     });
 
+    test('real BullMQ payloads and physical replacement jobs retain one deterministic logical step identity', async t => {
+        const client = requireRedis(t);
+        if (!client) return;
+        const { reserveAutoUltrafixStartup, readAutoStartup, advanceAutoStartup } = await import('../src/jobs/autoUltrafixStartupStore.js');
+        const { matchesAutoOpenStep } = await import('../src/jobs/ultrafixStepIdentity.js');
+        const id = prId(78);
+        const repositoryId = randomInt(1, 2 ** 47), prIdValue = randomInt(1, 2 ** 47);
+        const receipt = { repository: `${OWNER}/${REPO}`, repositoryId, pr: 78, prId: prIdValue, head: 'a'.repeat(40), headRef: 'feature', baseRef: 'main', base: 'b'.repeat(40), source: 'webhook', action: 'opened', actor: 'fixture', deliveryId: 'fixture-logical' } as const;
+        const firstId = getUltrafixStepJobId(OWNER, REPO, id.pr, { action: 'review', workEpoch: 1, stepNumber: 1 });
+        const state = { ...createDefaultState({ ...id, workEpoch: 1 }), autoOpenStartup: { receipt, jobId: firstId, phase: 'reserved' as const, deadline: Date.now() + 1000 } };
+        const admission = `ultrafix:auto-open-admission:${repositoryId}:${prIdValue}`;
+        let owned = false;
+        try {
+            owned = await reserveAutoUltrafixStartup(client, state); assert.ok(owned);
+            const reserved = await readAutoStartup(client, id); assert.ok(reserved);
+            const admitted = await advanceAutoStartup(client, reserved, 'admitted'); assert.ok(admitted);
+            const params = { owner: OWNER, repo: REPO, pullRequestNumber: id.pr, completedAction: 'review' as const, redisClient: client,
+                correlationId: 'fixture-logical', correlatedLogger: logger as never, ultrafixMeta: { mode: 'ultrafix' as const, instructions: '', workEpoch: 1, autoOpenReceiptId: firstId } };
+            assert.ok(await enqueueNextStep(params, 'review', 0, 1));
+            const first = await queue!.getJob(firstId); assert.ok(first);
+            assert.equal(first.data.ultrafixMeta.autoOpenStepId, firstId);
+            assert.equal(first.data.comments[0].ultrafixMeta.autoOpenStepId, firstId);
+            const replacement = await queue!.add(first.name, first.data, { jobId: `${QUEUE_NAME}-physical-recovery` });
+            assert.notEqual(replacement.id, first.id);
+            assert.ok(matchesAutoOpenStep(admitted.state, replacement.data.commandMode, replacement.data.ultrafixMeta));
+            const consumed = { ...admitted.state, reviewCount: 1, lastAction: 'review' as const };
+            await saveState(client, consumed);
+            assert.equal(matchesAutoOpenStep(consumed, replacement.data.commandMode, replacement.data.ultrafixMeta), false);
+            assert.ok(await enqueueNextStep(params, 'fix', 0, 1));
+            const laterId = getUltrafixStepJobId(OWNER, REPO, id.pr, { action: 'fix', workEpoch: 1, stepNumber: 1 });
+            const later = await queue!.getJob(laterId); assert.ok(later);
+            assert.equal(later.data.ultrafixMeta.autoOpenReceiptId, firstId);
+            assert.equal(later.data.ultrafixMeta.autoOpenStepId, laterId);
+            assert.ok(matchesAutoOpenStep(consumed, later.data.commandMode, later.data.ultrafixMeta));
+        } finally { if (owned) await client.del(admission); }
+    });
+
     test('epoch reservation runs only against the expected epoch and exact state', async t => {
         const client = requireRedis(t);
         if (!client) return;

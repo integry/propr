@@ -308,11 +308,11 @@ export async function findPlanIssueByRepoAndNumber(
  */
 export async function findPlanIssueByRepoAndPR(
     repository: string,
-    prNumber: number, options?: { throwOnError?: boolean }
+    prNumber: number, options?: { throwOnError?: boolean; caseInsensitiveRepository?: boolean }
 ): Promise<PlanIssue | null> {
     try {
-        const issue = await db('plan_issues')
-            .where({ repository, pr_number: prNumber })
+        const query = db('plan_issues');
+        const issue = await (options?.caseInsensitiveRepository ? query.where({ pr_number: prNumber }).whereRaw('LOWER(repository) = LOWER(?)', [repository]) : query.where({ repository, pr_number: prNumber }))
             // PR numbers can be reused across separate drafts via stale links; prefer the newest plan issue.
             .orderBy('created_at', 'desc')
             .orderBy('id', 'desc')

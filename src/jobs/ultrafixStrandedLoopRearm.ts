@@ -267,6 +267,7 @@ function buildRearmParams({ prId, ctx, snapshot }: RearmAttempt, workEpoch: numb
             instructions: state.instructions ?? '',
             sourceCommentId: state.sourceCommentId,
             sourceCommentType: state.sourceCommentType,
+            ...(state.autoOpenStartup && { autoOpenReceiptId: state.autoOpenStartup.jobId }),
             workEpoch,
         },
         redisClient: ctx.redisClient,

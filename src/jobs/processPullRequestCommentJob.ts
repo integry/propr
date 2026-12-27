@@ -540,8 +540,17 @@ async function strictLoopInactive(job: Job<CommentJobData>, redis: typeof redisC
     return false;
 }
 
+async function confirmAutoOpenCommand(params: ExecuteProcessingParams & { context: Awaited<ReturnType<typeof initializePRJobContext>> }, reviewedHead?: string): Promise<boolean> {
+    const { job, context, taskId, stateManager } = params;
+    if (!job.data.ultrafixMeta || await (await import('./autoUltrafixInitialAdmission.js')).authorizeInitialAutoUltrafixJob(job, { redisClient, correlatedLogger: context.correlatedLogger }, reviewedHead)) return true;
+    await restorePendingComments(context.pickedUpComments, { ...context, redisClient });
+    await stateManager.markTaskCancelled(taskId, 'system', { reason: 'Automatic Ultrafix step no longer authorized' });
+    return false;
+}
+
 async function runLockedCommentCommand(params: ExecuteProcessingParams & { context: Awaited<ReturnType<typeof initializePRJobContext>> }, executionSignal: AbortSignal): Promise<JobResult> {
     if (params.job.data.commandMode === 'review') return runReviewCommandMode(params, executionSignal);
+    if (!await confirmAutoOpenCommand(params)) return { status: 'cancelled', reason: 'ultrafix_superseded' };
     if (params.job.data.commandMode === 'validate') {
         const { executeValidationProcessing } = await import('./prCommentValidateJob.js');
         return runWithExecutionAbortSignal(executionSignal, () => executeValidationProcessing({ ...params, redisClient, validatePRAndComments }), hashTaskAttemptToken(params.lockToken));
@@ -554,12 +563,7 @@ async function runReviewCommandMode(
     executionSignal: AbortSignal,
 ): Promise<JobResult> {
     const { job, context, taskId, stateManager, llm, state, lockKey, lockToken } = params;
-    const confirmInitialAutoOpen = async (reviewedHead?: string): Promise<boolean> => {
-        if (!job.data.ultrafixMeta || await (await import('./autoUltrafixInitialAdmission.js')).authorizeInitialAutoUltrafixJob(job, { redisClient, correlatedLogger: context.correlatedLogger }, reviewedHead)) return true;
-        await restorePendingComments(context.pickedUpComments, { ...context, redisClient });
-        await stateManager.markTaskCancelled(taskId, 'system', { reason: 'Automatic Ultrafix startup no longer authorized' });
-        return false;
-    };
+    const confirmInitialAutoOpen = (reviewedHead?: string) => confirmAutoOpenCommand(params, reviewedHead);
     if (!await confirmInitialAutoOpen()) return { status: 'cancelled', reason: 'ultrafix_superseded' };
     // Recovery can advance the continuation HEAD; gate its checks only after publication completes.
     const ultrafixDeferral = await shouldDeferUltrafixReview(job, redisClient, context.correlatedLogger);

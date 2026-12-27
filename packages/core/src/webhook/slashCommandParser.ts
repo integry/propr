@@ -96,8 +96,9 @@ export interface UltrafixCommandMeta extends UltrafixRoles {
     mode: 'ultrafix';
     /** Epoch binding this automatic action to the latest manual takeover. */
     workEpoch?: number;
-    /** Internal first automatic-open job receipt (not a slash-command argument). */
+    /** Internal durable automatic-open lineage and logical step ID, never slash-command arguments. */
     autoOpenReceiptId?: string;
+    autoOpenStepId?: string;
     /** Target number of passing review cycles (undefined = not provided, use DB default) */
     goal?: number;
     /** Maximum fix cycles before giving up (undefined = not provided, use DB default) */
