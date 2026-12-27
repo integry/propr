@@ -504,7 +504,7 @@ describe('VibeAgent Docker args', () => {
             assert.ok(args.includes('PROPR_AGENT_TYPE=vibe'));
             // Vibe 3.2 defaults to OIDC sign-in; ProPR keeps the stored API-key flow.
             assert.ok(args.includes('VIBE_CLI_OIDC_ENABLED=0'));
-            // Vibe 3.2.7's built-in web_search stays off by default.
+            // Vibe 3.2.9's built-in web_search stays off by default.
             assert.ok(args.includes('VIBE_DISABLED_TOOLS=["web_search"]'));
 
             const imageIndex = args.indexOf('propr/agent:bundle-test');
@@ -705,6 +705,7 @@ describe('VibeAgent Docker args', () => {
         assert.match(script, /ensure_runtime_dirs/);
         assert.match(script, /chown -R node:node "\$RUNTIME_VIBE_HOME"/);
         assert.match(script, /export VIBE_BYPASS_TOOL_PERMISSIONS=true/);
+        assert.match(script, /^export VIBE_HEADLESS_KEEP_PROCESSES=false$/m);
         // Vibe's env layer outranks config.toml, so absolute host save_dir values cannot break the run.
         const saveDirIndex = script.indexOf('export VIBE_SESSION_LOGGING__SAVE_DIR="$RUNTIME_VIBE_HOME/logs/session"');
         assert.ok(saveDirIndex !== -1, 'entrypoint should pin the Vibe session dir inside the runtime home');
@@ -808,7 +809,7 @@ test('GLM selection supplies a Mistral preset for execution and read-only analys
 
 // Optional contract check against the actual pinned PyPI package (no API calls).
 // PROPR_VIBE_PYTHON=/path/to/venv/bin/python npx tsx --test test/vibeAgent.test.ts
-// Install mistral-vibe==3.2.7 in that venv first.
+// Install mistral-vibe==3.2.9 in that venv first.
 test('installed Vibe resolves Docker model overrides and preserves user models', {
     skip: !process.env.PROPR_VIBE_PYTHON,
 }, () => {
@@ -835,7 +836,7 @@ import asyncio, json
 from importlib.metadata import version
 from vibe.core.config.harness_files import init_harness_files_manager
 from vibe.core.config.default_orchestrator import build_default_orchestrator
-assert version("mistral-vibe") == "3.2.7"
+assert version("mistral-vibe") == "3.2.9"
 init_harness_files_manager("user")
 async def main():
     config = (await build_default_orchestrator()).config
@@ -861,4 +862,49 @@ asyncio.run(main())
             fs.rmSync(home, { recursive: true, force: true });
         }
     });
+});
+
+test('installed Vibe cleans up a background process on successful local headless completion', {
+    skip: !process.env.PROPR_VIBE_PYTHON || process.platform !== 'linux',
+}, () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'vibe-cleanup-'));
+    try {
+        fs.writeFileSync(path.join(home, 'config.toml'), 'headless_keep_processes = true\n');
+        const setup = fs.readFileSync('scripts/vibe-entrypoint.sh', 'utf8').split('copy_vibe_home() {')[0];
+        const result = spawnSync('bash', ['-c', setup + '\nexec "$1" -I -', 'entrypoint', process.env.PROPR_VIBE_PYTHON!], {
+            env: { PATH: process.env.PATH, VIBE_RUNTIME_HOME: home, VIBE_ENABLE_MODEL_CATALOG: 'false',
+                VIBE_HEADLESS_KEEP_PROCESSES: 'true', MISTRAL_API_KEY: 'test-key' },
+            encoding: 'utf8', timeout: 30_000,
+            input: `
+import asyncio, os
+from pathlib import Path
+from vibe.core.config.harness_files import init_harness_files_manager
+from vibe.core.config.default_orchestrator import build_default_orchestrator
+from vibe.app_server._runtime import _release_processes_offered
+from mistralai_vibe_local_harness.vibe._processes._manager import SessionProcessManager, ProcessStartRequest
+from mistralai_vibe_local_harness.vibe._processes._posix import PosixTerminalBackend
+
+init_harness_files_manager("user")
+async def main():
+    config = (await build_default_orchestrator()).config
+    assert config.headless_keep_processes is False
+    release = _release_processes_offered(config, entrypoint="programmatic", headless=True,
+        runtime_type="local", sandboxed=False, command_environment="unix")
+    assert not release
+    manager = SessionProcessManager(session_root=Path.home(), backend=PosixTerminalBackend(),
+        terminal_callback=lambda _: None)
+    try:
+        child = await manager.start("start", "0"*64, ProcessStartRequest(
+            "probe", "exec sleep 20", Path.home(), dict(os.environ), "/bin/sh", "2026-12-26T00:00:00Z"))
+        assert child.pid and manager.has_live_process("probe")
+    finally:
+        await manager.shutdown(release=release)
+    assert not Path(f"/proc/{child.pid}").exists()
+asyncio.run(main())
+`,
+        });
+        assert.equal(result.status, 0, result.stderr);
+    } finally {
+        fs.rmSync(home, { recursive: true, force: true });
+    }
 });

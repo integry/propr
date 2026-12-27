@@ -169,6 +169,7 @@ describe('pinned Codex 0.146 native external-goal activation', () => {
         assert.equal(result.completion?.status, 'completed');
         assert.equal(connection.requests.filter(request => request.method === 'turn/start').length, 0);
         assert.equal(connection.requests.filter(request => request.method === (resume ? 'thread/resume' : 'thread/goal/set')).length, resume ? 1 : 2);
+        if (!resume) assert.equal(connection.requests.find(request => request.method === 'thread/start')?.params.approvalPolicy, 'never');
         if (!resume) assert.deepEqual(
           connection.requests.filter(request => request.method === 'thread/goal/set').map(request => request.params.status),
           ['paused', 'active'],

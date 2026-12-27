@@ -113,7 +113,7 @@ export const CODEX_MODELS: ModelInfo[] = [
 // "--effort is not supported for model", and accepts every base model without
 // `--effort`. Without `--effort`, agy runs a non-default model family at
 // that family's server-configured default effort (before 1.5.31: `medium`).
-// Last checked signed in on agy 1.5.32; the 1.6.2 pin was checked offline only.
+// Last checked signed in on agy 1.5.32; the 1.6.4 pin was checked offline only.
 export const ANTIGRAVITY_MODELS: ModelInfo[] = [
   // Gemini 4 Hydrogen ships in Antigravity CLI 1.5.8 as gemini-4-hydrogen-{low,medium,high,xhigh}.
   { id: 'antigravity-gemini-4-hydrogen', name: 'Antigravity Gemini 4 Hydrogen', shortName: 'Gemini 4 Hydrogen', shortAlias: 'hydrogen', githubLabel: 'llm-antigravity-hydrogen', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-hydrogen', minAgentVersion: '1.5.8' },
@@ -145,7 +145,7 @@ export const ANTIGRAVITY_RETAINED_MODELS: ModelInfo[] = [
 // OpenCode built-in free models. IDs are namespaced for ProPR and converted
 // back to OpenCode's provider/model syntax at CLI execution time.
 // These are available from `opencode models` without provider login.
-// The default CLI pin is 2.6.6; the live check is historical.
+// The default CLI pin is 2.6.7; the live check is historical.
 // `opencode models` and live runs used OpenCode CLI 1.19.6 (2026-11-17).
 // Also checked against the OpenCode Zen `/models` list on 2026-11-18
 // (11 free models; Inkling 2 Small Free is geo-blocked here and left out, and
@@ -180,7 +180,7 @@ export const VIBE_MODELS: ModelInfo[] = [
 // Pi coding agent models. ProPR IDs are `pi-<provider>/<model>` and run as
 // `pi --model <provider>/<model>`; any provider/model Pi knows can be added to
 // an agent's supportedModels the same way. Defaults use providers on Pi's
-// egress allowlist, checked against the Pi 1.11.0 bundled catalog (2026-12-22).
+// egress allowlist, checked against the Pi 1.12.0 bundled catalog (2026-12-26).
 export const PI_MODELS: ModelInfo[] = [
   // Claude Opus/Sonnet 5.6 first appear in the Pi 1.11.0 (pi-ai 1.11.0) `anthropic` catalog.
   { id: 'pi-anthropic/claude-opus-5-6', name: 'Pi Claude Opus 5.6', shortName: 'Claude Opus 5.6', shortAlias: 'opus56', githubLabel: 'llm-pi-opus56', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.6', minAgentVersion: '1.11.0' },
@@ -277,7 +277,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: CODEX_MODELS.map(m => m.id),
     defaultAlias: 'codex',
     npmPackage: '@openai/codex',
-    defaultCliVersion: '0.179.0'
+    defaultCliVersion: '0.180.0'
   },
   antigravity: {
     dockerImage: 'propr/agent:latest',
@@ -285,7 +285,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: ANTIGRAVITY_MODELS.map(m => m.id),
     defaultAlias: 'antigravity',
     npmPackage: 'https://antigravity.google/cli/install.sh',
-    defaultCliVersion: '1.6.2'
+    defaultCliVersion: '1.6.4'
   },
   opencode: {
     dockerImage: 'propr/agent:latest',
@@ -293,7 +293,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: OPENCODE_MODELS.map(m => m.id),
     defaultAlias: 'opencode',
     npmPackage: '@opencode/cli',
-    defaultCliVersion: '2.6.6'
+    defaultCliVersion: '2.6.7'
   },
   vibe: {
     dockerImage: 'propr/agent:latest',
@@ -301,7 +301,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: VIBE_MODELS.map(m => m.id),
     defaultAlias: 'vibe',
     npmPackage: 'mistral-vibe',
-    defaultCliVersion: '3.2.7'
+    defaultCliVersion: '3.2.9'
   },
   dot: { dockerImage: '', configPath: '', defaultModels: [DOT_MODEL_ID], defaultAlias: 'dot', npmPackage: '', defaultCliVersion: '' },
   grok: {
@@ -315,7 +315,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: PI_MODELS.map(m => m.id),
     defaultAlias: 'pi',
     npmPackage: '@earendil-works/pi-coding-agent',
-    defaultCliVersion: '1.11.0'
+    defaultCliVersion: '1.12.0'
   }
 };
 
