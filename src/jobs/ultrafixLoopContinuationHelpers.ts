@@ -206,6 +206,34 @@ async function mustImplementJobData(
     return { ...(required.length > 0 && { ultrafixMustImplementFindings: required }), ...(instructionFix && { ultrafixInstructionFix: true }) };
 }
 
+async function prepareQueueSlot(params: UltrafixContinuationParams, issueQueue: Awaited<ReturnType<typeof getIssueQueue>>, jobId: string, nextAction: UltrafixAction): Promise<boolean> {
+    const { beforeInitialAutoOpenAdd: beforeInitialAdd, beforeDeferredAutoOpenAdd: checkDeferred, pullRequestNumber, correlatedLogger } = params;
+    if (checkDeferred && !await checkDeferred()) return false;
+    // BullMQ silently ignores an add whose ID is retained in any state. A
+    // finished attempt of this step never recorded its action, so it must not
+    // block the retry; a pending one is the duplicate we want to skip.
+    const existing = await issueQueue.getJob(jobId);
+    if (existing) {
+        if (beforeInitialAdd) return false; // Initial admission may reconcile, but never replace a retained job.
+        const existingState = await existing.getState();
+        if (existingState === 'completed' || existingState === 'failed') {
+            if (checkDeferred && !await checkDeferred()) return false;
+            await existing.remove();
+        } else if (existingState !== 'unknown') {
+            correlatedLogger.info(
+                { pullRequestNumber, nextAction, jobId, existingState },
+                'Ultrafix loop: next step already queued, skipping duplicate',
+            );
+            return false;
+        }
+        // 'unknown': the job vanished after getJob, so nothing holds the ID.
+    }
+
+    if (beforeInitialAdd) await beforeInitialAdd();
+    return checkDeferred ? checkDeferred() : true;
+}
+
+
 /**
  * Enqueue the next Ultrafix step. `stepNumber` is the ordinal of the step
  * being enqueued for its action (completed count + 1).
@@ -218,7 +246,7 @@ export async function enqueueNextStep(
     delayMs: number,
     stepNumber: number,
 ): Promise<boolean> {
-    const { owner, repo, pullRequestNumber, ultrafixMeta: sourceMeta, correlatedLogger, beforeInitialAutoOpenAdd: beforeInitialAdd } = params;
+    const { owner, repo, pullRequestNumber, ultrafixMeta: sourceMeta, correlatedLogger } = params;
     const nextCorrelationId = generateCorrelationId();
     const jobId = getUltrafixStepJobId(owner, repo, pullRequestNumber, {
         action: nextAction,
@@ -236,26 +264,7 @@ export async function enqueueNextStep(
     const mustImplement = await mustImplementJobData(params, nextAction);
 
     const issueQueue = await getIssueQueue();
-    // BullMQ silently ignores an add whose ID is retained in any state. A
-    // finished attempt of this step never recorded its action, so it must not
-    // block the retry; a pending one is the duplicate we want to skip.
-    const existing = await issueQueue.getJob(jobId);
-    if (existing) {
-        if (beforeInitialAdd) return false; // Initial admission may reconcile, but never replace a retained job.
-        const existingState = await existing.getState();
-        if (existingState === 'completed' || existingState === 'failed') {
-            await existing.remove();
-        } else if (existingState !== 'unknown') {
-            correlatedLogger.info(
-                { pullRequestNumber, nextAction, jobId, existingState },
-                'Ultrafix loop: next step already queued, skipping duplicate',
-            );
-            return false;
-        }
-        // 'unknown': the job vanished after getJob, so nothing holds the ID.
-    }
-
-    if (beforeInitialAdd) await beforeInitialAdd();
+    if (!await prepareQueueSlot(params, issueQueue, jobId, nextAction)) return false;
     try {
         await issueQueue.add('processPullRequestComment', {
             ...(params.userId ? { userId: params.userId } : {}),

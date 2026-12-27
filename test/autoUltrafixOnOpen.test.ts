@@ -185,6 +185,26 @@ test('two physical recovery clones preserve one logical first review; the consum
     assert.equal(await authorizeOwnedInitialAutoUltrafixJob(next, f.runtime), false, 'completed later step clone is also consumed');
 });
 
+test('automatic validation is bound to the review whose findings it checks, not the fix count', async () => {
+    const f = fixture(); await autoUltrafixOnOpen(f.params);
+    const snapshot = await f.get(); assert.ok(snapshot);
+    const state = snapshot.state;
+    async function setCounts(reviewCount: number, lastAction: 'review' | 'validate' | 'fix') {
+        state.reviewCount = reviewCount; state.lastAction = lastAction; state.fixCount = 0;
+        await f.redis.set('ultrafix:state:org:repo:12', JSON.stringify(state));
+    }
+    function validation(stepNumber: number) {
+        return { id: `physical-recovery-validation-${stepNumber}`, data: { ...f.job.data, commandMode: 'validate', ultrafixMeta: { ...f.job.data.ultrafixMeta, autoOpenStepId: stepId('validate', 1, stepNumber) } } };
+    }
+    const first = validation(1);
+    await setCounts(1, 'review'); assert.equal(await authorizeOwnedInitialAutoUltrafixJob(first, f.runtime), true);
+    await setCounts(1, 'validate'); assert.equal(await authorizeOwnedInitialAutoUltrafixJob(first, f.runtime), false);
+    await setCounts(2, 'review');
+    assert.equal(await authorizeOwnedInitialAutoUltrafixJob(first, f.runtime), false, 'all-declined previous validation is consumed even though no fix ran');
+    const second = validation(2); assert.equal(await authorizeOwnedInitialAutoUltrafixJob(second, f.runtime), true);
+    await setCounts(2, 'fix'); assert.equal(await authorizeOwnedInitialAutoUltrafixJob(second, f.runtime), false, 'cannot validate old review after fix');
+});
+
 test('a stranded first review rearmed under a new epoch keeps its original receipt and exact head gate', async () => {
     const f = fixture(); await autoUltrafixOnOpen(f.params);
     const state = await f.get(); assert.ok(state);

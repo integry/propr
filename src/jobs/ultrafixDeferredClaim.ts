@@ -17,10 +17,11 @@ import {
     loadDeferredContinuationSnapshot,
     loadRearmRetry,
 } from './ultrafixOrchestrationService.js';
-import type { UltrafixClaimedStep, UltrafixDeferredContinuation, UltrafixRearmRetry } from './ultrafixOrchestrationService.js';
+import type { UltrafixClaimedStep, UltrafixDeferredContinuation, UltrafixLoopState, UltrafixRearmRetry } from './ultrafixOrchestrationService.js';
 import { restoreDeferredContinuationIfUnchanged } from './ultrafixAutomaticWorkEpoch.js';
 import { loadStateSnapshot, type ResumeClaim, type UltrafixPrId } from './ultrafixResumeClaim.js';
 import { indexUltrafixResumeCandidate } from './ultrafixResumeIndex.js';
+import { hasAutoOpenLineage, permitsAutoOpenStep } from './ultrafixStepIdentity.js';
 
 /** Reason recorded on the retry obligation that covers a claimed deferred record. */
 export const DEFERRED_CLAIM_RETRY_REASON = 'deferred_claim_pending';
@@ -44,6 +45,12 @@ export function digestUltrafixState(raw: string): string {
     return createHash('sha256').update(raw).digest('hex');
 }
 
+/** Legacy manual deferred records retain their epoch-only behavior. */
+export function isCurrentDeferredStep(state: UltrafixLoopState | null | undefined, deferred: UltrafixDeferredContinuation, workEpoch: number): boolean {
+    if (!state?.autoOpenStartup && !hasAutoOpenLineage(deferred.ultrafixMeta)) return true;
+    return Boolean(state?.active && state.workEpoch === workEpoch && permitsAutoOpenStep(state, deferred.nextAction, deferred.ultrafixMeta));
+}
+
 /**
  * Claim the PR's deferred step. The retry obligation is persisted first and
  * names the exact record being claimed and the loop state it was claimed
@@ -58,6 +65,13 @@ export async function claimDeferredStep(prId: UltrafixPrId, ctx: DeferredClaimCo
         const pending = await loadDeferredContinuationSnapshot(redisClient, owner, repo, pr);
         if (!pending) return { kind: 'none' };
         const snapshot = await loadStateSnapshot(redisClient, owner, repo, pr);
+        const expectedState = snapshot?.state.autoOpenStartup || hasAutoOpenLineage(pending.deferred.ultrafixMeta)
+            ? { workEpoch: await getUltrafixAutomaticWorkEpoch(redisClient, owner, repo, pr), rawState: snapshot?.raw ?? '' } : undefined;
+        if (expectedState && !isCurrentDeferredStep(snapshot?.state, pending.deferred, expectedState.workEpoch)) {
+            // Discard only the exact stale record at the same state, never a successor.
+            if (await claim.confirm() && await claimDeferredContinuationIfUnchanged(redisClient, prId, pending.raw, expectedState)) return { kind: 'contended' };
+            continue;
+        }
         const saved = await claim.saveRetry({
             owner, repo, pr,
             workEpoch: await getUltrafixAutomaticWorkEpoch(redisClient, owner, repo, pr),
@@ -66,7 +80,7 @@ export async function claimDeferredStep(prId: UltrafixPrId, ctx: DeferredClaimCo
             ...(snapshot ? { claimedStep: { deferred: pending.deferred, stateDigest: digestUltrafixState(snapshot.raw) } } : {}),
         });
         if (!saved) return { kind: 'claim_lost' };
-        if (await claimDeferredContinuationIfUnchanged(redisClient, prId, pending.raw)) {
+        if (await claimDeferredContinuationIfUnchanged(redisClient, prId, pending.raw, expectedState)) {
             return { kind: 'claimed', deferred: pending.deferred };
         }
     }
@@ -87,7 +101,8 @@ export async function restoreInterruptedClaim(prId: UltrafixPrId, ctx: DeferredC
     const step = (await loadRearmRetry(redisClient, owner, repo, pr))?.claimedStep;
     if (!step) return false;
     const snapshot = await loadStateSnapshot(redisClient, owner, repo, pr);
-    if (!snapshot || digestUltrafixState(snapshot.raw) !== step.stateDigest) {
+    if (!snapshot || digestUltrafixState(snapshot.raw) !== step.stateDigest
+        || !isCurrentDeferredStep(snapshot.state, step.deferred, await getUltrafixAutomaticWorkEpoch(redisClient, owner, repo, pr))) {
         correlatedLogger.info({ pr, nextAction: step.deferred.nextAction }, 'Ultrafix deferred resume: interrupted step no longer matches the loop, not restoring it');
         return false;
     }
@@ -124,5 +139,5 @@ export async function findPendingClaimedStep(
     const workEpoch = step.deferred.workEpoch ?? step.deferred.ultrafixMeta?.workEpoch ?? 0;
     if (await getUltrafixAutomaticWorkEpoch(redisClient, owner, repo, pr) !== workEpoch) return null;
     const snapshot = await loadStateSnapshot(redisClient, owner, repo, pr);
-    return snapshot && digestUltrafixState(snapshot.raw) === step.stateDigest ? step : null;
+    return snapshot && digestUltrafixState(snapshot.raw) === step.stateDigest && isCurrentDeferredStep(snapshot.state, step.deferred, workEpoch) ? step : null;
 }

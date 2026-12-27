@@ -26,8 +26,9 @@ import { enqueueNextStep, evaluateReadiness } from './ultrafixLoopContinuationHe
 import { applyUltrafixCiDeferral } from './ultrafixCiWait.js';
 import { rearmStrandedUltrafixLoop } from './ultrafixStrandedLoopRearm.js';
 import { restoreDeferredContinuationIfUnchanged } from './ultrafixAutomaticWorkEpoch.js';
+import { claimedDeferredIsCurrent } from './ultrafixDeferredContinuationStore.js';
 import { getCheckRunDeps } from './ultrafixCheckRunDeps.js';
-import { claimDeferredStep, findPendingClaimedStep, restoreInterruptedClaim } from './ultrafixDeferredClaim.js';
+import { claimDeferredStep, findPendingClaimedStep, isCurrentDeferredStep, restoreInterruptedClaim } from './ultrafixDeferredClaim.js';
 import {
     acquireUltrafixResumeSweepLease,
     indexUltrafixResumeCandidate,
@@ -310,7 +311,7 @@ async function resumeClaimedContinuation(
     const snapshot = await loadStateSnapshot(redisClient, owner, repo, pr);
     let result: ContinuationResult;
     try {
-        result = await resumeClaimedDeferredStep(prId, claimed, { redisClient, correlatedLogger, claim, state: snapshot?.state ?? null });
+        result = await resumeClaimedDeferredStep(prId, claimed, { redisClient, correlatedLogger, claim, snapshot });
     } catch (err) {
         await restoreClaimedDeferred(prId, claimed, snapshot, { redisClient, correlatedLogger });
         throw err;
@@ -337,7 +338,7 @@ async function restoreClaimedDeferred(
     snapshot: UltrafixStateSnapshot | null,
     ctx: { redisClient: Redis; correlatedLogger: Logger },
 ): Promise<void> {
-    if (!snapshot) return;
+    if (!snapshot || !isCurrentDeferredStep(snapshot.state, deferred, deferred.workEpoch ?? 0)) return;
     try {
         const restored = await restoreDeferredContinuationIfUnchanged(
             ctx.redisClient,
@@ -376,18 +377,41 @@ function buildDeferredUltrafixMeta(
     };
 }
 
+async function resaveClaimedDeferred(
+    params: UltrafixContinuationParams, deferred: UltrafixDeferredContinuation,
+    readiness: Awaited<ReturnType<typeof evaluateReadiness>>, { state, claim }: { state: UltrafixLoopState; claim: ResumeClaim },
+): Promise<ContinuationResult> {
+    const { redisClient } = params;
+    const { workEpoch } = deferred;
+    // Not ready yet — re-save so a future check_run can try again
+    if (!await claim.confirm()) return { continued: false, reason: RESUME_CLAIM_LOST_REASON };
+    const saved = await saveDeferredContinuation(redisClient, deferred);
+    if (!saved) return { continued: false, reason: 'deferred_cancelled' };
+    if (!await claim.confirm()) return { continued: false, reason: RESUME_CLAIM_LOST_REASON };
+    const ci = await applyUltrafixCiDeferral(params, readiness, state);
+    return ci.terminal ?? {
+        continued: false,
+        reason: `still_deferred: ${readiness.reasons.join(', ')}`,
+        deferred: true, workEpoch: workEpoch ?? 0, ...ci.extra,
+    };
+}
+
 async function resumeClaimedDeferredStep(
     prId: { owner: string; repo: string; pr: number },
     deferred: UltrafixDeferredContinuation,
-    ctx: { redisClient: Redis; correlatedLogger: Logger; claim: ResumeClaim; state: UltrafixLoopState | null },
+    ctx: { redisClient: Redis; correlatedLogger: Logger; claim: ResumeClaim; snapshot: UltrafixStateSnapshot | null },
 ): Promise<ContinuationResult> {
     const { owner, repo, pr } = prId;
-    const { redisClient, correlatedLogger, claim, state } = ctx;
+    const { redisClient, correlatedLogger, claim, snapshot } = ctx;
     const { workEpoch } = deferred;
+    const state = snapshot?.state;
     if (!state || !state.active) {
         return { continued: false, reason: 'no_active_loop' };
     }
 
+    if (!isCurrentDeferredStep(state, deferred, workEpoch ?? 0)) return { continued: false, reason: 'deferred_cancelled' };
+    const stillCurrent = state.autoOpenStartup && snapshot
+        ? () => claimedDeferredIsCurrent(redisClient, prId, { workEpoch: workEpoch ?? 0, rawState: snapshot.raw }) : undefined;
     const correlationId = generateCorrelationId();
     const ultrafixMeta = buildDeferredUltrafixMeta(deferred, state, workEpoch);
     const params: UltrafixContinuationParams = {
@@ -400,6 +424,7 @@ async function resumeClaimedDeferredStep(
         redisClient,
         correlatedLogger,
         correlationId,
+        ...(stillCurrent && { beforeDeferredAutoOpenAdd: stillCurrent }),
     };
 
     const readiness = await evaluateReadiness(params, deferred.nextAction, getCheckRunDeps());
@@ -408,19 +433,8 @@ async function resumeClaimedDeferredStep(
         'Ultrafix deferred resume: readiness re-check',
     );
 
-    if (!readiness.ready) {
-        // Not ready yet — re-save so a future check_run can try again
-        if (!await claim.confirm()) return { continued: false, reason: RESUME_CLAIM_LOST_REASON };
-        const saved = await saveDeferredContinuation(redisClient, deferred);
-        if (!saved) return { continued: false, reason: 'deferred_cancelled' };
-        if (!await claim.confirm()) return { continued: false, reason: RESUME_CLAIM_LOST_REASON };
-        const ci = await applyUltrafixCiDeferral(params, readiness, state);
-        return ci.terminal ?? {
-            continued: false,
-            reason: `still_deferred: ${readiness.reasons.join(', ')}`,
-            deferred: true, workEpoch: workEpoch ?? 0, ...ci.extra,
-        };
-    }
+    if (stillCurrent && !await stillCurrent()) return { continued: false, reason: 'deferred_cancelled' };
+    if (!readiness.ready) return resaveClaimedDeferred(params, deferred, readiness, { state, claim });
 
     if (!await isUltrafixAutomaticWorkCurrent(redisClient, { owner, repo, pr }, workEpoch)) {
         return { continued: false, reason: 'deferred_cancelled' };

@@ -1866,6 +1866,73 @@ describe('Ultrafix steps refused at admission for disk pressure', () => {
         assert.equal(state?.active, true);
     });
 
+    test('the exhausted automatic recovery clone cannot mutate a consumed step or post a stale disk or generic failure notice', async () => {
+        const redis = createRedis(), pr = 176;
+        const { state } = await startLoop(redis as never, { owner: OWNER, repo: REPO, pr, goal: 8 }, false);
+        const stepId = (action: 'review' | 'fix') => getUltrafixStepJobId(OWNER, REPO, pr, { action, workEpoch: state.workEpoch, stepNumber: 1 });
+        const initial = stepId('review');
+        const startup = { receipt: { repository: `${OWNER}/${REPO}`, repositoryId: 21, pr, prId: 476, head: 'a'.repeat(40), headRef: 'feature', baseRef: 'main', base: 'b'.repeat(40), source: 'webhook' as const, actor: 'fixture', action: 'opened' as const, deliveryId: 'original' }, jobId: initial, phase: 'admitted' as const, deadline: Date.now() + 1000 };
+        await saveState(redis as never, { ...state, autoOpenStartup: startup, reviewCount: 1, lastAction: 'review' });
+        const before = await loadState(redis as never, OWNER, REPO, pr);
+        const stale = { repoOwner: OWNER, repoName: REPO, pullRequestNumber: pr, commandMode: 'review', ultrafixMeta: { workEpoch: state.workEpoch, autoOpenReceiptId: initial, autoOpenStepId: initial } };
+        const post = mock.fn(async () => 99);
+        assert.equal(await recordFailedUltrafixStep(redis as never, stale), false);
+        assert.deepEqual(await handleExhaustedUltrafixStep(redis as never, stale, diskPressureError(), { correlatedLogger: logger as never, post }), { reportedOnPullRequest: true });
+        assert.deepEqual(await handleExhaustedUltrafixStep(redis as never, stale, new Error('ordinary failure'), { correlatedLogger: logger as never, post }), { reportedOnPullRequest: true });
+        assert.equal(post.mock.callCount(), 0);
+        assert.deepEqual(await loadState(redis as never, OWNER, REPO, pr), before);
+        assert.equal(await loadRearmRetry(redis as never, OWNER, REPO, pr), null);
+        const next = { ...stale, commandMode: 'fix', ultrafixMeta: { ...stale.ultrafixMeta, autoOpenStepId: stepId('fix') } };
+        assert.equal(await recordFailedUltrafixStep(redis as never, next), true);
+        assert.equal((await loadRearmRetry(redis as never, OWNER, REPO, pr))?.reason, 'step_job_failed');
+        assert.deepEqual(await handleExhaustedUltrafixStep(redis as never, next, diskPressureError(), { correlatedLogger: logger as never, post }), { reportedOnPullRequest: true });
+        assert.equal(post.mock.callCount(), 1, 'a current step still gets its ordinary disk warning');
+        const progressed = await loadState(redis as never, OWNER, REPO, pr); assert.ok(progressed);
+        await saveState(redis as never, { ...progressed, autoOpenStartup: undefined });
+        const manual = await loadState(redis as never, OWNER, REPO, pr);
+        assert.equal(await recordFailedUltrafixStep(redis as never, next), false, 'a marked clone cannot mutate a manual replacement');
+        assert.deepEqual(await loadState(redis as never, OWNER, REPO, pr), manual);
+    });
+
+    test('automatic CI timeout cannot stop a successor when the waiting review advances before the exact commit', async () => {
+        const { stopUltrafixLoopForCiTimeout } = await import('../src/jobs/ultrafixCiWait.js');
+        const redis = createRedis(), pr = 179, id = { owner: OWNER, repo: REPO, pr };
+        const { state } = await startLoop(redis as never, { ...id, goal: 8 }, false);
+        const stepId = (action: 'review' | 'fix') => getUltrafixStepJobId(OWNER, REPO, pr, { action, workEpoch: state.workEpoch, stepNumber: 1 });
+        const initial = stepId('review');
+        const startup = { receipt: { repository: `${OWNER}/${REPO}`, repositoryId: 21, pr, prId: 479, head: 'a'.repeat(40), headRef: 'feature', baseRef: 'main', base: 'b'.repeat(40), source: 'webhook' as const, actor: 'fixture', action: 'opened' as const, deliveryId: 'original' }, jobId: initial, phase: 'admitted' as const, deadline: Date.now() + 1000 };
+        const before = { ...state, autoOpenStartup: startup };
+        await saveState(redis as never, before);
+        const meta = { mode: 'ultrafix' as const, instructions: '', workEpoch: state.workEpoch, autoOpenReceiptId: initial, autoOpenStepId: initial };
+        const awaiting = { ...id, nextAction: 'review' as const, savedAt: new Date().toISOString(), reason: 'ci', workEpoch: state.workEpoch, ultrafixMeta: meta };
+        assert.equal(await saveDeferredContinuation(redis as never, awaiting), true);
+        const advanced = { ...before, reviewCount: 1, lastAction: 'review' as const };
+        const successor = { ...awaiting, nextAction: 'fix' as const, ultrafixMeta: { ...meta, autoOpenStepId: stepId('fix') } };
+        const originalEval = redis.eval.bind(redis); let raced = false;
+        redis.eval = async (script, keys, ...args) => {
+            if (!raced && script.includes('-- complete loop at exact deferred state')) {
+                raced = true;
+                await saveState(redis as never, advanced);
+                await redis.del(`ultrafix:deferred:${OWNER}:${REPO}:${pr}`);
+                assert.equal(await saveDeferredContinuation(redis as never, successor), true);
+            }
+            return originalEval(script, keys, ...args);
+        };
+        const input = { redis: redis as never, ...id, workEpoch: state.workEpoch, autoOpenMeta: meta, waitedMs: 10000, blockingChecks: ['CI'], correlatedLogger: logger as never };
+        assert.equal(await stopUltrafixLoopForCiTimeout(input), false);
+        assert.ok(raced);
+        assert.equal((await loadState(redis as never, OWNER, REPO, pr))?.active, true);
+        assert.deepEqual(await loadDeferredContinuation(redis as never, OWNER, REPO, pr), successor);
+        assert.equal(await stopUltrafixLoopForCiTimeout(input), false, 'the stale timeout later finds no matching deferred review');
+        assert.equal(postedBodies().filter(body => body.includes('CI did not settle')).length, 0);
+        await redis.del(`ultrafix:deferred:${OWNER}:${REPO}:${pr}`);
+        await saveState(redis as never, before);
+        assert.equal(await saveDeferredContinuation(redis as never, awaiting), true);
+        assert.equal(await stopUltrafixLoopForCiTimeout(input), true, 'the exact current wait can still terminate');
+        assert.equal((await loadState(redis as never, OWNER, REPO, pr))?.active, false);
+        assert.equal(await loadDeferredContinuation(redis as never, OWNER, REPO, pr), null);
+    });
+
     test('a refusal of a job that is not a current Ultrafix step is left to the ordinary refusal comment', async () => {
         const redis = await strandLoopAfterCiFailure(172);
         await checksTurnGreen(redis, 172);

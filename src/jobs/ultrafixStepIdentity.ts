@@ -27,10 +27,12 @@ export function getUltrafixStepJobId(
 
 /**
  * Ordinal of the next step for `action` (completed steps of that action + 1).
- * A validation is numbered after the fix it precedes, so each cycle has its own.
+ * Automatic validation belongs to its completed review, including when every
+ * finding was declined and no fix ran. Preserve legacy manual queue IDs.
  */
 export function getNextStepNumber(state: UltrafixLoopState, action: UltrafixAction): number {
     const { reviewCount, fixCount } = getActionCounts(state);
+    if (action === 'validate' && state.autoOpenStartup) return reviewCount;
     return (action === 'review' ? reviewCount : fixCount) + 1;
 }
 
@@ -47,10 +49,27 @@ export function matchesAutoOpenStep(state: UltrafixLoopState, action: unknown, m
     if (!startup || !meta || meta.autoOpenReceiptId !== startup.jobId || meta.workEpoch !== state.workEpoch) return false;
     if (action !== 'review' && action !== 'fix' && action !== 'validate') return false;
     if (state.reviewCount === 0 && action !== 'review') return false;
-    if (action === 'validate' && state.lastAction === 'validate') return false;
+    if (action === 'validate' && state.lastAction !== 'review') return false;
     return meta.autoOpenStepId === getUltrafixStepJobId(state.owner, state.repo, state.pr, {
         action, workEpoch: state.workEpoch, stepNumber: getNextStepNumber(state, action),
     });
+}
+
+/** Legacy/manual commands do not carry startup lineage; an automatic-owned
+ * callback must instead prove that its admitted logical step remains current. */
+export function hasAutoOpenLineage(meta: AutoOpenStepMeta | null | undefined): boolean {
+    return Boolean(meta?.autoOpenReceiptId || meta?.autoOpenStepId);
+}
+
+export function permitsAutoOpenStep(state: UltrafixLoopState, action: unknown, meta: AutoOpenStepMeta | null | undefined): boolean {
+    if (!state.autoOpenStartup) return !hasAutoOpenLineage(meta);
+    return state.autoOpenStartup.phase === 'admitted' && matchesAutoOpenStep(state, action, meta ?? undefined);
+}
+
+/** Freeze a deferred action's own identity, never the action that completed before it. */
+export function metaForDeferredStep(state: UltrafixLoopState, action: UltrafixAction, meta: UltrafixCommandMeta | undefined): UltrafixCommandMeta | undefined {
+    if (!state.autoOpenStartup || !meta) return meta;
+    return { ...meta, autoOpenReceiptId: state.autoOpenStartup.jobId, autoOpenStepId: getUltrafixStepJobId(state.owner, state.repo, state.pr, { action, workEpoch: state.workEpoch, stepNumber: getNextStepNumber(state, action) }) };
 }
 
 /** Attach logical identity without modifying ordinary manual command metadata. */

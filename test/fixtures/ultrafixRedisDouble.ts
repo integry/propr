@@ -105,6 +105,23 @@ const HANDLERS: Array<[marker: string, handler: ScriptHandler]> = [
         store.delete(retryKey);
         return 1;
     }],
+    ['-- complete loop at exact deferred state', (store, args) => {
+        const [epochKey, stateKey, deferredKey, expectedEpoch, expectedState, expectedDeferred, value] = args;
+        if (epochOf(store, epochKey) !== expectedEpoch || store.get(stateKey) !== expectedState || store.get(deferredKey) !== expectedDeferred) return 0;
+        store.set(stateKey, value); store.delete(deferredKey); return 1;
+    }],
+    ['-- check claimed deferred state', (store, args) => {
+        const [epochKey, stateKey, deferredKey, expectedEpoch, expectedState] = args;
+        return epochOf(store, epochKey) === expectedEpoch && store.get(stateKey) === expectedState && !store.has(deferredKey) ? 1 : 0;
+    }],
+    ['-- claim deferred at exact state', (store, args) => {
+        const [epochKey, stateKey, deferredKey, expectedEpoch, expectedState, expectedDeferred] = args;
+        if (epochOf(store, epochKey) !== expectedEpoch) return 0;
+        if ((store.get(stateKey) ?? '') !== expectedState) return 0;
+        if (store.get(deferredKey) !== expectedDeferred) return 0;
+        store.delete(deferredKey);
+        return 1;
+    }],
     ['-- restore deferred if loop unchanged', (store, args) => {
         const [epochKey, stateKey, deferredKey, expectedEpoch, expectedState, value] = args;
         if (epochOf(store, epochKey) !== expectedEpoch) return 0;

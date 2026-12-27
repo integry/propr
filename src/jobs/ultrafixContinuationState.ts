@@ -1,6 +1,6 @@
 import { isUltrafixAutomaticWorkCurrent, loadState, type UltrafixLoopState } from './ultrafixOrchestrationService.js';
 import type { ContinuationResult, UltrafixContinuationParams } from './ultrafixLoopContinuation.js';
-import { matchesAutoOpenStep } from './ultrafixStepIdentity.js';
+import { permitsAutoOpenStep } from './ultrafixStepIdentity.js';
 
 /** Validate both the current epoch and the unconsumed logical step before recording a completion. */
 export async function loadCurrentContinuationState(
@@ -30,7 +30,7 @@ export async function loadCurrentContinuationState(
         } };
     }
 
-    if (state.autoOpenStartup && (state.autoOpenStartup.phase !== 'admitted' || !matchesAutoOpenStep(state, completedAction, params.ultrafixMeta))) {
+    if (!permitsAutoOpenStep(state, completedAction, params.ultrafixMeta)) {
         return { result: { continued: false, reason: 'ultrafix_superseded', outcome: 'stopped' } };
     }
 

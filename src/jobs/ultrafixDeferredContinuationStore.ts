@@ -1,10 +1,12 @@
 import type { Redis } from 'ioredis';
 import type { UltrafixCommandMeta } from '@propr/core';
-import type { UltrafixAction } from './ultrafixOrchestrationService.js';
+import { getUltrafixStateKey, type UltrafixAction, type UltrafixLoopState } from './ultrafixOrchestrationService.js';
+import { hasAutoOpenLineage, permitsAutoOpenStep } from './ultrafixStepIdentity.js';
 import {
     getUltrafixAutomaticWorkEpochKey,
     getUltrafixDeferredKey,
     saveDeferredContinuationIfCurrent,
+    restoreDeferredContinuationIfUnchanged,
     ULTRAFIX_DEFERRED_KEY_PREFIX,
 } from './ultrafixAutomaticWorkEpoch.js';
 import {
@@ -34,7 +36,15 @@ export async function saveDeferredContinuation(
 ): Promise<boolean> {
     const expectedEpoch = deferred.workEpoch ?? deferred.ultrafixMeta?.workEpoch ?? 0;
     const identity = { owner: deferred.owner, repo: deferred.repo, pr: deferred.pr };
-    const saved = await saveDeferredContinuationIfCurrent(redis, identity, expectedEpoch, JSON.stringify(deferred));
+    const raw = await redis.get(getUltrafixStateKey(identity.owner, identity.repo, identity.pr));
+    const state = raw ? JSON.parse(raw) as UltrafixLoopState : null;
+    const automatic = Boolean(state?.autoOpenStartup || hasAutoOpenLineage(deferred.ultrafixMeta));
+    // In the automatic lineage the exact logical step and state snapshot are
+    // admission authority. Re-saving an old record may not replace its successor.
+    if (automatic && (!state?.active || !permitsAutoOpenStep(state, deferred.nextAction, deferred.ultrafixMeta))) return false;
+    const saved = automatic
+        ? await restoreDeferredContinuationIfUnchanged(redis, identity, { workEpoch: expectedEpoch, rawState: raw! }, JSON.stringify(deferred))
+        : await saveDeferredContinuationIfCurrent(redis, identity, expectedEpoch, JSON.stringify(deferred));
     if (saved) await indexUltrafixResumeCandidate(redis, identity);
     return saved;
 }
@@ -62,6 +72,47 @@ export async function claimDeferredContinuation(
 // Compare-and-delete; the same shape as the resume-claim release script.
 const DELETE_IF_EQUALS_SCRIPT = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end";
 
+const CLAIM_DEFERRED_WITH_STATE_SCRIPT = `
+-- claim deferred at exact state
+if (redis.call('GET', KEYS[1]) or '0') ~= ARGV[1] then return 0 end
+if (redis.call('GET', KEYS[2]) or '') ~= ARGV[2] then return 0 end
+if redis.call('GET', KEYS[3]) ~= ARGV[3] then return 0 end
+return redis.call('DEL', KEYS[3])
+`;
+
+const DEFERRED_RESUME_CURRENT_SCRIPT = `
+-- check claimed deferred state
+if (redis.call('GET', KEYS[1]) or '0') ~= ARGV[1] then return 0 end
+if redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end
+return redis.call('EXISTS', KEYS[3]) == 0 and 1 or 0
+`;
+
+/** Confirm a claimed automatic step without changing the state or its successor. */
+export async function claimedDeferredIsCurrent(redis: Redis, identity: { owner: string; repo: string; pr: number }, expected: { workEpoch: number; rawState: string }): Promise<boolean> {
+    return Number(await redis.eval(DEFERRED_RESUME_CURRENT_SCRIPT, 3,
+        getUltrafixAutomaticWorkEpochKey(identity.owner, identity.repo, identity.pr),
+        getUltrafixStateKey(identity.owner, identity.repo, identity.pr),
+        getUltrafixDeferredKey(identity.owner, identity.repo, identity.pr),
+        String(expected.workEpoch), expected.rawState)) === 1;
+}
+
+const COMPLETE_DEFERRED_AT_STATE_SCRIPT = `
+-- complete loop at exact deferred state
+if (redis.call('GET', KEYS[1]) or '0') ~= ARGV[1] then return 0 end
+if redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end
+if redis.call('GET', KEYS[3]) ~= ARGV[3] then return 0 end
+redis.call('SET', KEYS[2], ARGV[4])
+redis.call('DEL', KEYS[3])
+return 1
+`;
+
+/** Complete a timed-out automatic review and remove only its own exact deferral. */
+export async function completeDeferredAtState(redis: Redis, identity: { owner: string; repo: string; pr: number }, expected: { workEpoch: number; rawState: string; rawDeferred: string }, next: UltrafixLoopState): Promise<boolean> {
+    return Number(await redis.eval(COMPLETE_DEFERRED_AT_STATE_SCRIPT, 3,
+        getUltrafixAutomaticWorkEpochKey(identity.owner, identity.repo, identity.pr), getUltrafixStateKey(identity.owner, identity.repo, identity.pr),
+        getUltrafixDeferredKey(identity.owner, identity.repo, identity.pr), String(expected.workEpoch), expected.rawState, expected.rawDeferred, JSON.stringify(next))) === 1;
+}
+
 /** The deferred record together with the exact serialized value it was parsed from. */
 export interface UltrafixDeferredSnapshot {
     raw: string;
@@ -87,7 +138,13 @@ export async function claimDeferredContinuationIfUnchanged(
     redis: Redis,
     identity: { owner: string; repo: string; pr: number },
     expectedRaw: string,
+    expectedState?: { workEpoch: number; rawState: string },
 ): Promise<boolean> {
+    if (expectedState) return Number(await redis.eval(CLAIM_DEFERRED_WITH_STATE_SCRIPT, 3,
+        getUltrafixAutomaticWorkEpochKey(identity.owner, identity.repo, identity.pr),
+        getUltrafixStateKey(identity.owner, identity.repo, identity.pr),
+        getUltrafixDeferredKey(identity.owner, identity.repo, identity.pr),
+        String(expectedState.workEpoch), expectedState.rawState, expectedRaw)) === 1;
     const claimed = await redis.eval(
         DELETE_IF_EQUALS_SCRIPT,
         1,

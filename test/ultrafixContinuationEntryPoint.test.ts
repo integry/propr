@@ -912,6 +912,52 @@ describe('Ultrafix continuation entry point', () => {
         }
     });
 
+    test('automatic all-declined validation followed by a new review has a distinct durable queue identity and rejects the old callback', async () => {
+        const redis = createUltrafixRedis();
+        const pr = 175, workEpoch = 1;
+        const id = { owner: 'acme', repo: 'web', pr };
+        await redis.set('ultrafix:automatic-work-epoch:acme:web:175', String(workEpoch));
+        const stepId = (action: 'review' | 'validate' | 'fix', stepNumber: number) => getUltrafixStepJobId('acme', 'web', pr, { action, workEpoch, stepNumber });
+        const originalJobId = stepId('review', 1);
+        await saveState(redis as never, { ...createDefaultState({ ...id, workEpoch, goal: 9, validation: 'static' }),
+            autoOpenStartup: { receipt: { repository: 'acme/web', repositoryId: 21, pr, prId: 475, head: 'a'.repeat(40), headRef: 'feature', baseRef: 'main', base: 'b'.repeat(40), source: 'webhook', actor: 'fixture', action: 'opened', deliveryId: 'original' }, jobId: originalJobId, phase: 'admitted', deadline: Date.now() + 1000 } });
+        const initialMeta = { mode: 'ultrafix' as const, goal: 9, instructions: '', workEpoch, autoOpenReceiptId: originalJobId, autoOpenStepId: originalJobId };
+        const complete = (completedAction: 'review' | 'validate', ultrafixMeta: typeof initialMeta, result?: { remaining: number; declined: number }, commentId?: number) => continueUltrafixLoop({
+            owner: 'acme', repo: 'web', pullRequestNumber: pr, completedAction, ultrafixMeta,
+            redisClient: redis as never, correlatedLogger: logger as never, correlationId: 'automatic-cycle',
+            ...(result && { validationResult: result }),
+            ...(completedAction === 'review' && { currentReviewCommentIds: [commentId!], currentReviewResultCount: 1 }),
+            ...(completedAction === 'validate' && result?.remaining === 0 && { declinedFindings: [{ findingId: 'F1', commentId: commentId!, reason: 'not_reproduced', explanation: 'not reproduced' }] }),
+        });
+        const queued = () => {
+            const [, data, options] = mockQueueAdd.mock.calls.at(-1)!.arguments as unknown as [string, { ultrafixMeta: typeof initialMeta }, { jobId: string }];
+            assert.equal(data.ultrafixMeta.autoOpenStepId, options.jobId);
+            return data.ultrafixMeta;
+        };
+        mockGetPendingReviewState.mock.mockImplementation(async () => reviewWithEvidence(17501, ['static trace: first']));
+        assert.equal((await complete('review', initialMeta, undefined, 17501)).nextAction, 'validate');
+        const firstValidation = queued(); assert.equal(firstValidation.autoOpenStepId, stepId('validate', 1));
+        mockAreAllChecksPassing.mock.mockImplementation(async () => true);
+        mockGetCheckRunsStatus.mock.mockImplementation(async () => ({ count: 1, allPassing: true, anyPending: false, anyFailed: false }));
+        try {
+            assert.equal((await complete('validate', firstValidation, { remaining: 0, declined: 1 }, 17501)).nextAction, 'review');
+            const secondReview = queued(); assert.equal(secondReview.autoOpenStepId, stepId('review', 2));
+            mockGetPendingReviewState.mock.mockImplementation(async () => reviewWithEvidence(17502, ['static trace: second']));
+            assert.equal((await complete('review', secondReview, undefined, 17502)).nextAction, 'validate');
+            const secondValidation = queued(); assert.equal(secondValidation.autoOpenStepId, stepId('validate', 2));
+            const before = await loadState(redis as never, 'acme', 'web', pr);
+            assert.equal(before?.fixCount, 0); assert.equal(before?.reviewCount, 2);
+            assert.equal((await complete('validate', firstValidation, { remaining: 0, declined: 1 }, 17501)).reason, 'ultrafix_superseded');
+            assert.deepEqual(await loadState(redis as never, 'acme', 'web', pr), before);
+            assert.equal((await complete('validate', secondValidation, { remaining: 1, declined: 0 }, 17502)).nextAction, 'fix');
+            assert.equal(queued().autoOpenStepId, stepId('fix', 1));
+            assert.deepEqual(queuedModes(), ['validate', 'review', 'validate', 'fix']);
+        } finally {
+            mockAreAllChecksPassing.mock.mockImplementation(async () => false);
+            mockGetCheckRunsStatus.mock.mockImplementation(async () => ({ count: 1, allPassing: false, anyPending: false, anyFailed: true }));
+        }
+    });
+
     test('a failed validation run continues with the fix on all selected findings', async () => {
         const redis = createMockRedis();
         await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 76, goal: 9, validation: 'static' }, false);
@@ -1124,7 +1170,7 @@ describe('stranded Ultrafix loop re-arming', () => {
         const originalJobId = getUltrafixStepJobId('acme', 'web', 105, { action: 'review', workEpoch: 1, stepNumber: 1 });
         await saveState(redis as never, { ...createDefaultState({ ...id, workEpoch: 1 }), lastAction: 'review', reviewCount: 0, fixCount: 0, cycleCount: 0,
             autoOpenStartup: { receipt: { repository: 'acme/web', repositoryId: 21, pr: 105, prId: 405, head: 'a'.repeat(40), headRef: 'feature', baseRef: 'main', base: 'b'.repeat(40), source: 'webhook', actor: 'fixture', action: 'opened', deliveryId: 'original' }, jobId: originalJobId, phase: 'admitted', deadline: Date.now() + 1000 } });
-        await saveDeferredContinuation(redis as never, { ...id, nextAction: 'review', savedAt: new Date().toISOString(), reason: 'checks_not_passing', workEpoch: 1 });
+        await saveDeferredContinuation(redis as never, { ...id, nextAction: 'review', savedAt: new Date().toISOString(), reason: 'checks_not_passing', workEpoch: 1, ultrafixMeta: { mode: 'ultrafix', instructions: '', workEpoch: 1, autoOpenReceiptId: originalJobId, autoOpenStepId: originalJobId } });
         await invalidateUltrafixAutomaticWork(redis as never, 'acme', 'web', 105);
         const result = await resumeDeferredContinuation(id, redis as never, logger as never);
         assert.equal(result.reason, 'stranded_loop_rearmed');
@@ -1140,6 +1186,39 @@ describe('stranded Ultrafix loop re-arming', () => {
         assert.equal(consumed.reason, 'ultrafix_superseded');
         assert.equal((await loadState(redis as never, 'acme', 'web', 105))?.reviewCount, 1);
         assert.equal(mockQueueAdd.mock.callCount(), 1);
+    });
+
+    for (const passing of [false, true]) test(`claimed automatic review cannot overwrite or enqueue beyond its successor while readiness is pending (${passing ? 'green' : 'red'} checks)`, async () => {
+        const redis = createRearmRedis(), pr = passing ? 177 : 178, workEpoch = 1;
+        const id = { owner: 'acme', repo: 'web', pr };
+        await redis.set(`ultrafix:automatic-work-epoch:acme:web:${pr}`, String(workEpoch));
+        const stepId = (action: 'review' | 'fix') => getUltrafixStepJobId('acme', 'web', pr, { action, workEpoch, stepNumber: 1 });
+        const initial = stepId('review');
+        const state = { ...createDefaultState({ ...id, workEpoch }), autoOpenStartup: { receipt: { repository: 'acme/web', repositoryId: 21, pr, prId: 477, head: 'a'.repeat(40), headRef: 'feature', baseRef: 'main', base: 'b'.repeat(40), source: 'webhook' as const, actor: 'fixture', action: 'opened' as const, deliveryId: 'original' }, jobId: initial, phase: 'admitted' as const, deadline: Date.now() + 1000 } };
+        await saveState(redis as never, state);
+        const meta = { mode: 'ultrafix' as const, instructions: '', workEpoch, autoOpenReceiptId: initial, autoOpenStepId: initial };
+        const old = { ...id, nextAction: 'review' as const, savedAt: new Date().toISOString(), reason: 'checks', workEpoch, ultrafixMeta: meta };
+        assert.equal(await saveDeferredContinuation(redis as never, old), true);
+        let entered!: () => void, release!: () => void;
+        const reached = new Promise<void>(resolve => { entered = resolve; });
+        const gate = new Promise<void>(resolve => { release = resolve; });
+        mockGetCheckRunsStatus.mock.mockImplementation(async () => { entered(); await gate; return { count: 1, allPassing: passing, anyPending: !passing, anyFailed: false }; });
+        const resumed = resumeDeferredContinuation(id, redis as never, logger as never);
+        await reached;
+        const advanced = { ...state, reviewCount: 1, lastAction: 'review' as const };
+        await saveState(redis as never, advanced);
+        const successor = { ...old, nextAction: 'fix' as const, ultrafixMeta: { ...meta, autoOpenStepId: stepId('fix') } };
+        assert.equal(await saveDeferredContinuation(redis as never, successor), true);
+        release();
+        assert.equal((await resumed).reason, 'deferred_cancelled');
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+        assert.deepEqual(await loadDeferredContinuation(redis as never, id.owner, id.repo, pr), successor);
+        assert.equal(await saveDeferredContinuation(redis as never, old), false, 'the stale review cannot be restored directly');
+        const continued = await resumeDeferredContinuation(id, redis as never, logger as never);
+        assert.equal(continued.nextAction, 'fix');
+        const [, data, options] = mockQueueAdd.mock.calls[0].arguments as unknown as [string, any, any];
+        assert.equal(data.ultrafixMeta.autoOpenStepId, stepId('fix'));
+        assert.equal(options.jobId, stepId('fix'));
     });
 
     test('green checks re-arm a loop whose deferred continuation was cleared', async () => {

@@ -1,4 +1,5 @@
 import { loadCurrentContinuationState } from './ultrafixContinuationState.js';
+import { hasAutoOpenLineage, metaForDeferredStep } from './ultrafixStepIdentity.js';
 import { withTerminalReviewer } from './ultrafixFinalReview.js';
 /**
  * Ultrafix Loop Continuation
@@ -56,6 +57,8 @@ import {
 export interface UltrafixContinuationParams {
     /** Internal first automatic-open admission proof, rechecked immediately before queue insertion. */
     beforeInitialAutoOpenAdd?: () => Promise<void>;
+    /** A claimed automatic deferral may enqueue only while the exact state remains current. */
+    beforeDeferredAutoOpenAdd?: () => Promise<boolean>;
     owner: string;
     repo: string;
     pullRequestNumber: number;
@@ -139,6 +142,7 @@ async function deferNextAction(
 ): Promise<ContinuationResult> {
     const { params, nextAction, readiness, readiness: { reasons }, latestScore, state, state: { cycleCount } } = input;
     const { owner, repo, pullRequestNumber, redisClient, correlatedLogger } = params;
+    const deferredMeta = metaForDeferredStep(state, nextAction, params.ultrafixMeta);
     const saved = await saveDeferredContinuation(redisClient, {
         owner,
         repo,
@@ -147,7 +151,7 @@ async function deferNextAction(
         savedAt: new Date().toISOString(),
         reason: reasons.join(', '),
         ...(params.userId ? { userId: params.userId } : {}),
-        ultrafixMeta: params.ultrafixMeta,
+        ultrafixMeta: deferredMeta,
         workEpoch: params.ultrafixMeta?.workEpoch,
     });
     if (!saved) return { continued: false, reason: 'ultrafix_superseded' };
@@ -155,7 +159,7 @@ async function deferNextAction(
         { pullRequestNumber, nextAction, blockingReasons: reasons },
         'Ultrafix loop: deferred continuation — waiting for readiness',
     );
-    const ci = await applyUltrafixCiDeferral(params, readiness, { ...state, lastScore: latestScore });
+    const ci = await applyUltrafixCiDeferral({ ...params, ultrafixMeta: deferredMeta }, readiness, { ...state, lastScore: latestScore });
     return ci.terminal ?? {
         continued: false, deferred: true,
         reason: `deferred: ${reasons.join(', ')}`,
@@ -361,13 +365,14 @@ export async function continueUltrafixLoop(
 
     // 2. Record the completed action
     let updatedState = await recordAction(redisClient, {
-        owner, repo, pr: pullRequestNumber, action: completedAction, workEpoch, publishedFixCommit: params.publishedFixCommit,
+        owner, repo, pr: pullRequestNumber, action: completedAction, workEpoch, stepMeta: params.ultrafixMeta, publishedFixCommit: params.publishedFixCommit,
         // Only a fix settles selected findings and only a validation declines open ones; a review ignores them.
         declinedFindings: params.declinedFindings,
         unresolvedFindings: params.unresolvedFindings,
         validation: params.validationResult,
     });
     if (!updatedState) {
+        if (hasAutoOpenLineage(params.ultrafixMeta)) return { continued: false, reason: 'ultrafix_superseded', outcome: 'stopped' };
         // One epoch read decides both fields, so they cannot disagree when the
         // epoch moves between two separate Redis reads.
         const stillCurrent = await isUltrafixAutomaticWorkCurrent(

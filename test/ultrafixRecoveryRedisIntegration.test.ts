@@ -129,7 +129,7 @@ const {
     restoreDeferredContinuationIfUnchanged,
 } = await import('../src/jobs/ultrafixAutomaticWorkEpoch.js');
 const { enqueueNextStep, getUltrafixStepJobId } = await import('../src/jobs/ultrafixLoopContinuationHelpers.js');
-const { recordFailedUltrafixStep } = await import('../src/jobs/ultrafixFailedStep.js');
+const { recordFailedUltrafixStep, recordUltrafixDiskPressureRefusal } = await import('../src/jobs/ultrafixFailedStep.js');
 const {
     listIndexedUltrafixResumeCandidates,
     pruneUltrafixResumeCandidate,
@@ -299,15 +299,97 @@ describe('Ultrafix recovery on real Redis and BullMQ', () => {
             assert.notEqual(replacement.id, first.id);
             assert.ok(matchesAutoOpenStep(admitted.state, replacement.data.commandMode, replacement.data.ultrafixMeta));
             const consumed = { ...admitted.state, reviewCount: 1, lastAction: 'review' as const };
-            await saveState(client, consumed);
+            // The async exhaustion callback can race the successful physical attempt.
+            // Make the logical step advance between the callback's read and its real Lua CAS.
+            const staleRetry = await loadRearmRetry(client, OWNER, REPO, id.pr);
+            let advanced = false;
+            const racing = new Proxy(client, { get(target, property) {
+                if (property === 'eval') return async (script: string, count: number, ...args: string[]) => {
+                    if (!advanced && script.includes('-- record failed ultrafix step')) { advanced = true; await saveState(client, consumed); }
+                    return client.eval(script, count, ...args);
+                };
+                const value = Reflect.get(target, property); return typeof value === 'function' ? value.bind(target) : value;
+            } });
+            assert.equal(await recordFailedUltrafixStep(racing, replacement.data), false);
+            assert.ok(advanced, 'actual failure CAS raced an advancing state');
             assert.equal(matchesAutoOpenStep(consumed, replacement.data.commandMode, replacement.data.ultrafixMeta), false);
+            assert.equal(await recordFailedUltrafixStep(client, replacement.data), false);
+            assert.equal(await recordUltrafixDiskPressureRefusal(client, replacement.data), null);
+            assert.deepEqual(await loadState(client, OWNER, REPO, id.pr), consumed);
+            assert.deepEqual(await loadRearmRetry(client, OWNER, REPO, id.pr), staleRetry);
             assert.ok(await enqueueNextStep(params, 'fix', 0, 1));
             const laterId = getUltrafixStepJobId(OWNER, REPO, id.pr, { action: 'fix', workEpoch: 1, stepNumber: 1 });
             const later = await queue!.getJob(laterId); assert.ok(later);
             assert.equal(later.data.ultrafixMeta.autoOpenReceiptId, firstId);
             assert.equal(later.data.ultrafixMeta.autoOpenStepId, laterId);
             assert.ok(matchesAutoOpenStep(consumed, later.data.commandMode, later.data.ultrafixMeta));
+            assert.equal(await recordFailedUltrafixStep(client, later.data), true, 'the current logical step still gets a retry');
+            const currentFailure = await loadRearmRetry(client, OWNER, REPO, id.pr);
+            assert.equal(currentFailure?.reason, 'step_job_failed');
+            assert.ok(await recordUltrafixDiskPressureRefusal(client, later.data));
+            assert.equal((await loadRearmRetry(client, OWNER, REPO, id.pr))?.reason, 'disk_pressure_wait');
         } finally { if (owned) await client.del(admission); }
+    });
+
+    test('real deferred claim and resume cannot replace the successor of a consumed automatic review', async t => {
+        const client = requireRedis(t); if (!client) return;
+        const { reserveAutoUltrafixStartup, readAutoStartup, advanceAutoStartup } = await import('../src/jobs/autoUltrafixStartupStore.js');
+        const id = prId(79), workEpoch = 1;
+        const repositoryId = randomInt(1, 2 ** 47), prIdValue = randomInt(1, 2 ** 47);
+        const receipt = { repository: `${OWNER}/${REPO}`, repositoryId, pr: 79, prId: prIdValue, head: 'a'.repeat(40), headRef: 'feature', baseRef: 'main', base: 'b'.repeat(40), source: 'webhook', action: 'opened', actor: 'fixture', deliveryId: 'fixture-deferred-race' } as const;
+        const stepId = (action: 'review' | 'fix') => getUltrafixStepJobId(OWNER, REPO, id.pr, { action, workEpoch, stepNumber: 1 });
+        const initial = stepId('review');
+        const state = { ...createDefaultState({ ...id, workEpoch }), autoOpenStartup: { receipt, jobId: initial, phase: 'reserved' as const, deadline: Date.now() + 1000 } };
+        const admission = `ultrafix:auto-open-admission:${repositoryId}:${prIdValue}`;
+        let owned = false;
+        try {
+            owned = await reserveAutoUltrafixStartup(client, state); assert.ok(owned);
+            const reserved = await readAutoStartup(client, id); assert.ok(reserved);
+            const admitted = await advanceAutoStartup(client, reserved, 'admitted'); assert.ok(admitted);
+            const meta = { mode: 'ultrafix' as const, instructions: '', workEpoch, autoOpenReceiptId: initial, autoOpenStepId: initial };
+            const old = { ...id, nextAction: 'review' as const, savedAt: new Date().toISOString(), reason: 'ci', workEpoch, ultrafixMeta: meta };
+            assert.equal(await saveDeferredContinuation(client, old), true);
+            let entered!: () => void, release!: () => void;
+            const reached = new Promise<void>(resolve => { entered = resolve; });
+            const gate = new Promise<void>(resolve => { release = resolve; });
+            setCheckRunDeps({ areAllChecksPassing: async () => false, getCurrentPRHead: async () => prHead, getCheckRunsStatus: async () => { entered(); await gate; return RED; } });
+            const resumed = resumeDeferredContinuation(id, client, logger as never);
+            await reached;
+            const advanced = { ...admitted.state, reviewCount: 1, lastAction: 'review' as const };
+            await saveState(client, advanced);
+            const successor = { ...old, nextAction: 'fix' as const, ultrafixMeta: { ...meta, autoOpenStepId: stepId('fix') } };
+            try { assert.equal(await saveDeferredContinuation(client, successor), true); } finally { release(); }
+            assert.equal((await resumed).reason, 'deferred_cancelled');
+            assert.deepEqual(await loadDeferredContinuation(client, OWNER, REPO, id.pr), successor);
+            assert.equal(await saveDeferredContinuation(client, old), false);
+            assert.equal(await queue!.getJob(initial), undefined);
+            assert.equal((await resumeDeferredContinuation(id, client, logger as never)).nextAction, 'fix');
+            const queued = await queue!.getJob(stepId('fix')); assert.ok(queued);
+            assert.equal(queued.data.ultrafixMeta.autoOpenStepId, stepId('fix'));
+        } finally { if (owned) await client.del(admission); }
+    });
+
+    test('real timeout CAS completes only the exact state and its own deferred record', async t => {
+        const client = requireRedis(t); if (!client) return;
+        const { completeDeferredAtState } = await import('../src/jobs/ultrafixDeferredContinuationStore.js');
+        const id = prId(80), workEpoch = 0;
+        const state = createDefaultState(id);
+        await saveState(client, state);
+        const first = { ...id, nextAction: 'review' as const, savedAt: new Date().toISOString(), reason: 'ci', workEpoch };
+        await saveDeferredContinuation(client, first);
+        const rawState = (await client.get(getUltrafixStateKey(OWNER, REPO, id.pr)))!;
+        const rawDeferred = (await client.get(getUltrafixDeferredKey(OWNER, REPO, id.pr)))!;
+        const expected = { workEpoch, rawState, rawDeferred };
+        const successor = { ...first, nextAction: 'fix' as const };
+        await saveDeferredContinuation(client, successor);
+        const stopped = { ...state, active: false, completionStatus: 'failed' as const, completionReason: 'CI did not settle' };
+        assert.equal(await completeDeferredAtState(client, id, expected, stopped), false);
+        assert.deepEqual(await loadDeferredContinuation(client, OWNER, REPO, id.pr), successor);
+        assert.equal((await loadState(client, OWNER, REPO, id.pr))?.active, true);
+        await saveDeferredContinuation(client, first);
+        assert.equal(await completeDeferredAtState(client, id, expected, stopped), true);
+        assert.equal(await loadDeferredContinuation(client, OWNER, REPO, id.pr), null);
+        assert.equal((await loadState(client, OWNER, REPO, id.pr))?.active, false);
     });
 
     test('epoch reservation runs only against the expected epoch and exact state', async t => {

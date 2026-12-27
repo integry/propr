@@ -27,6 +27,7 @@ import { loadStateSnapshot, recordFailedStepInState } from './ultrafixResumeClai
 import { indexUltrafixResumeCandidate } from './ultrafixResumeIndex.js';
 import { DISK_PRESSURE_RETRY_REASON, getDiskPressureWait, recordDiskPressureRefusalInState } from './ultrafixDiskPressureWait.js';
 import type { UltrafixDiskPressureWait } from './ultrafixDiskPressureWait.js';
+import { permitsAutoOpenStep } from './ultrafixStepIdentity.js';
 
 /** Reason recorded on the retry obligation left by a step job that failed for good. */
 export const FAILED_STEP_RETRY_REASON = 'step_job_failed';
@@ -55,7 +56,7 @@ export interface FailedStepJobData {
     repoOwner?: string;
     repoName?: string;
     pullRequestNumber?: number;
-    ultrafixMeta?: Pick<UltrafixCommandMeta, 'workEpoch'> | null;
+    ultrafixMeta?: Pick<UltrafixCommandMeta, 'workEpoch' | 'autoOpenReceiptId' | 'autoOpenStepId'> | null;
     commandMode?: string;
 }
 
@@ -150,6 +151,8 @@ async function recordStepFailure(
     for (let attempt = 1; attempt <= MAX_RECORD_ATTEMPTS; attempt++) {
         const snapshot = await loadStateSnapshot(redis, owner, repo, pr);
         if (!snapshot?.state.active || (snapshot.state.workEpoch ?? 0) !== workEpoch) return null;
+        // Check the logical step against the same raw state the Lua CAS will compare.
+        if (!permitsAutoOpenStep(snapshot.state, data.commandMode, ultrafixMeta)) return null;
         if (await getUltrafixAutomaticWorkEpoch(redis, owner, repo, pr) !== workEpoch) return null;
         const existingRaw = await loadRearmRetryRaw(redis, owner, repo, pr);
         const existing = existingRaw ? JSON.parse(existingRaw) as UltrafixRearmRetry : null;
