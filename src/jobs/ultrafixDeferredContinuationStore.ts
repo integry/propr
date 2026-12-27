@@ -30,6 +30,32 @@ export interface UltrafixDeferredContinuation {
     workEpoch?: number;
 }
 
+const REPLACE_STALE_AUTO_DEFERRED_SCRIPT = `
+-- replace stale automatic deferred at exact state
+if (redis.call('GET', KEYS[1]) or '0') ~= ARGV[1] then return 0 end
+if redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end
+if redis.call('GET', KEYS[3]) ~= ARGV[3] then return 0 end
+redis.call('SET', KEYS[3], ARGV[4])
+return 1
+`;
+
+/** An ACK-loss restore can leave the consumed step's deferral behind even while
+ * its physical job successfully runs. Replace only a record proved stale at
+ * the exact same state that authorizes the new logical step. */
+async function saveAutoDeferred(redis: Redis, deferred: UltrafixDeferredContinuation, current: { state: UltrafixLoopState; raw: string; workEpoch: number }): Promise<boolean> {
+    const { state, raw, workEpoch } = current;
+    if (!state.active || state.workEpoch !== workEpoch || !permitsAutoOpenStep(state, deferred.nextAction, deferred.ultrafixMeta)) return false;
+    const { owner, repo, pr } = deferred;
+    const key = getUltrafixDeferredKey(owner, repo, pr);
+    const existing = await redis.get(key);
+    if (!existing) return restoreDeferredContinuationIfUnchanged(redis, { owner, repo, pr }, { workEpoch, rawState: raw }, JSON.stringify(deferred));
+    const previous = JSON.parse(existing) as UltrafixDeferredContinuation;
+    if ((previous.workEpoch ?? previous.ultrafixMeta?.workEpoch ?? 0) === workEpoch && permitsAutoOpenStep(state, previous.nextAction, previous.ultrafixMeta)) return false;
+    return Number(await redis.eval(REPLACE_STALE_AUTO_DEFERRED_SCRIPT, 3,
+        getUltrafixAutomaticWorkEpochKey(owner, repo, pr), getUltrafixStateKey(owner, repo, pr), key,
+        String(workEpoch), raw, existing, JSON.stringify(deferred))) === 1;
+}
+
 export async function saveDeferredContinuation(
     redis: Redis,
     deferred: UltrafixDeferredContinuation,
@@ -41,9 +67,8 @@ export async function saveDeferredContinuation(
     const automatic = Boolean(state?.autoOpenStartup || hasAutoOpenLineage(deferred.ultrafixMeta));
     // In the automatic lineage the exact logical step and state snapshot are
     // admission authority. Re-saving an old record may not replace its successor.
-    if (automatic && (!state?.active || !permitsAutoOpenStep(state, deferred.nextAction, deferred.ultrafixMeta))) return false;
     const saved = automatic
-        ? await restoreDeferredContinuationIfUnchanged(redis, identity, { workEpoch: expectedEpoch, rawState: raw! }, JSON.stringify(deferred))
+        ? !!(state && raw && await saveAutoDeferred(redis, deferred, { state, raw, workEpoch: expectedEpoch }))
         : await saveDeferredContinuationIfCurrent(redis, identity, expectedEpoch, JSON.stringify(deferred));
     if (saved) await indexUltrafixResumeCandidate(redis, identity);
     return saved;

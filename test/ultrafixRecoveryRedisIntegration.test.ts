@@ -369,6 +369,49 @@ describe('Ultrafix recovery on real Redis and BullMQ', () => {
         } finally { if (owned) await client.del(admission); }
     });
 
+    test('automatic successor replaces only the exact consumed deferral restored by ACK loss', async t => {
+        const client = requireRedis(t); if (!client) return;
+        const { reserveAutoUltrafixStartup, readAutoStartup, advanceAutoStartup } = await import('../src/jobs/autoUltrafixStartupStore.js');
+        const { recordAction } = await import('../src/jobs/ultrafixOrchestrationService.js');
+        const id = prId(81), workEpoch = 1;
+        const repositoryId = randomInt(1, 2 ** 47), prIdValue = randomInt(1, 2 ** 47);
+        const receipt = { repository: `${OWNER}/${REPO}`, repositoryId, pr: 81, prId: prIdValue, head: 'a'.repeat(40), headRef: 'feature', baseRef: 'main', base: 'b'.repeat(40), source: 'webhook', action: 'opened', actor: 'fixture', deliveryId: 'fixture-deferral-ack' } as const;
+        const stepId = (action: 'review' | 'fix') => getUltrafixStepJobId(OWNER, REPO, id.pr, { action, workEpoch, stepNumber: 1 });
+        const initial = stepId('review');
+        const state = { ...createDefaultState({ ...id, workEpoch }), autoOpenStartup: { receipt, jobId: initial, phase: 'reserved' as const, deadline: Date.now() + 1000 } };
+        const admission = `ultrafix:auto-open-admission:${repositoryId}:${prIdValue}`;
+        let owned = false;
+        try {
+            owned = await reserveAutoUltrafixStartup(client, state); assert.ok(owned);
+            const reserved = await readAutoStartup(client, id); assert.ok(reserved);
+            assert.ok(await advanceAutoStartup(client, reserved, 'admitted'));
+            const meta = { mode: 'ultrafix' as const, instructions: '', workEpoch, autoOpenReceiptId: initial, autoOpenStepId: initial };
+            const restored = { ...id, nextAction: 'review' as const, savedAt: new Date().toISOString(), reason: 'ACK loss', workEpoch, ultrafixMeta: meta };
+            const successor = { ...restored, nextAction: 'fix' as const, reason: 'pending', ultrafixMeta: { ...meta, autoOpenStepId: stepId('fix') } };
+            assert.equal(await saveDeferredContinuation(client, restored), true);
+            assert.equal(await saveDeferredContinuation(client, successor), false, 'a current original deferral is not overwritten');
+            assert.ok(await recordAction(client, { ...id, action: 'review', workEpoch, stepMeta: meta }));
+            assert.equal(await saveDeferredContinuation(client, successor), true);
+            assert.deepEqual(await loadDeferredContinuation(client, OWNER, REPO, id.pr), successor);
+            assert.equal(await saveDeferredContinuation(client, restored), false, 'consumed old deferral cannot overwrite current successor');
+            // Recreate the ACK-loss record directly and race the actual replacement CAS.
+            const key = getUltrafixDeferredKey(OWNER, REPO, id.pr);
+            await client.set(key, JSON.stringify(restored));
+            const competing = { ...successor, reason: 'newer current successor' };
+            let raced = false;
+            const racing = new Proxy(client, { get(target, property) {
+                if (property === 'eval') return async (script: string, count: number, ...args: string[]) => {
+                    if (!raced && script.includes('-- replace stale automatic deferred at exact state')) { raced = true; await client.set(key, JSON.stringify(competing)); }
+                    return client.eval(script, count, ...args);
+                };
+                const value = Reflect.get(target, property); return typeof value === 'function' ? value.bind(target) : value;
+            } });
+            assert.equal(await saveDeferredContinuation(racing, successor), false);
+            assert.ok(raced);
+            assert.deepEqual(await loadDeferredContinuation(client, OWNER, REPO, id.pr), competing);
+        } finally { if (owned) await client.del(admission); }
+    });
+
     test('real timeout CAS completes only the exact state and its own deferred record', async t => {
         const client = requireRedis(t); if (!client) return;
         const { completeDeferredAtState } = await import('../src/jobs/ultrafixDeferredContinuationStore.js');

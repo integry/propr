@@ -958,6 +958,30 @@ describe('Ultrafix continuation entry point', () => {
         }
     });
 
+    test('successor deferral replaces a restored but consumed automatic review after successful callback', async () => {
+        const redis = createUltrafixRedis(), pr = 180, workEpoch = 1;
+        const id = { owner: 'acme', repo: 'web', pr };
+        await redis.set(`ultrafix:automatic-work-epoch:acme:web:${pr}`, String(workEpoch));
+        const stepId = (action: 'review' | 'fix') => getUltrafixStepJobId('acme', 'web', pr, { action, workEpoch, stepNumber: 1 });
+        const initial = stepId('review');
+        await saveState(redis as never, { ...createDefaultState({ ...id, workEpoch, goal: 9 }), autoOpenStartup: { receipt: { repository: 'acme/web', repositoryId: 21, pr, prId: 480, head: 'a'.repeat(40), headRef: 'feature', baseRef: 'main', base: 'b'.repeat(40), source: 'webhook', actor: 'fixture', action: 'opened', deliveryId: 'original' }, jobId: initial, phase: 'admitted', deadline: Date.now() + 1000 } });
+        const meta = { mode: 'ultrafix' as const, instructions: '', workEpoch, autoOpenReceiptId: initial, autoOpenStepId: initial };
+        const restored = { ...id, nextAction: 'review' as const, savedAt: new Date().toISOString(), reason: 'restored after queue ACK loss', workEpoch, ultrafixMeta: meta };
+        assert.equal(await saveDeferredContinuation(redis as never, restored), true);
+        redis.llen = async () => 1; // The successful review's exact next fix must defer.
+        mockGetPendingReviewState.mock.mockImplementation(async () => reviewWithEvidence(18001, ['static trace: current finding']));
+        const result = await continueUltrafixLoop({ owner: id.owner, repo: id.repo, pullRequestNumber: pr, completedAction: 'review', ultrafixMeta: meta, redisClient: redis as never, correlatedLogger: logger as never, correlationId: 'restored-ack-loss', currentReviewCommentIds: [18001], currentReviewResultCount: 1 });
+        assert.equal(result.deferred, true);
+        assert.equal(result.nextAction, 'fix');
+        assert.equal((await loadState(redis as never, id.owner, id.repo, pr))?.reviewCount, 1);
+        const successor = await loadDeferredContinuation(redis as never, id.owner, id.repo, pr);
+        assert.equal(successor?.nextAction, 'fix');
+        assert.equal(successor?.ultrafixMeta?.autoOpenStepId, stepId('fix'));
+        assert.equal(await saveDeferredContinuation(redis as never, restored), false);
+        assert.deepEqual(await loadDeferredContinuation(redis as never, id.owner, id.repo, pr), successor);
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+    });
+
     test('a failed validation run continues with the fix on all selected findings', async () => {
         const redis = createMockRedis();
         await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 76, goal: 9, validation: 'static' }, false);
