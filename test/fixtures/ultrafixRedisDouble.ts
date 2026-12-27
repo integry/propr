@@ -49,6 +49,30 @@ type ScriptHandler = (store: Map<string, string>, args: string[], script: string
 
 /** Ordered: the first handler whose marker the script contains runs it. */
 const HANDLERS: Array<[marker: string, handler: ScriptHandler]> = [
+    ['-- reserve automatic-open startup', (store, args) => {
+        const [epoch, state, retry, deferred, admission, , value, obligation] = args;
+        if (epochOf(store, epoch) !== '0' || [state, retry, deferred, admission].some(key => store.has(key))) return 0;
+        store.set(epoch, '1'); store.set(state, value); store.set(retry, obligation); store.set(admission, '1');
+        return 1;
+    }],
+    ['-- discard superseded automatic-open obligation', (store, args) => {
+        const [epoch, state, retry, expectedEpoch, expectedState, reason] = args;
+        if (epochOf(store, epoch) === expectedEpoch || store.get(state) !== expectedState) return 0;
+        const pending = JSON.parse(store.get(retry) ?? 'null');
+        if (pending?.reason !== reason || String(pending.workEpoch) !== expectedEpoch) return 0;
+        store.delete(retry); return 1;
+    }],
+    ['-- transition automatic-open startup', (store, args) => {
+        const [epoch, state, retry, deferred, expectedEpoch, expectedState, value, phase, reason] = args;
+        if (epochOf(store, epoch) !== expectedEpoch || store.get(state) !== expectedState) return 0;
+        if (phase === 'failed') { store.set(epoch, String(Number(expectedEpoch) + 1)); store.delete(deferred); }
+        store.set(state, value);
+        if (phase === 'admitted' || phase === 'failed') {
+            const pending = JSON.parse(store.get(retry) ?? 'null');
+            if (pending?.reason === reason && String(pending.workEpoch) === expectedEpoch) store.delete(retry);
+        }
+        return 1;
+    }],
     ['-- clear rearm retry if claim held', (store, args) => {
         const [claimKey, retryKey, epochKey, token, expectedEpoch, expectedRetry, checkRetry] = args;
         if (store.get(claimKey) !== token) return 0;
@@ -124,13 +148,6 @@ const HANDLERS: Array<[marker: string, handler: ScriptHandler]> = [
 
 /** Epoch-conditional save or clear of one key (deferred record or state). */
 function saveOrClearIfCurrent(store: Map<string, string>, args: string[], script: string): number {
-    if (args.length === 5 && script.includes("redis.call('SET', KEYS[3], ARGV[2], 'EX'")) {
-        const [epochKey, stateKey, marker, epoch, head] = args;
-        if (epochOf(store, epochKey) !== epoch) return 0;
-        store.set(marker, head);
-        store.delete(stateKey);
-        return 1;
-    }
     const [epochKey, targetKey, expectedEpoch, value] = args;
     if (epochOf(store, epochKey) !== expectedEpoch) return 0;
     if (script.includes("redis.call('DEL', KEYS[2])")) store.delete(targetKey);
@@ -188,6 +205,11 @@ export function withResumeIndex<T extends UltrafixRedisDouble>(redis: T) {
         async srem(_key: string, member: string) { return index.delete(member) ? 1 : 0; },
         async scan(...args: [string, string, string]) { scans.count++; return scan(...args); },
         async eval(script: string, keyCount: number, ...args: string[]) {
+            if (script.includes('-- reserve automatic-open startup')) {
+                const result = await evaluate(script, keyCount, ...args);
+                if (result === 1) index.add(args[8]);
+                return result;
+            }
             if (script.includes('-- prune resume index entry')) {
                 const [, deferredKey, retryKey, member] = args;
                 if (redis.store.has(deferredKey) || redis.store.has(retryKey)) return 0;

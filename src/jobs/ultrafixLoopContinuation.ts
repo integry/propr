@@ -54,6 +54,8 @@ import {
 } from './ultrafixFindingDisputes.js';
 
 export interface UltrafixContinuationParams {
+    /** Internal first automatic-open admission proof, rechecked immediately before queue insertion. */
+    beforeInitialAutoOpenAdd?: () => Promise<void>;
     owner: string;
     repo: string;
     pullRequestNumber: number;
@@ -71,8 +73,6 @@ export interface UltrafixContinuationParams {
     currentReviewResultCount?: number;
     /** The completed step stopped on a reported blocker: the loop ends instead of recording the step. */
     blockedStep?: boolean;
-    /** Head SHA evaluated by a completed review step. */
-    reviewedHead?: string;
     /** Commit actually published by this fix (also supplied by publication recovery). */
     publishedFixCommit?: string;
     /** Findings the completed fix step declined; the loop records them as `declined` and reviews next. */
@@ -380,7 +380,7 @@ export async function continueUltrafixLoop(
 
     // 2. Record the completed action
     let updatedState = await recordAction(redisClient, {
-        owner, repo, pr: pullRequestNumber, action: completedAction, workEpoch, reviewedHead: params.reviewedHead, publishedFixCommit: params.publishedFixCommit,
+        owner, repo, pr: pullRequestNumber, action: completedAction, workEpoch, publishedFixCommit: params.publishedFixCommit,
         // Only a fix settles selected findings and only a validation declines open ones; a review ignores them.
         declinedFindings: params.declinedFindings,
         unresolvedFindings: params.unresolvedFindings,

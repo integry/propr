@@ -3,8 +3,7 @@ import { retainPausedConnectIssueLabel, type AgentIntakeBlocker } from '../intak
 import { cancelWithdrawnIntent } from '../services/taskIntent.js';
 import { processIssueUpdate } from './issueUpdates.js';
 import { handlePausedIssueTrigger, recoverDirectTriggerFailure, resolveIssueTriggerLabels } from './issueTriggerRestoration.js';
-import { hasValidTriggerLabel, loadPrimaryProcessingLabels } from '../config/configManager.js';
-import { isAuthorizedIssueTriggerActor } from '../daemon/issueTriggerAuthorization.js';
+import { loadPrimaryProcessingLabels } from '../config/configManager.js';
 import logger from '../utils/logger.js';
 import { handlePlanIssueStatusUpdate, handlePlanPRUpdate, handlePlanPRCommentTracking, handlePlanPRCommentActivity, type CommentEventType } from './planIssueTracking.js';
 import { handleCheckRunEvent, handleCheckSuiteEvent, handleStatusEvent, reevaluatePRAutoMerge } from './checkRunHandler.js';
@@ -12,8 +11,7 @@ import { clearUltrafixLoopStateForLabelRemoval, getUltrafixStateRedis } from './
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { retryConfigs, withRetry } from '../utils/retryHandler.js';
 import { clearUltrafixStateForLabelRemoval } from '../utils/ultrafixLabelTransition.js';
-import { isEpicBranch } from '../services/epicPRService.js';
-import { handleEpicPullRequestEvent } from './epicPullRequestEvent.js';
+import { handleEpicAndAutoUltrafixOpenEvent } from './autoUltrafixOpenEvent.js';
 import { registerEpicTrackingIssueLandingSubscriber } from '../services/taskPlanning/epicTrackingIssueClosure.js';
 import { getClosedPullRequestCiRedis, recordClosedPullRequestForCiCancellation } from './closedPullRequestCi.js';
 import { handlePullRequestConflictDetection, handlePushConflictDetection } from './mergeConflictDetector.js';
@@ -503,24 +501,8 @@ export async function processWebhookEvent(
 
     // 6. Epic PR handling
     if (eventType === 'pull_request' && isPullRequestEvent(payload)) {
-        const sender = payload.sender?.login;
-        if (repository && !payload.pull_request.draft && !isEpicBranch(payload.pull_request.head?.ref)
-            && sender && isAuthorizedIssueTriggerActor(sender)
-            && !(process.env.GITHUB_USER_BLACKLIST ?? '').split(',').some(login => login.trim().toLowerCase() === sender.toLowerCase())) {
-            try {
-                if (payload.action === 'opened' || payload.action === 'ready_for_review'
-                    || (payload.action === 'labeled' && payload.label && await hasValidTriggerLabel([payload.label]))) {
-                    const { autoStartUltrafixFromWebhook } = await import('./commentEventHandler.js');
-                    const [owner, repo] = repository.split('/');
-                    await autoStartUltrafixFromWebhook({ owner, repo, pullRequestNumber: payload.pull_request.number, correlationId, correlatedLogger },
-                        () => webhookRedisClient ?? getUltrafixStateRedis());
-                }
-            } catch (error) {
-                correlatedLogger.warn({ err: error, repository, pullRequestNumber: payload.pull_request.number }, 'Automatic Ultrafix start failed');
-            }
-        }
-        // Epic PR creation and progress, the plan landing, the merge handoff and label cleanup.
-        await handleEpicPullRequestEvent(payload, correlationId, correlatedLogger);
+        // Automatic admission, epic creation and progress, plan landing, merge handoff and label cleanup.
+        await handleEpicAndAutoUltrafixOpenEvent(payload, { deliveryId, correlationId, correlatedLogger, redis: () => webhookRedisClient ?? getUltrafixStateRedis() });
         // A new head (or base) may add protected changes after auto-merge was armed.
         await handleAutoMergePolicyPullRequestEvent(payload, correlatedLogger);
         // A closed pull request's validation is as obsolete as one a follow-up replaces.

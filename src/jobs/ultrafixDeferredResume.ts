@@ -68,6 +68,11 @@ export async function resumeDeferredContinuation(
     redisClient: Redis,
     correlatedLogger: Logger,
 ): Promise<ContinuationResult> {
+    const autoStartup = await (await import('./autoUltrafixStartupStore.js')).readAutoStartup(redisClient, prId);
+    if (autoStartup && !['admitted', 'failed'].includes(autoStartup.state.autoOpenStartup.phase)
+        && await (await import('./autoUltrafixOnOpen.js')).reconcileAutoUltrafixStartup(prId, { redisClient, correlatedLogger })) {
+        return { continued: false, reason: 'automatic_open_startup_reconciled' };
+    }
     // Both branches decide and enqueue under one per-PR claim, so a trigger
     // resuming the deferred step and one re-arming the loop cannot interleave.
     // Set once a pass schedules the next step: that step owns the loop, so a

@@ -224,14 +224,14 @@ async function isRepositoryOptionEnabled(
     if (repository === '/') return false;
 
     try {
-        const configuredRepos = await loadConfiguredRepos();
+        const configuredRepos = await loadConfiguredRepos(option === 'autoUltrafixOnOpen' ? { fresh: true } : undefined);
         // Branch-specific entries can share a repository name. Treat the option
         // as enabled when any matching entry explicitly opts in so the result is
         // independent of configuration order while the UI keeps those entries
         // synchronized on subsequent writes.
         return configuredRepos.some(candidate =>
             candidate.name.trim().toLowerCase() === repository
-            && (option !== 'autoUltrafixOnOpen' || candidate.enabled !== false)
+            && (option !== 'autoUltrafixOnOpen' || candidate.enabled === true)
             && candidate[option] === true
         );
     } catch (error) {

@@ -37,8 +37,10 @@ import { isRegisteredEpicPRUltrafixCommand } from '../services/epicPRUltrafix.js
 import { readPrOriginRegistry } from '../intake/prOriginRegistry.js';
 import { hasCommentAuthor } from './webhookPayloadGuards.js';
 
+import type { AutoUltrafixOpenReceipt } from './autoUltrafixOpenIdentity.js';
+
 export interface UltrafixDeps {
-    autoStartOnOpen?: (params: { owner: string; repo: string; pullRequestNumber: number; redisClient: Redis; correlationId: string; correlatedLogger: ReturnType<typeof logger.withCorrelation> }) => Promise<void>;
+    autoStartOnOpen?: (params: { owner: string; repo: string; pullRequestNumber: number; receipt: AutoUltrafixOpenReceipt; redisClient: Redis; correlationId: string; correlatedLogger: ReturnType<typeof logger.withCorrelation> }) => Promise<void>;
     loadIndependent?: () => Promise<boolean>;
     resolvePins?: (reviewModel: string, fixModel: string | null, log: ReturnType<typeof logger.withCorrelation>) => Promise<NonNullable<UltrafixCommandMeta['pins']>>;
     loadUltrafixRatingGoal: () => Promise<number>;

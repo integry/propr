@@ -152,6 +152,23 @@ test('an Ultrafix review cycle after /scope judges the PR with the acknowledged 
     assert.ok(!followups.includes('Rows 1 to 10'));
     assert.ok(!followups.includes(UNTRUSTED_REQUEST));
     assert.ok(!prompt.includes(HISTORICAL_SUGGESTION));
-    assert.equal((continuations[0] as { reviewedHead: string }).reviewedHead, prData.data.head.sha);
     assert.equal(continuations.length, 1, 'the Ultrafix loop continues after the review');
+});
+
+test('automatic initial review passes the actually fetched head through admission before any reviewer or starting comment', async () => {
+    const logger = { info: () => undefined, warn: () => undefined, error: () => undefined, debug: () => undefined };
+    for (const denyAt of [1, 2]) {
+        const seen: string[] = [];
+        const before = { prompts: prompts.length, posted: postedComments.length, continuations: continuations.length };
+        await assert.rejects(executeReviewProcessing({
+            job: { id: 'initial-job', data: { commandMode: 'review', ultrafixMeta: { goal: 8, maxCycles: 5, pauseSeconds: 0, workEpoch: 1, autoOpenReceiptId: 'initial-job' } } },
+            context: { pullRequestNumber: 15, repoOwner: 'propr-ultrafix', repoName: 'propr-desktop-acceptance-20260909', correlationId: 'initial', correlatedLogger: logger },
+            llm: null, taskId: 'initial-auto-review', redisClient: { get: async () => null, set: async () => 'OK', del: async () => 1, eval: async () => null },
+            stateManager: createReviewTaskStateFixture('initial-auto-review'), state: {},
+            confirmInitialAutoOpen: async (actualHead: string) => { seen.push(actualHead); return seen.length < denyAt; },
+            validatePRAndComments: async () => ({ skip: false, prData, llm: null, unprocessedComments: [{ id: 0, body: '/review', author: 'propr-ultrafix', type: 'issue' }] }),
+        } as never), /Automatic Ultrafix startup no longer authorized/);
+        assert.deepEqual(seen, Array.from({ length: denyAt }, () => prData.data.head.sha));
+        assert.deepEqual({ prompts: prompts.length, posted: postedComments.length, continuations: continuations.length }, before);
+    }
 });

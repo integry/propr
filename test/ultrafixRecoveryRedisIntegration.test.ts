@@ -14,7 +14,7 @@ import * as admissionNesting from '../packages/core/src/agents/agentRunNesting.j
 
 import { after, before, beforeEach, describe, mock, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { Redis } from 'ioredis';
 import { Queue, Worker } from 'bullmq';
 import { withUltrafixLabelTransition } from '../packages/core/src/utils/ultrafixLabelTransition.js';
@@ -110,6 +110,7 @@ const {
 } = await import('../src/jobs/ultrafixLoopContinuation.js');
 const {
     clearRearmRetryIfClaimHeld,
+    createDefaultState,
     getUltrafixAutomaticWorkEpoch,
     getUltrafixRearmRetryKey,
     getUltrafixStateKey,
@@ -240,6 +241,36 @@ describe('Ultrafix recovery on real Redis and BullMQ', () => {
             getCurrentPRHead: async () => prHead,
             getCheckRunsStatus: async () => ciStatus,
         });
+    });
+
+    test('one-shot automatic startup atomically reserves stable identity, epoch, state and recovery obligation', async t => {
+        const client = requireRedis(t);
+        if (!client) return;
+        const { reserveAutoUltrafixStartup, readAutoStartup, advanceAutoStartup } = await import('../src/jobs/autoUltrafixStartupStore.js');
+        const other = connect(); extraClients.push(other); await other.connect();
+        const id = prId(77);
+        const repositoryId = randomInt(1, 2 ** 47), prIdValue = randomInt(1, 2 ** 47);
+        const receipt = { repository: `${OWNER}/${REPO}`, repositoryId, pr: 77, prId: prIdValue, head: 'a'.repeat(40), headRef: 'feature', baseRef: 'main', base: 'b'.repeat(40), source: 'webhook', action: 'opened', actor: 'fixture', deliveryId: 'fixture-delivery' } as const;
+        const state = { ...createDefaultState({ ...id, workEpoch: 1 }), autoOpenStartup: { receipt, jobId: 'fixture-initial-job', phase: 'reserved' as const, deadline: Date.now() + 1000 } };
+        const admission = `ultrafix:auto-open-admission:${repositoryId}:${prIdValue}`;
+        let owned = false;
+        try {
+            const contenders = await Promise.all([reserveAutoUltrafixStartup(client, state), reserveAutoUltrafixStartup(other, state)]);
+            owned = contenders.filter(Boolean).length === 1;
+            assert.ok(owned);
+            assert.equal(await getUltrafixAutomaticWorkEpoch(client, OWNER, REPO, id.pr), 1);
+            assert.equal((await loadRearmRetry(client, OWNER, REPO, id.pr))?.reason, 'automatic_open_startup_pending');
+            assert.ok((await listIndexedUltrafixResumeCandidates(client))?.some(item => item.owner === OWNER && item.pr === id.pr));
+            const reserved = await readAutoStartup(client, id); assert.ok(reserved);
+            const uncertain = await advanceAutoStartup(client, reserved, 'enqueue-uncertain'); assert.ok(uncertain);
+            assert.equal(await advanceAutoStartup(other, reserved, 'admitted'), null, 'stale startup snapshot cannot admit');
+            const failed = await advanceAutoStartup(other, uncertain, 'failed'); assert.ok(failed);
+            assert.equal(await getUltrafixAutomaticWorkEpoch(client, OWNER, REPO, id.pr), 2);
+            assert.equal((await loadState(client, OWNER, REPO, id.pr))?.completionStatus, 'failed');
+            assert.equal(await loadRearmRetry(client, OWNER, REPO, id.pr), null);
+            const renamed = { ...state, repo: 'renamed', autoOpenStartup: { ...state.autoOpenStartup, receipt: { ...receipt, repository: `${OWNER}/renamed` } } };
+            assert.equal(await reserveAutoUltrafixStartup(client, renamed), false, 'stable GitHub ID survives slug changes');
+        } finally { if (owned) await client.del(admission); }
     });
 
     test('epoch reservation runs only against the expected epoch and exact state', async t => {

@@ -141,7 +141,7 @@ export async function finishUltrafixLoop(input: {
             return true;
         }
 
-        const stateCleared = await clearUltrafixStateIfCurrent(redisClient, identity, workEpoch, params.reviewedHead);
+        const stateCleared = await clearUltrafixStateIfCurrent(redisClient, identity, workEpoch);
         if (!stateCleared) return false;
         await clearDeferredContinuationIfCurrent(redisClient, identity, workEpoch);
         await removeUltrafixLabel(owner, repo, pullRequestNumber, correlatedLogger);
@@ -238,7 +238,7 @@ export async function enqueueNextStep(
     delayMs: number,
     stepNumber: number,
 ): Promise<boolean> {
-    const { owner, repo, pullRequestNumber, ultrafixMeta, correlatedLogger } = params;
+    const { owner, repo, pullRequestNumber, ultrafixMeta, correlatedLogger, beforeInitialAutoOpenAdd: beforeInitialAdd } = params;
     const nextCorrelationId = generateCorrelationId();
     const jobId = getUltrafixStepJobId(owner, repo, pullRequestNumber, {
         action: nextAction,
@@ -259,6 +259,7 @@ export async function enqueueNextStep(
     // block the retry; a pending one is the duplicate we want to skip.
     const existing = await issueQueue.getJob(jobId);
     if (existing) {
+        if (beforeInitialAdd) return false; // Initial admission may reconcile, but never replace a retained job.
         const existingState = await existing.getState();
         if (existingState === 'completed' || existingState === 'failed') {
             await existing.remove();
@@ -272,6 +273,7 @@ export async function enqueueNextStep(
         // 'unknown': the job vanished after getJob, so nothing holds the ID.
     }
 
+    if (beforeInitialAdd) await beforeInitialAdd();
     try {
         await issueQueue.add('processPullRequestComment', {
             ...(params.userId ? { userId: params.userId } : {}),

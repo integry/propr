@@ -1,3 +1,4 @@
+import { assertAutomaticOpenReviewAdmission } from './autoUltrafixInitialAdmission.js';
 import { beginDotReviewRun } from './dotReviewOwnership.js';
 import { publishOwnedReviewReceipt } from './reviewPublicationOutcome.js';
 import { formatGitHubActor, formatTaskTerminalReason, githubTaskNavigationBlock, reviewProcessorReceipt } from '@propr/shared';
@@ -74,6 +75,7 @@ interface ProcessingState {
 }
 
 export interface ExecuteReviewParams {
+    confirmInitialAutoOpen?: (reviewedHead: string) => Promise<boolean>;
     job: Job<CommentJobData>;
     context: PRJobContext;
     llm: string | null | undefined;
@@ -102,7 +104,7 @@ export interface JobResult {
 
 async function handleUltrafixContinuation(
     action: UltrafixAction,
-    params: { job: Job<CommentJobData>; stateManager: WorkerStateManager; taskId: string; redisClient: Redis; repoOwner: string; repoName: string; pullRequestNumber: number; correlatedLogger: Logger; correlationId: string; reviewedHead?: string; currentReviewCommentIds: number[]; currentReviewResultCount: number; settlement: ReviewTaskSettlement; epicIncomplete?: { mergedCount: number; totalCount: number } }
+    params: { job: Job<CommentJobData>; stateManager: WorkerStateManager; taskId: string; redisClient: Redis; repoOwner: string; repoName: string; pullRequestNumber: number; correlatedLogger: Logger; correlationId: string; currentReviewCommentIds: number[]; currentReviewResultCount: number; settlement: ReviewTaskSettlement; epicIncomplete?: { mergedCount: number; totalCount: number } }
 ): Promise<void> {
     if (!params.job.data.ultrafixMeta) return;
     if (!ownsReviewTaskSettlement(await params.stateManager.getTaskState(params.taskId), params.settlement)) return;
@@ -112,7 +114,6 @@ async function handleUltrafixContinuation(
             owner: repoOwner, repo: repoName, pullRequestNumber, completedAction: action, userId: job.data.userId,
             ultrafixMeta: job.data.ultrafixMeta!, redisClient, correlatedLogger, correlationId,
             currentJobId: job.id,
-            ...(params.reviewedHead && { reviewedHead: params.reviewedHead }),
             currentReviewCommentIds: params.currentReviewCommentIds, currentReviewResultCount: params.currentReviewResultCount,
             ...(params.epicIncomplete && { epicIncomplete: params.epicIncomplete }),
         });
@@ -198,6 +199,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const { unprocessedComments: validUnprocessed, llm: resolvedLlm } = validation;
     // Replaced together with the review context when an epic head moves during the plan read.
     let prData = validation.prData;
+    await assertAutomaticOpenReviewAdmission(params.confirmInitialAutoOpen, prData!.data.head.sha);
     state.unprocessedComments = validUnprocessed!;
     llm = resolvedLlm;
     state.repositoryWorkflow = await prepareReviewRepositoryWorkflow(state.octokit, prData!, context);
@@ -261,6 +263,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const startedEvidence = buildWorkEvidenceMarker('started', realComments.map(comment => comment.id));
     // An Ultrafix review that waited for CI takes over the waiting comment, which later becomes "Review Complete".
     const navigation = githubTaskNavigationBlock(taskUrl, 'View Task Progress');
+    await assertAutomaticOpenReviewAdmission(params.confirmInitialAutoOpen, prData!.data.head.sha);
     state.startingWorkComment = await (await import('./ultrafixCiWaitNotice.js')).postReviewStartingComment({ octokit: state.octokit, redis: redisClient, owner: repoOwner, repo: repoName, pr: pullRequestNumber, adoptWaitNotice: Boolean(job.data.ultrafixMeta), correlatedLogger, body: `🔍 **Starting AI Code Review** requested by ${state.authorsText}\n\nAnalyzing the pull request with ${modelList}...${navigation ? `\n\n${navigation}` : ''}${commentIdsSuffix}${startedEvidence ? `\n${startedEvidence}` : ''}` });
 
     const workflow = resolvePrTaskWorkflow(job.data.commandMode, Boolean(job.data.ultrafixMeta));
@@ -422,7 +425,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     if (!settlement) return result;
     correlatedLogger.info({ pullRequestNumber, successCount: result.reviewsPosted, failCount: result.reviewsFailed, totalReviews: assignments.length }, 'Review processing finished');
     const currentReviewCommentIds = reviewResults.flatMap(result => result.commentId === undefined ? [] : [result.commentId]);
-    await handleUltrafixContinuation('review', { job, stateManager, taskId, redisClient, repoOwner, repoName, pullRequestNumber, correlatedLogger, correlationId, reviewedHead: prData!.data.head.sha, currentReviewCommentIds, currentReviewResultCount: reviewResults.length,
+    await handleUltrafixContinuation('review', { job, stateManager, taskId, redisClient, repoOwner, repoName, pullRequestNumber, correlatedLogger, correlationId, currentReviewCommentIds, currentReviewResultCount: reviewResults.length,
         settlement, epicIncomplete: partialEpicCounts(epicProgress) });
     return result;
 }

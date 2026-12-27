@@ -1,3 +1,4 @@
+import { autoUltrafixPublicationReceipt } from './autoUltrafixPublicationReceipt.js';
 import { DelayedError, type Job } from 'bullmq';
 import {
     db, getAuthenticatedOctokit, GitHubRateLimitError, TaskStates, isBookkeepingCancellation, readTriggerApplicationEvidence, promoteIssueUpdatePublication, releaseIssueUpdateDrain,
@@ -233,7 +234,10 @@ async function publishAndSettleLabels(
             owner, repo, baseBranch: saved.baseBranch, defaultBranch: saved.defaultBranch, correlatedLogger: ctx.correlatedLogger,
         }),
     });
-    progress.published = { success: true, pr: { number: pr.number, url: pr.html_url, title: stripStatusSlot(pr.title) }, updatedLabels: [] };
+    const autoUltrafixReceipt = pr.body?.includes(saved.request.marker) ? await autoUltrafixPublicationReceipt(pr, {
+        repository: saved.repository, head: saved.commit.commitHash, headRef: saved.branch, baseRef: saved.baseBranch, publicationId: saved.request.marker,
+    }) : undefined;
+    progress.published = { success: true, pr: { number: pr.number, url: pr.html_url, title: stripStatusSlot(pr.title) }, updatedLabels: [], ...(autoUltrafixReceipt && { autoUltrafixReceipt }) };
     if (!saved.pullRequestNumber || saved.boundVerificationFailures) {
         progress.saved = { ...saved, pullRequestNumber: pr.number, boundVerificationFailures: undefined, unboundCreateRecovery: undefined };
         // Persist first, so a later cooldown never creates another PR.
@@ -376,7 +380,7 @@ async function completePublication(execution: PublicationExecution, progress: Pu
     }
     try {
         if (source) {
-            await handleCreatedPlanIssuePR({ ...ctx, currentIssueData: source, prNumber });
+            await handleCreatedPlanIssuePR({ ...ctx, currentIssueData: source, prNumber, autoUltrafixReceipt: published.autoUltrafixReceipt });
             await autoAssignCompletedPullRequest({ ...ctx, octokit: octokit as unknown as GitHub, currentIssueData: source }, published);
         }
     } catch (error) {

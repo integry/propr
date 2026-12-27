@@ -366,12 +366,27 @@ async function isQueuedMergeHead(draftId: string | undefined, issueNumber: numbe
         : epicQueue.items.find(unsettled)?.issueNumber === issueNumber);
 }
 
+async function startAutomaticRepositoryUltrafix(options: { issueRef: IssueJobData; prNumber: number; correlatedLogger: Logger;
+    autoUltrafixReceipt?: import('@propr/core').AutoUltrafixOpenReceipt }, sourceIssueLabels: ReadonlyArray<{ name: string }>): Promise<void> {
+    const { issueRef, prNumber, correlatedLogger, autoUltrafixReceipt } = options;
+    if (issueRef.durableDispatchId !== undefined || !autoUltrafixReceipt || sourceIssueLabels.some(label => label.name.toLowerCase() === 'no-auto-ultrafix')) return;
+    const repository = `${issueRef.repoOwner}/${issueRef.repoName}`;
+    try {
+        const { autoUltrafixOnOpen } = await import('./autoUltrafixOnOpen.js');
+        await autoUltrafixOnOpen({ owner: issueRef.repoOwner, repo: issueRef.repoName, pullRequestNumber: prNumber,
+            redisClient, correlatedLogger, correlationId: issueRef.correlationId ?? repository, receipt: autoUltrafixReceipt });
+    } catch (error) {
+        correlatedLogger.warn({ repository, prNumber, error }, 'Failed to start automatic Ultrafix on the opened pull request');
+    }
+}
+
 export async function handleCreatedPlanIssuePR(options: {
     issueRef: IssueJobData;
     currentIssueData: { data: { labels: Array<{ name: string }> } };
     prNumber: number;
     correlatedLogger: Logger;
     taskId?: string;
+    autoUltrafixReceipt?: import('@propr/core').AutoUltrafixOpenReceipt;
 }): Promise<void> {
     const { issueRef, currentIssueData, prNumber, correlatedLogger, taskId } = options;
     const repository = `${issueRef.repoOwner}/${issueRef.repoName}`;
@@ -415,13 +430,7 @@ export async function handleCreatedPlanIssuePR(options: {
         return;
     }
 
-    try {
-        const { autoUltrafixOnOpen } = await import('./autoUltrafixOnOpen.js');
-        await autoUltrafixOnOpen({ owner: issueRef.repoOwner, repo: issueRef.repoName, pullRequestNumber: prNumber,
-            redisClient, correlatedLogger, correlationId: issueRef.correlationId ?? repository }, true);
-    } catch (error) {
-        correlatedLogger.warn({ repository, prNumber, error }, 'Failed to start automatic Ultrafix on the opened pull request');
-    }
+    if (!planIssue) await startAutomaticRepositoryUltrafix(options, sourceIssueLabels);
 
     if (!hasAutoMergeLabel) return;
 

@@ -308,7 +308,7 @@ export async function findPlanIssueByRepoAndNumber(
  */
 export async function findPlanIssueByRepoAndPR(
     repository: string,
-    prNumber: number
+    prNumber: number, options?: { throwOnError?: boolean }
 ): Promise<PlanIssue | null> {
     try {
         const issue = await db('plan_issues')
@@ -319,8 +319,8 @@ export async function findPlanIssueByRepoAndPR(
             .first();
         return issue || null;
     } catch (error) {
-        const err = error as Error;
-        logger.error({ error: err.message, repository, prNumber }, 'Failed to find plan issue by repo and PR');
+        logger.error({ error: (error as Error).message, repository, prNumber }, 'Failed to find plan issue by repo and PR');
+        if (options?.throwOnError) throw error;
         return null;
     }
 }

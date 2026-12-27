@@ -472,6 +472,7 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
       name: newRepo,
       enabled: true,
       autoFollowupOnFailedCi,
+      autoUltrafixOnOpen: currentRepos.some(repo => getRepositoryConfigKey(repo.name) === repositoryKey && repo.autoUltrafixOnOpen === true),
       // Not in the Add Repository modal: new branches inherit the repository value.
       cancelCiDuringFollowup: currentRepos.some(repo =>
         getRepositoryConfigKey(repo.name) === repositoryKey && repo.cancelCiDuringFollowup

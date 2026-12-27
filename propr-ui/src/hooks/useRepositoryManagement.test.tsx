@@ -435,6 +435,20 @@ describe('useRepositoryManagement', () => {
       .toEqual([['a.yml', 'b.yml'], ['a.yml', 'b.yml'], []]);
   });
 
+  it('shows and toggles automatic Ultrafix consistently for every configured branch without changing other repositories', async () => {
+    mockGetRepoConfig.mockResolvedValue({ revision: 'read-revision', repos_to_monitor: [
+      { id: 'repo-main', name: 'integry/propr', enabled: true, baseBranch: 'main' },
+      { id: 'repo-release', name: 'INTEGRY/PROPR', enabled: true, baseBranch: 'release', autoUltrafixOnOpen: true },
+      { id: 'repo-other', name: 'integry/other', enabled: true, autoUltrafixOnOpen: false }
+    ] });
+    const { result } = renderHook(() => useRepositoryManagement());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.filteredRepos.map(repo => repo.autoUltrafixOnOpen)).toEqual([true, true, false]);
+    act(() => result.current.handleToggleAutoUltrafixOnOpen('repo-main'));
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1));
+    expect(mockUpdateRepoConfig.mock.calls[0][0].map(repo => repo.autoUltrafixOnOpen)).toEqual([false, false, false]);
+  });
+
   it('preserves per-entry automatic CI follow-up state while displaying duplicate branches consistently', async () => {
     mockGetRepoConfig.mockResolvedValue({
       revision: 'read-revision', repos_to_monitor: [
