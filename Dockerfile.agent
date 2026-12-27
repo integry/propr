@@ -183,7 +183,7 @@ RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CLI_VERSION}" \
 
 
 FROM agent-base AS codex-cli
-ARG CODEX_CLI_VERSION=0.179.0
+ARG CODEX_CLI_VERSION=0.180.0
 USER root
 RUN npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
     && npm cache clean --force \
@@ -192,7 +192,7 @@ RUN npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
 
 
 FROM agent-base AS opencode-cli
-ARG OPENCODE_CLI_VERSION=2.6.6
+ARG OPENCODE_CLI_VERSION=2.6.7
 USER root
 # Series 1 pins remain available for installations that selected an exact version.
 RUN case "$OPENCODE_CLI_VERSION" in 1.*) package=opencode-ai ;; *) package=@opencode/cli ;; esac \
@@ -250,7 +250,7 @@ RUN set -eu; \
 
 FROM agent-base AS pi-cli
 # Pi needs Node >= 22.19.0; agent-base pins AGENT_NODE_VERSION (22.23.x).
-ARG PI_CLI_VERSION=1.11.0
+ARG PI_CLI_VERSION=1.12.0
 USER root
 RUN npm install -g "@earendil-works/pi-coding-agent@${PI_CLI_VERSION}" \
     && npm cache clean --force \
@@ -266,7 +266,7 @@ RUN npm install -g "@earendil-works/pi-coding-agent@${PI_CLI_VERSION}" \
 
 
 FROM agent-base AS vibe-cli
-ARG VIBE_CLI_VERSION=3.2.7
+ARG VIBE_CLI_VERSION=3.2.9
 # mistral-vibe only publishes cp312 wheels; Debian bookworm's system python3 is 3.11,
 # so have uv fetch a managed interpreter into UV_PYTHON_INSTALL_DIR (/opt/uv/python).
 ARG VIBE_PYTHON_VERSION=3.12
@@ -308,9 +308,9 @@ RUN npm install -g "agent-tank@${AGENT_TANK_CLI_VERSION}" \
 
 
 FROM agent-base AS antigravity-cli
-ARG ANTIGRAVITY_CLI_VERSION=1.6.2
-ARG ANTIGRAVITY_CLI_RELEASE_ID=5702762789470208
-ARG ANTIGRAVITY_CLI_SHA512=97ce6d696c04f8cc871a92097c043e0f9d092298963a7ec2af8d9b5f72d83dc2b62ebb067fbf2ab8d4d06bbabb91408504dbfd24f93f557fd39d40088cdae971
+ARG ANTIGRAVITY_CLI_VERSION=1.6.4
+ARG ANTIGRAVITY_CLI_RELEASE_ID=4620199824064512
+ARG ANTIGRAVITY_CLI_SHA512=ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272
 ENV PATH="/home/node/.local/bin:${PATH}" \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
 # Both download URLs resolve the same pinned public GCS object. The JSON API
@@ -535,12 +535,12 @@ ARG AGENT_NODE_DEFAULT_VERSION
 ARG AGENT_NODE_VERSION=${AGENT_NODE_DEFAULT_VERSION}
 ARG AGENT_YARN_VERSION
 ARG CLAUDE_CLI_VERSION=2.1.357
-ARG CODEX_CLI_VERSION=0.179.0
-ARG ANTIGRAVITY_CLI_VERSION=1.6.2
-ARG OPENCODE_CLI_VERSION=2.6.6
-ARG VIBE_CLI_VERSION=3.2.7
+ARG CODEX_CLI_VERSION=0.180.0
+ARG ANTIGRAVITY_CLI_VERSION=1.6.4
+ARG OPENCODE_CLI_VERSION=2.6.7
+ARG VIBE_CLI_VERSION=3.2.9
 ARG GROK_CLI_VERSION=2.0.25
-ARG PI_CLI_VERSION=1.11.0
+ARG PI_CLI_VERSION=1.12.0
 ARG AGENT_TANK_CLI_VERSION=0.11.0
 
 LABEL dev.propr.agent-bundle="true" \

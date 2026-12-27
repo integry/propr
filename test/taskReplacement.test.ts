@@ -565,6 +565,14 @@ test('a dispatch interrupted before its announcement keeps a recoverable publica
     assert.deepEqual(await later.service.resumePending(), { resumed: 0, cleared: 0 });
 });
 
+test('Antigravity retries provider timeouts but stops on print deadlines and permanent errors', () => {
+    const failure = (detail: string) => 'AGY_ERROR: ' + JSON.stringify({ short_error: detail });
+    assert.equal(isTransientProviderError(failure('connection timeout waiting for the model API')), true);
+    assert.equal(isTransientProviderError(failure('print timeout after 90s'), 'timeout'), false);
+    assert.equal(isTransientProviderError(failure('model API connection failed: unknown model')), false);
+    assert.equal(isTransientProviderError(failure('network error: tls: failed to verify certificate: x509: unknown authority')), false);
+});
+
 test('provider classification follows withRetry, excluding 429, usage limits, credentials and run timeouts', () => {
     for (const error of ['API Error: 500 Internal server error', '529 {"type":"overloaded_error"}', 'Service Unavailable', new Error('socket hang up: ECONNRESET network error'), Object.assign(new Error('Bad gateway'), { status: 502 })]) {
         assert.equal(isTransientProviderError(error), true, String(error));

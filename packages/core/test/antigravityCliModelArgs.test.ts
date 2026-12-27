@@ -18,7 +18,7 @@ after(async () => {
 });
 
 // `agy --help` of the pinned CLI, recorded offline.
-const PINNED_VERSION = '1.6.2';
+const PINNED_VERSION = '1.6.4';
 const fixture = (name: string) => fs.readFileSync(new URL(`../../../test/fixtures/antigravity/agy-${PINNED_VERSION}-${name}`, import.meta.url), 'utf8');
 const help = fixture('help.txt');
 // The model IDs built into the pinned agy binary, recorded offline with
@@ -26,8 +26,8 @@ const help = fixture('help.txt');
 // is the CLI's own catalog, independent of ProPR's model-ID conversion.
 const modelIdsFixture = fixture('model-ids.txt');
 const cliModelIds = new Set(modelIdsFixture.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#')));
-test('pinned Antigravity catalog contains 63 distinct built-in model IDs', () => {
-    assert.equal(cliModelIds.size, 63);
+test('pinned Antigravity catalog contains 62 distinct built-in model IDs', () => {
+    assert.equal(cliModelIds.size, 62);
 });
 
 // Catalog models whose CLI ID the pinned binary does not list. The CLI has a
