@@ -7,6 +7,7 @@ import { isUserWhitelisted } from './userWhitelist.js';
 export type AuthSession = session.Session & {
     redirectTo?: string;
     connectOAuthState?: string;
+    flyOriginRegistration?: string;
 };
 
 export function getSessionCookieDomain(): string | undefined {
