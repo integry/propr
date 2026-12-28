@@ -11,3 +11,9 @@ A future hosted adapter must do the following, **in order**:
 5. After a trusted terminal observation for this exact execution (including confirmation it can no longer launch and never launched), call `confirmHostedExecutionStopped`. A new binding cannot release a prior execution because it shares a task name or slot. Keep the original reservation identity when settling upstream. Local observation time is **not** billable usage. Never delete or rewind the database to recover a slot.
 
 Required before activation: a real verified binding/receipt adapter; prelaunch and restart reconciliation for every billable execution path; physical deadline and egress enforcement; idempotent terminal accounting; backup/restore and multiple-owner fencing. This slice enables none of those by itself.
+
+## Reading allowance (inactive)
+
+`readHostedLiteBalance` is read-only. An authenticated instance view must supply the viewer's authorized account, tenant, instance, generation and revision. The reader checks the local binding before and after the authoritative read. It does not infer a subscription from a Fly hostname, use a cached balance after reassignment, or treat a failed read as zero. The meter owns the amount available after run holds; frozen packs remain visible but are excluded. Only amounts, expiries, grant types, availability and the read timestamp reach the display. Purchase and grant receipts stay server-side.
+
+The `HostedLiteBalance` panel is not mounted. Before wiring a customer-facing page, provide an authenticated, non-cached meter transport, confirm the viewer is permitted to see the tenant's billing data, and clear the view on sign-out, reassignment, revocation or loss of permission. A displayed balance is a dated observation, never admission to run.
