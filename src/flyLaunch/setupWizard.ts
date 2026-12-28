@@ -46,7 +46,7 @@ import type { InstanceInfo } from './setupLayout.js';
 import { readCookie, readForm, REFERRER_POLICY, sendSetupAsset, sendSetupPage as send } from './setupHttp.js';
 import { currentSetupStep, githubPath } from './setupSteps.js';
 import {
-    adminPage, claimedElsewherePage, claimPage, finishPage, githubPage, installPage, manifestRedirectPage, runtimePage, setupCompletedPage,
+    adminPage, claimedElsewherePage, claimPage, finishPage, githubPage, hostedCallbackErrorPage, installPage, manifestRedirectPage, runtimePage, setupCompletedPage,
     startingPage, type RuntimeFormValues, type SetupStep,
 } from './setupPages.js';
 
@@ -399,7 +399,9 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
                 log('fly-launch: a setup step finished after setup was completed; its result was not saved');
                 return send(response, 409, setupCompletedPage(instance));
             }
-            send(response, 400, await stepPage(readLaunchConfig(store), setupErrorMessage(error, url.pathname), url.pathname.startsWith('/setup/connect/') || url.pathname.startsWith('/setup/enroll/') ? 'connect' : 'own-app'), { hostedConnect: hosted.enabled });
+            const message = setupErrorMessage(error, url.pathname);
+            if (exclusive) return send(response, 400, hostedCallbackErrorPage(instance, message));
+            send(response, 400, await stepPage(readLaunchConfig(store), message, url.pathname.startsWith('/setup/connect/') ? 'connect' : 'own-app'), { hostedConnect: hosted.enabled });
         } finally { activeClaimantRoutes--; if (exclusive) exclusiveHostedCallback = false; }
     }
 
@@ -449,6 +451,9 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
             return send(response, 403, claimPage(instance, 'This form must be sent from the instance itself.'));
         }
         if (access.isClaimant(readCookie(request, SETUP_CLAIM_COOKIE))) return claimantRoute(request, response, url);
+        if (hosted.exclusive(url.pathname)) {
+            return send(response, 403, hostedCallbackErrorPage(instance, 'Open setup in the browser that claimed this instance.'));
+        }
         if (access.claimed()) return send(response, 403, claimedElsewherePage(instance));
         if (request.method === 'POST' && url.pathname === '/setup/claim') return claimRoute(request, response);
         send(response, 200, claimPage(instance));

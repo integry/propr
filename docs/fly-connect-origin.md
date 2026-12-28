@@ -55,3 +55,8 @@ admin. With the sign-in gate on, sign in on Connect, then separately confirm
 the initial administrator. Device sign-in remains available. After verified activation the wizard lists repositories for explicit selection.
 If listing is unavailable, add them on the Repositories page after setup;
 owner enrollment never opts repositories in automatically. Existing device, pasted-token and own-App setup are unchanged.
+
+Offline Chrome retry check: with the development dependencies and Playwright's
+Chromium (or `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` pointing to Chrome), run
+`node --import tsx scripts/test-fly-connect-retry-browser.mjs`. DNS/proxy access is disabled: the browser's fixture origin is routed to a
+loopback wizard, and its real 303 is captured before external navigation.

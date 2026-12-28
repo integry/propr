@@ -31,6 +31,15 @@ ${why('The first browser to enter the code claims the instance, and no other bro
     });
 }
 
+/** No forms on a no-referrer callback document: Chromium sends Origin: null for those POSTs. */
+export function hostedCallbackErrorPage(instance: InstanceInfo, message: string): string {
+    return renderPage(instance, {
+        title: 'Return to this instance to continue',
+        error: message,
+        body: '<a class="button" href="/setup">Back to setup</a>',
+    });
+}
+
 export function claimedElsewherePage(instance: InstanceInfo): string {
     return renderPage(instance, {
         title: 'Setup is in progress',

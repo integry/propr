@@ -1815,3 +1815,25 @@ test('hosted enrollment does not appear on an ordinary or custom relay; it makes
         assert.equal((await h.request('/setup/connect/hosted', { method: 'POST', cookie })).headers.get('location'), '/setup');
     }
 });
+
+test('a hosted callback error offers a clean setup page for retries without relaxing the Origin check', async () => {
+    const h = await startWizard({ hostedGates: { proof: 'enabled', enroll: 'enabled', signIn: 'enabled' } });
+    const cookie = await claim(h);
+    for (const path of ['/setup/enroll/callback', '/setup/admin/hosted/callback']) {
+        for (const claimant of [cookie, undefined]) {
+            const error = await h.request(path + '?state=old&code=sensitive-synthetic-code', { cookie: claimant });
+            assert.equal(error.status, claimant ? 400 : 403);
+            assert.equal(error.headers.get('referrer-policy'), 'no-referrer');
+            assert.equal(error.headers.get('cache-control'), 'no-store');
+            const html = await error.text();
+            assert.doesNotMatch(html, /<form\b|sensitive-synthetic-code/);
+            const back = load(html)('a[href="/setup"]').attr('href');
+            assert.equal(back, '/setup');
+            const clean = await h.request(back!, { cookie });
+            assert.equal(clean.headers.get('referrer-policy'), 'same-origin');
+            assert.match(await clean.text(), /action="\/setup\/connect\/hosted"/);
+        }
+    }
+    assert.equal((await h.request('/setup/connect/hosted', { method: 'POST', cookie, origin: 'null' })).status, 403);
+    assert.equal((await h.request('/setup/connect/hosted', { method: 'POST', cookie })).status, 303);
+});
