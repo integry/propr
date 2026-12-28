@@ -43,11 +43,11 @@ import { DEFAULT_PROPR_GH_RELAY_URL, registerWakeTarget } from './connectSetup.j
 import { createConnectRoutes } from './connectRoutes.js';
 import { countAppMachines, RUNTIME_ENV_KEYS, spritesNamePrefix, validateRuntimeChoice, type RuntimeValidators } from './runtimeValidation.js';
 import type { InstanceInfo } from './setupLayout.js';
-import { readCookie, readForm, REFERRER_POLICY, sendSetupAsset, sendSetupPage as send } from './setupHttp.js';
+import { readCookie, readForm, REFERRER_POLICY, sendOutsideSetup, sendSetupPage as send } from './setupHttp.js';
 import { currentSetupStep, githubPath } from './setupSteps.js';
 import {
     adminPage, claimedElsewherePage, claimPage, finishPage, githubPage, hostedCallbackErrorPage, installPage, manifestRedirectPage, runtimePage, setupCompletedPage,
-    startingPage, type RuntimeFormValues, type SetupStep,
+    startingPage, type RuntimeFormValues,
 } from './setupPages.js';
 
 export { currentSetupStep, githubPath, REFERRER_POLICY };
@@ -419,32 +419,10 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         send(response, limited ? 429 : 400, claimPage(instance, limited ? 'Too many wrong codes. Wait a minute and try again.' : 'That code is not valid. Copy the latest code from the logs.'));
     }
 
-    /** /health and everything outside /setup while the wizard runs. */
-    function outsideSetup(request: IncomingMessage, response: ServerResponse, url: URL): boolean {
-        if (sendSetupAsset(request, response, url)) return true;
-        if (url.pathname === '/health') {
-            response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-            response.end(JSON.stringify({ status: 'ok', setup: done ? 'complete' : 'pending' }));
-            return true;
-        }
-        if (done) {
-            send(response, 503, startingPage(instance));
-            return true;
-        }
-        if (url.pathname.startsWith('/setup')) return false;
-        if (request.method === 'GET' || request.method === 'HEAD') {
-            redirect(response, '/setup');
-        } else {
-            response.writeHead(503, { 'Content-Type': 'text/plain', 'Retry-After': '60' });
-            response.end('ProPR is not set up yet.');
-        }
-        return true;
-    }
-
     async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
         const url = new URL(request.url ?? '/', origin);
         if (hosted.prepare(request, response, url, done)) return;
-        if (outsideSetup(request, response, url)) return;
+        if (sendOutsideSetup(request, response, url, { done, instance, redirect })) return;
         const requestOrigin = request.headers.origin;
         if (request.method === 'POST' && requestOrigin !== origin
             && (requestOrigin || url.pathname === '/setup/connect/hosted' || url.pathname === '/setup/admin/hosted')) {

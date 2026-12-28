@@ -14,13 +14,20 @@ const uncertain = () => new GithubSetupError('Activation was not confirmed local
 
 export interface HostedSetupGates { proof?: string; enroll?: string; signIn?: string; connectUrl?: string; installation?: string; authMode?: string; browserMode?: string;
     apiUrl?: string; frontendUrl?: string; callbackUrl?: string; cookieDomain?: string; registration?: string }
+function matchesOperatorOrigin(gates: HostedSetupGates, origin: string): boolean {
+    return (!gates.apiUrl || gates.apiUrl === origin) && (!gates.frontendUrl || gates.frontendUrl === origin)
+        && (!gates.callbackUrl || gates.callbackUrl === origin + '/api/auth/github/callback');
+}
+
+function allowsInstallationPin(installation: string | undefined): boolean {
+    return !installation || (Number.isSafeInteger(Number(installation)) && Number(installation) > 0
+        && String(Number(installation)) === installation);
+}
+
 export function hostedSetupAvailable(gates: HostedSetupGates | undefined, origin: string, relay: string): boolean {
     return gates?.proof === 'enabled' && gates.enroll === 'enabled' && isFlyConnectOrigin(origin)
         && (!gates.authMode || gates.authMode === 'relay') && !gates.cookieDomain && !gates.registration
-        && (!gates.apiUrl || gates.apiUrl === origin) && (!gates.frontendUrl || gates.frontendUrl === origin)
-        && (!gates.callbackUrl || gates.callbackUrl === origin + '/api/auth/github/callback')
-        && (!gates.installation || (Number.isSafeInteger(Number(gates.installation)) && Number(gates.installation) > 0
-            && String(Number(gates.installation)) === gates.installation))
+        && matchesOperatorOrigin(gates, origin) && allowsInstallationPin(gates.installation)
         && relay === DEFAULT_PROPR_GH_RELAY_URL && (gates.connectUrl === undefined || gates.connectUrl === DEFAULT_PROPR_CONNECT_ORIGIN);
 }
 
@@ -55,8 +62,36 @@ export interface VerifiedEnrollment {
     relayToken: string; tokenId: string; installationId: string; accountLogin: string; label: string; registration: string;
 }
 
+type EnrollmentAttempt = { state: string; verifier: string; expires: number };
+
+/** The callback must match the one unconsumed local state and exactly one opaque code. */
+function readEnrollmentCode(query: URLSearchParams, attempt: EnrollmentAttempt, now: number): string {
+    const code = query.get('code');
+    if (attempt.expires <= now || query.getAll('state').length !== 1 || query.get('state') !== attempt.state
+        || query.getAll('code').length !== 1 || code?.length !== 47 || !/^pie_[A-Za-z0-9_-]{43}$/.test(code)) throw restart();
+    return code;
+}
+
+/** Never follow server-returned paths, or accept an unexpected provisional status or origin. */
+function readProvisionalToken(p: Record<string, unknown>, origin: string): string {
+    if (p.status !== 'pending' || p.origin !== origin || p.expires_in !== 600 || p.challenge_path !== FLY_ORIGIN_PROOF_PATH
+        || p.activation_path !== ACTIVATE || typeof p.token !== 'string' || p.token.length !== 47 || !/^prt_[A-Za-z0-9_-]{43}$/.test(p.token)) throw restart();
+    return p.token;
+}
+
+function readVerifiedEnrollment(a: Record<string, unknown>, expected: { origin: string; installation?: string; relayToken: string }): VerifiedEnrollment {
+    const { origin, installation, relayToken } = expected;
+    if (a.status !== 'verified' || a.origin !== origin || !uuid(a.registration) || !uuid(a.token_id)
+        || typeof a.installation_id !== 'number' || !Number.isSafeInteger(a.installation_id) || a.installation_id <= 0
+        || (installation !== undefined && String(a.installation_id) !== installation)
+        || typeof a.account_login !== 'string' || a.account_login.length > 39 || !/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(a.account_login)
+        || a.account_login.trim() !== a.account_login || a.label !== 'fly:' + new URL(origin).hostname) throw uncertain();
+    return { relayToken, registration: a.registration, tokenId: a.token_id,
+        installationId: String(a.installation_id), accountLogin: a.account_login, label: a.label };
+}
+
 export function createHostedEnrollment(origin: string, fetcher: typeof fetch = fetch, now = Date.now, installation?: string) {
-    let pending: { state: string; verifier: string; expires: number } | undefined;
+    let pending: EnrollmentAttempt | undefined;
     let activating: { token: string; expires: number } | undefined;
     let busy = false;
     return {
@@ -76,27 +111,21 @@ export function createHostedEnrollment(origin: string, fetcher: typeof fetch = f
         provisionalToken: () => activating && activating.expires > now() ? activating.token : undefined,
         async redeem(query: URLSearchParams, stillClaimed: () => boolean, save: (verified: VerifiedEnrollment) => Promise<void>): Promise<void> {
             const attempt = pending;
-            const code = query.get('code');
-            if (busy || !stillClaimed() || !attempt || attempt.expires <= now() || query.getAll('state').length !== 1 || query.get('state') !== attempt.state
-                || query.getAll('code').length !== 1 || code?.length !== 47 || !/^pie_[A-Za-z0-9_-]{43}$/.test(code)) throw restart();
+            if (busy || !stillClaimed() || !attempt) throw restart();
+            const code = readEnrollmentCode(query, attempt, now());
             pending = undefined;
             busy = true;
             let activationStarted = false;
             try {
                 const p = await relayPost(fetcher, '/v1/relay-tokens/enroll/redeem', { body: { code, code_verifier: attempt.verifier, origin } });
-                if (p.status !== 'pending' || p.origin !== origin || p.expires_in !== 600 || p.challenge_path !== FLY_ORIGIN_PROOF_PATH
-                    || p.activation_path !== ACTIVATE || typeof p.token !== 'string' || p.token.length !== 47 || !/^prt_[A-Za-z0-9_-]{43}$/.test(p.token)) throw restart();
+                const token = readProvisionalToken(p, origin);
                 if (!stillClaimed() || attempt.expires <= now()) throw restart();
-                activating = { token: p.token, expires: now() + 600_000 };
+                activating = { token, expires: now() + 600_000 };
                 activationStarted = true;
-                const a = await relayPost(fetcher, ACTIVATE, { token: p.token });
-                if (a.status !== 'verified' || a.origin !== origin || !uuid(a.registration) || !uuid(a.token_id)
-                    || typeof a.installation_id !== 'number' || !Number.isSafeInteger(a.installation_id) || a.installation_id <= 0
-                    || (installation !== undefined && String(a.installation_id) !== installation)
-                    || typeof a.account_login !== 'string' || a.account_login.length > 39 || !/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(a.account_login)
-                    || a.account_login.trim() !== a.account_login || !stillClaimed() || a.label !== 'fly:' + new URL(origin).hostname || activating.expires <= now()) throw uncertain();
-                await save({ relayToken: p.token, registration: a.registration, tokenId: a.token_id,
-                    installationId: String(a.installation_id), accountLogin: a.account_login, label: a.label });
+                const a = await relayPost(fetcher, ACTIVATE, { token });
+                const verified = readVerifiedEnrollment(a, { origin, installation, relayToken: token });
+                if (!stillClaimed() || activating.expires <= now()) throw uncertain();
+                await save(verified);
             } catch {
                 throw activationStarted ? uncertain() : restart();
             } finally { activating = undefined; busy = false; }

@@ -106,6 +106,29 @@ export function createHostedWizardRoutes(options: HostedWizardOptions) {
     } : {};
 
     let probeWindow = { since: 0, requests: 0 };
+    function serveOriginProbe(request: IncomingMessage, response: ServerResponse, done: boolean): void {
+        // Provisional credential exists only during this activation and never reaches normal API auth.
+        if (hosted && !done) {
+            if (clock() - probeWindow.since >= 60_000) probeWindow = { since: clock(), requests: 0 };
+            if (++probeWindow.requests > 60) { response.writeHead(429, { 'Cache-Control': 'no-store' }).end(); return; }
+        }
+        const saved = hosted && !done ? readLaunchConfig(store) : undefined;
+        answerFlyOriginProof(request, response, { gate: hosted && !done ? 'enabled' : undefined,
+            origin: publicUrl, relayToken: hosted?.provisionalToken() ?? (saved?.connect?.originRegistration ? saved.env.PROPR_GH_RELAY_TOKEN : undefined) });
+    }
+
+    /** The claim cookie has Path=/setup. Never redeem on the unclaimed /api hop. */
+    function bridgeAdminCallback(response: ServerResponse, url: URL): void {
+        if (!pendingAdmin || pendingAdmin.expires <= clock() || url.searchParams.getAll('state').length !== 1
+            || url.searchParams.get('state') !== pendingAdmin.state || url.searchParams.getAll('code').length !== 1
+            || !/^pia_origin_[A-Za-z0-9_-]{43}$/.test(url.searchParams.get('code') ?? '')) {
+            redirect(response, '/setup');
+            return;
+        }
+        const query = new URLSearchParams({ state: pendingAdmin.state, code: url.searchParams.get('code')! });
+        response.writeHead(303, { Location: '/setup/admin/hosted/callback?' + query, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' }).end();
+    }
+
     return {
         enabled: Boolean(hosted), routes: hostedRoutes, signIn: hostedSignIn,
         exclusive: (path: string) => Boolean(hosted && ['/setup/enroll/callback', '/setup/admin/hosted/callback'].includes(path)),
@@ -114,26 +137,11 @@ export function createHostedWizardRoutes(options: HostedWizardOptions) {
                 response.setHeader('Referrer-Policy', 'no-referrer');
             }
             if (url.pathname === FLY_ORIGIN_PROOF_PATH) {
-                // Provisional credential exists only during this activation and never reaches normal API auth.
-                if (hosted && !done) {
-                    if (clock() - probeWindow.since >= 60_000) probeWindow = { since: clock(), requests: 0 };
-                    if (++probeWindow.requests > 60) { response.writeHead(429, { 'Cache-Control': 'no-store' }).end(); return true; }
-                }
-                const saved = hosted && !done ? readLaunchConfig(store) : undefined;
-                answerFlyOriginProof(request, response, { gate: hosted && !done ? 'enabled' : undefined,
-                    origin: publicUrl, relayToken: hosted?.provisionalToken() ?? (saved?.connect?.originRegistration ? saved.env.PROPR_GH_RELAY_TOKEN : undefined) });
+                serveOriginProbe(request, response, done);
                 return true;
             }
-            // The claim cookie has Path=/setup. Never redeem on the unclaimed /api hop.
             if (hosted && !done && request.method === 'GET' && url.pathname === '/api/auth/github/callback') {
-                if (!pendingAdmin || pendingAdmin.expires <= clock() || url.searchParams.getAll('state').length !== 1
-                    || url.searchParams.get('state') !== pendingAdmin.state || url.searchParams.getAll('code').length !== 1
-                    || !/^pia_origin_[A-Za-z0-9_-]{43}$/.test(url.searchParams.get('code') ?? '')) {
-                    redirect(response, '/setup');
-                    return true;
-                }
-                const query = new URLSearchParams({ state: pendingAdmin.state, code: url.searchParams.get('code')! });
-                response.writeHead(303, { Location: '/setup/admin/hosted/callback?' + query, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' }).end();
+                bridgeAdminCallback(response, url);
                 return true;
             }
             return false;
