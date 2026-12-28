@@ -209,6 +209,8 @@ interface Harness {
  * bounded close) instead of a test server around createSetupWizard.
  */
 interface WizardOverrides {
+    hostedGates?: SetupWizardOptions['hostedGates'];
+    hostedFetch?: typeof fetch;
     validators?: Partial<RuntimeValidators>;
     run?: boolean;
     closeGraceMs?: number;
@@ -240,7 +242,7 @@ async function startWizard(overrides: WizardOverrides = {}): Promise<Harness> {
     const calls: string[] = [];
     const logs: string[] = [];
     const options: SetupWizardOptions = {
-        store, access, publicUrl: PUBLIC_URL, controlPlaneApp: 'propr-test', labelHost: 'machine-1', fetcher: fakeGithub(calls, relay, device, overrides.repositories, overrides.githubResponse), log: message => logs.push(message),
+        store, access, publicUrl: PUBLIC_URL, controlPlaneApp: 'propr-test', labelHost: 'machine-1', hostedGates: overrides.hostedGates, fetcher: overrides.hostedFetch ?? fakeGithub(calls, relay, device, overrides.repositories, overrides.githubResponse), log: message => logs.push(message),
         now: () => clock,
         dashboardSession: overrides.dashboardSession ? createFlySetupSession(() => clock) : undefined,
         ...(overrides.relayUrl ? { relayUrl: overrides.relayUrl } : {}),
@@ -1711,4 +1713,105 @@ test('a relay of its own without PROPR_GH_DEVICE_CLIENT_ID gets the pasted token
     assert.match(await (await own.request('/setup', { cookie })).text(), /action="\/setup\/connect\/device"/);
     await startDevice(own, cookie);
     assert.deepEqual(own.device.started, ['Iv23liOwnRelayApp00']);
+});
+
+test('claimed hosted wizard: PKCE, provisional challenge, verified credentials, then separately confirmed administrator', async () => {
+    const gates = { proof: 'enabled', enroll: 'enabled', signIn: 'enabled' };
+    const token = 'prt_' + 'a'.repeat(43), reg = '30677363-2b89-4044-8684-ceec566980a7';
+    const tokenId = 'c41b92a3-5474-4019-afd3-e84ed3f0aa51';
+    const code = 'pie_' + 'A'.repeat(43), authCode = 'pia_origin_' + 'A'.repeat(43);
+    const path = '/.well-known/propr-instance?nonce=' + 'A'.repeat(43);
+    let pkce: string | null = null;
+    const calls: string[] = [];
+    let h!: Harness;
+    h = await startWizard({ hostedGates: gates, hostedFetch: async (target, init) => {
+        const url = new URL(String(target)), headers = new Headers(init?.headers);
+        calls.push(url.href);
+        assert.equal(init?.redirect, 'error');
+        if (url.href === 'https://webhook.propr.dev/v1/relay-tokens/enroll/redeem') {
+            assert.equal(headers.has('authorization'), false);
+            const body = JSON.parse(String(init?.body));
+            const { createHash } = await import('node:crypto');
+            assert.equal(createHash('sha256').update(body.code_verifier).digest('base64url'), pkce);
+            assert.equal(body.origin, PUBLIC_URL);
+            assert.equal(body.code, code);
+            return Response.json({ status: 'pending', origin: PUBLIC_URL, token, expires_in: 600, challenge_path: '/.well-known/propr-instance', activation_path: '/v1/relay-tokens/enroll/activate' });
+        }
+        if (url.href === 'https://webhook.propr.dev/v1/relay-tokens/enroll/activate') {
+            assert.equal(headers.get('authorization'), 'Bearer ' + token);
+            assert.equal(readLaunchConfig(h.store).env.PROPR_GH_RELAY_TOKEN, undefined);
+            const proof = await h.request(path);
+            assert.ok(typeof (await proof.json()).proof === 'string');
+            return Response.json({ status: 'verified', origin: PUBLIC_URL, token_id: tokenId, installation_id: 77, account_login: 'octo', label: 'fly:propr-test.fly.dev', registration: reg });
+        }
+        if (url.href === 'https://webhook.propr.dev/v1/installation-token') {
+            assert.equal(readLaunchConfig(h.store).connect?.originRegistration, reg);
+            assert.equal(headers.get('authorization'), 'Bearer ' + token);
+            return Response.json({ token: 'ghs_test_installation' });
+        }
+        if (url.origin === 'https://api.github.com' && url.pathname === '/installation/repositories') {
+            assert.equal(headers.get('authorization'), 'token ghs_test_installation');
+            return Response.json({ repositories: [{ full_name: 'fixture/repository' }] });
+        }
+        if (url.href === 'https://webhook.propr.dev/v1/auth/instance-grants/redeem') {
+            assert.equal(headers.get('authorization'), 'Bearer ' + token);
+            assert.deepEqual(JSON.parse(String(init?.body)), { code: authCode });
+            return Response.json({ username: 'admin', avatar_url: null, access_token: 'gho_synthetic' });
+        }
+        assert.equal(url.href, 'https://api.github.com/user');
+        assert.equal(headers.get('authorization'), 'Bearer gho_synthetic');
+        return Response.json({ login: 'admin', id: 651 });
+    } });
+    const cookie = await claim(h);
+    const post = (p: string) => h.request(p, { method: 'POST', cookie });
+    assert.equal((await h.request(path)).status, 404);
+    assert.equal((await h.request('/setup/connect/hosted', { method: 'POST', cookie, origin: 'https://else.invalid' })).status, 403);
+    const begin = await post('/setup/connect/hosted'), handoff = new URL(begin.headers.get('location')!);
+    assert.equal(handoff.origin, 'https://connect.propr.dev');
+    assert.equal(handoff.pathname, '/instance-enroll');
+    assert.equal(handoff.searchParams.get('origin'), PUBLIC_URL);
+    assert.equal(handoff.searchParams.get('code_challenge_method'), 'S256');
+    pkce = handoff.searchParams.get('code_challenge');
+    const cb = '/setup/enroll/callback?code=' + code + '&state=' + handoff.searchParams.get('state');
+    assert.equal((await h.request(cb)).status, 403);
+    assert.equal((await h.request(cb + '&state=duplicate', { cookie })).status, 400);
+    assert.equal(calls.length, 0);
+    assert.equal((await h.request(cb, { cookie })).status, 303);
+    assert.equal(calls.length, 4);
+    const c = readLaunchConfig(h.store);
+    assert.equal(c.env.PROPR_GH_RELAY_TOKEN, token);
+    assert.equal(c.connect?.originRegistration, reg);
+    assert.equal(c.env.PROPR_FLY_CONNECT_REGISTRATION, reg);
+    assert.deepEqual(c.repositories, ['fixture/repository']);
+    assert.equal(c.selectedRepositories, undefined);
+    assert.equal(c.env.PROPR_ADMIN_USERS, undefined);
+    assert.equal(c.admin, undefined);
+    await h.request(cb, { cookie });
+    assert.equal(calls.length, 4);
+    const login = new URL((await post('/setup/admin/hosted')).headers.get('location')!);
+    assert.equal(login.searchParams.get('origin_registration'), reg);
+    const bridge = await h.request('/api/auth/github/callback?code=' + authCode + '&state=' + login.searchParams.get('state'));
+    assert.equal(bridge.headers.get('referrer-policy'), 'no-referrer');
+    const local = bridge.headers.get('location')!;
+    assert.ok(local.startsWith('/setup/admin/hosted/callback?'));
+    assert.equal((await h.request(local)).status, 403);
+    assert.equal(calls.length, 4);
+    assert.equal((await h.request(local, { cookie })).status, 303);
+    const signedIn = readLaunchConfig(h.store);
+    assert.deepEqual(signedIn.admin, { id: 651, login: 'admin' });
+    assert.equal(signedIn.env.PROPR_ADMIN_USERS, undefined);
+    assert.equal((await post('/setup/admin/confirm')).status, 303);
+    assert.equal(readLaunchConfig(h.store).env.PROPR_ADMIN_USERS, 'admin');
+    assert.ok(!JSON.stringify(readLaunchConfig(h.store)).includes('gho_synthetic'));
+    assert.ok(!h.logs.join('\n').includes(token));
+    assert.equal((await h.request(path)).status, 200);
+});
+
+test('hosted enrollment does not appear on an ordinary or custom relay; it makes no calls', async () => {
+    for (const opts of [{}, { hostedGates: { proof: 'enabled', enroll: 'enabled' }, relayUrl: 'https://relay.example/v1' }]) {
+        const h = await startWizard({ ...opts, hostedFetch: () => { throw new Error('unexpected network request'); } });
+        const cookie = await claim(h);
+        assert.doesNotMatch(await (await h.request('/setup', { cookie })).text(), /action="\/setup\/connect\/hosted"/);
+        assert.equal((await h.request('/setup/connect/hosted', { method: 'POST', cookie })).headers.get('location'), '/setup');
+    }
 });

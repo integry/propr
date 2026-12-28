@@ -37,6 +37,8 @@ import {
     adminRedirectUri, convertManifestCode, GithubSetupError, githubAppInstallUrl, githubAppRegistrationUrl, githubOAuthAuthorizeUrl,
     launchGithubAppManifest, signInAdministrator, storeManifestCredentials, verifyInstallation, SETUP_PATHS,
 } from './githubSetup.js';
+import type { HostedSetupGates } from './hostedEnrollment.js';
+import { createHostedWizardRoutes, type Route } from './hostedWizardRoutes.js';
 import { DEFAULT_PROPR_GH_RELAY_URL, registerWakeTarget } from './connectSetup.js';
 import { createConnectRoutes } from './connectRoutes.js';
 import { countAppMachines, RUNTIME_ENV_KEYS, spritesNamePrefix, validateRuntimeChoice, type RuntimeValidators } from './runtimeValidation.js';
@@ -57,6 +59,7 @@ export interface SetupWizardOptions {
     store: LaunchStore;
     access: SetupAccess;
     publicUrl: string;
+    hostedGates?: HostedSetupGates;
     controlPlaneApp?: string;
     /** The ProPR Connect relay (PROPR_GH_RELAY_URL); the hosted one by default. */
     relayUrl?: string;
@@ -136,7 +139,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
     };
 
     const redirect = (response: ServerResponse, location: string, cookie?: string): void => {
-        response.writeHead(303, { Location: location, 'Cache-Control': 'no-store', 'Referrer-Policy': REFERRER_POLICY, ...(cookie ? { 'Set-Cookie': cookie } : {}) });
+        response.writeHead(303, { Location: location, 'Cache-Control': 'no-store', 'Referrer-Policy': response.getHeader('Referrer-Policy') ?? REFERRER_POLICY, ...(cookie ? { 'Set-Cookie': cookie } : {}) });
         response.end();
     };
 
@@ -157,6 +160,10 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         store, instance, publicUrl, appName, relayUrl, keyExists, commitConfig, send, redirect, log,
         labelHost: options.labelHost, deviceClientId: options.deviceClientId, fetcher: options.fetcher, now: options.now,
     });
+    const hosted = createHostedWizardRoutes({
+        store, access, publicUrl, relayUrl, keyExists, commitConfig, redirect, log, cancelDeviceEnrollment: connectRoutes.cancelEnrollment,
+        hostedGates: options.hostedGates, fetcher: options.fetcher, now: options.now,
+    });
     const showFinish = (config: LaunchConfig, error?: string, selected?: ReadonlySet<string>, idle?: boolean): string =>
         finishPage(instance, RUNTIME_LABELS[config.runtime!], error, {
             path: githubPath(config), checked: config.runtimeCheck, repositories: config.repositories, selected, idle,
@@ -173,22 +180,13 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
     const stepPage = async (config: LaunchConfig, error?: string, form?: 'connect' | 'own-app'): Promise<string> => {
         const path = githubPath(config);
         switch (currentSetupStep(config, keyExists())) {
-            case 'github': return githubPage(instance, publicUrl, { ...(form === 'own-app' ? { ownAppError: error } : { connectError: error }), device: deviceSignIn() });
+            case 'github': return githubPage(instance, publicUrl, { ...(form === 'own-app' ? { ownAppError: error } : { connectError: error }), device: deviceSignIn(), hostedEnrollment: hosted.enabled });
             case 'install': return installPage(instance, config.github!.slug, error);
-            case 'admin': return adminPage(instance, config.repositories ?? [], error, { path, verifiedLogin: config.connect ? config.admin?.login : undefined });
+            case 'admin': return adminPage(instance, config.repositories ?? [], error, { path, verifiedLogin: config.connect ? config.admin?.login : undefined, hostedSignIn: hosted.signIn(config) });
             case 'runtime': return showRuntime(config, error);
             case 'finish': return showFinish(config, error);
         }
     };
-
-    interface RouteContext {
-        request: IncomingMessage;
-        response: ServerResponse;
-        url: URL;
-        config: LaunchConfig;
-        step: Exclude<SetupStep, 'claim'>;
-    }
-    type Route = (context: RouteContext) => Promise<void> | void;
 
     const manifestStepChanged = 'The GitHub setup step changed. Continue from here.';
     const canCreateManifest = (config: LaunchConfig): boolean =>
@@ -362,7 +360,8 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
     };
 
     const routes: Record<string, Route> = {
-        'GET /setup': async ({ response, config }) => send(response, 200, await stepPage(config)),
+        ...hosted.routes,
+        'GET /setup': async ({ response, config }) => send(response, 200, await stepPage(config), { hostedConnect: hosted.enabled }),
         'POST /setup/github/start': startManifest,
         [`GET ${SETUP_PATHS.created}`]: manifestCreated,
         'GET /setup/github/install': startInstall,
@@ -381,10 +380,18 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         'POST /setup/finish': finishSetup,
     };
 
+    let activeClaimantRoutes = 0;
+    let exclusiveHostedCallback = false;
     async function claimantRoute(request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> {
         const config = readLaunchConfig(store);
         const route = routes[`${request.method} ${url.pathname}`];
         if (!route) return redirect(response, '/setup');
+        // Do not let a queued token/own-App write race activation or a new takeover.
+        const exclusive = hosted.exclusive(url.pathname);
+        if (exclusiveHostedCallback || (exclusive && activeClaimantRoutes)) return redirect(response, '/setup');
+        hosted.onClaimantRoute(url.pathname);
+        if (exclusive) exclusiveHostedCallback = true;
+        activeClaimantRoutes++;
         try {
             await route({ request, response, url, config, step: currentSetupStep(config, keyExists()) });
         } catch (error) {
@@ -392,8 +399,8 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
                 log('fly-launch: a setup step finished after setup was completed; its result was not saved');
                 return send(response, 409, setupCompletedPage(instance));
             }
-            send(response, 400, await stepPage(readLaunchConfig(store), setupErrorMessage(error, url.pathname), url.pathname.startsWith('/setup/connect/') ? 'connect' : 'own-app'));
-        }
+            send(response, 400, await stepPage(readLaunchConfig(store), setupErrorMessage(error, url.pathname), url.pathname.startsWith('/setup/connect/') || url.pathname.startsWith('/setup/enroll/') ? 'connect' : 'own-app'), { hostedConnect: hosted.enabled });
+        } finally { activeClaimantRoutes--; if (exclusive) exclusiveHostedCallback = false; }
     }
 
     async function claimRoute(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -434,9 +441,11 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
 
     async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
         const url = new URL(request.url ?? '/', origin);
+        if (hosted.prepare(request, response, url, done)) return;
         if (outsideSetup(request, response, url)) return;
         const requestOrigin = request.headers.origin;
-        if (request.method === 'POST' && requestOrigin && requestOrigin !== origin) {
+        if (request.method === 'POST' && requestOrigin !== origin
+            && (requestOrigin || url.pathname === '/setup/connect/hosted' || url.pathname === '/setup/admin/hosted')) {
             return send(response, 403, claimPage(instance, 'This form must be sent from the instance itself.'));
         }
         if (access.isClaimant(readCookie(request, SETUP_CLAIM_COOKIE))) return claimantRoute(request, response, url);

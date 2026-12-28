@@ -67,6 +67,7 @@ export type DeviceSignIn = 'available' | 'disabled' | 'off';
 export interface GithubPageOptions {
     /** An error from the ProPR App form. */
     connectError?: string;
+    hostedEnrollment?: boolean;
     /** An error from the own-App form; opens that section. */
     ownAppError?: string;
     /** Installations to pick from, after a token that can use more than one. */
@@ -116,6 +117,7 @@ ${why('ProPR Connect only reads who you are, to check that you can use the App\'
 ${why('The shared ProPR App delivers events over Connect, so this instance needs no public webhook and no GitHub App of your own.')}
 ${connectError ? `<p class="error" role="alert">${escapeHtml(connectError)}</p>` : ''}<ol class="todo">
 ${install}
+${options.hostedEnrollment ? '<li><form method="post" action="/setup/connect/hosted"><button type="submit">Enroll this instance with ProPR Connect</button></form><p class="hint">Confirm the exact Fly address as the installation owner. No GitHub token to paste.</p></li>' : ''}
 ${flow}</section>`;
 }
 
@@ -176,7 +178,7 @@ export function installPage(instance: InstanceInfo, slug: string, error?: string
     });
 }
 
-export function adminPage(instance: InstanceInfo, repositories: string[], error?: string, options: { path?: GithubPath; verifiedLogin?: string } = {}): string {
+export function adminPage(instance: InstanceInfo, repositories: string[], error?: string, options: { path?: GithubPath; verifiedLogin?: string; hostedSignIn?: boolean } = {}): string {
     const { path = 'own-app', verifiedLogin } = options;
     const app = path === 'connect' ? 'ProPR App' : 'App';
     const repositoryList = repositories.length
@@ -190,6 +192,7 @@ export function adminPage(instance: InstanceInfo, repositories: string[], error?
         body: `${error ? '' : `<div class="notice" role="status"><strong>✓ ${app} installed</strong>${repositoryList}</div>`}
 <p>${verifiedLogin ? `You are <strong>@${escapeHtml(verifiedLogin)}</strong>. You will be the first administrator.` : 'Sign in with GitHub to become the first administrator.'}</p>
 <p class="hint">You can add others later in Settings → Access.</p>
+${options.hostedSignIn && !verifiedLogin ? '<form method="post" action="/setup/admin/hosted"><button type="submit">Sign in with ProPR Connect</button></form>' : ''}
 ${verifiedLogin
         ? `<form method="post" action="/setup/admin/confirm"><button type="submit" data-busy="Confirming…">Continue as administrator</button></form>
 <form method="post" action="/setup/admin/device"><button class="secondary" type="submit" data-busy="Starting sign-in…">Use a different GitHub account</button></form>`

@@ -8,15 +8,15 @@ const MAX_BODY_BYTES = 16 * 1024;
 // Same-origin forms keep their Origin header, and external links send no referrer.
 export const REFERRER_POLICY = 'same-origin';
 
-export function sendSetupPage(response: ServerResponse, status: number, html: string, options: { nonce?: string; connectToSelf?: boolean } = {}): void {
+export function sendSetupPage(response: ServerResponse, status: number, html: string, options: { nonce?: string; connectToSelf?: boolean; hostedConnect?: boolean } = {}): void {
     const { nonce, connectToSelf } = options;
     response.writeHead(status, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
-        'Referrer-Policy': REFERRER_POLICY,
+        'Referrer-Policy': response.getHeader('Referrer-Policy') ?? REFERRER_POLICY,
         'X-Content-Type-Options': 'nosniff',
         'X-Frame-Options': 'DENY',
-        'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; script-src 'self'${nonce ? ` 'nonce-${nonce}'` : ''};${connectToSelf ? " connect-src 'self';" : ''} form-action 'self' https://github.com; frame-ancestors 'none'; base-uri 'none'`,
+        'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; script-src 'self'${nonce ? ` 'nonce-${nonce}'` : ''};${connectToSelf ? " connect-src 'self';" : ''} form-action 'self' https://github.com${options.hostedConnect ? ' https://connect.propr.dev' : ''}; frame-ancestors 'none'; base-uri 'none'`,
     });
     response.end(html);
 }

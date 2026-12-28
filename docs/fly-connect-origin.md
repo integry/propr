@@ -35,3 +35,23 @@ redeems it server-to-server. A removed registration, changed token, denied
 consent or disabled gate requires a fresh sign-in; there is no fallback to
 another registration. Registering and replacing credentials are explicit
 operations rather than side effects of someone visiting the sign-in page.
+
+## Owner enrollment in the Fly dashboard wizard
+
+The first-run wizard can offer hosted enrollment when the proof and enrollment
+gates (`PROPR_FLY_CONNECT_ENROLLMENT=enabled`) are enabled for the official
+hosted relay and a canonical Fly origin. Claim the instance with its setup code
+first. On Connect the GitHub installation owner approves that exact address.
+The browser returns an opaque code and local state, not a token. Only the
+claimant's session can exchange it with the in-memory PKCE verifier. Restarting
+or starting another attempt invalidates the previously issued local state.
+
+A provisional token exists only in memory to answer the challenge during
+activation. The wizard persists the token and registration only after an exact
+verified response; it does not automatically retry uncertain activation. If the
+response or local write was lost, inspect the installation in Connect and revoke
+the new relay before restarting. Registration alone does not grant dashboard
+admin. With the sign-in gate on, sign in on Connect, then separately confirm
+the initial administrator. Device sign-in remains available. After verified activation the wizard lists repositories for explicit selection.
+If listing is unavailable, add them on the Repositories page after setup;
+owner enrollment never opts repositories in automatically. Existing device, pasted-token and own-App setup are unchanged.

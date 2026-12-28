@@ -52,6 +52,10 @@ export async function prepareFlyLaunch(env: NodeJS.ProcessEnv = process.env, das
                 // A claim stops the reprints at once and is reported a single time.
                 store, access: reportClaims(access, announcer), publicUrl, dashboardSession,
                 controlPlaneApp: env.FLY_APP_NAME?.trim(),
+                hostedGates: { proof: env.PROPR_FLY_CONNECT_ORIGIN_PROOF, enroll: env.PROPR_FLY_CONNECT_ENROLLMENT,
+                    signIn: env.PROPR_FLY_CONNECT_SIGN_IN, connectUrl: env.PROPR_CONNECT_URL, installation: env.GH_INSTALLATION_ID,
+                    apiUrl: env.API_PUBLIC_URL, frontendUrl: env.FRONTEND_URL, callbackUrl: env.GH_OAUTH_CALLBACK_URL, cookieDomain: env.COOKIE_DOMAIN,
+                    authMode: env.GH_AUTH_MODE, browserMode: env.PROPR_WEB_AUTH_MODE, registration: env.PROPR_FLY_CONNECT_REGISTRATION },
                 // As the control plane will see them: a Fly secret wins over the derived PROPR_INSTANCE_ID.
                 ...(env.PROPR_INSTANCE_ID?.trim() ? { instanceId: env.PROPR_INSTANCE_ID.trim() } : {}),
                 ...(env.DATA_DIR?.trim() ? { dataDir: env.DATA_DIR.trim() } : {}),
@@ -68,7 +72,7 @@ export async function prepareFlyLaunch(env: NodeJS.ProcessEnv = process.env, das
     }
     const applied = applyLaunchEnv(env, store, config, { mcp, keyExists: existsSync });
     // A Fly secret can replace the installation or relay the wizard verified.
-    if (['GH_INSTALLATION_ID', 'PROPR_GH_RELAY_TOKEN', 'PROPR_GH_RELAY_URL', 'GH_AUTH_MODE', 'PROPR_WEB_AUTH_MODE']
+    if (['GH_INSTALLATION_ID', 'PROPR_GH_RELAY_TOKEN', 'PROPR_GH_RELAY_URL', 'GH_AUTH_MODE', 'PROPR_WEB_AUTH_MODE', 'PROPR_FLY_CONNECT_REGISTRATION']
         .some(key => applied.overridden.includes(key) && env[key] !== config.env[key])) dashboardSession?.clear();
     log(`fly-launch: setup values applied: [${applied.applied.join(', ')}]${applied.overridden.length ? `, overridden by Fly secrets: [${applied.overridden.join(', ')}]` : ''}`);
 
