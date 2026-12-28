@@ -50,6 +50,15 @@ export function resolveBrowserAuthMode(
     return 'disabled';
 }
 
+function isRelayCredential(value: string | undefined): boolean {
+    return value?.length === 47 && /^prt_[A-Za-z0-9_-]{43}$/.test(value);
+}
+
+function isInstallationId(value: string | undefined): boolean {
+    const id = Number(value);
+    return Number.isSafeInteger(id) && id > 0 && String(id) === value;
+}
+
 /**
  * A registration ID selects a relay; it is not proof or consent. Connect
  * checks both again before issuing a one-use Fly grant. Never infer Fly
@@ -63,10 +72,7 @@ export function flyLoginRegistration(env: NodeJS.ProcessEnv): string | undefined
         || env.FRONTEND_URL !== origin || env.GH_OAUTH_CALLBACK_URL !== origin + '/api/auth/github/callback'
         || env.PROPR_GH_RELAY_URL !== DEFAULT_PROPR_GH_RELAY_URL
         || (env.PROPR_CONNECT_URL !== undefined && env.PROPR_CONNECT_URL !== DEFAULT_PROPR_CONNECT_ORIGIN)
-        || !env.PROPR_GH_RELAY_TOKEN || env.PROPR_GH_RELAY_TOKEN.length !== 47
-        || !/^prt_[A-Za-z0-9_-]{43}$/.test(env.PROPR_GH_RELAY_TOKEN)
-        || !/^[1-9]\d*$/.test(env.GH_INSTALLATION_ID ?? '') || !Number.isSafeInteger(Number(env.GH_INSTALLATION_ID))
-        || String(Number(env.GH_INSTALLATION_ID)) !== env.GH_INSTALLATION_ID
+        || !isRelayCredential(env.PROPR_GH_RELAY_TOKEN) || !isInstallationId(env.GH_INSTALLATION_ID)
         || !id || id.length !== 36 || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)) return undefined;
     return id;
 }
