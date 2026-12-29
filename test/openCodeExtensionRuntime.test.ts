@@ -358,6 +358,24 @@ describe('OpenCode Code Mode display', () => {
     });
 });
 
+// OpenCode 2.7 uses bare namespace names; earlier versions appended a tool count.
+function assertExclusiveCatalog(system: string): void {
+    const catalog = system.split(/^(?=## )/m)
+        .filter(section => /^## (?:Code Mode tools|Namespaces)\r?\n/.test(section)).join('\n');
+    assert.match(catalog, /^- docs(?: \(1 tool.*)?$/m);
+    assert.doesNotMatch(catalog, /^- (?:hostsrv|projsrv)(?:[ \t]|$)/m);
+}
+
+test('exclusive catalog assertion catches ambient names with and without tool counts', () => {
+    for (const [heading, suffix] of [['Code Mode tools', ' (1 tool)'], ['Namespaces', '']]) {
+        const allowed = `## ${heading}\n- docs${suffix}`;
+        assertExclusiveCatalog(allowed);
+        for (const ambient of ['hostsrv', 'projsrv']) {
+            assert.throws(() => assertExclusiveCatalog(`${allowed}\n- ${ambient}${suffix}`), assert.AssertionError);
+        }
+    }
+});
+
 /**
  * End-to-end against an installed OpenCode 2.x (`PROPR_OPENCODE_BIN`), with a
  * mock OpenAI-compatible model: exclusive mode loads only the run's servers and
@@ -430,10 +448,7 @@ describe('OpenCode 2.x live config', { skip: process.env.PROPR_OPENCODE_BIN ? fa
             assert.equal(run.status, 0, run.stdout);
             // OpenCode may also ask the model for a title; the agent turn offers `execute`.
             const system = requests.find(request => request.tools.includes('execute'))?.system ?? '';
-            // OpenCode 2.7 lists MCP servers under Namespaces without a tool count.
-            const catalog = system.split(/^## (?:Code Mode tools|Namespaces)$/m)[1] ?? '';
-            assert.match(catalog, /^- docs(?: \(1 tool.*)?$/m);
-            for (const ambientServer of ['hostsrv', 'projsrv']) assert.doesNotMatch(catalog, new RegExp(`^- ${ambientServer} `, 'm'));
+            assertExclusiveCatalog(system);
             assert.match(system, /<id>bundle-1<\/id>\s*<name>release-notes<\/name>/);
             for (const ambientSkill of ['hostskill', 'claudeskill', 'projskill']) assert.doesNotMatch(system, new RegExp(`${ambientSkill} marker`));
             assert.ok(authorizations.length > 0 && authorizations.every(header => header === `Bearer ${TOKEN}`), authorizations.join(','));
