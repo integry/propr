@@ -36,3 +36,19 @@ export const HANDOFF_NORMAL_FAILURE_MARKER = '<!-- propr-followup-handoff-delive
 export function normalFailureHandoffMarkers(record: MarkerRecord | null | undefined): string {
     return record ? `${handoffCommentMarker(record)}\n${HANDOFF_NORMAL_FAILURE_MARKER}` : '';
 }
+
+/**
+ * Compose a host-generated follow-up comment with its durable handoff markers
+ * and optional fork-publication status. Keep the markers leading and the
+ * heading/action row the first visible paragraph. The continuation links
+ * belong immediately below that row, ahead of the substantive run report.
+ */
+export function formatFollowupPublicationComment(body: string, markers: string, publicationStatus?: string): string {
+    if (publicationStatus) {
+        const firstParagraphEnd = body.indexOf('\n\n');
+        body = firstParagraphEnd < 0
+            ? `${body}\n\n${publicationStatus}`
+            : `${body.slice(0, firstParagraphEnd)}\n\n${publicationStatus}${body.slice(firstParagraphEnd)}`;
+    }
+    return markers ? `${markers}\n\n${body}` : body;
+}

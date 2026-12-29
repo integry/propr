@@ -42,11 +42,19 @@ export function githubTaskNavigation(taskUrl: string | undefined, label: TaskLin
     const markdownHref = href.replace(/\(/g, '%28').replace(/\)/g, '%29');
     return {
         text: `[${label}](${markdownHref})`,
-        badge: `<p align="right"><a href="${href}"><picture><source media="(prefers-color-scheme: dark)" srcset="${ASSETS}/${file}-dark.svg"><img src="${ASSETS}/${file}-light.svg" alt="${alt}" width="${width}" height="30"></picture></a></p>`,
+        badge: `<a href="${href}"><picture><source media="(prefers-color-scheme: dark)" srcset="${ASSETS}/${file}-dark.svg"><img align="right" src="${ASSETS}/${file}-light.svg" alt="${alt}" width="${width}" height="30"></picture></a>`,
     };
 }
 
 export function githubTaskNavigationBlock(taskUrl: string | undefined, label: TaskLinkLabel, kind: keyof typeof BADGES = 'task'): string {
     const navigation = githubTaskNavigation(taskUrl, label, kind);
-    return navigation ? `${navigation.text}\n\n${navigation.badge}` : '';
+    return navigation?.badge ?? '';
+}
+
+/** Keep the host-generated status/title at byte zero (consumed by receipt and
+ * review parsers). Float the named, clickable image on that same first line.
+ * Never scan the report or remove links from agent-authored Markdown. */
+export function withGithubTaskBadge(heading: string, taskUrl: string | undefined, kind: keyof typeof BADGES = 'task'): string {
+    const badge = githubTaskNavigationBlock(taskUrl, 'View task', kind);
+    return badge ? heading.replace(/^[^\r\n]+/u, line => `${line} ${badge}`) : heading;
 }
