@@ -76,12 +76,16 @@ await mock.module('../src/github/visualPreviewAttachments.js', {
 });
 
 const { handlePostExecution } = await import('../src/jobs/prCommentPostExecution.js');
+const { normalCompletionHandoffMarkers } = await import('../src/jobs/followupHandoffMarker.js');
+
+const HANDOFF = { repository: 'acme/widgets', pull_request: 7, incarnation: 'fixture' };
+const DESTINATION = 'Implementation destination: [continuation PR #38](https://github.com/acme/widgets/pull/38). Original discussion: https://github.com/acme/widgets/pull/7.';
 
 const updates: Array<{ state: string; metadata: Record<string, unknown> }> = [];
 let body = '';
 const push = mock.fn(async () => ({ commitHash: undefined }));
 
-async function runFollowUp(summary: string, options: { reportsBlockers?: boolean; reviewComments?: Array<{ id: number }>; commandMode?: string } = {}) {
+async function runFollowUp(summary: string, options: { reportsBlockers?: boolean; reviewComments?: Array<{ id: number }>; commandMode?: string; publicationStatus?: string; recoveredCommit?: boolean } = {}) {
     const octokit = {
         async request(route: string, parameters: Record<string, unknown>) {
             if (route.startsWith('PATCH ')) {
@@ -94,6 +98,7 @@ async function runFollowUp(summary: string, options: { reportsBlockers?: boolean
     };
     return handlePostExecution({
         state: {
+            ...(options.publicationStatus ? { followupHandoff: HANDOFF } : {}),
             octokit, worktreeInfo: { worktreePath: '/worktree', branchName: 'feature' }, authorsText: '@alice',
             unprocessedComments: [{ id: 11, body: 'please integrate payments', author: 'alice' }],
             claudeResult: { success: true, summary, modifiedFiles: [] },
@@ -107,11 +112,12 @@ async function runFollowUp(summary: string, options: { reportsBlockers?: boolean
         },
         context: {
             pullRequestNumber: 7, repoOwner: 'acme', repoName: 'widgets',
-            publication: { status: '', push },
+            publication: { status: options.publicationStatus ?? '', push },
             correlatedLogger: { info() {}, warn() {}, error() {}, debug() {} },
         },
         unprocessedReviewComments: options.reviewComments ?? [], llm: null, redisClient: {}, prProcessingLockKey: 'lock', prProcessingLockToken: 'token',
         ...(options.reportsBlockers === undefined ? {} : { reportsBlockers: options.reportsBlockers }),
+        ...(options.recoveredCommit ? { recoveredCompletion: { commitResult: { commitHash: 'a'.repeat(40), filesChanged: ['src/widget.ts'] }, changesSummary: summary, commitMessage: 'fix widget' } } : {}),
     } as never, 'https://propr.test/tasks/task-7');
 }
 
@@ -218,3 +224,22 @@ test('a blocked follow-up that lost handoff ownership at the checkpoint leaves t
     assert.equal(createNotificationEvent.mock.callCount(), 0);
     assert.equal(commitChanges.mock.callCount(), 0);
 });
+
+for (const [heading, options] of [
+    ['Stopped on a blocker', { reportsBlockers: true }],
+    ['Analyzed the follow-up request', {}],
+    ['Applied the requested follow-up changes', { recoveredCommit: true }],
+] as const) {
+    test(`a continuation keeps its ${heading} action row first in the actual publication`, async () => {
+        await runFollowUp('reportsBlockers' in options ? BLOCKED : 'Fixed the widget', { ...options, publicationStatus: DESTINATION });
+        const markers = normalCompletionHandoffMarkers(HANDOFF);
+        assert.ok(body.startsWith(markers + '\n\n'), 'durable recovery markers still lead the body');
+        const paragraphs = body.slice(markers.length + 2).split('\n\n');
+        assert.ok(paragraphs[0].includes(heading));
+        assert.match(paragraphs[0], /href="https:\/\/propr\.test\/tasks\/task-7"/);
+        assert.equal(paragraphs[1], DESTINATION);
+        assert.equal(body.split('https://propr.test/tasks/task-7').length - 1, 1);
+        assert.equal(body.split(DESTINATION).length - 1, 1);
+        assert.match(body, /<!-- propr:work-evidence phase=completed trigger-comment-ids=11 -->/);
+    });
+}

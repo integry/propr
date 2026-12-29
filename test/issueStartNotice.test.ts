@@ -84,7 +84,8 @@ test('a retry of the same task updates its start notice instead of announcing a 
     await startRun(octokit, 'task-42');
     await startRun(octokit, 'task-42');
     assert.equal(comments.length, 1);
-    assert.match(comments[0].body, /🤖 AI processing has started for this issue/);
+    assert.match(comments[0].body.split('\n')[0], /🤖 AI processing has started for this issue.*href="[^"]+task=task-42"/);
+    assert.equal(comments[0].body.split('task=task-42"').length - 1, 1);
     assert.match(comments[0].body, /Branch: `propr\/42-fix-retry`/, 'the notice shows the latest attempt');
     assert.match(comments[0].body, /Reported 3 times/);
     assert.equal(pushBranch.mock.callCount(), 0, 'a retry with no commit does not create remote branches');

@@ -42,7 +42,7 @@ import { resolveUltrafixHistoryMeta } from './ultrafixJobHelpers.js';
 import { isVisualPreviewUploadAuthenticationError, publishPullRequestCommentVisualPreviews } from '../github/visualPreviewAttachments.js';
 import type { PullRequestPublication, PublicationSalvage } from './prPublication.js';
 import type { FollowupHandoffRecord } from './followupHandoffStore.js';
-import { normalCompletionHandoffMarkers } from './followupHandoffMarker.js';
+import { formatFollowupPublicationComment, normalCompletionHandoffMarkers } from './followupHandoffMarker.js';
 import { markExecutionHandoffCommitted, markExecutionHandoffCommentPublished, markExecutionHandoffPushed } from './prCommentHandoffIntegration.js';
 import { assertFollowupHandoffOwnsPublication } from './prCommentHandoffOwnership.js';
 import { recordPushSalvageEvent } from './pushSalvageTimeline.js';
@@ -276,8 +276,7 @@ async function publishCompletionComment(options: CompletionCommentPublicationOpt
     }, state.claudeResult);
     // The handoff marker lets restart recovery recognize this completion if the
     // worker dies before its durable checkpoint records the comment URL.
-    const prCommentTemplate = [normalCompletionHandoffMarkers(state.followupHandoff), context.publication.status, completionBody]
-        .filter(Boolean).join('\n\n');
+    const prCommentTemplate = formatFollowupPublicationComment(completionBody, normalCompletionHandoffMarkers(state.followupHandoff), context.publication.status);
     const prCommentBody = appendVisualPreviewSection(prCommentTemplate, visualPreviewSection);
 
     if (visualPreviewEvidence.assets.length === 0) {
