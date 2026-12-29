@@ -18,6 +18,7 @@ import {
 } from '../packages/core/src/agents/termination.js';
 import { generateCompletionComment } from '../packages/core/src/utils/github/logFiles.js';
 import { buildCompletionComment } from '../src/jobs/prCompletionComment.js';
+import { formatFollowupPublicationComment, normalCompletionHandoffMarkers } from '../src/jobs/followupHandoffMarker.js';
 import { getPostExecutionDisposition } from '../src/jobs/prCommentPostExecution.js';
 import { getTaskCompletionStatus } from '../src/jobs/issueJob/completion.js';
 import { buildCommitMessage } from '../src/jobs/prCommentJobUtils.js';
@@ -295,7 +296,7 @@ describe('partial agent execution', () => {
 
     test('reports a partial follow-up commit instead of claiming full completion', async () => {
         const result = partialClaudeResult('max_turns');
-        const requestedComments = [{ id: 99, body: 'Please add validation', author: 'reviewer', createdAt: new Date().toISOString() }];
+        const requestedComments = [{ id: 99, body: 'Please add validation', author: 'reviewer', createdAt: new Date().toISOString(), acceptedBodySha256: 'a'.repeat(64) }];
         const commitMessage = buildCommitMessage({
             changesSummary: result.summary || '',
             unprocessedComments: requestedComments,
@@ -312,6 +313,7 @@ describe('partial agent execution', () => {
                 commitMessage,
                 llm: 'claude-test',
                 authorsText: '@reviewer',
+                taskUrl: 'https://propr.example/tasks?task=partial-recovery',
             },
             result,
         );
@@ -322,6 +324,18 @@ describe('partial agent execution', () => {
         assert.match(comment, /Remaining Work/);
         assert.match(commitMessage, /Partial execution:/);
         assert.doesNotMatch(comment, /Applied the requested follow-up changes/);
+
+        const markers = normalCompletionHandoffMarkers({ repository: 'acme/widgets', pull_request: 7, incarnation: 'fixture' });
+        const status = 'Implementation destination: [continuation PR #38](https://github.com/acme/widgets/pull/38). Original discussion: https://github.com/acme/widgets/pull/7.';
+        const published = formatFollowupPublicationComment(comment, markers, status);
+        assert.ok(published.startsWith(markers + '\n\n'));
+        const paragraphs = published.slice(markers.length + 2).split('\n\n');
+        assert.match(paragraphs[0], /^⚠️ \*\*Applied partial follow-up changes\*\*.*href="https:\/\/propr\.example\/tasks\?task=partial-recovery"/);
+        assert.equal(paragraphs[1], status);
+        assert.match(paragraphs[2], /> \[!WARNING\]\n> \*\*This work may be incomplete\./);
+        assert.match(published, /<!-- propr:work-evidence phase=completed trigger-comment-ids=99 -->/);
+        assert.doesNotMatch(published, /propr:accepted-request/);
+        assert.equal(published.split('https://propr.example/tasks?task=partial-recovery').length - 1, 1);
     });
 });
 
