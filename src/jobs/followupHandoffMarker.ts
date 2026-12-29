@@ -1,12 +1,17 @@
-import type { FollowupHandoffRecord } from './followupHandoffStore.js';
-
 /**
  * Stable machine-readable markers that bind a GitHub comment to one follow-up
  * handoff incarnation. Kept dependency-free so the normal publication path can
  * embed them without pulling recovery modules into its import graph.
  */
 
-type MarkerRecord = Pick<FollowupHandoffRecord, 'repository' | 'pull_request' | 'incarnation'>;
+// Declare just the marker identity here: even a type-only import of the store
+// would make UI browser fixtures that consume the formatter require its
+// server-side dependencies to have been built.
+interface MarkerRecord {
+    repository: string;
+    pull_request: number;
+    incarnation: string;
+}
 
 export function handoffCommentMarker(record: MarkerRecord): string {
     return `<!-- propr-followup-handoff:${record.repository}:${record.pull_request}:${record.incarnation} -->`;
@@ -35,4 +40,20 @@ export const HANDOFF_NORMAL_FAILURE_MARKER = '<!-- propr-followup-handoff-delive
  */
 export function normalFailureHandoffMarkers(record: MarkerRecord | null | undefined): string {
     return record ? `${handoffCommentMarker(record)}\n${HANDOFF_NORMAL_FAILURE_MARKER}` : '';
+}
+
+/**
+ * Compose a host-generated follow-up comment with its durable handoff markers
+ * and optional fork-publication status. Keep the markers leading and the
+ * heading/action row the first visible paragraph. The continuation links
+ * belong immediately below that row, ahead of the substantive run report.
+ */
+export function formatFollowupPublicationComment(body: string, markers: string, publicationStatus?: string): string {
+    if (publicationStatus) {
+        const firstParagraphEnd = body.indexOf('\n\n');
+        body = firstParagraphEnd < 0
+            ? `${body}\n\n${publicationStatus}`
+            : `${body.slice(0, firstParagraphEnd)}\n\n${publicationStatus}${body.slice(firstParagraphEnd)}`;
+    }
+    return markers ? `${markers}\n\n${body}` : body;
 }

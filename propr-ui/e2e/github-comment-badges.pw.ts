@@ -1,46 +1,51 @@
 import { expect, test } from '@playwright/test';
+import { micromark } from 'micromark';
+import { gfm, gfmHtml } from 'micromark-extension-gfm';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { githubTaskNavigationBlock } from '../../packages/shared/src/githubCommentBadges';
+import { normalFailureHandoffMarkers } from '../../src/jobs/followupHandoffMarker';
+import { buildFollowupFailureCommentBody } from '../../src/jobs/prCommentFailureComment';
+import { withGithubTaskBadge } from '../../packages/shared/src/githubCommentBadges';
 
 const assetDir = fileURLToPath(new URL('../../docs/static/img/github-comment-badges/', import.meta.url));
 const assetRoot = 'https://raw.githubusercontent.com/integry/propr/main/docs/static/img/github-comment-badges/';
+const task = buildFollowupFailureCommentBody({
+  handoffMarkers: normalFailureHandoffMarkers({ repository: 'acme/widgets', pull_request: 7, incarnation: 'fixture' }),
+  publicationStatus: 'Implementation destination: [continuation PR #38](https://github.com/acme/widgets/pull/38). Original discussion: https://github.com/acme/widgets/pull/7.',
+  authorsText: '@octo', errorMessage: 'Build failed', comments: [], taskId: 'fixture.1',
+});
+const reviewUrl = 'https://propr.example/tasks/review';
+const review = withGithubTaskBadge('## 🔍 AI Code Review — reviewer', reviewUrl, 'review') + '\n\nReview summary.';
+const html = (markdown: string) => micromark(markdown, { allowDangerousHtml: true, extensions: [gfm()], htmlExtensions: [gfmHtml()] });
 
 for (const width of [320, 1280]) {
   for (const colorScheme of ['light', 'dark'] as const) {
-    test(`GitHub comment navigation badges at ${width}px in ${colorScheme} mode`, async ({ page }) => {
+    test(`GitHub comment actions at ${width}px in ${colorScheme} mode`, async ({ page }) => {
       await page.setViewportSize({ width, height: 600 });
       await page.emulateMedia({ colorScheme });
       await page.route(`${assetRoot}*.svg`, route => route.fulfill({ path: path.join(assetDir, path.basename(new URL(route.request().url()).pathname)), contentType: 'image/svg+xml' }));
-      await page.route('https://propr.example/**', route => route.abort());
-      const taskUrl = 'https://propr.example/tasks?task=fixture.1';
-      // The exact production HTML badge is displayed with a synthetic GitHub
-      // comment surface and a plain-text fallback link (no GitHub comment post).
-      const review = githubTaskNavigationBlock(taskUrl, 'View Task Details', 'review');
-      const progress = githubTaskNavigationBlock(taskUrl, 'View Task Progress');
-      const rendered = (block: string, badgeFirst = false) => {
-        const [text, badge] = block.split('\n\n');
-        const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(text)!;
-        const fallback = `<p><a href="${link[2]}">${link[1]}</a></p>`;
-        const themed = badge.replace('<picture>', '<themed-picture><picture>').replace('</picture>', '</picture></themed-picture>');
-        return badgeFirst ? `${themed}${fallback}` : `${fallback}${themed}`;
-      };
-      await page.setContent(`<meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;padding:16px;background:${colorScheme === 'dark' ? '#0d1117' : '#fff'};color:${colorScheme === 'dark' ? '#e6edf3' : '#24292f'};font:14px/1.5 Arial,sans-serif}article{padding:16px;border:1px solid ${colorScheme === 'dark' ? '#30363d' : '#d0d7de'};border-radius:6px;max-width:740px;margin:0 auto}p{margin:0 0 16px}a{color:${colorScheme === 'dark' ? '#58a6ff' : '#0969da'}}img{max-width:100%}</style><article><h2>AI Code Review</h2>${rendered(review, true)}<hr><h2>Task complete</h2>${rendered(progress)}</article>`);
+      // Real comment Markdown rendered in a local GFM surface. No GitHub post.
+      await page.setContent(`<meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;padding:16px;background:${colorScheme === 'dark' ? '#0d1117' : '#fff'};color:${colorScheme === 'dark' ? '#e6edf3' : '#24292f'};font:14px/1.5 Arial,sans-serif}article{padding:16px;border:1px solid #888;border-radius:6px;max-width:740px;margin:0 auto 16px;display:flow-root}p,h2{margin:0 0 16px}a{color:inherit}img{max-width:100%}</style><article>${html(review)}</article><article>${html(task)}</article>`);
       for (const [label, name] of [['View in ProPR', 'view-in-propr'], ['View task', 'view-task']] as const) {
         const link = page.getByRole('link', { name: label, exact: true });
-        await expect(link).toHaveAttribute('href', taskUrl);
+        const article = page.locator('article').filter({ has: link });
+        const heading = article.locator(':scope > :first-child');
+        await expect(heading.getByRole('link', { name: label })).toHaveCount(1);
+        await expect(article.locator(`a[href="${await link.getAttribute('href')}"]`)).toHaveCount(1);
+        if (label === 'View task') {
+          const destination = article.getByRole('link', { name: 'continuation PR #38' });
+          await expect(destination).toHaveAttribute('href', 'https://github.com/acme/widgets/pull/38');
+          expect((await destination.boundingBox())!.y).toBeGreaterThan((await link.boundingBox())!.y);
+          await expect(article.getByRole('link', { name: 'https://github.com/acme/widgets/pull/7' })).toBeVisible();
+        } else await expect(article.getByRole('link')).toHaveCount(1);
         const img = link.locator('img');
-        await expect.poll(() => img.evaluate(image => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
-        await expect.poll(() => img.evaluate(image => (image as HTMLImageElement).currentSrc)).toBe(`${assetRoot}${name}-${colorScheme}.svg`);
-        const [imageBox, paragraphBox] = await Promise.all([img.boundingBox(), link.locator('..').boundingBox()]);
-        expect(imageBox!.width).toBeGreaterThanOrEqual(108);
-        expect(imageBox!.height).toBe(30);
-        expect(Math.abs(imageBox!.x + imageBox!.width - paragraphBox!.x - paragraphBox!.width)).toBeLessThanOrEqual(1);
+        await expect.poll(() => img.evaluate(el => (el as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+        await expect.poll(() => img.evaluate(el => (el as HTMLImageElement).currentSrc)).toBe(`${assetRoot}${name}-${colorScheme}.svg`);
+        const [box, title] = await Promise.all([img.boundingBox(), heading.boundingBox()]);
+        expect(box!.height).toBe(30);
+        expect(Math.abs(box!.x + box!.width - title!.x - title!.width)).toBeLessThanOrEqual(1);
+        if (width === 1280) expect(Math.abs(box!.y - title!.y)).toBeLessThanOrEqual(1);
       }
-      const reviewFallback = page.getByRole('link', { name: 'View Task Details' });
-      await expect(reviewFallback).toHaveAttribute('href', taskUrl);
-      expect((await page.getByRole('link', { name: 'View in ProPR', exact: true }).boundingBox())!.y).toBeLessThan((await reviewFallback.boundingBox())!.y);
-      await expect(page.getByRole('link', { name: 'View Task Progress' })).toHaveAttribute('href', taskUrl);
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
       const screenshot = test.info().outputPath('github-comment-badges.png');
       await page.screenshot({ path: screenshot });
@@ -49,16 +54,14 @@ for (const width of [320, 1280]) {
   }
 }
 
-test('the existing text link still navigates when badge images cannot load', async ({ page }) => {
-  const taskUrl = 'https://propr.example/tasks?task=fixture.2';
+test('the single named link remains usable when badge images cannot load', async ({ page }) => {
   await page.route(`${assetRoot}*.svg`, route => route.abort());
-  await page.route(taskUrl, route => route.fulfill({ contentType: 'text/html', body: '<h1>Synthetic task page</h1>' }));
-  const [text, badge] = githubTaskNavigationBlock(taskUrl, 'View Task Progress').split('\n\n');
-  const [, label, href] = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(text)!;
-  await page.setContent(`<p><a href="${href}">${label}</a></p>${badge}`);
-  const fallback = page.getByRole('link', { name: 'View Task Progress' });
-  await expect(fallback).toBeVisible();
-  await expect(fallback).toHaveAttribute('href', taskUrl);
-  await fallback.click();
+  await page.route(reviewUrl, route => route.fulfill({ contentType: 'text/html', body: '<h1>Synthetic task page</h1>' }));
+  await page.setContent(html(review));
+  const link = page.getByRole('link', { name: 'View in ProPR', exact: true });
+  await expect(link).toHaveAttribute('href', reviewUrl);
+  await page.keyboard.press('Tab');
+  await expect(link).toBeFocused();
+  await page.keyboard.press('Enter');
   await expect(page.getByRole('heading', { name: 'Synthetic task page' })).toBeVisible();
 });

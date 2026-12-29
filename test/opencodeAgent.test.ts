@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { getManagedAgentConfigPath } from '@propr/shared';
 import { OpenCodeAgent } from '../packages/core/src/agents/impl/OpenCodeAgent.js';
-import { buildOpenCodeDockerArgs, buildOpenCodePrompt, isOpenCodeJsonlEvent, normalizeOpenCodeCliModelName, parseOpenCodeJsonl, parseOpenCodeStreamOutput, resolveOpenCodeFailureReason, shouldForwardEnvVar, toOpenCodeExternalModelId, toProprOpenCodeExternalModelId, toProprOpenCodeModelId, toOpenCodeGoOpenRouterId } from '../packages/core/src/agents/impl/openCodeUtils.js';
+import { buildOpenCodeDockerArgs, buildOpenCodePrompt, evaluateOpenCodeAnalysis, isOpenCodeJsonlEvent, normalizeOpenCodeCliModelName, parseOpenCodeJsonl, parseOpenCodeStreamOutput, resolveOpenCodeFailureReason, shouldForwardEnvVar, toOpenCodeExternalModelId, toProprOpenCodeExternalModelId, toProprOpenCodeModelId, toOpenCodeGoOpenRouterId } from '../packages/core/src/agents/impl/openCodeUtils.js';
 import { resolveProviderCredentialRoot } from '../packages/core/src/diagnostics/providerRoots.js';
 import { normalizeOpenCodeTimestamp } from '../packages/core/src/agents/impl/openCodeTimestamp.js';
 import { closeConnection } from '../packages/core/src/db/connection.js';
@@ -51,6 +51,57 @@ function buildDockerArgs(agent: OpenCodeAgent, modelName: string): string[] {
 }
 
 describe('OpenCodeAgent JSONL parsing', () => {
+    test('keeps structured output after a background subagent finishes', () => {
+        const events = [
+            { type: 'text', part: { type: 'text', text: 'Checking with a subagent.' } },
+            { type: 'step_finish', part: { id: 'first', type: 'step-finish', cost: 0.25 } },
+            { type: 'background_wait', jobs: [{ kind: 'subagent', id: 'ses_child' }] },
+            { type: 'text', part: { type: 'text', text: '{"passed":true}' } },
+            { type: 'step_finish', part: { id: 'last', type: 'step-finish', cost: 0.5 } },
+        ];
+        const parsed = parseOpenCodeJsonl(events.map(event => JSON.stringify(event)).join('\n'));
+        assert.strictEqual(parsed.summary, '{"passed":true}');
+        assert.deepStrictEqual(parsed.conversationLog, events);
+        assert.strictEqual(parsed.cost, 0.75);
+    });
+
+    const parentText = (messageID: string, text: string) => ({
+        type: 'text', sessionID: 'parent', part: { type: 'text', messageID, text },
+    });
+    const finish = (messageID: string) => ({
+        type: 'step_finish', sessionID: 'parent', part: { type: 'step-finish', messageID },
+    });
+    const wait = { type: 'background_wait', jobs: [{ kind: 'subagent', id: 'child' }] };
+    const expectFinalAnswer = (events: unknown[]) => {
+        const parsed = parseOpenCodeJsonl(events.map(event => JSON.stringify(event)).join('\n'));
+        assert.strictEqual(parsed.summary, '{"passed":true}');
+        const { result } = evaluateOpenCodeAnalysis({
+            parsedOutput: parsed, processResult: { exitCode: 0 }, effectiveModel: 'test', executionTimeMs: 1,
+        });
+        assert.strictEqual(result.success, true);
+        assert.deepStrictEqual(JSON.parse(result.response), { passed: true });
+        assert.deepStrictEqual(parsed.conversationLog, events);
+    };
+
+    test('retains the parent answer when descendants settle without a new reply', () => {
+        expectFinalAnswer([parentText('reply', '{"passed":true}'), finish('reply'), wait]);
+    });
+
+    test('a woken parent can replace progress without a background_wait; same-message parts join', () => {
+        expectFinalAnswer([parentText('progress', 'Checking.'), finish('progress'),
+            parentText('reply', '{"passed":'), parentText('reply', 'true}'), finish('reply')]);
+    });
+
+    test('a wait is not a boundary between fragments of the same identified message', () => {
+        expectFinalAnswer([parentText('reply', '{"passed":'), wait, parentText('reply', 'true}')]);
+    });
+
+    test('non-answer events from another message do not replace the completed answer', () => {
+        expectFinalAnswer([parentText('reply', '{"passed":true}'), finish('reply'), wait,
+            { type: 'reasoning', part: { type: 'reasoning', messageID: 'next', text: 'Checking.' } },
+            parentText('next', '  '), finish('next')]);
+    });
+
     test('exposes parseOpenCodeStreamOutput as the stream parser alias', () => {
         const output = JSON.stringify({ type: 'text', text: 'hello from opencode' });
 
@@ -557,8 +608,10 @@ describe('OpenCodeAgent Docker args', () => {
             ensureConfigPath: () => undefined
         });
 
-        assert.ok(taskArgs.includes('--auto'));
-        assert.ok(analysisArgs.includes('--auto'));
+        for (const args of [taskArgs, analysisArgs]) {
+            assert.ok(args.includes('--auto'));
+            assert.ok(!args.includes('--dangerously-skip-permissions'));
+        }
     });
 
     test('filters unsafe and GitHub credential env vars before forwarding to the container', () => {

@@ -3,7 +3,7 @@ import { after, test } from 'node:test';
 import { closeConnection, VISUAL_PREVIEW_SLOT } from '@propr/core';
 import type { ClaudeCodeResponse, UnprocessedComment } from '@propr/core';
 import { formatGitHubActor } from '@propr/shared';
-import { buildCompletionComment } from '../src/jobs/prCompletionComment.js';
+import { buildBlockedCompletionComment, buildCompletionComment } from '../src/jobs/prCompletionComment.js';
 import { buildCommitMessage } from '../src/jobs/prCommentJobUtils.js';
 
 after(async () => {
@@ -51,7 +51,8 @@ test('keeps the visual preview slot in a preview-only follow-up without a commit
     assert.match(comment, /Visual preview results are included below/);
     assert.match(comment, new RegExp(VISUAL_PREVIEW_SLOT));
     assert.doesNotMatch(comment, /\.propr\/previews\//);
-    assert.match(comment, /\[View Task Execution\]\(https:\/\/propr\.example\/tasks\?task=preview-only\)/);
+    assert.ok(comment.split('\n')[0].includes('href="https://propr.example/tasks?task=preview-only"'));
+    assert.equal(comment.split('https://propr.example/tasks?task=preview-only').length - 1, 1);
     assert.match(comment, /alt="View task"/);
     assert.ok(comment.indexOf('<picture>') < comment.indexOf('<!-- propr:work-evidence'));
 });
@@ -74,6 +75,7 @@ test('omits agent-side commit housekeeping from a committed follow-up report', a
         'Updated [example](/home/node/workspace/src/example.ts#L5-L8) and checked [logs](/tmp/run.log).',
         '',
         'Validation: 61 focused tests passed.',
+        '[View Task Execution](https://propr.example/tasks/related) has background.',
         'No commits or preview files created.',
     ].join('\n');
     const result: ClaudeCodeResponse = {
@@ -101,6 +103,7 @@ test('omits agent-side commit housekeeping from a committed follow-up report', a
         commitMessage,
         llm: 'gpt-6-astra',
         authorsText,
+        undoContext: { repoOwner: 'contributor', repoName: 'fork', prNumber: 2435, branchName: 'fix/ci', instructionCommentId: 5700144815 },
         workspaceLinks: { repoOwner: 'contributor', repoName: 'fork', headSha: '8ce976cca544' },
         taskUrl: 'https://propr.example/tasks?task=committed',
     }, result);
@@ -112,9 +115,12 @@ test('omits agent-side commit housekeeping from a committed follow-up report', a
     assert.match(comment, /Implemented F2–F5 only/);
     assert.ok(comment.includes('[example](https://github.com/contributor/fork/blob/8ce976cca544/src/example.ts#L5-L8) and checked `logs`.'));
     assert.match(comment, /61 focused tests passed/);
+    assert.ok(comment.includes('[View Task Execution](https://propr.example/tasks/related) has background.'));
+    assert.match(comment, /\[Undo Changes\]\(https?:\/\/[^)]+\/revert\?[^)]+commit=8ce976cca544/);
     assert.doesNotMatch(commitMessage, /No commits|uncommitted/i);
     assert.doesNotMatch(comment, /No commits|uncommitted/i);
-    assert.match(comment, /\[View Task Execution\]\(https:\/\/propr\.example\/tasks\?task=committed\)/);
+    assert.ok(comment.split('\n')[0].includes('href="https://propr.example/tasks?task=committed"'));
+    assert.equal(comment.split('https://propr.example/tasks?task=committed').length - 1, 1);
     assert.match(comment, /alt="View task"/);
     assert.ok(comment.indexOf('<picture>') < comment.indexOf('<!-- propr:work-evidence'));
 });
@@ -198,4 +204,17 @@ test('repository validation survives conversation-summary selection and no-chang
         assert.match(comment, /npm test: Passed/);
         assert.match(comment, /npm run lint: Failed \(exit 1\)/);
     }
+});
+
+test('blocked follow-ups keep the action above the explanation and omit unsafe task destinations', async () => {
+    const run: ClaudeCodeResponse = { success: true, executionTime: 1000, output: null, logs: '', modifiedFiles: [], commitMessage: null };
+    const blocked = { explanation: 'Missing required artifact.', uncommittedFiles: [] };
+    const context = { llm: 'test', authorsText: '@example' };
+    const safe = 'https://propr.example/tasks/blocked';
+    const render = (taskUrl?: string) => buildBlockedCompletionComment([], blocked, { ...context, taskUrl }, run);
+    const body = await render(safe);
+    assert.ok(body.split('\n')[0].includes(`href="${safe}"`));
+    assert.equal(body.split(safe).length - 1, 1);
+    assert.ok(body.includes('## What Blocked the Run'));
+    assert.equal(await render('https://propr.example/tasks/new'), await render());
 });
