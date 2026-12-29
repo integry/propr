@@ -315,6 +315,21 @@ test('Antigravity stream response deltas remain one assistant turn without dupli
     assert.deepEqual(converted.message.content, [{ type: 'text', text: 'STREAM OK\n' }]);
 });
 
+test('Antigravity preserves the order of a burst of response deltas', () => {
+    const deltas = Array.from({ length: 512 }, (_, index) => String(index) + ' ');
+    const output = deltas.map((text_delta, index) => JSON.stringify({
+        event: 'step_update',
+        step_update: {
+            conversation_id: 'burst', step_index: 1, step_type: 'agent_response',
+            state: index === deltas.length - 1 ? 'DONE' : 'RUNNING', text_delta,
+        },
+    })).join('\n');
+    const events = filterAntigravityAnalysisEvents(aggregateDeltaMessages(parseAntigravityJsonl(output).conversationLog));
+    assert.equal(events.length, 1);
+    const converted = convertEventToClaudeFormat(events[0]) as { message: { content: unknown } };
+    assert.deepEqual(converted.message.content, [{ type: 'text', text: deltas.join('') }]);
+});
+
 test('Antigravity stream prefers a mismatched terminal response over partial deltas', () => {
     const parsed = parseAntigravityJsonl([
         JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'conversation-sanitized', step_index: 2, state: 'RUNNING', step_type: 'agent_response', text_delta: 'PARTIAL' } }),
