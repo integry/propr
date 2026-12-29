@@ -1,12 +1,17 @@
-import type { FollowupHandoffRecord } from './followupHandoffStore.js';
-
 /**
  * Stable machine-readable markers that bind a GitHub comment to one follow-up
  * handoff incarnation. Kept dependency-free so the normal publication path can
  * embed them without pulling recovery modules into its import graph.
  */
 
-type MarkerRecord = Pick<FollowupHandoffRecord, 'repository' | 'pull_request' | 'incarnation'>;
+// Declare just the marker identity here: even a type-only import of the store
+// would make UI browser fixtures that consume the formatter require its
+// server-side dependencies to have been built.
+interface MarkerRecord {
+    repository: string;
+    pull_request: number;
+    incarnation: string;
+}
 
 export function handoffCommentMarker(record: MarkerRecord): string {
     return `<!-- propr-followup-handoff:${record.repository}:${record.pull_request}:${record.incarnation} -->`;
