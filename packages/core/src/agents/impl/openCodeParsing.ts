@@ -78,6 +78,12 @@ function applyOpenCodeEvent(event: OpenCodeEvent, state: OpenCodeParseState): vo
     applyOpenCodeModel(event, state);
     applyOpenCodeUsage(event, state);
     applyOpenCodeCost(event, state);
+    // OpenCode 2.7 can finish a progress turn before waiting for a subagent.
+    // Keep that turn in the transcript, but never prefix the final JSON answer with it.
+    if (event.type === 'background_wait') {
+        state.streamTextParts.length = 0;
+        state.assistantMessages.length = 0;
+    }
     const text = extractOpenCodeText(event);
     state.streamTextParts.push(...text.streamParts);
     if (text.assistantMessage) state.assistantMessages.push(text.assistantMessage);

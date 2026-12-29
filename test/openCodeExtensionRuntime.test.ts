@@ -430,8 +430,9 @@ describe('OpenCode 2.x live config', { skip: process.env.PROPR_OPENCODE_BIN ? fa
             assert.equal(run.status, 0, run.stdout);
             // OpenCode may also ask the model for a title; the agent turn offers `execute`.
             const system = requests.find(request => request.tools.includes('execute'))?.system ?? '';
-            const catalog = system.slice(system.indexOf('## Code Mode tools'));
-            assert.match(catalog, /^- docs \(1 tool/m);
+            // OpenCode 2.7 lists MCP servers under Namespaces without a tool count.
+            const catalog = system.split(/^## (?:Code Mode tools|Namespaces)$/m)[1] ?? '';
+            assert.match(catalog, /^- docs(?: \(1 tool.*)?$/m);
             for (const ambientServer of ['hostsrv', 'projsrv']) assert.doesNotMatch(catalog, new RegExp(`^- ${ambientServer} `, 'm'));
             assert.match(system, /<id>bundle-1<\/id>\s*<name>release-notes<\/name>/);
             for (const ambientSkill of ['hostskill', 'claudeskill', 'projskill']) assert.doesNotMatch(system, new RegExp(`${ambientSkill} marker`));

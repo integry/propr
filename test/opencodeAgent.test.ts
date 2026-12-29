@@ -51,6 +51,20 @@ function buildDockerArgs(agent: OpenCodeAgent, modelName: string): string[] {
 }
 
 describe('OpenCodeAgent JSONL parsing', () => {
+    test('keeps structured output after a background subagent finishes', () => {
+        const events = [
+            { type: 'text', part: { type: 'text', text: 'Checking with a subagent.' } },
+            { type: 'step_finish', part: { id: 'first', type: 'step-finish', cost: 0.25 } },
+            { type: 'background_wait', jobs: [{ kind: 'subagent', id: 'ses_child' }] },
+            { type: 'text', part: { type: 'text', text: '{"passed":true}' } },
+            { type: 'step_finish', part: { id: 'last', type: 'step-finish', cost: 0.5 } },
+        ];
+        const parsed = parseOpenCodeJsonl(events.map(event => JSON.stringify(event)).join('\n'));
+        assert.strictEqual(parsed.summary, '{"passed":true}');
+        assert.deepStrictEqual(parsed.conversationLog, events);
+        assert.strictEqual(parsed.cost, 0.75);
+    });
+
     test('exposes parseOpenCodeStreamOutput as the stream parser alias', () => {
         const output = JSON.stringify({ type: 'text', text: 'hello from opencode' });
 
@@ -557,8 +571,10 @@ describe('OpenCodeAgent Docker args', () => {
             ensureConfigPath: () => undefined
         });
 
-        assert.ok(taskArgs.includes('--auto'));
-        assert.ok(analysisArgs.includes('--auto'));
+        for (const args of [taskArgs, analysisArgs]) {
+            assert.ok(args.includes('--auto'));
+            assert.ok(!args.includes('--dangerously-skip-permissions'));
+        }
     });
 
     test('filters unsafe and GitHub credential env vars before forwarding to the container', () => {

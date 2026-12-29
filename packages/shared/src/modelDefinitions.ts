@@ -113,7 +113,7 @@ export const CODEX_MODELS: ModelInfo[] = [
 // "--effort is not supported for model", and accepts every base model without
 // `--effort`. Without `--effort`, agy runs a non-default model family at
 // that family's server-configured default effort (before 1.5.31: `medium`).
-// Last checked signed in on agy 1.5.32; the 1.6.4 pin was checked offline only.
+// Last checked signed in on agy 1.5.32; the 1.6.5 pin was checked offline only.
 export const ANTIGRAVITY_MODELS: ModelInfo[] = [
   // Gemini 4 Hydrogen ships in Antigravity CLI 1.5.8 as gemini-4-hydrogen-{low,medium,high,xhigh}.
   { id: 'antigravity-gemini-4-hydrogen', name: 'Antigravity Gemini 4 Hydrogen', shortName: 'Gemini 4 Hydrogen', shortAlias: 'hydrogen', githubLabel: 'llm-antigravity-hydrogen', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-hydrogen', minAgentVersion: '1.5.8' },
@@ -145,7 +145,7 @@ export const ANTIGRAVITY_RETAINED_MODELS: ModelInfo[] = [
 // OpenCode built-in free models. IDs are namespaced for ProPR and converted
 // back to OpenCode's provider/model syntax at CLI execution time.
 // These are available from `opencode models` without provider login.
-// The default CLI pin is 2.6.7; the live check is historical.
+// The default CLI pin is 2.7.0; the live check is historical.
 // `opencode models` and live runs used OpenCode CLI 1.19.6 (2026-11-17).
 // Also checked against the OpenCode Zen `/models` list on 2026-11-18
 // (11 free models; Inkling 2 Small Free is geo-blocked here and left out, and
@@ -285,7 +285,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: ANTIGRAVITY_MODELS.map(m => m.id),
     defaultAlias: 'antigravity',
     npmPackage: 'https://antigravity.google/cli/install.sh',
-    defaultCliVersion: '1.6.4'
+    defaultCliVersion: '1.6.5'
   },
   opencode: {
     dockerImage: 'propr/agent:latest',
@@ -293,7 +293,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: OPENCODE_MODELS.map(m => m.id),
     defaultAlias: 'opencode',
     npmPackage: '@opencode/cli',
-    defaultCliVersion: '2.6.7'
+    defaultCliVersion: '2.7.0'
   },
   vibe: {
     dockerImage: 'propr/agent:latest',
@@ -307,7 +307,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
   grok: {
     dockerImage: 'propr/agent:latest', configPath: '~/.grok',
     defaultModels: GROK_MODELS.map(m => m.id), defaultAlias: 'grok',
-    npmPackage: 'https://x.ai/cli/unified/install.sh', defaultCliVersion: '2.0.25'
+    npmPackage: 'https://x.ai/cli/unified/install.sh', defaultCliVersion: '2.0.31'
   },
   pi: {
     dockerImage: 'propr/agent:latest',
