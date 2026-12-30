@@ -41,7 +41,9 @@ operations rather than side effects of someone visiting the sign-in page.
 The first-run wizard can offer hosted enrollment when the proof and enrollment
 gates (`PROPR_FLY_CONNECT_ENROLLMENT=enabled`) are enabled for the official
 hosted relay and a canonical Fly origin. Claim the instance with its setup code
-first. On Connect the GitHub installation owner approves that exact address.
+first. Keep the instance’s pairing page open while opening Connect in a separate
+tab. The GitHub installation owner should approve only if both pages show the
+same six-digit pairing code and the exact Fly address they started from.
 The browser returns an opaque code and local state, not a token. Only the
 claimant's session can exchange it with the in-memory PKCE verifier. Restarting
 or starting another attempt invalidates the previously issued local state.
@@ -56,7 +58,10 @@ the initial administrator. Device sign-in remains available. After verified acti
 If listing is unavailable, add them on the Repositories page after setup;
 owner enrollment never opts repositories in automatically. Existing device, pasted-token and own-App setup are unchanged.
 
-Offline Chrome retry check: with the development dependencies and Playwright's
+**Offline Chrome retry check:** With development dependencies, OpenSSL and Playwright's
 Chromium (or `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` pointing to Chrome), run
-`node --import tsx scripts/test-fly-connect-retry-browser.mjs`. DNS/proxy access is disabled: the browser's fixture origin is routed to a
-loopback wizard, and its real 303 is captured before external navigation.
+`node --import tsx scripts/test-fly-connect-retry-browser.mjs`. Chrome follows the
+real same-origin retry and 303 to the claimed instance’s pairing page on a local
+HTTPS fixture. The check covers a long hostname at 320px, a stable code and
+consent link after refresh, and a separate consent tab with no referrer or
+opener. Connect is a local response stub; neither Connect nor Fly is contacted.

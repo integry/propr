@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createHostedEnrollment, hostedSetupAvailable } from '../src/flyLaunch/hostedEnrollment.js';
+import { createHostedEnrollment, hostedPairingCode, hostedSetupAvailable } from '../src/flyLaunch/hostedEnrollment.js';
 
 const origin = 'https://fixture.fly.dev';
 const token = 'prt_' + 'a'.repeat(43), code = 'pie_' + 'A'.repeat(43);
@@ -69,4 +69,36 @@ test('existing operator configuration and pinned installation are honored, never
     assert.equal(new URL(href).searchParams.get('installation_id'), '72');
     await assert.rejects(c.redeem(query(href), () => true, noSave), /revoke/);
     assert.equal(c.provisionalToken(), undefined);
+});
+
+test('pairing code vectors match Connect, including exact zero padding', () => {
+    assert.equal(hostedPairingCode('A'.repeat(43)), '687813');
+    assert.equal(hostedPairingCode('DqJ6dh3vaWW99T5I4niPVKJvYg1VlbCLJgkxO2a5J5I'), '030098');
+});
+
+test('the displayed attempt is read-only and disappears on cancellation or expiry', async () => {
+    let now = 0;
+    const c = createHostedEnrollment(origin, async () => assert.fail('displaying a code makes no network calls'), () => now, '71');
+    assert.equal(c.consent(), undefined);
+    const href = c.start();
+    const url = new URL(href);
+    const first = c.consent()!;
+    assert.equal(first.url, href);
+    assert.equal(first.pairingCode, hostedPairingCode(url.searchParams.get('code_challenge')!));
+    assert.deepEqual([...url.searchParams.keys()].sort(), ['code_challenge', 'code_challenge_method', 'installation_id', 'origin', 'state']);
+    assert.equal(first.expiresInSeconds, 300);
+    now += 1_000;
+    assert.deepEqual(c.consent(), { ...first, expiresInSeconds: 299 });
+    const retry = new URL(c.start());
+    assert.notEqual(retry.searchParams.get('state'), url.searchParams.get('state'));
+    assert.notEqual(retry.searchParams.get('code_challenge'), url.searchParams.get('code_challenge'));
+    assert.equal(c.consent()?.pairingCode, hostedPairingCode(retry.searchParams.get('code_challenge')!));
+    await assert.rejects(c.redeem(query(href), () => true, noSave));
+    assert.equal(c.consent()?.url, retry.href);
+    now += 300_000;
+    assert.equal(c.consent(), undefined);
+    await assert.rejects(c.redeem(query(retry.href), () => true, noSave));
+    c.start();
+    c.cancel();
+    assert.equal(c.consent(), undefined);
 });

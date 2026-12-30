@@ -46,7 +46,7 @@ import type { InstanceInfo } from './setupLayout.js';
 import { readCookie, readForm, REFERRER_POLICY, sendOutsideSetup, sendSetupPage as send } from './setupHttp.js';
 import { currentSetupStep, githubPath } from './setupSteps.js';
 import {
-    adminPage, claimedElsewherePage, claimPage, finishPage, githubPage, hostedCallbackErrorPage, installPage, manifestRedirectPage, runtimePage, setupCompletedPage,
+    adminPage, claimedElsewherePage, claimPage, finishPage, githubPage, hostedCallbackErrorPage, hostedCallbackWaitingPage, installPage, manifestRedirectPage, runtimePage, setupCompletedPage,
     startingPage, type RuntimeFormValues,
 } from './setupPages.js';
 
@@ -161,7 +161,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         labelHost: options.labelHost, deviceClientId: options.deviceClientId, fetcher: options.fetcher, now: options.now,
     });
     const hosted = createHostedWizardRoutes({
-        store, access, publicUrl, relayUrl, keyExists, commitConfig, redirect, log, cancelDeviceEnrollment: connectRoutes.cancelEnrollment,
+        store, access, publicUrl, instance, relayUrl, keyExists, commitConfig, redirect, log, cancelDeviceEnrollment: connectRoutes.cancelEnrollment,
         hostedGates: options.hostedGates, fetcher: options.fetcher, now: options.now,
     });
     const showFinish = (config: LaunchConfig, error?: string, selected?: ReadonlySet<string>, idle?: boolean): string =>
@@ -388,7 +388,16 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         if (!route) return redirect(response, '/setup');
         // Do not let a queued token/own-App write race activation or a new takeover.
         const exclusive = hosted.exclusive(url.pathname);
-        if (exclusiveHostedCallback || (exclusive && activeClaimantRoutes)) return redirect(response, '/setup');
+        if (exclusiveHostedCallback) {
+            // The original pairing page can refresh while a second tab redeems
+            // or activates the grant. Rendering only a read-only wait page
+            // keeps /setup from redirecting to itself without admitting writes.
+            if (request.method === 'GET' && (url.pathname === '/setup' || url.pathname === '/setup/connect/hosted')) {
+                return send(response, 200, hostedCallbackWaitingPage(instance));
+            }
+            return redirect(response, '/setup');
+        }
+        if (exclusive && activeClaimantRoutes) return redirect(response, '/setup');
         hosted.onClaimantRoute(url.pathname);
         if (exclusive) exclusiveHostedCallback = true;
         activeClaimantRoutes++;
@@ -425,7 +434,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         if (sendOutsideSetup(request, response, url, { done, instance, redirect })) return;
         const requestOrigin = request.headers.origin;
         if (request.method === 'POST' && requestOrigin !== origin
-            && (requestOrigin || url.pathname === '/setup/connect/hosted' || url.pathname === '/setup/admin/hosted')) {
+            && (requestOrigin || url.pathname === '/setup/connect/hosted' || url.pathname === '/setup/connect/hosted/cancel' || url.pathname === '/setup/admin/hosted')) {
             return send(response, 403, claimPage(instance, 'This form must be sent from the instance itself.'));
         }
         if (access.isClaimant(readCookie(request, SETUP_CLAIM_COOKIE))) return claimantRoute(request, response, url);
