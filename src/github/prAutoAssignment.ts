@@ -322,12 +322,6 @@ export async function autoAssignImplementationPullRequest(options: AutoAssignPul
         if (opportunity === 'ultrafix_passed' && (!pullRequest.ready || options.headSha !== pullRequest.headSha)) {
             return { status: 'skipped', reason: 'PR not ready or reviewed head changed', opportunity };
         }
-        const target = await resolveTarget(options, policy, pullRequest);
-        if ('skipped' in target) {
-            logger.info({ ...context, reason: target.skipped }, 'Pull request auto-assignment skipped');
-            return { status: 'skipped', reason: target.skipped, opportunity };
-        }
-
         const headSha = options.headSha || pullRequest.headSha;
         const head = headSha.slice(0, 12);
         const completedKey = autoAssignmentClaimKey(owner, repo, prNumber, headSha);
@@ -339,6 +333,13 @@ export async function autoAssignImplementationPullRequest(options: AutoAssignPul
                 { head: headSha, label: policy.label, completedKey: labelKey });
             if (handled) await markCompleted(options, labelKey);
         };
+        const target = await resolveTarget(options, policy, pullRequest);
+        if ('skipped' in target) {
+            await applyHandoffLabel();
+            logger.info({ ...context, reason: target.skipped }, 'Pull request auto-assignment skipped');
+            return { status: 'skipped', reason: target.skipped, opportunity };
+        }
+
         const claimed = await claim(options, completedKey, autoAssignmentLeaseKey(owner, repo, prNumber, headSha));
         if (claimed.state === 'completed') {
             await applyHandoffLabel();
@@ -363,8 +364,8 @@ export async function autoAssignImplementationPullRequest(options: AutoAssignPul
         const outcome: AutoAssignmentOutcome = { opportunity, ...await assignAndRequestReview({ ...options, opportunity }, policy, target.assignee, pullRequest) };
         // Only a finished attempt suppresses retries; after a rejection or a
         // failed review request a retry of the same head tries again.
+        await applyHandoffLabel();
         if (isComplete(outcome)) {
-            await applyHandoffLabel();
             await markCompleted(options, completedKey);
         }
         if (leaseKey) await release(options, leaseKey);

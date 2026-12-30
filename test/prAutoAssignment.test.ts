@@ -561,3 +561,26 @@ test('a prior assignment completion on this SHA still allows the delayed label',
     assert.deepEqual(github.labels, ['ready']);
     assert.equal(setTaskAssignees.mock.callCount(), 1);
 });
+
+test('a verified pass labels a PR without a linked issue or default assignee', async () => {
+    Object.assign(policy, { afterUltrafix: true, label: 'ready' });
+    const pass = () => run({ opportunity: 'ultrafix_passed', headSha: github.headSha, issueNumber: undefined });
+    assert.equal((await pass()).status, 'skipped');
+    await pass();
+    assert.deepEqual(github.labels, ['ready']);
+    assert.deepEqual(github.assignees, []);
+});
+
+test('a failed review request still delivers the label and permits a review retry', async () => {
+    Object.assign(policy, { afterUltrafix: true, label: 'ready', requestReview: true });
+    const pass = () => run({ opportunity: 'ultrafix_passed', headSha: github.headSha });
+    github.failReview = true;
+    const outcome = await pass();
+    assert.equal(outcome.status, 'assigned');
+    assert.equal(outcome.review?.status, 'failed');
+    assert.deepEqual(github.labels, ['ready']);
+
+    github.failReview = false;
+    assert.equal((await pass()).review?.status, 'requested');
+    assert.deepEqual(github.labels, ['ready']);
+});
