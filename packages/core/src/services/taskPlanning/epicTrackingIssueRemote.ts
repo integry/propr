@@ -130,4 +130,3 @@ export async function linkTrackingIssueInEpicPR(
 export function epicTrackingIssueLine(trackingIssue: number): string {
     return `**Tracking issue:** #${trackingIssue}`;
 }
-
