@@ -1,3 +1,4 @@
+import { loadEpicTrackingIssueEnabled } from '../config/configManagerEpicTrackingIssue.js';
 import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
 import { db } from '../db/connection.js';
@@ -12,7 +13,7 @@ import { type PlanTask, type CreatedIssue } from './githubIssueService.js';
 import { publishPlanTask, type PublishFailure } from './taskExecutionPublishTask.js';
 import { recordPlanIssueDependencies } from '../config/planIssueDependencies.js';
 import { syncPlanDependencyLinks, type PlanDependencyLinksResult } from './planDependencyLinks.js';
-import { syncEpicTrackingIssue } from './taskPlanning/epicTrackingIssue.js';
+import { ensureEpicTrackingIssue, storedEpicTrackingIssue, syncEpicTrackingIssue } from './taskPlanning/epicTrackingIssue.js';
 import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
 import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
 import { MARKER_KEY, PUBLICATION_RECEIPT_KEY } from './taskPlanning/planDeferredGenerationSetting.js';
@@ -38,6 +39,7 @@ export type { CreatedIssue as IssueLink } from './githubIssueService.js';
 
 export interface ExecutionResult {
   success: boolean;
+  pendingEpicSetup?: boolean;
   alreadyExecuted?: boolean;
   results?: CreatedIssue[];
 }
@@ -250,14 +252,33 @@ export async function executeDraft(draftId: string, userId: string, correlationI
     correlatedLogger.warn({ draftId, err: (linkError as Error).message }, 'Failed to sync GitHub dependency links');
   }
 
+  const enabled = results.length > 0 && await loadEpicTrackingIssueEnabled();
+  if (results.length) {
+    const current = claim ? await db!.transaction(trx => assertExecutionPublicationClaim(trx, draftId, userId, claim))
+      : await db!('task_drafts').where({ draft_id: draftId }).first('context_config');
+    const config = parseContextConfig(current.context_config);
+    const deps = { request: (route: string, parameters: Record<string, unknown>) => octokit.request(route, parameters), log: correlatedLogger };
+    if (enabled && config.useEpic && storedEpicTrackingIssue(config) === null) {
+      await ensureEpicTrackingIssue({ draftId, owner, repo: repoName, publication: true }, { ...deps, enabled: true });
+    } else {
+      await syncEpicTrackingIssue(draftId, deps);
+    }
+  }
+
   // The publication owns only its results and dependency receipt. Merge them into the
   // latest context so a setting or tracking issue saved during publication is not lost.
-  const trackingFailures = await db!.transaction(async trx => {
+  const { trackingFailures, pendingEpicSetup } = await db!.transaction(async trx => {
     const current = claim ? await assertExecutionPublicationClaim(trx, draftId, userId, claim)
       : await lockPlanRow<{ context_config?: unknown }>(trx, draftId, ['context_config']);
     if (!current) throw new Error('Draft no longer exists');
     const untracked = await recordUntrackedIssues(trx, draft, planJson, failures);
     const updatedConfig = buildExecutionContextConfig(parseContextConfig(current.context_config as TaskDraft['context_config']), results, failures);
+    const attached = updatedConfig.epicTrackingIssueSubIssues;
+    const tracking = storedEpicTrackingIssue(updatedConfig);
+    const pendingEpicSetup = results.length > 0 && (tracking !== null || (enabled && updatedConfig.useEpic === true)) &&
+      (tracking === null || !Array.isArray(attached) || !results.every(issue => attached.includes(issue.number)));
+    if (pendingEpicSetup) updatedConfig.pendingEpicSetup = true;
+    else delete updatedConfig.pendingEpicSetup;
     delete updatedConfig[DEPENDENCY_LINKS_READBACK_KEY];
     if (dependencyLinks) updatedConfig.dependencyLinks = dependencyLinks;
     else delete updatedConfig.dependencyLinks;
@@ -269,10 +290,10 @@ export async function executeDraft(draftId: string, userId: string, correlationI
     const trackedPlan = planJson.map((task, index) => untracked.has(index) ? { ...task, issue_number: undefined } : task);
     await recordPlanIssueDependencies(draftId, trackedPlan, trx);
     await trx('task_drafts').where({ draft_id: draftId }).update({
-      status: untracked.size ? 'failed' : 'executed', plan_json: JSON.stringify(planJson),
+      status: untracked.size || pendingEpicSetup ? 'failed' : 'executed', plan_json: JSON.stringify(planJson),
       context_config: JSON.stringify(updatedConfig), updated_at: trx.fn.now(),
     });
-    return untracked.size;
+    return { trackingFailures: untracked.size, pendingEpicSetup };
   }).catch((error: unknown) => {
     if (error instanceof DraftPublicationError) throw error;
     // A DB error may contain a full SQL statement with plan/context values. The user
@@ -280,17 +301,16 @@ export async function executeDraft(draftId: string, userId: string, correlationI
     throw new Error('Publication could not record its GitHub issue results. Inspect GitHub and plan links before publishing again.', { cause: error });
   });
 
-  // Issues published after an epic plan started join its tracking issue (no-op without one).
-  if (results.length > 0) await syncEpicTrackingIssue(draftId, { log: correlatedLogger });
 
   // Emit completion event
   await eventPublisher.publishDraftUpdate({
     draftId,
     step: 'execution',
-    status: trackingFailures || failures.length === totalCount ? 'failed' : 'completed',
-    ...(trackingFailures ? { draftStatus: 'failed' as const } : {}),
+    status: pendingEpicSetup || trackingFailures || failures.length === totalCount ? 'failed' : 'completed',
+    ...((trackingFailures || pendingEpicSetup) ? { draftStatus: 'failed' as const } : {}),
     data: {
       createdCount: results.length - trackingFailures,
+      ...(pendingEpicSetup ? { pendingEpicSetup: true, error: 'Epic setup is incomplete. Retry finalize to attach the published issues.' } : {}),
       ...(trackingFailures ? { error: 'GitHub issues were created but some local tracking could not be recorded. Inspect the linked issues before publishing again.' } : {}),
       totalCount,
       failedCount: failures.length,
@@ -310,5 +330,5 @@ export async function executeDraft(draftId: string, userId: string, correlationI
   }, trackingFailures ? 'Draft publication requires tracking reconciliation' : 'Draft execution completed');
 
   // The result records known remote issues even when the publication needs local reconciliation.
-  return { success: results.length > 0, results };
+  return { success: !pendingEpicSetup && results.length > 0, results, ...(pendingEpicSetup ? { pendingEpicSetup: true } : {}) };
 }

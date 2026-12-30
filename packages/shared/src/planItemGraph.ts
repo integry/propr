@@ -425,3 +425,68 @@ export function withPlanIssueDependencies<T extends object>(row: T):
     depends_on_issues: parseDependsOnIssues(record.depends_on_issues),
   };
 }
+
+export const DEFAULT_PLAN_ITEM_ISSUE_TYPE = 'Task';
+
+/**
+ * Native GitHub Issue Type for a plan item (`issueType`), defaulting to `Task`.
+ * Trims surrounding whitespace; blank or non-string values fall back to `defaultType`.
+ */
+export function planItemIssueType(item: unknown, defaultType = DEFAULT_PLAN_ITEM_ISSUE_TYPE): string {
+  const raw = asRecord(item)?.issueType;
+  if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  return defaultType;
+}
+
+/** A pre-existing GitHub issue outside the current plan batch that blocks a plan item. */
+export interface ExternalIssueRef {
+  owner: string;
+  repo: string;
+  number: number;
+}
+
+const SAME_REPO_REF = /^#?([1-9]\d*)$/;
+const QUALIFIED_REPO_REF = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#([1-9]\d*)$/;
+const GITHUB_ISSUE_URL_REF = /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/issues\/([1-9]\d*)(?:[/?#].*)?$/i;
+
+/**
+ * Parses a GitHub issue reference (`#123`, `123`, `owner/repo#123`, or a GitHub issue URL)
+ * into `{ owner, repo, number }`, using `defaultOwner`/`defaultRepo` for unqualified references.
+ */
+export function parseExternalIssueRef(value: unknown, defaultOwner: string, defaultRepo: string): ExternalIssueRef | null {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value > 0 ? { owner: defaultOwner, repo: defaultRepo, number: value } : null;
+  }
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const same = SAME_REPO_REF.exec(trimmed);
+  if (same) return { owner: defaultOwner, repo: defaultRepo, number: Number(same[1]) };
+  const qualified = QUALIFIED_REPO_REF.exec(trimmed);
+  if (qualified) return { owner: qualified[1], repo: qualified[2], number: Number(qualified[3]) };
+  const url = GITHUB_ISSUE_URL_REF.exec(trimmed);
+  if (url) return { owner: url[1], repo: url[2], number: Number(url[3]) };
+  return null;
+}
+
+/**
+ * All cross-batch external blockers declared on a plan item: structured `blockedByIssues`
+ * entries, deduplicated in order.
+ */
+export function planItemExternalBlockers(item: unknown, defaultOwner: string, defaultRepo: string): ExternalIssueRef[] {
+  const record = asRecord(item);
+  if (!record) return [];
+  const rawList = Array.isArray(record.blockedByIssues) ? record.blockedByIssues : [];
+  const parsed: ExternalIssueRef[] = [];
+  for (const entry of rawList) {
+    const ref = parseExternalIssueRef(entry, defaultOwner, defaultRepo);
+    if (ref) parsed.push(ref);
+  }
+  const seen = new Set<string>();
+  return parsed.filter(ref => {
+    const key = `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}#${ref.number}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}

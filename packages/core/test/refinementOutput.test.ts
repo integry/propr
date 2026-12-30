@@ -261,3 +261,13 @@ describe('normalizeRefinedPlan', () => {
     assert.deepEqual(result.details.duplicates, [{ index: 2, id: 'api', title: 'Docs' }]);
   });
 });
+
+test('a title edit preserves omitted publication fields and accepts explicit replacements', () => {
+  const task = { ...currentPlan[0], id: 'one', issueType: 'Bug' as const, blockedByIssues: ['#42'] };
+  const edited = { ...currentPlan[0], id: task.id, title: 'Changed' };
+  for (const fields of [{}, { issueType: 'Task', blockedByIssues: [] }]) {
+    const result = normalizeRefinedPlan([task], [{ ...edited, ...fields }]);
+    assert.ok(result.ok);
+    assert.deepEqual(result.plan, [{ ...task, ...edited, ...fields }]);
+  }
+});

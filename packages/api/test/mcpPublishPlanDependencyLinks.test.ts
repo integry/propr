@@ -70,9 +70,9 @@ function fakeGitHub(options: FakeOptions = {}) {
   return { request, calls, links, remote };
 }
 
-function tools(db: Knex, request: McpPrincipal['github']['request']) {
+function tools(db: Knex, request: McpPrincipal['github']['request'], authorize: (principal: McpPrincipal, repository: string, write?: boolean) => Promise<void> = async () => {}) {
   const principal = { user: { id: userId }, grant: { id: 'grant-1' }, github: { request } } as unknown as McpPrincipal;
-  const deps: ToolDeps = { db, policy: { repository: async () => {} } as unknown as McpPolicy,
+  const deps: ToolDeps = { db, policy: { repository: authorize } as unknown as McpPolicy,
     taskQueue: {} as never, redisClient: {} as never, runtimeBuildQueue: {} as never };
   const catalog = createToolCatalog(deps);
   const publish = catalog.find(tool => tool.name === 'publish_plan')!;
@@ -113,20 +113,24 @@ test('publication links a small graph on GitHub, including a prerequisite publis
 test('resume after a partial publication links every issue once, looking up ids it did not see', async t => {
   const id = '30000000-0000-4000-8000-000000000002';
   const db = await setup(t, id, [task('a'), task('b', ['a']), task('c', ['a', 'b'])]);
-  let posts = 0;
-  const github = fakeGitHub({ returnIds: false, fail: route => {
-    if (route !== 'POST /repos/{owner}/{repo}/issues') return undefined;
-    posts += 1;
-    return posts === 2 ? Object.assign(new Error('Validation Failed'), { status: 422,
-      response: { status: 422, headers: {}, data: { message: 'Validation Failed' } } }) : undefined;
+  let rejectTaskB = true;
+  const rejectedTypes: unknown[] = [];
+  const github = fakeGitHub({ returnIds: false, fail: (route, args) => {
+    if (!rejectTaskB || route !== 'POST /repos/{owner}/{repo}/issues' || args.title !== 'Task b') return undefined;
+    rejectedTypes.push(args.type);
+    return Object.assign(new Error('Validation Failed'), { status: 422,
+      response: { status: 422, headers: {}, data: { message: 'Validation Failed' } } });
   } });
   const { callPublish, callGet } = tools(db, github.request);
 
   await assert.rejects(callPublish(id, await revision(db, id), 'partial'), error =>
     error instanceof McpError && error.code === 'PUBLISH_PARTIAL');
   assert.equal(github.calls.some(route => route.includes('/dependencies/')), false, 'no links before every issue exists');
+  assert.deepEqual(rejectedTypes, ['Task', undefined]);
+  assert.deepEqual(github.remote.map(issue => issue.title), ['Task a']);
   const [a] = github.remote.map(issue => issue.number);
 
+  rejectTaskB = false;
   const resumed = (await callPublish(id, await revision(db, id), 'resume', true)).data as PublishResult;
   const [, b, c] = resumed.issues.map(issue => issue.number);
   assert.equal(resumed.issues[0].number, a);
@@ -204,4 +208,16 @@ test('a plan without dependencies makes no additional GitHub calls', async t => 
   assert.equal(result.dependencyLinks, undefined);
   assert.deepEqual(github.calls, ['POST /repos/{owner}/{repo}/issues', 'POST /repos/{owner}/{repo}/issues']);
   assert.equal((await callGet(id)).dependencyLinks, null);
+});
+
+test('revoking write access after listing blockers prevents attachment', async t => {
+  const id = '30000000-0000-4000-8000-000000000001';
+  const db = await setup(t, id, [task('api'), task('ui', ['api'])]);
+  const github = fakeGitHub();
+  const { callPublish, callGet } = tools(db, github.request, async (_principal, _repository, write) => {
+    if (write && github.calls.includes(LIST)) throw new McpError('REPOSITORY_FORBIDDEN', 'Write access revoked', 403);
+  });
+  await callPublish(id, await revision(db, id), 'revoked');
+  assert.equal(github.calls.includes(ADD), false);
+  assert.equal((await callGet(id)).dependencyLinks?.failed.length, 1);
 });

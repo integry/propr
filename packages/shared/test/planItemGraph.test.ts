@@ -4,6 +4,7 @@ import {
   assignPlanItemIds, normalizePlanItems, parseDependsOnIssues, preparePlanItemsFromModel,
   reducePlanItemDependencies, resolvePlanItemIssueDependencies, validatePlanItemGraph, withPlanIssueDependencies,
   parseUnresolvedDependsOn, serializeDependsOnIssues, duplicatePlanItemIdErrors, PlanItemIdConflictError,
+  planItemIssueType, parseExternalIssueRef, planItemExternalBlockers,
 } from '../src/planItemGraph.js';
 
 const item = (id: string | undefined, dependsOn?: unknown, title = id ? id.toUpperCase() : 'Untitled') =>
@@ -147,4 +148,34 @@ test('stored prerequisites parse leniently; rows from before the column read as 
   assert.deepEqual(withPlanIssueDependencies({ issue_number: 9 }), { issue_number: 9, plan_item_id: null, depends_on_issues: [] });
   assert.deepEqual(withPlanIssueDependencies({ issue_number: 9, plan_item_id: 'a', depends_on_issues: '[8]' }),
     { issue_number: 9, plan_item_id: 'a', depends_on_issues: [8] });
+});
+
+
+test('planItemIssueType defaults to Task and trims valid types', () => {
+  assert.equal(planItemIssueType({ title: 'A' }), 'Task');
+  assert.equal(planItemIssueType({ title: 'A', issueType: '   ' }), 'Task');
+  assert.equal(planItemIssueType({ title: 'A', issueType: ' Feature ' }), 'Feature');
+  assert.equal(planItemIssueType({ title: 'A', issueType: 'Bug' }), 'Bug');
+});
+
+test('parseExternalIssueRef parses same-repo, qualified, and URL issue references', () => {
+  assert.deepEqual(parseExternalIssueRef('#2377', 'HerculeanApp', 'herculean'), { owner: 'HerculeanApp', repo: 'herculean', number: 2377 });
+  assert.deepEqual(parseExternalIssueRef(2377, 'HerculeanApp', 'herculean'), { owner: 'HerculeanApp', repo: 'herculean', number: 2377 });
+  assert.deepEqual(parseExternalIssueRef('other/repo#42', 'HerculeanApp', 'herculean'), { owner: 'other', repo: 'repo', number: 42 });
+  assert.deepEqual(parseExternalIssueRef('https://github.com/other/repo/issues/99', 'HerculeanApp', 'herculean'), { owner: 'other', repo: 'repo', number: 99 });
+  assert.equal(parseExternalIssueRef('not-an-issue', 'HerculeanApp', 'herculean'), null);
+  assert.equal(parseExternalIssueRef(0, 'HerculeanApp', 'herculean'), null);
+});
+
+test('planItemExternalBlockers uses only structured blockedByIssues', () => {
+  const blockers = planItemExternalBlockers({
+    title: 'Guarded auto-merge',
+    blockedByIssues: ['#2377', 'other/repo#12'],
+    body: 'See #100 for context.\nBlocked by: HerculeanApp/herculean#2377 and #2375.\nAlso blocked_by org/infra#8.',
+  }, 'HerculeanApp', 'herculean');
+
+  assert.deepEqual(blockers, [
+    { owner: 'HerculeanApp', repo: 'herculean', number: 2377 },
+    { owner: 'other', repo: 'repo', number: 12 },
+  ]);
 });

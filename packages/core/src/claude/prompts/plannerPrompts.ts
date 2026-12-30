@@ -1,5 +1,9 @@
 export type Granularity = 'single' | 'balanced' | 'granular';
 
+export const ISSUE_TYPE_RULE = `"issueType": The native GitHub Issue Type for this issue, such as "Task", "Bug", "Feature", "Spike", or "Security" (defaults to "Task"). Never encode the type in the issue title (do not prefix titles with "[Task]", "[Bug]", "[Feature]", or "[Epic]").`;
+
+export const EXTERNAL_BLOCKERS_RULE = `"blockedByIssues": An array of existing GitHub issue references outside this plan that must be completed before this task (for example ["#2377"] or ["owner/repo#2377"]). Never rely on labels, body text, or comments alone to express hierarchy or cross-batch dependencies — always populate "blockedByIssues" so ProPR links them natively on GitHub.`;
+
 /**
  * The rule every planner instruction that describes `dependsOn` states: only
  * direct prerequisites, and plan order is not a dependency.
@@ -96,7 +100,9 @@ You MUST output a strict JSON array with objects containing exactly these fields
 
 Each object may also contain these optional fields:
 - "id": A short, unique identifier for the task within this plan, such as "add-schema" (lowercase words joined by hyphens)
+- ${ISSUE_TYPE_RULE}
 - "dependsOn": An array of the "id"s of other tasks in this plan whose code this task needs before it can be implemented, for example ["add-schema"]. Only list a task when this one cannot be built without that task's changes; omit the field when the task is independent. Never list the task itself, and never create a cycle. ${DEPENDS_ON_DIRECT_PREREQUISITES_RULE}
+- ${EXTERNAL_BLOCKERS_RULE}
 
 Do not include markdown formatting or explanations outside the JSON.
 
@@ -237,7 +243,7 @@ You MUST return a JSON object with this exact structure:
 - For "clarify": Ask a specific question (e.g., "Would you like me to add a new task for X, or modify the existing task?").
 
 **Plan modification rules:**
-1. Maintain the schema: { id, title, body, implementation } plus the optional "notes" and "dependsOn". Keep every existing task's "id" exactly as it is, including when you edit or move the task, and keep its "dependsOn" unless the instruction changes it (a task that omits "dependsOn" keeps its current prerequisites; give "dependsOn": [] to remove them all). A new task may have a new unique "id" or none. "dependsOn" lists the "id"s of other tasks in the plan whose code a task needs first; remove an entry when you remove the task it names, and never create a cycle. ${DEPENDS_ON_DIRECT_PREREQUISITES_RULE}
+1. Maintain the schema: { id, title, body, implementation } plus the optional "notes", "issueType", "dependsOn", and "blockedByIssues". Keep every existing task's "id" exactly as it is, including when you edit or move the task, and keep its "issueType", "dependsOn", and "blockedByIssues" unless the instruction changes them (a task that omits "dependsOn" keeps its current prerequisites; give "dependsOn": [] to remove them all). A new task may have a new unique "id" or none. Never encode issue types in titles; set "issueType" instead. Record any cross-batch GitHub issue prerequisites in "blockedByIssues" rather than prose alone. "dependsOn" lists the "id"s of other tasks in the plan whose code a task needs first; remove an entry when you remove the task it names, and never create a cycle. ${DEPENDS_ON_DIRECT_PREREQUISITES_RULE}
 2. Update implementation code when the task changes.
 3. Keep body content verbose with context, requirements, implementation details, and acceptance criteria. Keep each issue's "## Out of scope" section, and put newly excluded work there.
 4. If action is "answered" or "clarify", return the plan UNCHANGED.
@@ -259,8 +265,12 @@ export interface PlanItem {
   body: string;
   implementation: string;
   notes?: string;
+  /** Native GitHub Issue Type (e.g. "Task", "Bug", "Feature"); defaults to "Task". */
+  issueType?: string;
   /** Ids of other items in the same plan that must be implemented first. */
   dependsOn?: string[];
+  /** Existing GitHub issue references outside this plan (e.g. "#2377" or "owner/repo#2377") that block this item. */
+  blockedByIssues?: string[];
 }
 
 export type Plan = PlanItem[];

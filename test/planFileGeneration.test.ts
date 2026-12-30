@@ -361,6 +361,8 @@ describe('file-based plan generation', () => {
 
   test('keeps the planner prompt and replaces its reply format with the file contract', () => {
     const prompt = buildPlanFilePrompt('<context>everything</context>');
+    assert.match(prompt, /"issueType".*Never encode the type in the issue title/);
+    assert.match(prompt, /"blockedByIssues".*Never rely on labels, body text, or comments alone/);
     assert.ok(prompt.startsWith('<context>everything</context>'));
     assert.match(prompt, /tasks\/001\.json/);
     assert.match(prompt, /node validate-plan\.mjs --tasks tasks/);

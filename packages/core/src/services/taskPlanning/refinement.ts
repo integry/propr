@@ -3,7 +3,7 @@
  */
 
 import { runLightweightLLMAnalysis } from '../../claude/claudeService.js';
-import { REFINER_SYSTEM_PROMPT, PlanItem, RefinementResponse } from '../../claude/prompts/plannerPrompts.js';
+import { EXTERNAL_BLOCKERS_RULE, ISSUE_TYPE_RULE, REFINER_SYSTEM_PROMPT, PlanItem, RefinementResponse } from '../../claude/prompts/plannerPrompts.js';
 import { parseLlmJson, extractLlmJsonText, JsonParseError } from '../../utils/jsonUtils.js';
 import logger from '../../utils/logger.js';
 import { estimateLlmDuration } from '../../utils/llmEstimation.js';
@@ -309,7 +309,9 @@ ${duplicates}
 Apply the requested changes to the current plan below and return ONLY this JSON object:
 {"action": "modified", "summary": "<what changed>", "plan": [ ... ]}
 
-The plan array must contain EVERY issue of the refined plan in full, each as {"title", "body", "implementation"} plus its existing "id", "notes" and "dependsOn", copying unchanged issues verbatim. Do not return edit instructions such as "retain", "extend" or "unchanged". No markdown or code fences.
+The plan array must contain EVERY issue of the refined plan in full, each as {"title", "body", "implementation"} plus its existing "id", "notes", "dependsOn", "issueType" and "blockedByIssues", copying unchanged issues verbatim. Do not return edit instructions such as "retain", "extend" or "unchanged". No markdown or code fences.
+${ISSUE_TYPE_RULE}
+${EXTERNAL_BLOCKERS_RULE}
 
 Current plan:
 ${JSON.stringify(currentPlan)}
