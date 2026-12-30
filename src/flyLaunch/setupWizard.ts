@@ -46,7 +46,7 @@ import type { InstanceInfo } from './setupLayout.js';
 import { readCookie, readForm, REFERRER_POLICY, sendOutsideSetup, sendSetupPage as send } from './setupHttp.js';
 import { currentSetupStep, githubPath } from './setupSteps.js';
 import {
-    adminPage, claimedElsewherePage, claimPage, finishPage, githubPage, hostedCallbackErrorPage, installPage, manifestRedirectPage, runtimePage, setupCompletedPage,
+    adminPage, claimedElsewherePage, claimPage, finishPage, githubPage, hostedCallbackErrorPage, hostedCallbackWaitingPage, installPage, manifestRedirectPage, runtimePage, setupCompletedPage,
     startingPage, type RuntimeFormValues,
 } from './setupPages.js';
 
@@ -388,7 +388,16 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         if (!route) return redirect(response, '/setup');
         // Do not let a queued token/own-App write race activation or a new takeover.
         const exclusive = hosted.exclusive(url.pathname);
-        if (exclusiveHostedCallback || (exclusive && activeClaimantRoutes)) return redirect(response, '/setup');
+        if (exclusiveHostedCallback) {
+            // The original pairing page can refresh while a second tab redeems
+            // or activates the grant. Rendering only a read-only wait page
+            // keeps /setup from redirecting to itself without admitting writes.
+            if (request.method === 'GET' && (url.pathname === '/setup' || url.pathname === '/setup/connect/hosted')) {
+                return send(response, 200, hostedCallbackWaitingPage(instance));
+            }
+            return redirect(response, '/setup');
+        }
+        if (exclusive && activeClaimantRoutes) return redirect(response, '/setup');
         hosted.onClaimantRoute(url.pathname);
         if (exclusive) exclusiveHostedCallback = true;
         activeClaimantRoutes++;

@@ -41,6 +41,16 @@ export function hostedCallbackErrorPage(instance: InstanceInfo, message: string)
     });
 }
 
+/** The read-only view for another tab while an exclusive hosted callback runs. */
+export function hostedCallbackWaitingPage(instance: InstanceInfo): string {
+    return renderPage(instance, {
+        title: 'Finishing setup',
+        refreshSeconds: 3,
+        refreshUrl: '/setup',
+        body: '<p role="status">ProPR Connect is finishing the current step. This page will continue when the instance receives the result.</p><p class="hint">Keep the confirmation tab open until it returns to setup.</p>',
+    });
+}
+
 export function claimedElsewherePage(instance: InstanceInfo): string {
     return renderPage(instance, {
         title: 'Setup is in progress',
