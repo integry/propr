@@ -170,7 +170,7 @@ export async function reviewPlanPanel(input: {
   let plan = input.plan;
   let authorModels = input.authorModels;
   const cycles: Record<string, unknown>[] = [];
-  const { settings, overrides, generationModel, repository, draftId } = input;
+  const { settings, overrides, repository, draftId } = input;
   try {
     if (!authorModels?.length) return { plan, authorModels, cycles: [{ skipped: 'Plan authorship unavailable' }] };
     const [repoOwner, repoName] = repository.split('/');
