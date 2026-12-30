@@ -126,7 +126,7 @@ test('resume after a partial publication links every issue once, looking up ids 
   await assert.rejects(callPublish(id, await revision(db, id), 'partial'), error =>
     error instanceof McpError && error.code === 'PUBLISH_PARTIAL');
   assert.equal(github.calls.some(route => route.includes('/dependencies/')), false, 'no links before every issue exists');
-  assert.deepEqual(rejectedTypes, ['Task', undefined]);
+  assert.deepEqual(rejectedTypes, ['Task'], 'generic validation rejection cannot authorize a second untyped POST');
   assert.deepEqual(github.remote.map(issue => issue.title), ['Task a']);
   const [a] = github.remote.map(issue => issue.number);
 
