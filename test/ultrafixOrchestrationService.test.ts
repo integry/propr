@@ -575,6 +575,19 @@ describe('stopLoop', () => {
         assert.strictEqual(loaded!.active, false);
     });
 
+    test('stopping a provisional completion removes the claim without exposing success', async () => {
+        const redis = createMockRedis();
+        const { state } = await startLoop(redis as any, { owner: 'o', repo: 'r', pr: 1 }, false);
+        await saveState(redis as any, { ...state, reviewCompletionClaim: { nonce: 'provisional', headSha: 'reviewed-head' } });
+        const stopped = await stopLoop(redis as any, 'o', 'r', 1);
+        assert.strictEqual(stopped?.active, false);
+        assert.strictEqual(stopped?.reviewCompletionClaim, undefined);
+        assert.strictEqual(stopped?.completionStatus, null);
+        const loaded = await loadState(redis as any, 'o', 'r', 1);
+        assert.strictEqual(loaded?.active, false);
+        assert.strictEqual(loaded?.reviewCompletionClaim, undefined);
+    });
+
     test('returns null for non-existent state', async () => {
         const redis = createMockRedis();
         const result = await stopLoop(redis as any, 'no', 'exist', 99);

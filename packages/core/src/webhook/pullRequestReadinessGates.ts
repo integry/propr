@@ -144,6 +144,8 @@ export function summarizeReview(scores: readonly ReviewScoreFact[], head: string
  * a review of an older head never counts.
  */
 export interface HeadReview {
+    /** Only an independently verified clean-branch chain can inherit this exact scored head. */
+    inheritedFrom?: string;
     coverage?: 'sub_pr_reviews';
     goalReached: boolean;
     ultrafix: boolean;
@@ -160,6 +162,11 @@ export function headReviewVerdict(scores: readonly ReviewScoreFact[], head: stri
     const reviewedAt = latest.created_at instanceof Date ? latest.created_at.toISOString()
         : typeof latest.created_at === 'string' ? latest.created_at : null;
     return { goalReached: summary.goalReached, ultrafix, reviewedAt, ...(summary.coverage && { coverage: summary.coverage }) };
+}
+
+export function reviewVerdictForEvidence(scores: readonly ReviewScoreFact[], evidence: import('./cleanBranchReview.js').ReviewEvidenceHead, goal: number): HeadReview | null {
+    const verdict = headReviewVerdict(scores, evidence.head, goal);
+    return verdict && evidence.match === 'inherited' ? { ...verdict, inheritedFrom: evidence.head } : verdict;
 }
 
 /** Never blocks a PR ProPR is not reviewing: no score and no `ultrafix` label is not applicable. */
@@ -179,17 +186,19 @@ export interface UltrafixFacts {
     state: { active: boolean; completionStatus: 'succeeded' | 'failed' | null; completedAt?: string | null; completedHeadSha?: string | null; unavailable?: boolean } | null;
     /** A manual review of the current head reached the goal after the loop failed, so the failure no longer blocks. */
     failureLiftedByReview?: boolean;
-    boundCompletionEligible?: boolean;
+    boundCompletion?: 'verified' | 'stale' | 'unavailable' | 'failed';
 }
 
-export function ultrafixGate({ labelPresent, state, failureLiftedByReview, boundCompletionEligible }: UltrafixFacts): ReadinessGate {
+export function ultrafixGate({ labelPresent, state, failureLiftedByReview, boundCompletion }: UltrafixFacts): ReadinessGate {
     if (state?.unavailable) return gate('ultrafix', 'unknown', 'ultrafix_state_unavailable');
     if (state?.active) return gate('ultrafix', 'waiting', 'ultrafix_active');
     if (state?.completionStatus === 'failed' && failureLiftedByReview) {
         return gate('ultrafix', 'pass', 'ultrafix_failed_review_reached', 'The loop failed; a manual review of the current head reached the goal.');
     }
     if (state?.completionStatus === 'failed') return gate('ultrafix', 'fail', 'ultrafix_failed');
-    if (state?.completionStatus === 'succeeded' && state.completedHeadSha && boundCompletionEligible !== true) {
+    if (state?.completionStatus === 'succeeded' && state.completedHeadSha && boundCompletion !== 'verified') {
+        if (boundCompletion === 'unavailable') return gate('ultrafix', 'unknown', 'review_scores_unavailable');
+        if (boundCompletion === 'failed') return gate('ultrafix', 'fail', 'review_failed');
         return gate('ultrafix', 'waiting', 'review_stale_head', 'The loop completed on a specific head; its current passing review must be verified.');
     }
     if (state?.completionStatus === 'succeeded') return gate('ultrafix', 'pass', 'ultrafix_succeeded');

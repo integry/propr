@@ -10,7 +10,7 @@ import { isSystemBotLogin } from './followupAssignmentGate.js';
 import { autoMergeRepositoryOwnershipKey, autoMergeUpdateTurnKey, MERGE_OWNERSHIP_TTL_SECONDS } from './autoMergeUpToDate.js';
 import type { MergeConflictRedis } from './mergeConflictAutoResolve.js';
 import { discardCleanBranchDispatch, recordCleanBranchDispatch } from './cleanBranchDispatchStore.js';
-import { cleanMergeTreeKey } from './cleanBranchReview.js';
+import { cleanTrialMarker, discardUnsentCleanProof, observedCleanTrial, type TrialMarker } from './cleanBranchUpdateProof.js';
 
 interface Candidate {
     potentialMergeCommit?: { tree: { oid: string }; parents: { nodes: { oid: string }[] } } | null;
@@ -109,8 +109,6 @@ async function releaseUpdateLease(redis: CleanUpdateRedis, lease: CleanUpdateLea
     `, 2, lease.pr, lease.repository, lease.token);
 }
 
-interface TrialMarker { key: string; value: string }
-
 async function recordTrialBeforeUpdate(redis: CleanUpdateRedis, lease: CleanUpdateLease, pr: Candidate, marker: TrialMarker) {
     // Store provenance before GitHub can emit a head-change event. Both
     // leases and the turn must still allow the update after the work read.
@@ -124,23 +122,6 @@ async function recordTrialBeforeUpdate(redis: CleanUpdateRedis, lease: CleanUpda
         lease.token, String(pr.number), pr.headRefOid, marker.value, 90 * 86400)) === 1;
 }
 
-async function discardUnsentAttempt(redis: CleanUpdateRedis, marker: TrialMarker, discardWitness: () => Promise<void>) {
-    // An unacknowledged write may have reached Redis. The token is part of the
-    // marker value, so a newer attempt's proof is never removed.
-    const confirmed = Number(await redis.eval(`
-        if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('DEL', KEYS[1]) end
-        return 1
-    `, 1, marker.key, marker.value)) === 1;
-    if (!confirmed) throw new Error('Clean branch trial cleanup was not confirmed');
-    await discardWitness();
-}
-
-function observedCleanTrial(pr: Candidate) {
-    const trial = pr.potentialMergeCommit;
-    return trial?.parents.nodes[0]?.oid === pr.baseRefOid && trial.parents.nodes[1]?.oid === pr.headRefOid && trial.tree.oid
-        ? { base: pr.baseRefOid, tree: trial.tree.oid } : null;
-}
-
 async function updateWhileIdle(pr: Candidate, repository: string, context: {
     client: CandidateUpdateOptions[1]; redis: CleanUpdateRedis; deps: typeof defaults; lease: CleanUpdateLease;
     trial: NonNullable<ReturnType<typeof observedCleanTrial>>;
@@ -148,10 +129,7 @@ async function updateWhileIdle(pr: Candidate, repository: string, context: {
     const { client, redis, deps, lease, trial } = context;
     const work = await deps.readActiveTasksForPR(repository, pr.number);
     if (work.activeTasks.length || work.queuedJobs.length) return 'work_active';
-    const marker = {
-        key: cleanMergeTreeKey(repository, pr.number, pr.headRefOid),
-        value: JSON.stringify({ ...trial, attemptId: lease.token }),
-    };
+    const marker = cleanTrialMarker({ repository, prNumber: pr.number, head: pr.headRefOid }, trial, lease.token);
     const discardWitness = () => deps.discardCleanBranchDispatch(lease.token);
     // Record a durable witness before the final (Redis) ownership and tree-proof
     // check. A lost Redis marker cannot make one of our updates look manual.
@@ -159,7 +137,7 @@ async function updateWhileIdle(pr: Candidate, repository: string, context: {
     const ready = await recordTrialBeforeUpdate(redis, lease, pr, marker).catch(async error => {
         // No GitHub request has started. Clear the SQL witness only after Redis
         // confirms our trial is absent; otherwise the result must stay unknown.
-        await discardUnsentAttempt(redis, marker, discardWitness).catch(err => {
+        await discardUnsentCleanProof(redis, marker, discardWitness).catch(err => {
             logger.warn({ repository, prNumber: pr.number, err }, 'Could not confirm cleanup of unsent clean branch trial');
         });
         throw error;
@@ -181,7 +159,7 @@ async function updateWhileIdle(pr: Candidate, repository: string, context: {
         if (status !== 422 && status !== 403) throw error;
         // These responses did not accept the request. Delete only our own cached
         // proof and witness; an ambiguous transport failure must retain them.
-        await discardUnsentAttempt(redis, marker, discardWitness);
+        await discardUnsentCleanProof(redis, marker, discardWitness);
         return status === 422 ? 'stale_or_conflicted' : 'forbidden';
     }
 }

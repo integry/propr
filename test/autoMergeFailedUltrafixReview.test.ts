@@ -22,17 +22,28 @@ const PR = 4103;
 const LINKED_ISSUE = 4071;
 const HEAD = 'head-after-loop';
 const NEW_HEAD = 'head-after-fix';
+const BASE = 'current-base';
+const TREE = 'verified-merge-tree';
 const GOAL = 8;
 
-const github = { head: HEAD, prLabels: [] as string[], issueLabels: ['auto-merge'] };
+const github = { head: HEAD, base: BASE, commits: new Map<string, unknown>(), compares: new Map<string, number>(), prLabels: [] as string[], issueLabels: ['auto-merge'] };
 const octokit = {
     async request(route: string, params: Record<string, unknown> = {}) {
         if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}') {
             return { data: {
                 state: 'open', draft: false, title: 'Fix', body: `Fixes #${LINKED_ISSUE}`, labels: github.prLabels.map(name => ({ name })),
-                base: { ref: 'main' }, head: { ref: '4071-feature', sha: github.head, label: 'integry:4071-feature' },
+                base: { ref: 'main', sha: github.base }, head: { ref: '4071-feature', sha: github.head, label: 'integry:4071-feature' },
                 mergeable: true, mergeable_state: 'clean',
             } };
+        }
+        if (route === 'GET /repos/{owner}/{repo}/commits/{ref}') {
+            const ref = String(params.ref);
+            return { data: github.commits.get(ref) ?? { sha: ref, committer: { login: 'user' }, parents: [{ sha: HEAD }] } };
+        }
+        if (route === 'GET /repos/{owner}/{repo}/compare/{basehead}') {
+            const behind = github.compares.get(String(params.basehead));
+            if (behind === undefined) throw new Error('unexpected ancestry read');
+            return { data: { behind_by: behind } };
         }
         if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}' && params.issue_number === LINKED_ISSUE) {
             return { data: { labels: github.issueLabels.map(name => ({ name })) } };
@@ -61,7 +72,9 @@ await mock.module('../packages/core/src/config/configManagerUltrafix.js', {
 });
 
 const { getPRAutoMergeInfo, clearUltrafixLoopStateForLabelRemoval } = await import('../packages/core/src/webhook/checkRunHelpers.js');
-const { evaluateAutoMergeEligibilityWithReason } = await import('../packages/core/src/webhook/autoMergeEvaluation.js');
+const { evaluateAutoMergeEligibilityWithReason, eligibilityRefusalOutcome } = await import('../packages/core/src/webhook/autoMergeEvaluation.js');
+const { cleanMergeTreeKey, matchCleanBranchReview } = await import('../packages/core/src/webhook/cleanBranchReview.js');
+const { recordCleanBranchDispatch } = await import('../packages/core/src/webhook/cleanBranchDispatchStore.js');
 const { invalidateUltrafixAutomaticWorkForComment } = await import('../src/jobs/ultrafixAutomaticWorkEpoch.js');
 
 await database.schema.createTable('notification_pull_request_state', table => {
@@ -73,6 +86,7 @@ for (const migration of [
     '20261112000000_add_review_score_blocker_categories.js',
     '20261204000000_add_review_score_epic_progress.js',
     '20261211010000_record_epic_review_coverage.js',
+    '20261217000000_create_clean_branch_update_dispatches.js',
 ]) {
     await (await import(`../packages/core/src/db/migrations/${migration}`)).up(database);
 }
@@ -86,7 +100,11 @@ let commentId = 1;
 beforeEach(async () => {
     redis.store.clear();
     await database('review_scores').delete();
+    await database('clean_branch_update_dispatches').delete();
     github.head = HEAD;
+    github.base = BASE;
+    github.commits.clear();
+    github.compares.clear();
     github.prLabels = [];
     github.issueLabels = ['auto-merge'];
 });
@@ -149,12 +167,104 @@ test('a verified bound completion requires persisted exact-head passing evidence
     github.head = NEW_HEAD;
     await manualCommand();
     assert.equal((await getPRAutoMergeInfo(OWNER, REPO, PR)).ultrafixCompletedHeadSha, HEAD);
-    assert.deepEqual(await evaluate(), { eligibility: 'transient', reason: 'review_unavailable' });
+    assert.deepEqual(await evaluate(), { eligibility: 'ineligible', reason: 'ultrafix_not_succeeded' });
     await reviewed({ head: NEW_HEAD, score: 9, source: 'ultrafix', goalReached: true });
     assert.deepEqual(await evaluate(), { eligibility: 'ineligible', reason: 'ultrafix_not_succeeded' });
     await reviewed({ head: NEW_HEAD, score: 9 });
     assert.deepEqual(await evaluate(), { eligibility: 'eligible', reason: 'pr_label' });
 });
+
+test('a completed bound review inherits a fully verified ProPR clean base update', async () => {
+    github.prLabels = ['auto-merge'];
+    await reviewed({ head: HEAD, score: 9, source: 'ultrafix', goalReached: true });
+    await loopEnded('succeeded', HEAD);
+    assert.deepEqual(await evaluate(), { eligibility: 'eligible', reason: 'pr_label' });
+    const repository = `${OWNER}/${REPO}`;
+    await recordCleanBranchDispatch({ attemptId: 'bound-clean', repository, prNumber: PR, parent: HEAD, base: BASE });
+    await redis.set(cleanMergeTreeKey(repository, PR, HEAD), JSON.stringify({ base: BASE, tree: TREE, attemptId: 'bound-clean' }));
+    github.head = NEW_HEAD;
+    github.commits.set(NEW_HEAD, { sha: NEW_HEAD, committer: { login: 'web-flow' }, parents: [{ sha: HEAD }, { sha: BASE }],
+        commit: { verification: { verified: true }, tree: { sha: TREE } } });
+    assert.equal(await matchCleanBranchReview(octokit, redis, { repository, prNumber: PR, reviewed: HEAD, head: NEW_HEAD, base: BASE }), 'inherited', 'actual existing proof matcher accepts this exact update');
+    assert.deepEqual(await evaluate(), { eligibility: 'eligible', reason: 'pr_label' }, 'the retained completed-head proof must survive the clean update');
+    // Another review round on an unrelated branch is not the inheritance anchor.
+    await reviewed({ head: 'unrelated-head', score: 5, blockers: 1 });
+    assert.deepEqual(await evaluate(), { eligibility: 'eligible', reason: 'pr_label' });
+    // The exact current-head verdict has priority over inherited evidence.
+    await reviewed({ head: NEW_HEAD, score: 6, blockers: 1 });
+    assert.equal((await evaluate()).eligibility, 'ineligible');
+});
+
+async function boundUpdateFixture(options: { proof?: boolean; dispatch?: boolean; markerRepository?: string; markerPR?: number;
+    parent?: string; mergedBase?: string; currentBase?: string; tree?: string; committer?: string; verified?: boolean } = {}) {
+    github.prLabels = ['auto-merge'];
+    await reviewed({ head: HEAD, score: 9, source: 'ultrafix', goalReached: true });
+    await loopEnded('succeeded', HEAD);
+    github.head = NEW_HEAD;
+    github.base = options.currentBase ?? BASE;
+    const repository = options.markerRepository ?? `${OWNER}/${REPO}`;
+    const prNumber = options.markerPR ?? PR;
+    if (options.dispatch !== false) await recordCleanBranchDispatch({ attemptId: 'bound-proof', repository, prNumber, parent: HEAD, base: BASE });
+    if (options.proof !== false) await redis.set(cleanMergeTreeKey(repository, prNumber, HEAD), JSON.stringify({ base: BASE, tree: TREE, attemptId: 'bound-proof' }));
+    github.commits.set(NEW_HEAD, { sha: NEW_HEAD, committer: { login: options.committer ?? 'web-flow' },
+        parents: [{ sha: options.parent ?? HEAD }, { sha: options.mergedBase ?? BASE }],
+        commit: { verification: { verified: options.verified ?? true }, tree: { sha: options.tree ?? TREE } } });
+}
+
+for (const [description, options, expected] of [
+    ['ordinary user update', { committer: 'user', proof: false, dispatch: false }, 'ineligible'],
+    ['signed update without dispatch/proof', { proof: false, dispatch: false }, 'ineligible'],
+    ['wrong repository proof', { markerRepository: 'other/repo' }, 'ineligible'],
+    ['wrong PR proof', { markerPR: PR + 1 }, 'ineligible'],
+    ['known dispatch with lost tree proof', { proof: false }, 'transient'],
+    ['changed merge tree', { tree: 'wrong-tree' }, 'transient'],
+    ['changed base', { mergedBase: 'wrong-base' }, 'transient'],
+    ['unverified committer signature', { verified: false }, 'transient'],
+] as const) test(`a bound completion refuses ${description}`, async () => {
+    await boundUpdateFixture(options);
+    const result = await evaluate();
+    assert.equal(result.eligibility, expected);
+    assert.equal(result.reason, expected === 'transient' ? 'review_unavailable' : 'ultrafix_not_succeeded');
+    assert.equal(eligibilityRefusalOutcome(result.eligibility as 'ineligible' | 'transient'), expected === 'transient' ? 'inconclusive' : 'resolved');
+});
+
+test('a bound completion refuses a clean merge whose base is not an ancestor of the current base', async () => {
+    await boundUpdateFixture({ currentBase: 'different-base' });
+    github.compares.set(`${BASE}...different-base`, 1);
+    assert.deepEqual(await evaluate(), { eligibility: 'transient', reason: 'review_unavailable' });
+    github.compares.set(`${BASE}...different-base`, 0);
+    assert.deepEqual(await evaluate(), { eligibility: 'eligible', reason: 'pr_label' });
+});
+
+test('a bound review inherits repeated verified updates only along its own complete ancestry', async () => {
+    await boundUpdateFixture();
+    const third = 'third-clean-head', newerBase = 'newer-base', newerTree = 'newer-tree';
+    await recordCleanBranchDispatch({ attemptId: 'bound-next', repository: `${OWNER}/${REPO}`, prNumber: PR, parent: NEW_HEAD, base: newerBase });
+    await redis.set(cleanMergeTreeKey(`${OWNER}/${REPO}`, PR, NEW_HEAD), JSON.stringify({ base: newerBase, tree: newerTree }));
+    github.commits.set(third, { sha: third, committer: { login: 'web-flow' }, parents: [{ sha: NEW_HEAD }, { sha: newerBase }],
+        commit: { verification: { verified: true }, tree: { sha: newerTree } } });
+    github.head = third; github.base = newerBase;
+    github.compares.set(`${BASE}...${newerBase}`, 0);
+    assert.deepEqual(await evaluate(), { eligibility: 'eligible', reason: 'pr_label' });
+    await redis.del(cleanMergeTreeKey(`${OWNER}/${REPO}`, PR, HEAD));
+    assert.deepEqual(await evaluate(), { eligibility: 'transient', reason: 'review_unavailable' }, 'a missing earlier witness cannot be hidden by a later clean hop');
+});
+
+test('proof from a newer unrelated scored head cannot substitute for the retained completed head', async () => {
+    await boundUpdateFixture({ parent: 'newer-scored-head', proof: false, dispatch: false });
+    await reviewed({ head: 'newer-scored-head', score: 9 });
+    await recordCleanBranchDispatch({ attemptId: 'different-anchor', repository: `${OWNER}/${REPO}`, prNumber: PR, parent: 'newer-scored-head', base: BASE });
+    await redis.set(cleanMergeTreeKey(`${OWNER}/${REPO}`, PR, 'newer-scored-head'), JSON.stringify({ base: BASE, tree: TREE }));
+    const result = await evaluate();
+    assert.notEqual(result.eligibility, 'eligible');
+});
+
+test('a later failing review of the completed head is not inherited as success', async () => {
+    await boundUpdateFixture();
+    await reviewed({ head: HEAD, score: 6, blockers: 1 });
+    assert.deepEqual(await evaluate(), { eligibility: 'ineligible', reason: 'review_failed' });
+});
+
 
 test('#4103: a failed loop stays failed after a manual /review raises the epoch, and the failing review keeps the PR ineligible', async () => {
     // Earlier work raised the epoch once; the loop ran and failed at epoch 1.

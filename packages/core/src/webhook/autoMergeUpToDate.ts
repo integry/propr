@@ -25,15 +25,18 @@ import { randomUUID } from 'node:crypto';
 import logger from '../utils/logger.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { getCheckRunsStatusForRepo, getUltrafixStateRedis } from './checkRunHelpers.js';
-import { recordAutoMergeDecisionEvent } from '../services/autoMergeGate.js';
+import type { recordAutoMergeDecisionEvent } from '../services/autoMergeGate.js';
 import { deferForRetry, type UpToDateRedis } from './autoMergeUpToDateRetry.js';
 export type { UpToDateRedis } from './autoMergeUpToDateRetry.js';
-import { describeAutoMergeDecision, type AutoMergeDecision, type AutoMergeUpToDateReason } from '../workflow/autoMergePolicy.js';
+import { recordDecision } from './autoMergeUpToDateDecision.js';
+
+import { prepareConfirmedBoundProof, discardBoundProof, releaseBoundTurnIfOwned, type BoundReviewProofDependencies, type BoundUpdateOwnership } from './boundCleanBranchUpdate.js';
 
 type Log = Pick<typeof logger, 'info' | 'warn' | 'debug'>;
 
 export interface UpToDateOctokit {
     request(route: string, params?: Record<string, unknown>): Promise<{ data: unknown }>;
+    graphql?<T>(query: string, params: Record<string, unknown>): Promise<T>;
 }
 
 export interface UpToDateDependencies {
@@ -47,6 +50,8 @@ export interface UpToDateDependencies {
     checksFailed?: (owner: string, repo: string, ref: string) => Promise<boolean>;
     /** How often a live holder renews its merge ownership; defaults to a third of its TTL. */
     ownershipRenewIntervalMs?: number;
+    /** Inject only the durable witness store in synthetic bound-update fixtures. */
+    boundReviewProof?: BoundReviewProofDependencies;
 }
 
 export interface UpToDateTarget {
@@ -61,6 +66,8 @@ export interface UpToDateTarget {
     retryViaPolling?: boolean;
     /** Recheck polling admission for the particular follow-up about to run. */
     confirmPollAdmission?: (action: 'update-branch' | 'handle-conflict') => Promise<boolean>;
+    /** A retained exact-head review must have genuine clean-tree provenance before an update. */
+    preserveBoundReview?: boolean;
     log?: Log;
 }
 
@@ -86,7 +93,6 @@ export const ELIGIBLE_TTL_SECONDS = 10 * 60;
  */
 export const MERGE_OWNERSHIP_TTL_SECONDS = 5 * 60;
 const MARKER_TTL_SECONDS = 24 * 60 * 60;
-const LAST_DECISION_TTL_SECONDS = 24 * 60 * 60;
 
 interface BranchUpdateMarker {
     fromHead: string;
@@ -119,7 +125,6 @@ const keys = (owner: string, repo: string, prNumber?: number) => {
         seen: (pr: number | string) => `${KEY_PREFIX}:seen:${scope}#${pr}`,
         updates: `${KEY_PREFIX}:updates:${scope}#${prNumber}`,
         marker: `${KEY_PREFIX}:marker:${scope}#${prNumber}`,
-        last: `${KEY_PREFIX}:last:${scope}#${prNumber}`,
     };
 };
 
@@ -206,50 +211,6 @@ async function isPullRequestOpen(octokit: UpToDateOctokit, owner: string, repo: 
     }
 }
 
-interface DecisionOptions {
-    action: 'branch_updated' | 'waiting';
-    detail?: string;
-    baseSha?: string;
-    comment?: boolean;
-}
-
-/**
- * Record a `require_up_to_date` decision with the auto-merge decision event.
- * The check-run and sweep paths re-evaluate a waiting PR often, so a decision
- * repeated for the same head and base is recorded (and commented) only once.
- */
-async function recordDecision(
-    target: Omit<UpToDateTarget, 'baseRef'> & { baseRef?: string },
-    reason: AutoMergeUpToDateReason,
-    options: DecisionOptions,
-    deps: UpToDateDependencies,
-): Promise<void> {
-    const { owner, repo, prNumber, headSha } = target;
-    const log = target.log ?? logger;
-    const redis = defaultRedis(deps);
-    const lastKey = keys(owner, repo, prNumber).last;
-    const fingerprint = `${reason}:${headSha}:${options.baseSha ?? ''}:${options.detail ?? ''}`;
-    if (await redis.get(lastKey) === fingerprint) return;
-    await redis.set(lastKey, fingerprint, 'EX', LAST_DECISION_TTL_SECONDS);
-    const decision: AutoMergeDecision = { arm: false, reason, opportunity: 'check_merge', ...(options.detail ? { detail: options.detail } : {}) };
-    log.info({ owner, repo, prNumber, headSha, reason, detail: options.detail }, 'Auto-merge up-to-date decision');
-    await (deps.recordDecision ?? recordAutoMergeDecisionEvent)({
-        repository: `${owner}/${repo}`, prNumber, opportunity: 'check_merge', decision, action: options.action,
-        headSha, ...(target.baseRef ? { baseRef: target.baseRef } : {}), ...(options.baseSha ? { baseSha: options.baseSha } : {}),
-    }, {}, log);
-    if (!options.comment) return;
-    const body = describeAutoMergeDecision(decision)
-        .replace('**Auto-merge not armed**', '**Auto-merge waiting**')
-        .replace(/The `auto-merge` label stays in place.*$/,
-            `\`auto_merge.require_up_to_date\` is enabled, so ProPR merges only a head that contains the latest \`${target.baseRef ?? 'base'}\` commit. `
-            + 'Resolve the conflicts (or enable automatic merge-conflict resolution); auto-merge continues once CI passes on the updated head.');
-    try {
-        await (await defaultOctokit(deps)).request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', { owner, repo, issue_number: prNumber, body });
-    } catch (error) {
-        log.warn({ owner, repo, prNumber, error: (error as Error).message }, 'Failed to post auto-merge waiting comment');
-    }
-}
-
 async function compareWithBase(octokit: UpToDateOctokit, target: UpToDateTarget): Promise<{ behindBy: number; baseSha?: string }> {
     const { data } = await octokit.request('GET /repos/{owner}/{repo}/compare/{basehead}', {
         owner: target.owner, repo: target.repo, basehead: `${target.baseRef}...${target.headSha}`,
@@ -323,6 +284,57 @@ async function handleUpdateFailure(
     return 'waiting';
 }
 
+type ComparedUpdate = { redis: UpToDateRedis; octokit: UpToDateOctokit; now: number; comparison: { behindBy: number; baseSha?: string } };
+
+async function waitForBoundProof(target: UpToDateTarget, { redis, now, comparison: { baseSha } }: ComparedUpdate,
+    deps: UpToDateDependencies, ownership?: BoundUpdateOwnership): Promise<UpToDateOutcome> {
+    if (ownership) await releaseBoundTurnIfOwned(redis, ownership, target.prNumber);
+    // Admission may have changed during the proof read; do not enroll work for a peer or a stopped poll.
+    if (await target.isForeignBranchUpdate?.()) return 'waiting';
+    if (target.confirmPollAdmission && !await target.confirmPollAdmission('update-branch')) return 'waiting';
+    await recordDecision(target, 'waiting_base_comparison_unavailable', { action: 'waiting', baseSha,
+        detail: 'the reviewed-head clean merge trial or durable dispatch proof could not be verified; no branch update was sent' }, deps);
+    await deferForRetry(redis, target, now);
+    return 'waiting';
+}
+
+async function dispatchComparedUpdate(target: UpToDateTarget, seen: ComparedUpdate, deps: UpToDateDependencies, ownership?: BoundUpdateOwnership): Promise<UpToDateOutcome> {
+    const { owner, repo, prNumber, headSha } = target;
+    const { redis, octokit, now, comparison } = seen;
+    const { baseSha } = comparison;
+    const k = keys(owner, repo, prNumber);
+    if (target.confirmPollAdmission && !await target.confirmPollAdmission('update-branch')) {
+        if (target.preserveBoundReview && ownership) await releaseBoundTurnIfOwned(redis, ownership, target.prNumber);
+        else await leaveTurn(redis, target);
+        return 'waiting';
+    }
+    const proof = target.preserveBoundReview ? await prepareConfirmedBoundProof({ target, baseSha, ownership, redis, client: octokit, deps: deps.boundReviewProof }) : null;
+    if (target.preserveBoundReview && !proof) return waitForBoundProof(target, seen, deps, ownership);
+    try {
+        await octokit.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch', {
+            owner, repo, pull_number: prNumber, expected_head_sha: headSha,
+        });
+    } catch (error) {
+        const status = (error as { status?: number }).status;
+        // A transport failure may have dispatched the update. Keep its exact
+        // proof and durable witness until genuine reconciliation.
+        if (proof && (status === 403 || status === 422)) await discardBoundProof(proof, target);
+        await countUpdate(redis, k.updates, now);
+        return handleUpdateFailure(error, target, { baseSha, now }, deps);
+    }
+    await countUpdate(redis, k.updates, now);
+    // Progress: the turn now lasts an hour from this update. A turn that already
+    // expired (and may have been taken over) is not renewed.
+    if (await redis.get(k.turn) === String(prNumber)) await redis.expire(k.turn, UPDATE_TURN_TTL_SECONDS);
+    await redis.set(k.marker, JSON.stringify({ fromHead: headSha, baseSha, requestedAt: now } satisfies BranchUpdateMarker), 'EX', MARKER_TTL_SECONDS);
+    await recordDecision(target, 'updated_branch', {
+        action: 'branch_updated', baseSha, detail: `head was ${comparison.behindBy} commit(s) behind ${target.baseRef}`,
+    }, deps);
+    // A repository without CI produces no check event for the updated head.
+    await deferForRetry(redis, target, now);
+    return 'updated';
+}
+
 /**
  * Called when an auto-merge candidate passed every other gate and the policy
  * requires an up-to-date branch. Only `up_to_date` allows merging this head.
@@ -333,6 +345,7 @@ export async function ensureUpToDateBeforeMerge(
     target: UpToDateTarget,
     settings: { maxBranchUpdatesPerHour: number },
     deps: UpToDateDependencies = {},
+    ownership?: BoundUpdateOwnership,
 ): Promise<UpToDateOutcome> {
     const { owner, repo, prNumber, headSha } = target;
     const redis = defaultRedis(deps);
@@ -379,6 +392,8 @@ export async function ensureUpToDateBeforeMerge(
         return 'waiting';
     }
 
+    if (target.preserveBoundReview && !ownership) return waitForBoundProof(target, { redis, octokit, now, comparison }, deps);
+
     await redis.zadd(k.eligible, prNumber, String(prNumber));
     await redis.set(k.seen(prNumber), String(now), 'EX', ELIGIBLE_TTL_SECONDS);
     const turn = await claimTurn(redis, octokit, target);
@@ -389,29 +404,8 @@ export async function ensureUpToDateBeforeMerge(
         return 'waiting';
     }
 
-    if (target.confirmPollAdmission && !await target.confirmPollAdmission('update-branch')) {
-        await leaveTurn(redis, target);
-        return 'waiting';
-    }
-    try {
-        await octokit.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch', {
-            owner, repo, pull_number: prNumber, expected_head_sha: headSha,
-        });
-    } catch (error) {
-        await countUpdate(redis, k.updates, now);
-        return handleUpdateFailure(error, target, { baseSha, now }, deps);
-    }
-    await countUpdate(redis, k.updates, now);
-    // Progress: the turn now lasts an hour from this update. A turn that already
-    // expired (and may have been taken over) is not renewed.
-    if (await redis.get(k.turn) === String(prNumber)) await redis.expire(k.turn, UPDATE_TURN_TTL_SECONDS);
-    await redis.set(k.marker, JSON.stringify({ fromHead: headSha, baseSha, requestedAt: now } satisfies BranchUpdateMarker), 'EX', MARKER_TTL_SECONDS);
-    await recordDecision(target, 'updated_branch', {
-        action: 'branch_updated', baseSha, detail: `head was ${comparison.behindBy} commit(s) behind ${target.baseRef}`,
-    }, deps);
-    // A repository without CI produces no check event for the updated head.
-    await deferForRetry(redis, target, now);
-    return 'updated';
+    return dispatchComparedUpdate(target, { redis, octokit, now, comparison }, deps, ownership);
+
 }
 
 /**
@@ -473,7 +467,7 @@ export async function mergeWhenUpToDate(
     const renewal = setInterval(() => { void stillOwned(); }, deps.ownershipRenewIntervalMs ?? MERGE_OWNERSHIP_TTL_SECONDS * 1000 / 3);
     renewal.unref?.();
     try {
-        let outcome = await ensureUpToDateBeforeMerge(target, settings, deps);
+        let outcome = await ensureUpToDateBeforeMerge(target, settings, deps, { key: k.merging, token, turnKey: k.turn });
         if (outcome === 'up_to_date') {
             // The comparison is valid only while nobody else could have merged since.
             let refused = !await stillOwned();

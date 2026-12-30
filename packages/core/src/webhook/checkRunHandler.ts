@@ -208,6 +208,7 @@ async function mergeEvaluatedHead(
         const isForeignBranchUpdate = async () => prInfo.originRepository !== undefined
             && (await readPrOriginRegistry())?.(prInfo.originRepository, prNumber) === 'foreign';
         await mergeWhenUpToDate({ owner, repo: repoName, prNumber, headSha, baseRef, log, isForeignBranchUpdate,
+            preserveBoundReview: Boolean(prInfo.ultrafixCompletedHeadSha),
             ...(ctx.polledLabel ? { retryViaPolling: true, confirmPollAdmission: action => confirmPolledCandidate(ctx, action) } : {}) }, decision.upToDate, merge);
     } else await merge();
     if (merged) await recordCheckMergeDecision(ctx, { arm: true, reason: decision.reason, ...(decision.method ? { method: decision.method } : {}) }, 'merged', baseRef);

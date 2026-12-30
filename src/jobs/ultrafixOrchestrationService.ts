@@ -536,6 +536,16 @@ export async function stopLoop(redis: Redis, owner: string, repo: string, pr: nu
 
     const wasRunning = state.active && state.completionStatus === null;
     state.active = false;
+    if (state.reviewCompletionClaim) {
+        // A stopped provisional completion is neither active nor a successful
+        // receipt. Do not expose a claim's unconfirmed terminal fields.
+        delete state.reviewCompletionClaim;
+        state.completionStatus = null;
+        delete state.completedHeadSha;
+        state.completedAt = null;
+        state.completionReason = null;
+        state.finalScore = null;
+    }
     await saveState(redis, state);
     // Only a running loop ends here; one that already completed has its event.
     if (wasRunning) await journal(ultrafixEndedEvent(state, { outcome: 'stopped', finalScore: state.finalScore, reason: 'Ultrafix was stopped' }));

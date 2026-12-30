@@ -49,7 +49,29 @@ await mock.module('ioredis', {
                 }),
                 zrem: mock.fn(async (key: string, member: string) => (redisSortedSets.get(key)?.delete(member) ? 1 : 0)),
                 // The up-to-date gate's token-checked renew/release scripts; TTLs are not simulated.
-                eval: mock.fn(async (script: string, _keys: number, key: string, token: string, settleBefore?: number) => {
+                eval: mock.fn(async (script: string, _keys: number, key: string, token: string, settleBefore?: number, ...more: Array<string | number>) => {
+                    if (_keys === 3 && script.includes('local prior')) {
+                        const [turnKey, proofKey, owner, pr, base, tree, value] = [token, settleBefore, ...more].map(String);
+                        if (redisValues.get(key) !== owner || redisValues.get(turnKey) !== pr) return null;
+                        const prior = redisValues.get(proofKey);
+                        if (prior) {
+                            const parsed = JSON.parse(prior);
+                            return parsed.base === base && parsed.tree === tree ? prior : null;
+                        }
+                        redisValues.set(proofKey, value); return value;
+                    }
+                    if (_keys === 3 && script.includes("redis.call('GET', KEYS[3]) == ARGV[3]")) {
+                        const [turnKey, proofKey, owner, pr, value] = [token, settleBefore, ...more].map(String);
+                        return Number(redisValues.get(key) === owner && redisValues.get(turnKey) === pr && redisValues.get(proofKey) === value);
+                    }
+                    if (_keys === 2 && script.includes("redis.call('DEL', KEYS[2])")) {
+                        const [turnKey, owner, pr] = [token, settleBefore, ...more].map(String);
+                        return Number(redisValues.get(key) === owner && redisValues.get(turnKey) === pr && redisValues.delete(turnKey));
+                    }
+                    if (_keys === 1 && script.includes("redis.call('DEL', KEYS[1])") && script.includes('return 1')) {
+                        if (redisValues.get(key) === token) redisValues.delete(key);
+                        return 1;
+                    }
                     // The retry set's settle: remove the member unless it was deferred again after `settleBefore`.
                     if (script.includes("'zscore'")) {
                         const score = redisSortedSets.get(key)?.get(token);
@@ -174,6 +196,18 @@ const realReviewScoreStore = await import('../packages/core/src/services/reviewS
 await mock.module('../packages/core/src/services/reviewScoreStore.js', {
     namedExports: { ...realReviewScoreStore, loadPullRequestScoreHistory: mockLoadPullRequestScoreHistory },
 });
+
+const cleanDispatchWitnesses = new Map<string, { repository: string; prNumber: number; parent: string; base: string }>();
+const actualCleanDispatchStore = await import('../packages/core/src/webhook/cleanBranchDispatchStore.js');
+await mock.module('../packages/core/src/webhook/cleanBranchDispatchStore.js', { namedExports: {
+    ...actualCleanDispatchStore,
+    recordCleanBranchDispatch: async (attempt: { attemptId: string; repository: string; prNumber: number; parent: string; base: string }) => {
+        cleanDispatchWitnesses.set(attempt.attemptId, attempt);
+    },
+    discardCleanBranchDispatch: async (attemptId: string) => { cleanDispatchWitnesses.delete(attemptId); },
+    wasCleanBranchUpdateDispatched: async (repository: string, prNumber: number, parent: string) => [...cleanDispatchWitnesses.values()]
+        .some(row => row.repository.toLowerCase() === repository.toLowerCase() && row.prNumber === prNumber && row.parent === parent),
+} });
 
 // Mock the repository auto-merge policy gate (covered by packages/core/test/autoMergeGate.test.ts)
 type PolicyDecision = { arm: boolean; reason: string; method?: 'merge' | 'squash' | 'rebase' };
@@ -2999,6 +3033,64 @@ describe('auto_merge.require_up_to_date', () => {
             await handleCheckRunEvent(createMockCheckRunPayload({ headSha: 'abc123sha' }), 'test-correlation-id');
             assert.equal(updateCalls().length, 1);
             assert.equal(mergeCalls().length, 0);
+        }
+    });
+
+    test('bound Ultrafix success updates under genuine clean-tree proof and merges only the new head after its own CI passes', async () => {
+        resetMocks();
+        useUpToDatePolicy();
+        cleanDispatchWitnesses.clear();
+        const h1 = 'reviewed-head', h2 = 'clean-updated-head', base = 'base-tip', tree = 'verified-tree';
+        const markerKey = `clean-branch-update:tree:test-owner/test-repo#42:${h1}`;
+        redisValues.set('ultrafix:state:test-owner:test-repo:42', JSON.stringify({ active: false, workEpoch: 0, completionStatus: 'succeeded',
+            completedHeadSha: h1, completedAt: '2026-12-01T00:01:00Z' }));
+        mockLoadPullRequestScoreHistory.mock.mockImplementation(async () => [{ task_id: 'bound-review', head_sha: h1, source: 'ultrafix', score: 9,
+            goal: 8, goal_reached: 1, blocker_count: 0, created_at: '2026-12-01T00:00:00Z' }] as never);
+        let current = h1;
+        let ci = 'success';
+        const graphClient = mockOctokit as typeof mockOctokit & { graphql?: (query: string, params: Record<string, unknown>) => Promise<unknown> };
+        graphClient.graphql = async (query, params) => {
+            assert.match(query, /potentialMergeCommit/);
+            assert.deepEqual(params, { owner: 'test-owner', repo: 'test-repo', number: 42 });
+            return { repository: { nameWithOwner: 'test-owner/test-repo', pullRequest: { state: 'OPEN', isDraft: false,
+                mergeable: 'MERGEABLE', headRefOid: h1, baseRefOid: base, baseRefName: 'main', headRepository: { nameWithOwner: 'test-owner/test-repo' },
+                potentialMergeCommit: { tree: { oid: tree }, parents: { nodes: [{ oid: base }, { oid: h1 }] } } } } };
+        };
+        mockOctokit.request.mock.mockImplementation(async (endpoint: string, params: Record<string, unknown> = {}) => {
+            if (endpoint === 'GET /repos/{owner}/{repo}/pulls/{pull_number}') return { data: { number: 42, state: 'open', labels: [{ name: 'auto-merge' }], draft: false,
+                mergeable: true, mergeable_state: current === h1 ? 'behind' : 'clean', body: '', base: { ref: 'main', sha: base, repo: { id: 377, html_url: 'https://github.com/test-owner/test-repo' } },
+                head: { ref: 'feature', sha: current, repo: { id: 377, owner: { login: 'test-owner' }, html_url: 'https://github.com/test-owner/test-repo' } } } };
+            if (endpoint === 'GET /repos/{owner}/{repo}/compare/{basehead}') return { data: { behind_by: current === h1 ? 1 : 0, base_commit: { sha: base } } };
+            if (endpoint === 'GET /repos/{owner}/{repo}/commits/{ref}') {
+                assert.equal(params.ref, h2);
+                return { data: { sha: h2, committer: { login: 'web-flow' }, parents: [{ sha: h1 }, { sha: base }], commit: { verification: { verified: true }, tree: { sha: tree } } } };
+            }
+            if (endpoint === 'PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch') {
+                const marker = JSON.parse(redisValues.get(markerKey)!);
+                assert.deepEqual({ base: marker.base, tree: marker.tree }, { base, tree });
+                assert.equal(cleanDispatchWitnesses.get(marker.attemptId)?.parent, h1, 'durable witness is present before actual PUT');
+                assert.equal(params.expected_head_sha, h1);
+                current = h2; ci = 'pending';
+                return { data: { message: 'Updating pull request branch.' } };
+            }
+            if (endpoint === 'PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge') return { data: { merged: true, sha: 'merge123' } };
+            if (endpoint.includes('check-runs')) return { data: { check_runs: [{ name: 'CI', status: ci === 'pending' ? 'in_progress' : 'completed', conclusion: ci === 'pending' ? null : 'success' }] } };
+            return { data: {} };
+        });
+        try {
+            await handleCheckRunEvent(createMockCheckRunPayload({ headSha: h1 }), 'bound-h1');
+            assert.equal(updateCalls().length, 1);
+            assert.equal(mergeCalls().length, 0);
+            assert.equal(current, h2);
+            await handleCheckRunEvent(createMockCheckRunPayload({ headSha: h2 }), 'bound-h2-pending');
+            assert.equal(mergeCalls().length, 0, 'old head CI never authorizes the updated head');
+            ci = 'success';
+            await handleCheckRunEvent(createMockCheckRunPayload({ headSha: h2 }), 'bound-h2-green');
+            assert.equal(mergeCalls().length, 1);
+            assert.equal((mergeCalls()[0].arguments[1] as { sha?: string }).sha, h2);
+        } finally {
+            delete graphClient.graphql;
+            cleanDispatchWitnesses.clear();
         }
     });
 

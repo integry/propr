@@ -108,6 +108,30 @@ export async function matchCleanBranchReview(
     }
 }
 
+export interface ReviewEvidenceHead { head: string; match: CleanBranchReviewMatch }
+
+/** A direct current-head review takes precedence. For a retained successful
+ * UltraFix completion, only its exact completed head may be inherited; the
+ * newest score from some other branch/head is not an authorization anchor. */
+export async function resolveReviewEvidenceHead(
+    sources: { github: GitHubReader | (() => Promise<GitHubReader>); redis: () => MarkerReader | null | undefined; lookupDispatch?: CleanBranchDispatchLookup },
+    target: { repository: string; prNumber: number; head: string; base?: string; completedHeadSha?: string | null },
+    scores: readonly { head_sha: string | null }[],
+): Promise<ReviewEvidenceHead> {
+    const { head, base, completedHeadSha } = target;
+    const reviewed = completedHeadSha ?? scores.at(-1)?.head_sha;
+    if (!base || !reviewed || scores.some(row => row.head_sha === head)
+        || (completedHeadSha && !scores.some(row => row.head_sha === completedHeadSha))) {
+        return { head, match: 'unrelated' };
+    }
+    try {
+        const match = await matchCleanBranchReview(sources.github, sources.redis(), { ...target, reviewed }, sources.lookupDispatch);
+        return { head: match === 'inherited' ? reviewed : head, match };
+    } catch {
+        return { head, match: 'unavailable' };
+    }
+}
+
 export async function effectiveReviewHead(
     sources: { github: GitHubReader; redis?: MarkerReader | null; db: Knex },
     pr: { repository: string; prNumber: number; head: string; base?: string },

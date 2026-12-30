@@ -50,6 +50,29 @@ function fakeRedis(options: { expiring?: boolean } = {}) {
         async zrem(key: string, member: string) { return sets.get(key)?.delete(member) ? 1 : 0; },
         /** The token-checked renew/release and the deferred-settle scripts, by their commands. */
         async eval(script: string, _keys: number, key: string, ...args: Array<string | number>) {
+            if (_keys === 3 && script.includes('local prior')) {
+                const [turnKey, proofKey, token, pr, base, tree, value, ttl] = args.map(String);
+                if (!live(key) || values.get(key) !== token || !live(turnKey) || values.get(turnKey) !== pr) return null;
+                const prior = live(proofKey) ? values.get(proofKey) : undefined;
+                if (prior) {
+                    const parsed = JSON.parse(prior);
+                    return parsed.base === base && parsed.tree === tree ? prior : null;
+                }
+                values.set(proofKey, value); expiresAt.set(proofKey, clock + Number(ttl) * 1000);
+                return value;
+            }
+            if (_keys === 3 && script.includes("redis.call('GET', KEYS[3]) == ARGV[3]")) {
+                const [turnKey, proofKey, token, pr, value] = args.map(String);
+                return Number(live(key) && values.get(key) === token && live(turnKey) && values.get(turnKey) === pr && live(proofKey) && values.get(proofKey) === value);
+            }
+            if (_keys === 2 && script.includes("redis.call('DEL', KEYS[2])")) {
+                const [turnKey, token, pr] = args.map(String);
+                return Number(live(key) && values.get(key) === token && live(turnKey) && values.get(turnKey) === pr && values.delete(turnKey));
+            }
+            if (_keys === 1 && script.includes("redis.call('DEL', KEYS[1])") && script.includes('return 1')) {
+                if (live(key) && values.get(key) === String(args[0])) values.delete(key);
+                return 1;
+            }
             if (script.includes('zscore')) {
                 const score = sets.get(key)?.get(String(args[0]));
                 return score !== undefined && score <= Number(args[1]) && sets.get(key)!.delete(String(args[0])) ? 1 : 0;
@@ -117,6 +140,117 @@ beforeEach(() => {
     redis = fakeRedis();
     decisions = [];
     clock = 1_000_000_000;
+});
+
+const BOUND_PROOF_KEY = 'clean-branch-update:tree:org/repo#7:head-7';
+const BOUND_TURN_KEY = 'auto-merge:up-to-date:turn:org/repo';
+const BOUND_MERGE_KEY = 'auto-merge:up-to-date:merging:org/repo';
+const boundTarget = () => ({ ...target(7), preserveBoundReview: true });
+
+function boundFixture(options: { trial?: Record<string, unknown>; repository?: string; updateError?: { status: number; message: string }; onRecord?: () => void } = {}) {
+    const github = fakeGitHub({ 7: { behindBy: 1, updateError: options.updateError } });
+    const witnesses = new Map<string, { repository: string; prNumber: number; parent: string; base: string }>();
+    const octokit = {
+        ...github.octokit,
+        async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
+            assert.match(query, /potentialMergeCommit/);
+            assert.deepEqual(variables, { owner: 'Org', repo: 'Repo', number: 7 });
+            return { repository: { nameWithOwner: options.repository ?? 'Org/Repo', pullRequest: {
+                state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', headRefOid: 'head-7', baseRefOid: 'base-sha', baseRefName: 'main',
+                headRepository: { nameWithOwner: 'Org/Repo' }, potentialMergeCommit: { tree: { oid: 'trial-tree' }, parents: { nodes: [{ oid: 'base-sha' }, { oid: 'head-7' }] } },
+                ...options.trial,
+            } } } as T;
+        },
+        async request(route: string, params: Record<string, unknown> = {}) {
+            if (route === 'PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch') {
+                const marker = JSON.parse(redis.values.get(BOUND_PROOF_KEY)!);
+                assert.deepEqual({ base: marker.base, tree: marker.tree }, { base: 'base-sha', tree: 'trial-tree' });
+                assert.ok(witnesses.size > 0, 'durable witness and exact tree precede the actual PUT');
+                assert.equal(params.expected_head_sha, 'head-7');
+            }
+            return github.octokit.request(route, params);
+        },
+    };
+    const dependencies = deps(github, { octokit, boundReviewProof: {
+        recordDispatch: async attempt => { witnesses.set(attempt.attemptId, attempt); options.onRecord?.(); },
+        discardDispatch: async attempt => { witnesses.delete(attempt); },
+    } });
+    return { github, octokit, dependencies, witnesses };
+}
+
+test('a bound require_up_to_date update records the verified clean tree and durable witness before the real PUT', async () => {
+    const f = boundFixture();
+    let merges = 0;
+    assert.equal(await mergeWhenUpToDate(boundTarget(), settings, async () => { merges++; }, f.dependencies), 'updated');
+    assert.equal(f.github.updates.length, 1);
+    assert.equal(merges, 0);
+    assert.equal(f.witnesses.size, 1);
+    const { matchCleanBranchReview } = await import('../src/webhook/cleanBranchReview.js');
+    const actualH2 = { sha: 'updated-7', committer: { login: 'web-flow' }, parents: [{ sha: 'head-7' }, { sha: 'base-sha' }],
+        commit: { verification: { verified: true }, tree: { sha: 'trial-tree' } } };
+    assert.equal(await matchCleanBranchReview({ request: async () => ({ data: actualH2 }) }, redis,
+        { repository: 'Org/Repo', prNumber: 7, reviewed: 'head-7', head: 'updated-7', base: 'base-sha' }, async () => f.witnesses.size > 0), 'inherited');
+});
+
+for (const [label, options] of [
+    ['different repository', { repository: 'Other/Repo' }],
+    ['fork head', { trial: { headRepository: { nameWithOwner: 'Other/Repo' } } }],
+    ['moved head', { trial: { headRefOid: 'different-head' } }],
+    ['changed base', { trial: { baseRefOid: 'different-base' } }],
+    ['different base branch', { trial: { baseRefName: 'other' } }],
+    ['unavailable trial', { trial: { potentialMergeCommit: null } }],
+    ['wrong trial parents', { trial: { potentialMergeCommit: { tree: { oid: 'trial-tree' }, parents: { nodes: [{ oid: 'head-7' }, { oid: 'base-sha' }] } } } }],
+] as const) test(`a bound update refuses ${label} before dispatch`, async () => {
+    const f = boundFixture(options);
+    assert.equal(await mergeWhenUpToDate(boundTarget(), settings, async () => assert.fail('must not merge'), f.dependencies), 'waiting');
+    assert.equal(f.github.updates.length, 0);
+    assert.equal(f.witnesses.size, 0);
+    assert.equal(redis.values.has(BOUND_PROOF_KEY), false);
+    assert.equal(redis.values.has(BOUND_TURN_KEY), false);
+    assert.equal(decisions.at(-1)?.reason, 'waiting_base_comparison_unavailable');
+});
+
+test('bound proof does not overwrite differing older evidence or delete an independent owner turn', async () => {
+    redis.values.set(BOUND_PROOF_KEY, JSON.stringify({ base: 'some-earlier-base', tree: 'older-tree', attemptId: 'earlier' }));
+    const older = redis.values.get(BOUND_PROOF_KEY);
+    const f = boundFixture();
+    assert.equal(await mergeWhenUpToDate(boundTarget(), settings, async () => assert.fail('must not merge'), f.dependencies), 'waiting');
+    assert.equal(f.github.updates.length, 0);
+    assert.equal(f.witnesses.size, 0);
+    assert.equal(redis.values.get(BOUND_PROOF_KEY), older);
+    redis.values.delete(BOUND_PROOF_KEY);
+    const lost = boundFixture({ onRecord: () => { redis.values.set(BOUND_MERGE_KEY, '7:replacement'); redis.values.set(BOUND_TURN_KEY, '7'); } });
+    assert.equal(await mergeWhenUpToDate(boundTarget(), settings, async () => assert.fail('must not merge'), lost.dependencies), 'waiting');
+    assert.equal(lost.github.updates.length, 0);
+    assert.equal(lost.witnesses.size, 0);
+    assert.equal(redis.values.get(BOUND_MERGE_KEY), '7:replacement');
+    assert.equal(redis.values.get(BOUND_TURN_KEY), '7');
+});
+
+test('a bound update rechecks polling and cross-instance admission after preparing proof', async () => {
+    for (const mode of ['poll', 'peer'] as const) {
+        redis = fakeRedis(); decisions = [];
+        let reads = 0;
+        const f = boundFixture();
+        const candidate = mode === 'poll'
+            ? { ...boundTarget(), retryViaPolling: true, confirmPollAdmission: async () => ++reads === 1 }
+            : { ...boundTarget(), isForeignBranchUpdate: async () => ++reads > 1 };
+        assert.equal(await mergeWhenUpToDate(candidate, settings, async () => assert.fail('must not merge'), f.dependencies), 'waiting');
+        assert.equal(f.github.updates.length, 0);
+        assert.equal(f.witnesses.size, 0);
+        assert.equal(redis.values.has(BOUND_PROOF_KEY), false);
+        assert.deepEqual(decisions, [], 'lost admission is not re-enrolled as local proof retry');
+    }
+});
+
+test('bound update preserves ambiguous dispatch proof but removes only a definitively refused attempt', async () => {
+    for (const [status, retained] of [[422, false], [503, true]] as const) {
+        redis = fakeRedis();
+        const f = boundFixture({ updateError: { status, message: 'request failed' } });
+        assert.equal(await mergeWhenUpToDate(boundTarget(), settings, async () => assert.fail('must not merge'), f.dependencies), 'waiting');
+        assert.equal(redis.values.has(BOUND_PROOF_KEY), retained);
+        assert.equal(f.witnesses.size, retained ? 1 : 0);
+    }
 });
 
 test('an up-to-date head may merge without a branch update', async () => {

@@ -468,7 +468,7 @@ test('only an empty review history skips ancestry reads; absent proof still requ
     getClient.mock.resetCalls();
     loadGoal.mock.resetCalls();
     getClient.mock.mockImplementation(async () => { throw Error('auth unavailable'); });
-    const readReview = () => readHeadReviewFromScores('test/repo', 1, 'new', 'base');
+    const readReview = () => readHeadReviewFromScores('test/repo', 1, 'new', { baseSha: 'base' });
 
     readMarker.mock.mockImplementation(async () => null);
     loadScores.mock.mockImplementation(async () => []);
