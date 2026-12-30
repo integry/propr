@@ -523,12 +523,19 @@ export async function recheckExternalBlockers(queue: EpicExecutionQueue, options
   const database = options.database ?? db;
   const closed = await collectClosedBlockers(queue, candidates.flatMap(item => item.externalBlockers), options.request);
   if (!closed.size) return [];
-  const released: number[] = [];
-  for (const item of candidates) {
-    const remaining = item.externalBlockers.filter(blocker => !closed.has(blockerIdentity(blocker)));
-    if (remaining.length === item.externalBlockers.length) continue;
-    const updated = await storeClosedBlockers(database, queue, item, remaining);
-    if (updated && !remaining.length) released.push(item.issueNumber);
-  }
-  return released;
+  const work = async (trx: Knex) => {
+    // Serialize with native and caller-authorized refreshes after all remote reads, never while awaiting GitHub.
+    const locked = await lockExecution(trx, queue.draftId, queue);
+    if (!locked) return [];
+    const released: number[] = [];
+    for (const item of candidates) {
+      if (!locked.eligible.has(item.issueNumber)) continue;
+      const remaining = item.externalBlockers.filter(blocker => !closed.has(blockerIdentity(blocker)));
+      if (remaining.length === item.externalBlockers.length) continue;
+      const updated = await storeClosedBlockers(trx, queue, item, remaining);
+      if (updated && !remaining.length) released.push(item.issueNumber);
+    }
+    return released;
+  };
+  return (database as Knex.Transaction).isTransaction ? work(database) : database.transaction(trx => work(trx));
 }
