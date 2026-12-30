@@ -170,6 +170,15 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         return releaseAt > now() ? releaseAt : null;
     }
 
+    /** A delivery whose claim lost a concurrent hold must not acknowledge
+     * the still-pending transport as stale. Return only the exact claimable
+     * receipt; an incompatible/retired/owned delivery is genuinely stale. */
+    async function pendingDeliveryState(identity: DispatchIdentity, jobId: string, kind: Job['kind']): Promise<{ releaseAt: number } | null> {
+        const job = await exactJob(database, identity, jobId).where({ state: 'pending', kind })
+            .where(q => q.whereNull('run_key').orWhere({ run_key: jobId })).first('not_before', 'hold_until');
+        return job ? { releaseAt: Math.max(job.not_before ?? 0, job.hold_until ?? 0) } : null;
+    }
+
     /** The processor must win this CAS before touching task state, GitHub or
      * an executor. Recovery can revoke a claim on the other side of the CAS
      * even if the old process wakes up after losing its queue lock. */
@@ -430,5 +439,5 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
     const finishWithLocalStopObservation = (owner: DispatchOwnership, stop: StagedLocalWorktreeStop, detail: string) =>
         finishDurableIssueWithLocalStopObservation(database, owner, stop, { detail, now: now() });
 
-    return { finishWithLocalStopObservation, readGeneration, reserve, admit, claimDelivery, ordinaryQueueSnapshot, claimOrdinaryDelivery, holdOrdinaryDelivery, enrollWorktreeOwner, deferredUntil, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
+    return { finishWithLocalStopObservation, readGeneration, reserve, admit, claimDelivery, ordinaryQueueSnapshot, claimOrdinaryDelivery, holdOrdinaryDelivery, enrollWorktreeOwner, deferredUntil, pendingDeliveryState, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
 }

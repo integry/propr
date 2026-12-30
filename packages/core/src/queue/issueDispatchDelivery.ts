@@ -90,13 +90,19 @@ async function claimWithOrdinaryOrdering(ledger: Ledger, job: ConsumeJob, delive
     // Null can also mean a transient hold or an ineligible receipt at the
     // observed instant. It is not permission to bypass the writer-lock check.
     const decision: OrdinaryQueueDecision = snapshot ? await decideOrdinaryIssueAdmission(snapshot, jobId, options) : { outcome: 'claim' };
+    const preservePending = async () => {
+        const pending = await ledger.pendingDeliveryState(identity, jobId, kind);
+        if (!pending) return null;
+        const now = (options.now ?? Date.now)();
+        return deferDelivery(job, pending.releaseAt > now ? pending.releaseAt : now + ORDINARY_QUEUE_ORDER_RECHECK_MS);
+    };
     if (decision.outcome === 'defer') {
-        if (decision.persist && !await ledger.holdOrdinaryDelivery(identity, jobId, kind, decision.until)) return null;
+        if (decision.persist && !await ledger.holdOrdinaryDelivery(identity, jobId, kind, decision.until)) return preservePending();
         return deferDelivery(job, decision.until);
     }
     const ordered = await ledger.claimOrdinaryDelivery(delivery, jobId, snapshot, decision.deadlineAt);
     if (ordered.outcome === 'changed') return deferDelivery(job, (options.now ?? Date.now)() + ORDINARY_QUEUE_ORDER_RECHECK_MS);
-    return ordered.outcome === 'claimed' ? { ...ordered.claimed, withdrawalOnly: decision.withdrawalOnly === true } : null;
+    return ordered.outcome === 'claimed' ? { ...ordered.claimed, withdrawalOnly: decision.withdrawalOnly === true } : preservePending();
 }
 
 /** A consumer launches only the SQLite-owned request, even if a queue delivery

@@ -172,6 +172,36 @@ test('a temporary hold expiring between null observation and claim cannot bypass
     assert.equal((await f.database('issue_dispatch_jobs').where('id', candidate.jobId).first()).state, 'pending');
 });
 
+test('a concurrent active hold preserves the pending transport at its exact deadline rather than a stale ACK', async t => {
+    const f = await setup(t);
+    const candidate = await f.create(1);
+    const until = f.now() + 50_000;
+    const racing = { ...f.ledger, ordinaryQueueSnapshot: async (...args: Parameters<typeof f.ledger.ordinaryQueueSnapshot>) => {
+        await f.database('issue_dispatch_jobs').where('id', candidate.jobId).update({ hold_until: until });
+        return f.ledger.ordinaryQueueSnapshot(...args);
+    } };
+    assert.equal((await f.consume(candidate, racing)).outcome, 'defer');
+    assert.equal(f.deferred.at(-1), until);
+    assert.equal(f.calls.length, 0);
+    assert.deepEqual(f.launches, []);
+    assert.equal((await f.database('issue_dispatch_jobs').where('id', candidate.jobId).first()).state, 'pending');
+});
+
+test('lost dependency hold race keeps the exact existing hold and does not ACK a pending receipt', async t => {
+    const f = await setup(t);
+    const candidate = await f.create(1);
+    f.links.set(1, () => [blocker(90, 'open')]);
+    const until = f.now() + 100_000;
+    const racing = { ...f.ledger, holdOrdinaryDelivery: async (...args: Parameters<typeof f.ledger.holdOrdinaryDelivery>) => {
+        await f.database('issue_dispatch_jobs').where('id', candidate.jobId).update({ hold_until: until });
+        return f.ledger.holdOrdinaryDelivery(...args);
+    } };
+    assert.equal((await f.consume(candidate, racing)).outcome, 'defer');
+    assert.equal(f.deferred.at(-1), until);
+    assert.deepEqual(f.launches, []);
+    assert.equal((await f.database('issue_dispatch_jobs').where('id', candidate.jobId).first()).state, 'pending');
+});
+
 test('winner must re-prove a blocker that reopens while its waiting peers are read', async t => {
     const f = await setup(t);
     const a = await f.create(1), b = await f.create(2);
