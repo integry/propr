@@ -95,12 +95,12 @@ test('on-demand panel claims the exact revision before spend, uses stored base a
 });
 
 test('abort fences a peer panel result and refuses retry until the prior execution exits', async t => {
-  const { createPeerReviewHandler } = await import('../routes/plannerActionHandlers.js');
+  const { createPeerReviewHandler, createGenerateHandler, createRefineHandler } = await import('../routes/plannerActionHandlers.js');
   const { createAbortRefinementHandler } = await import('../routes/plannerAbortHandlers.js');
   const { planDigest } = await import('@propr/core');
   const database = await setup(t);
   const original = JSON.parse(plan('Original'));
-  await setDraft(database, { plan_json: JSON.stringify(original), generation_trace: JSON.stringify({ steps: [
+  await setDraft(database, { initial_prompt: 'Synthetic brief', plan_json: JSON.stringify(original), generation_trace: JSON.stringify({ steps: [
     { name: 'llm', status: 'completed', data: { authorModels: ['actual:model'], planDigest: planDigest(original) } },
   ] }) });
   let enter!: () => void;
@@ -132,11 +132,28 @@ test('abort fences a peer panel result and refuses retry until the prior executi
   });
   assert.equal(await call(abort, { draftId, expectedRunId: runId }), 200);
   assert.equal(await call(handler, { expectedRevision: (await draft(database)).mcp_revision }), 409);
+  let generationRuns = 0;
+  let setupRuns = 0;
+  const normalDeps = {
+    resolveMetadataToken: async () => 'synthetic-token',
+    verifyRepositoryAccess: async () => {},
+    hasRunningContainer: async () => false,
+    setupRepository: async () => { setupRuns++; return { worktreePath: 'repo', authToken: 'synthetic-token', repository: 'acme/repo' }; },
+    runGeneration: async () => { generationRuns++; },
+  };
+  const generate = createGenerateHandler(database, normalDeps);
+  const refine = createRefineHandler(database, normalDeps);
+  assert.equal(await call(generate, { draftId, generationModel: 'writer:model' }), 409);
+  assert.equal(await call(refine, { draftId, plan: original, instruction: 'Revise', generationModel: 'writer:model' }), 409);
+  assert.equal(setupRuns, 0);
+  assert.equal(generationRuns, 0);
   assert.equal(runs, 1);
   finish();
   await waitForPeerStop(database, runId);
   assert.equal((await draft(database)).plan_json, JSON.stringify(original));
   assert.ok(await database('mcp_records').where({ kind: 'planner_stop', id: runId }).first());
+  assert.equal(await call(generate, { draftId, generationModel: 'writer:model' }), 202);
+  assert.equal(generationRuns, 1, 'normal generation may start after the exact peer stop receipt');
 });
 
 async function waitForPeerStop(database: Knex, runId: string): Promise<void> {
@@ -164,5 +181,42 @@ test('MCP peer review requires an exact revision and stale/unknown drafts do not
     } as never), error => (error as { status?: number }).status === 409);
   }
   assert.equal((await draft(database)).status, 'review');
-  assert.equal(await database('mcp_records').where({ kind: 'peer_review_attempt' }).first(), undefined);
+  assert.equal(await database('mcp_records').where({ kind: 'planner_operation' }).first(), undefined);
+});
+
+test('ordinary refinement abort does not permit a peer review until that exact ordinary run stops', async t => {
+  const { createPeerReviewHandler } = await import('../routes/plannerActionHandlers.js');
+  const { createAbortRefinementHandler } = await import('../routes/plannerAbortHandlers.js');
+  const { claimDraftOperation } = await import('../routes/plannerHelpers/operationGuard.js');
+  const { planDigest, recordPlannerStop } = await import('@propr/core');
+  const database = await setup(t);
+  const original = JSON.parse(plan('Original'));
+  await setDraft(database, { plan_json: JSON.stringify(original), generation_trace: JSON.stringify({ steps: [
+    { name: 'llm', status: 'completed', data: { authorModels: ['actual:model'], planDigest: planDigest(original) } },
+  ] }) });
+  const runId = 'ordinary-refinement-run';
+  assert.equal(await claimDraftOperation(database, draftId, 'refining', { runId,
+    updates: { refinement_result: JSON.stringify({ runId, status: 'in_progress' }) } }), true);
+  let reviewRuns = 0;
+  const peer = createPeerReviewHandler(database, {
+    resolveMetadataToken: async () => 'synthetic-token', verifyRepositoryAccess: async () => {},
+    setupRepository: async () => ({ worktreePath: 'repo', authToken: 'synthetic-token', repository: 'acme/repo' }),
+    readSettings: async () => ({ planner_generation_model: 'writer:model' }),
+    review: async input => { reviewRuns++; return { plan: input.plan, cycles: [], authorModels: input.authorModels }; },
+  });
+  const abort = createAbortRefinementHandler(database, { setAbortSignal: async () => {}, clearAbortSignal: async () => {} });
+  async function call(fn: typeof peer, body: Record<string, unknown>) {
+    let code = 200;
+    const res = { status(status: number) { code = status; return res; }, json() { return res; } };
+    await fn({ params: { id: draftId }, body, user: { id: '123' } } as never, res as never);
+    return code;
+  }
+  assert.equal(await call(abort, { draftId, expectedRunId: runId }), 200);
+  assert.equal(await call(peer, { expectedRevision: (await draft(database)).mcp_revision }), 409);
+  assert.equal(reviewRuns, 0);
+  await recordPlannerStop(database, draftId, runId);
+  assert.equal(await call(peer, { expectedRevision: (await draft(database)).mcp_revision }), 202);
+  const peerRun = JSON.parse((await draft(database)).refinement_result).runId;
+  await waitForPeerStop(database, peerRun);
+  assert.equal(reviewRuns, 1);
 });

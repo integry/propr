@@ -19,6 +19,7 @@ test('distinct reviewers start concurrently, attribute spend to the draft and bo
     loadCandidates: async () => ['author:model', 'other:model', 'one:first', 'another:first', 'one:first', 'two:second'],
     analyze: async call => {
       calls.push(call.model);
+      call.onPhysicalModels?.([call.model]);
       await Promise.resolve();
       assert.equal(calls.length % 2, 0);
       assert.equal(call.taskId, input.draftId);
@@ -47,7 +48,7 @@ test('unavailable or author-only panels preserve the valid plan', async () => {
     let calls = 0;
     const result = await reviewPlanPanel(input, {
       loadCandidates: async () => candidates,
-      analyze: async () => { calls++; return 'malformed'; },
+      analyze: async call => { calls++; call.onPhysicalModels?.([call.model]); return 'malformed'; },
       refine: async () => assert.fail('no actionable findings'),
     });
     assert.equal(calls, candidates.includes('one:first') ? 1 : 0);
@@ -66,6 +67,7 @@ test('the actual fallback and repair authors are excluded, then the new refiner 
     loadCandidates: async () => ['other:real-author', 'repair:repair-model', 'peer:first', 'peer:second'],
     analyze: async options => {
       calls.push(options.model);
+      options.onPhysicalModels?.([options.model]);
       return JSON.stringify({ score: 50, verdict: 'revise', findings: [
         { severity: 'major', target: 'docs', flaw: 'Missing test', fix: 'Add test' },
       ] });
@@ -95,7 +97,8 @@ test('withdrawal between review and refinement prevents further model work', asy
     if (!active) throw new Error('cancelled');
   } }, {
     loadCandidates: async () => ['one:first'],
-    analyze: async () => {
+    analyze: async call => {
+      call.onPhysicalModels?.([call.model]);
       active = false;
       return JSON.stringify({ score: 20, verdict: 'revise', findings: [
         { severity: 'major', target: 'docs', flaw: 'Missing details', fix: 'Add details' },
@@ -104,4 +107,43 @@ test('withdrawal between review and refinement prevents further model work', asy
     refine: async () => assert.fail('cancelled draft must not start a refiner'),
   });
   assert.equal(result.plan, input.plan);
+});
+
+test('native Claude/Codex and cross-CLI Pi routes of the same catalog model are not independent reviewers', async () => {
+  const calls: string[] = [];
+  const result = await reviewPlanPanel({
+    ...input, authorModels: ['claude:claude-opus-5-6', 'codex:gpt-6.3-astra'],
+    overrides: { panelSize: 5, maxCycles: 1 },
+  }, {
+    loadCandidates: async () => [
+      'pi:pi-anthropic/claude-opus-5-6', 'pi:pi-openai-codex/gpt-6.3-astra',
+      'claude:claude-opus-5-6', 'codex:gpt-6.3-astra', 'other:independent',
+    ],
+    analyze: async call => {
+      calls.push(call.model); call.onPhysicalModels?.([call.model]);
+      return JSON.stringify({ score: 100, verdict: 'approve', findings: [] });
+    },
+    refine: async () => assert.fail('no findings'),
+  });
+  assert.deepEqual(calls, ['other:independent']);
+  assert.match(JSON.stringify(result.cycles), /independent/);
+});
+
+test('actual reviewer identity must be observed and agree with the independent requested physical model', async () => {
+  for (const actual of [undefined, 'pi:pi-anthropic/claude-opus-5-6', 'other:rerouted-model']) {
+    const result = await reviewPlanPanel({
+      ...input, authorModels: ['claude:claude-opus-5-6'], overrides: { panelSize: 1, maxCycles: 1 },
+    }, {
+      loadCandidates: async () => ['other:independent'],
+      analyze: async call => {
+        if (actual) call.onPhysicalModels?.([actual]);
+        return JSON.stringify({ score: 10, verdict: 'revise', findings: [
+          { severity: 'blocker', target: 'docs', flaw: 'Wrong', fix: 'Rewrite' },
+        ] });
+      },
+      refine: async () => assert.fail('unverified or rerouted reviewer findings cannot drive refinement'),
+    });
+    assert.equal(result.plan, input.plan);
+    assert.match(JSON.stringify(result.cycles), /Reviewer physical identity/);
+  }
 });

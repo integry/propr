@@ -17,6 +17,7 @@ import {
   planAuthorModels,
   planDigest,
   runWithPlannerAbortContext,
+  hasOutstandingPlannerOperation,
   generateCorrelationId,
   estimateLlmDuration,
   loadSettings,
@@ -163,26 +164,19 @@ export function createPeerReviewHandler(db: Knex, deps: PlannerActionAuthorizati
       }
       const token = await (deps.resolveMetadataToken ?? resolveGitHubMetadataToken)(req);
       await verifyPlannerRepositoryAccess({ repository, context_config: row.context_config }, undefined, token, deps.verifyRepositoryAccess ?? verifyGitHubRepositoryAccess);
+      if (await hasOutstandingPlannerOperation(db, draftId)) {
+        res.status(409).json({ error: 'Previous planner execution has not confirmed stop' }); return;
+      }
       const config = parseExistingContextConfig(row.context_config as string);
       if (!validPeerReviewOverride(config?.peerReview)) { res.status(400).json({ error: 'Invalid peerReview configuration' }); return; }
       // A cancellation or a lost API process is not proof that its execution
       // stopped. A subsequent peer review may only claim a stopped predecessor.
       const admission = await db.transaction(async trx => {
         await assertDraftPublicationEditable(trx, draftId, userId, {});
-        const previous = await trx('mcp_records').where({ kind: 'peer_review_attempt', id: draftId }).first('value');
-        if (previous) {
-          const prior = JSON.parse(previous.value) as { runId?: string };
-          if (!prior.runId) return null;
-          const receipt = await trx('mcp_records').where({ kind: 'planner_stop', id: prior.runId }).first('value');
-          const stop = receipt && JSON.parse(receipt.value);
-          if (stop?.draftId !== draftId || stop?.runId !== prior.runId) return null;
-        }
-        const updated = await trx('task_drafts').where({
-          draft_id: draftId, user_id: userId, status: 'review', mcp_revision: expectedRevision,
-        }).update({ status: 'refining', refinement_result: claimMeta, updated_at: trx.fn.now() });
-        if (updated !== 1) return null;
-        await trx('mcp_records').insert({ kind: 'peer_review_attempt', id: draftId, value: JSON.stringify({ draftId, runId }) })
-          .onConflict(['kind', 'id']).merge(['value']);
+        if (!await claimDraftOperation(trx, draftId, 'refining', {
+          expectedRevision, requiredStatus: 'review', runId, operation: 'peer_review',
+          updates: { refinement_result: claimMeta },
+        })) return null;
         return active(trx).first<{ mcp_revision: number }>('mcp_revision');
       });
       if (!admission) { res.status(409).json({ error: 'Draft changed or a previous peer-review execution has not confirmed stop' }); return; }
@@ -280,6 +274,9 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
 
       await checkGenerationTextInputs(body, draft, savedConfig);
       await db.transaction(trx => assertDraftPublicationEditable(trx, draftId, req.user!.id, {}));
+      if (await hasOutstandingPlannerOperation(db, draftId)) {
+        res.status(409).json({ error: 'Previous planner execution has not confirmed stop' }); return;
+      }
       const { worktreePath, authToken } = importing
         ? { worktreePath: undefined, authToken: '' }
         : await setupRepository({ repository: draft.repository as string }, accessToken);
@@ -299,7 +296,10 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
     } catch (error) {
       if (await sendGenerationAdmissionError(req, res, error)) return;
       console.error('Generate plan error:', error);
-      if (generationClaimed && !res.headersSent) await releaseFailedGenerationClaim(db, draftId, error);
+      if (generationClaimed && !res.headersSent) {
+        try { await releaseFailedGenerationClaim(db, draftId, error); }
+        finally { await recordPlannerStop(db, draftId, correlationId); }
+      }
       res.status(generationErrorStatus(error)).json({ error: generationErrorMessage(error, 'Failed to generate plan') });
     } finally {
       if (preparationClaimed) releaseDraftPreparation(draftId, 'plan-generation');
@@ -354,7 +354,7 @@ export function createRefineHandler(db: Knex, deps: PlannerActionAuthorizationDe
         return;
       }
       const draft = await recoverStaleRefinement(db, ownership.draft!);
-      if (isDraftOperationActive(draft.status) || await hasRunningContainer(draftId, 'plan-refinement')) {
+      if (isDraftOperationActive(draft.status) || await hasOutstandingPlannerOperation(db, draftId) || await hasRunningContainer(draftId, 'plan-refinement')) {
         res.status(409).json({ error: 'Another operation is already running for this draft' });
         return;
       }
@@ -408,7 +408,7 @@ export function createRefineHandler(db: Knex, deps: PlannerActionAuthorizationDe
       };
 
       refinementClaimed = await claimDraftOperation(db, draftId, 'refining', {
-        updates: { refinement_result: JSON.stringify(initialRefinementMeta) }, expectedRevision
+        updates: { refinement_result: JSON.stringify(initialRefinementMeta) }, expectedRevision, runId: correlationId
       });
       if (!refinementClaimed) {
         res.status(409).json({ error: 'Another operation is already running for this draft' });
@@ -445,7 +445,7 @@ export function createRefineHandler(db: Knex, deps: PlannerActionAuthorizationDe
           });
         } catch (updateError) {
           console.error('Failed to release refinement claim:', updateError);
-        }
+        } finally { await recordPlannerStop(db, draftId, correlationId); }
       }
       res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to refine plan' });
     } finally {

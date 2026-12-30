@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import knex from 'knex';
-import { closeConnection } from '@propr/core';
+import { closeConnection, recordPlannerStop } from '@propr/core';
 import {
   claimDraftPreparation,
   claimDraftOperation,
@@ -23,6 +23,10 @@ after(async () => {
 });
 
 before(async () => {
+  await database.schema.createTable('mcp_records', table => {
+    table.text('kind').notNullable(); table.text('id').notNullable(); table.text('value').notNullable();
+    table.primary(['kind', 'id']);
+  });
   await database.schema.createTable('task_drafts', (table) => {
     table.string('draft_id').primary();
     table.string('user_id').notNullable();
@@ -92,6 +96,23 @@ describe('planner operation guard', () => {
     assert.equal(result.status, 'failed');
     assert.equal(result.error, 'Refinement stopped before completion. Please try again.');
     assert.equal(result.timestamp, now.toISOString());
+  });
+
+  test('stale recovery and a draft reset cannot release an unconfirmed planner run', async () => {
+    const draftId = 'held-peer';
+    await database('task_drafts').insert({ draft_id: draftId, user_id: 'user-1', status: 'review' });
+    assert.equal(await claimDraftOperation(database, draftId, 'refining', {
+      operation: 'peer_review', runId: 'peer-run', updates: { refinement_result: JSON.stringify({ runId: 'peer-run' }) },
+    }), true);
+    await database('task_drafts').where({ draft_id: draftId }).update({ updated_at: '2026-08-01 11:00:00' });
+    const row = await database('task_drafts').where({ draft_id: draftId }).first();
+    assert.equal((await recoverStaleRefinement(database, row, { now: new Date('2026-08-01T12:00:00Z') })).status, 'refining');
+    // Simulate an explicit reset after cancellation. The marker is not a
+    // mutable draft property and cannot be erased by the reset.
+    await database('task_drafts').where({ draft_id: draftId }).update({ status: 'draft', refinement_result: null });
+    assert.equal(await claimDraftOperation(database, draftId, 'generating', { runId: 'fresh-generation' }), false);
+    await recordPlannerStop(database, draftId, 'peer-run');
+    assert.equal(await claimDraftOperation(database, draftId, 'generating', { runId: 'fresh-generation' }), true);
   });
 
   test('does not release a fresh refinement', async () => {

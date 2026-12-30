@@ -5,6 +5,7 @@ import type { TaskDraftConfig } from './planning/planningTypes.js';
 import type { PublishFailure } from './taskExecutionPublishTask.js';
 import type { PlanDependencyLinksResult } from './planDependencyLinks.js';
 import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
+import { hasOutstandingPlannerOperation } from './taskPlanning/plannerOperationFence.js';
 import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
 import { markerOf, MARKER_KEY, PUBLICATION_RECEIPT_KEY, REQUESTER_KEY, SETTING_KEY, type DeferredMarker, type DeferredPublicationReceipt } from './taskPlanning/planDeferredGenerationSetting.js';
 
@@ -230,6 +231,7 @@ export async function claimDraftPublication(
     const draft = await ownedDraft(trx, draftId, userId);
     if (draft.status === 'executing') throw new DraftPublicationError(409, 'Draft is already being executed');
     if (!ALLOWED_STATUSES.includes(draft.status)) throw new DraftPublicationError(400, `Cannot execute draft with status: ${draft.status}`);
+    if (await hasOutstandingPlannerOperation(trx, draftId)) throw new DraftPublicationError(409, 'Previous planner execution has not confirmed stop', 'PLANNER_STOP_UNCONFIRMED');
     let context = parseContextConfig(draft.context_config);
     let plan = parsePublicationPlan(draft);
     const [owner, repo] = draft.repository.split('/');

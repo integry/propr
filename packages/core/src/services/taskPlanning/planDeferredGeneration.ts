@@ -1,3 +1,4 @@
+import { claimPlannerOperation, hasOutstandingPlannerOperation, recordPlannerStop } from './plannerOperationFence.js';
 /**
  * Deferred generation: a plan with a brief and no generated items can be generated when its last
  * prerequisite plan lands, against the base branch as it is then (`onPrerequisitesLanded`).
@@ -179,6 +180,7 @@ async function generationStep(draft: DraftRow, setting: OnPrerequisitesLanded, m
     }
     if (status !== 'review') return null;
     // The generation committed (the plan is at Review for this run) before its step was recorded: a stop in between.
+    if (marker?.step === 'generating' && await hasOutstandingPlannerOperation(context.database, draft.draft_id)) return { done: 'in_progress' };
     if (marker?.step === 'generating') return await recordGenerated(draft, marker, setting, context) ? { next: 'generated' } : { done: 'in_progress' };
     if (marker?.step !== 'generated') return null;
     if (setting === 'generate') {
@@ -229,14 +231,14 @@ async function claimDeferredGeneration(draft: DraftRow, setting: OnPrerequisites
         // Checked again under the plan row's lock: a prerequisite change (it takes the same lock) is ordered
         // before this check (and seen) or after the claim, so an unlanded prerequisite added meanwhile holds the generation.
         if (!(await prerequisitesLanded(trx, draftId))) return 'not_ready';
-        const changed = await trx('task_drafts').where({ draft_id: draftId })
+        const changed = await claimPlannerOperation(trx, { draftId, runId, operation: 'generation' }, async () => Boolean(await trx('task_drafts').where({ draft_id: draftId })
             .where(query => query.where('status', 'draft').orWhereNull('status'))
             .update({
                 status: 'generating',
                 generation_trace: JSON.stringify({ steps: importing ? [{ name: 'import', status: 'pending' }] : [], startedAt, runId }),
                 context_config: JSON.stringify({ ...config, [MARKER_KEY]: { runId, step: 'generating', startedAt } satisfies DeferredMarker }),
                 updated_at: trx.fn.now(),
-            });
+            })));
         if (!changed) return 'in_progress';
         const appended = await appendRepositoryEvent(trx, {
             repository: String(draft.repository), domain: 'plan', type: 'generation_started', entityId: draftId, planId: draftId,
@@ -276,7 +278,8 @@ async function generateDeferredPlan(draft: DraftRow, setting: OnPrerequisitesLan
         log.warn({ draftId, runId, error: (error as Error)?.message ?? String(error) }, 'The deferred generation of a plan failed');
         await recordGenerationFailure({ draftId, runId, setting, error }, { database, log });
         return 'generation_failed';
-    }
+    } finally { await recordPlannerStop(database, draftId, runId); }
+    if (await hasOutstandingPlannerOperation(database, draftId)) return 'in_progress';
     const generated = await readDraft(database, draftId);
     const marker = generated ? markerOf(parseConfig(generated.context_config)) : null;
     // Aborted, reset or replaced meanwhile: the plan is no longer this run's to advance.

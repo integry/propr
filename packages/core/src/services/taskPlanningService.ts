@@ -22,7 +22,7 @@ import { refinePlan } from './taskPlanning/refinement.js';
 import { combinePlanAuthors, planDigest } from './taskPlanning/planAuthorship.js';
 export { combinePlanAuthors, planDigest, planAuthorModels } from './taskPlanning/planAuthorship.js';
 import { loadPrReviewModel, loadUltrafixReviewModels, loadSyntheticAgents, loadSettings } from '../config/configManager.js';
-import { resolveModelAlias } from '../config/modelAliases.js';
+import { getOpenRouterId, resolveModelAlias } from '../config/modelAliases.js';
 import { resolveConfiguredModel } from '../config/configuredModel.js';
 import { buildPlanImportSource } from './taskPlanning/planImport.js';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
@@ -141,12 +141,18 @@ function parsePeerReview(raw: string) {
   return { findings, score: result.score, verdict: result.verdict };
 }
 
+/** Across different physical CLIs, the same catalog OpenRouter identity is
+ * still the same model: e.g. native Claude and Pi's Anthropic route. */
+function reviewerModelIdentity(label: string): string {
+  const resolved = resolveModelAlias(parseRoutingModel(label).requestedModel ?? label);
+  return getOpenRouterId(resolved).trim().toLowerCase();
+}
+
 function selectReviewerModels(candidates: string[], authors: readonly string[], size: number) {
-  const identity = (model: string) => resolveModelAlias(parseRoutingModel(model).requestedModel ?? model).toLowerCase();
-  const seen = new Set(authors.map(identity));
+  const seen = new Set(authors.map(reviewerModelIdentity));
   const selected: string[] = [];
   for (const candidate of candidates) {
-    const id = identity(candidate);
+    const id = reviewerModelIdentity(candidate);
     if (!id || seen.has(id)) continue;
     seen.add(id);
     selected.push(candidate);
@@ -187,10 +193,20 @@ export async function reviewPlanPanel(input: {
           const context = input.context.slice(0, Math.max(0, limit - instructions.length - material.length - 32));
           const prompt = [instructions, material, 'Repository context:', context].join('\n');
           await input.assertCurrent?.();
+          let physicalModels: readonly string[] | undefined;
           const raw = await dependencies.analyze({ prompt, model, correlationId: input.correlationId ?? draftId,
             taskId: draftId, worktreePath: '', githubToken: '', executionType: 'plan-generation', requireAgent: true,
+            onPhysicalModels: actual => { physicalModels = actual; },
             metadata: { peerReview: true, cycle }, issueRef: { number: 0, repoOwner, repoName } });
-          return { model, ...parsePeerReview(raw) };
+          const requested = reviewerModelIdentity(model);
+          const authorIdentities = new Set(authorModels!.map(reviewerModelIdentity));
+          if (!physicalModels?.length || physicalModels.some(actual => {
+            const id = reviewerModelIdentity(actual);
+            return !id || id !== requested || authorIdentities.has(id);
+          })) {
+            return { model, error: 'Reviewer physical identity was unavailable, changed or overlapped an author', findings: [] };
+          }
+          return { model: physicalModels[0], requestedModel: model, ...parsePeerReview(raw) };
         } catch (err) {
           return { model, error: getSafePlannerFailureMessage(err), findings: [] };
         }

@@ -32,7 +32,7 @@ export async function claimPreparedGeneration(db: Knex, input: PreparedGeneratio
         JSON.stringify(effectiveRepositories) !== JSON.stringify(verifiedRepositories)) {
       throw new DraftPublicationError(409, 'The plan repository configuration changed while generation was preparing. Please retry.', 'PLAN_GENERATION_CONFIGURATION_CHANGED');
     }
-    if (!(await claimDraftOperation(trx, draftId, 'generating', { updates: { generation_trace: generationTrace } }))) return false;
+    if (!(await claimDraftOperation(trx, draftId, 'generating', { runId: JSON.parse(generationTrace).runId, updates: { generation_trace: generationTrace } }))) return false;
     // An inferred import default must not replace a branch saved during preparation.
     const merged = importing && !explicitBaseBranch && currentConfig?.baseBranch ? { ...config, baseBranch: undefined } : config;
     await updateDraftContextConfig(trx, draftId, current, merged);

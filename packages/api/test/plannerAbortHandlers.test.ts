@@ -36,6 +36,10 @@ function createResponse() {
 }
 
 before(async () => {
+  await database.schema.createTable('mcp_records', table => {
+    table.text('kind').notNullable(); table.text('id').notNullable(); table.text('value').notNullable();
+    table.primary(['kind', 'id']);
+  });
   await database.schema.createTable('task_drafts', table => {
     table.string('draft_id').primary();
     table.string('user_id').notNullable();
@@ -48,6 +52,7 @@ before(async () => {
 
 beforeEach(async () => {
   await database('task_drafts').delete();
+  await database('mcp_records').delete();
 });
 
 after(async () => {

@@ -1,7 +1,7 @@
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
 import { Redis } from 'ioredis';
-import { buildPlannerAbortSignalKey } from '@propr/core';
+import { buildPlannerAbortSignalKey, preservePlannerRunOnAbort } from '@propr/core';
 import { checkDbAndAuth, sendCheckError } from './plannerHelpers/index.js';
 
 export interface AbortRedisClient {
@@ -74,19 +74,28 @@ interface ConditionalAbortDraftOptions {
 }
 
 async function conditionallyAbortDraft({ db, draft, userId, activeStatus, updates }: ConditionalAbortDraftOptions): Promise<number> {
-  const metadataColumn = activeStatus === 'generating' ? 'generation_trace' : 'refinement_result';
-  let query = db('task_drafts').where({
-    draft_id: draft.draft_id,
-    user_id: userId,
-    status: activeStatus,
+  return db.transaction(async trx => {
+    const metadataColumn = activeStatus === 'generating' ? 'generation_trace' : 'refinement_result';
+    let query = trx('task_drafts').where({
+      draft_id: draft.draft_id,
+      user_id: userId,
+      status: activeStatus,
+    });
+    query = draft[metadataColumn] == null
+      ? query.whereNull(metadataColumn)
+      : query.where(metadataColumn, draft[metadataColumn]);
+    query = draft.updated_at == null
+      ? query.whereNull('updated_at')
+      : query.where('updated_at', draft.updated_at);
+    const updated = Number(await query.update(updates));
+    const runId = parseActiveRunId(draft, activeStatus);
+    if (updated === 1 && runId) {
+      await preservePlannerRunOnAbort(trx, {
+        draftId: String(draft.draft_id), runId, operation: activeStatus === 'generating' ? 'generation' : 'refinement',
+      });
+    }
+    return updated;
   });
-  query = draft[metadataColumn] == null
-    ? query.whereNull(metadataColumn)
-    : query.where(metadataColumn, draft[metadataColumn]);
-  query = draft.updated_at == null
-    ? query.whereNull('updated_at')
-    : query.where('updated_at', draft.updated_at);
-  return Number(await query.update(updates));
 }
 
 function parseActiveRunId(draft: Record<string, unknown>, activeStatus: 'generating' | 'refining'): string | undefined {

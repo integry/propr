@@ -135,6 +135,8 @@ export interface RunLightweightLLMAnalysisOptions {
     routingSession?: SyntheticRoutingSession;
     /** Reviewers must not silently fall back to some other agent. */
     requireAgent?: boolean;
+    /** Report the successful physical model(s), not the requested virtual route. */
+    onPhysicalModels?: (models: readonly string[]) => void;
 }
 
 /** @deprecated Use AgentRegistry.getDefaultAgent().executeTask() instead. */
@@ -441,6 +443,11 @@ export async function runLightweightLLMAnalysis(options: RunLightweightLLMAnalys
             if (analysisResult !== null) {
                 if (!analysisResult.success) {
                     throw new Error(analysisResult.error || 'Agent analysis failed');
+                }
+                if (options.onPhysicalModels) {
+                    const actual = analysisResult.modelUsed?.trim();
+                    options.onPhysicalModels(routingSession ? routingSession.successfulModels : actual
+                        ? [actual.startsWith(agentAlias + ':') ? actual : `${agentAlias}:${actual}`] : []);
                 }
                 correlatedLogger.info({ agentAlias, model: analysisResult.modelUsed, responseLength: analysisResult.response.length }, 'Agent analysis completed');
                 return analysisResult.response;
