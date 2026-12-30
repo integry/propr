@@ -13,6 +13,9 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 320, height: 740 
     await page.getByRole('button', { name: 'Add first agent' }).click();
 
     const dialog = page.getByRole('dialog', { name: 'Add new agent' });
+    const alias = dialog.getByRole('textbox', { name: 'ID / Alias' });
+    await expect(alias).toHaveAttribute('autocomplete', 'off');
+    await expect(alias).toHaveValue('claude');
     await expect(dialog.getByRole('button', { name: 'Log in to a new account' })).toBeVisible();
     await expect(dialog.getByRole('combobox', { name: 'CLI Version' })).toHaveValue('default');
     await expect(dialog.getByText(/agent-credentials\/[\da-f-]{20,}/)).toHaveCount(0);
