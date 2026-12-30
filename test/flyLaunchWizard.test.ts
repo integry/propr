@@ -6,7 +6,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { connect } from 'node:net';
@@ -209,6 +209,8 @@ interface Harness {
  * bounded close) instead of a test server around createSetupWizard.
  */
 interface WizardOverrides {
+    hostedGates?: SetupWizardOptions['hostedGates'];
+    hostedFetch?: typeof fetch;
     validators?: Partial<RuntimeValidators>;
     run?: boolean;
     closeGraceMs?: number;
@@ -240,7 +242,7 @@ async function startWizard(overrides: WizardOverrides = {}): Promise<Harness> {
     const calls: string[] = [];
     const logs: string[] = [];
     const options: SetupWizardOptions = {
-        store, access, publicUrl: PUBLIC_URL, controlPlaneApp: 'propr-test', labelHost: 'machine-1', fetcher: fakeGithub(calls, relay, device, overrides.repositories, overrides.githubResponse), log: message => logs.push(message),
+        store, access, publicUrl: PUBLIC_URL, controlPlaneApp: 'propr-test', labelHost: 'machine-1', hostedGates: overrides.hostedGates, fetcher: overrides.hostedFetch ?? fakeGithub(calls, relay, device, overrides.repositories, overrides.githubResponse), log: message => logs.push(message),
         now: () => clock,
         dashboardSession: overrides.dashboardSession ? createFlySetupSession(() => clock) : undefined,
         ...(overrides.relayUrl ? { relayUrl: overrides.relayUrl } : {}),
@@ -1711,4 +1713,317 @@ test('a relay of its own without PROPR_GH_DEVICE_CLIENT_ID gets the pasted token
     assert.match(await (await own.request('/setup', { cookie })).text(), /action="\/setup\/connect\/device"/);
     await startDevice(own, cookie);
     assert.deepEqual(own.device.started, ['Iv23liOwnRelayApp00']);
+});
+
+test('claimed hosted wizard: PKCE, provisional challenge, verified credentials, then separately confirmed administrator', async () => {
+    const gates = { proof: 'enabled', enroll: 'enabled', signIn: 'enabled' };
+    const token = 'prt_' + 'a'.repeat(43), reg = '30677363-2b89-4044-8684-ceec566980a7';
+    const tokenId = 'c41b92a3-5474-4019-afd3-e84ed3f0aa51';
+    const code = 'pie_' + 'A'.repeat(43), authCode = 'pia_origin_' + 'A'.repeat(43);
+    const path = '/.well-known/propr-instance?nonce=' + 'A'.repeat(43);
+    let pkce: string | null = null;
+    let pairingHtml = '';
+    const adminStarted = Promise.withResolvers<void>(), finishAdmin = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    let h!: Harness;
+    h = await startWizard({ hostedGates: gates, hostedFetch: async (target, init) => {
+        const url = new URL(String(target)), headers = new Headers(init?.headers);
+        calls.push(url.href);
+        assert.equal(init?.redirect, 'error');
+        if (url.href === 'https://webhook.propr.dev/v1/relay-tokens/enroll/redeem') {
+            assert.equal(headers.has('authorization'), false);
+            const body = JSON.parse(String(init?.body));
+            assert.equal(createHash('sha256').update(body.code_verifier).digest('base64url'), pkce);
+            assert.ok(!pairingHtml.includes(body.code_verifier), 'the verifier is never rendered in the browser');
+            assert.equal(body.origin, PUBLIC_URL);
+            assert.equal(body.code, code);
+            return Response.json({ status: 'pending', origin: PUBLIC_URL, token, expires_in: 600, challenge_path: '/.well-known/propr-instance', activation_path: '/v1/relay-tokens/enroll/activate' });
+        }
+        if (url.href === 'https://webhook.propr.dev/v1/relay-tokens/enroll/activate') {
+            assert.equal(headers.get('authorization'), 'Bearer ' + token);
+            assert.equal(readLaunchConfig(h.store).env.PROPR_GH_RELAY_TOKEN, undefined);
+            const proof = await h.request(path);
+            assert.ok(typeof (await proof.json()).proof === 'string');
+            return Response.json({ status: 'verified', origin: PUBLIC_URL, token_id: tokenId, installation_id: 77, account_login: 'octo', label: 'fly:propr-test.fly.dev', registration: reg });
+        }
+        if (url.href === 'https://webhook.propr.dev/v1/installation-token') {
+            assert.equal(readLaunchConfig(h.store).connect?.originRegistration, reg);
+            assert.equal(headers.get('authorization'), 'Bearer ' + token);
+            return Response.json({ token: 'ghs_test_installation' });
+        }
+        if (url.origin === 'https://api.github.com' && url.pathname === '/installation/repositories') {
+            assert.equal(headers.get('authorization'), 'token ghs_test_installation');
+            return Response.json({ repositories: [{ full_name: 'fixture/repository' }] });
+        }
+        if (url.href === 'https://webhook.propr.dev/v1/auth/instance-grants/redeem') {
+            assert.equal(headers.get('authorization'), 'Bearer ' + token);
+            assert.deepEqual(JSON.parse(String(init?.body)), { code: authCode });
+            adminStarted.resolve();
+            await finishAdmin.promise;
+            return Response.json({ username: 'admin', avatar_url: null, access_token: 'gho_synthetic' });
+        }
+        assert.equal(url.href, 'https://api.github.com/user');
+        assert.equal(headers.get('authorization'), 'Bearer gho_synthetic');
+        return Response.json({ login: 'admin', id: 651 });
+    } });
+    const cookie = await claim(h);
+    const post = (p: string) => h.request(p, { method: 'POST', cookie });
+    assert.equal((await h.request(path)).status, 404);
+    assert.equal((await h.request('/setup/connect/hosted', { method: 'POST', cookie, origin: 'https://else.invalid' })).status, 403);
+    const begin = await post('/setup/connect/hosted');
+    assert.equal(begin.status, 303);
+    assert.equal(begin.headers.get('location'), '/setup/connect/hosted', 'the owner sees the local pairing page before any cross-origin consent');
+    const pairing = await h.request(begin.headers.get('location')!, { cookie });
+    assert.equal(pairing.status, 200);
+    assert.equal(pairing.headers.get('cache-control'), 'no-store');
+    assert.equal(pairing.headers.get('x-frame-options'), 'DENY');
+    assert.match(pairing.headers.get('content-security-policy')!, /frame-ancestors 'none'/);
+    pairingHtml = await pairing.text();
+    const page = load(pairingHtml);
+    const link = page('a[href^="https://connect.propr.dev/instance-enroll"]');
+    assert.equal(link.attr('target'), '_blank');
+    assert.equal(link.attr('rel'), 'noopener noreferrer');
+    const handoff = new URL(link.attr('href')!);
+    assert.equal(handoff.origin, 'https://connect.propr.dev');
+    assert.equal(handoff.pathname, '/instance-enroll');
+    assert.equal(handoff.searchParams.get('origin'), PUBLIC_URL);
+    assert.equal(handoff.searchParams.get('code_challenge_method'), 'S256');
+    pkce = handoff.searchParams.get('code_challenge');
+    const expectedCode = (createHash('sha256').update(pkce!, 'utf8').digest().readUInt32BE(0) % 1_000_000).toString().padStart(6, '0');
+    assert.equal(page('#hosted-pairing-code').text(), expectedCode);
+    assert.match(page('.card').text(), /Only approve if both pages show the same six-digit code and exact Fly address, and you started setup here yourself/);
+    assert.strictEqual(handoff.searchParams.has('pairing_code'), false);
+    assert.deepEqual([...handoff.searchParams.keys()].sort(), ['code_challenge', 'code_challenge_method', 'origin', 'state']);
+    assert.ok(!pairingHtml.includes(token));
+    assert.match(page('meta[http-equiv="refresh"]').attr('content')!, /^10;url=\/setup\/connect\/hosted$/);
+    const refreshed = load(await (await h.request('/setup/connect/hosted', { cookie })).text());
+    assert.equal(refreshed('#hosted-pairing-code').text(), expectedCode);
+    assert.equal(refreshed('a[href^="https://connect.propr.dev/instance-enroll"]').attr('href'), handoff.href);
+    assert.equal(calls.length, 0);
+    const cb = '/setup/enroll/callback?code=' + code + '&state=' + handoff.searchParams.get('state');
+    assert.equal((await h.request(cb)).status, 403);
+    assert.equal((await h.request(cb + '&state=duplicate', { cookie })).status, 400);
+    assert.equal(calls.length, 0);
+    assert.equal((await h.request(cb, { cookie })).status, 303);
+    assert.equal(calls.length, 4);
+    const c = readLaunchConfig(h.store);
+    assert.equal(c.env.PROPR_GH_RELAY_TOKEN, token);
+    assert.equal(c.connect?.originRegistration, reg);
+    assert.equal(c.env.PROPR_FLY_CONNECT_REGISTRATION, reg);
+    assert.deepEqual(c.repositories, ['fixture/repository']);
+    assert.equal(c.selectedRepositories, undefined);
+    assert.equal(c.env.PROPR_ADMIN_USERS, undefined);
+    assert.equal(c.admin, undefined);
+    await h.request(cb, { cookie });
+    assert.equal(calls.length, 4);
+    const login = new URL((await post('/setup/admin/hosted')).headers.get('location')!);
+    // The original pairing page can refresh while the new browser tab handles
+    // administrator consent. It must retire the old code without cancelling admin.
+    assert.equal((await h.request('/setup/connect/hosted', { cookie })).headers.get('location'), '/setup');
+    assert.equal((await post('/setup/connect/hosted/cancel')).headers.get('location'), '/setup');
+    assert.equal(login.searchParams.get('origin_registration'), reg);
+    const bridge = await h.request('/api/auth/github/callback?code=' + authCode + '&state=' + login.searchParams.get('state'));
+    assert.equal(bridge.headers.get('referrer-policy'), 'no-referrer');
+    const local = bridge.headers.get('location')!;
+    assert.ok(local.startsWith('/setup/admin/hosted/callback?'));
+    assert.equal((await h.request(local)).status, 403);
+    assert.equal(calls.length, 4);
+    const adminCallback = h.request(local, { cookie });
+    try {
+        await adminStarted.promise;
+        // The original tab can refresh during the exclusive admin callback too.
+        for (const path of ['/setup/connect/hosted', '/setup', '/setup']) {
+            const waiting = await h.request(path, { cookie });
+            assert.equal(waiting.status, 200);
+            assert.equal(waiting.headers.get('location'), null);
+            const html = await waiting.text();
+            assert.match(html, /Finishing setup/);
+            assert.doesNotMatch(html, /name="githubToken"|id="hosted-pairing-code"|instance-enroll|gho_synthetic/);
+            assert.equal(load(html)('form').length, 0);
+        }
+        const unclaimed = await h.request('/setup', { cookie: SETUP_CLAIM_COOKIE + '=invalid' });
+        assert.equal(unclaimed.status, 403);
+        assert.doesNotMatch(await unclaimed.text(), /Finishing setup/);
+        assert.equal((await h.request(local, { cookie })).headers.get('location'), '/setup');
+        assert.equal((await post('/setup/admin/confirm')).headers.get('location'), '/setup');
+        assert.equal(readLaunchConfig(h.store).admin, undefined);
+        assert.equal(calls.filter(url => url.endsWith('/instance-grants/redeem')).length, 1);
+    } finally { finishAdmin.resolve(); await adminCallback.catch(() => undefined); }
+    assert.equal((await adminCallback).status, 303);
+    const signedIn = readLaunchConfig(h.store);
+    assert.deepEqual(signedIn.admin, { id: 651, login: 'admin' });
+    assert.equal(signedIn.env.PROPR_ADMIN_USERS, undefined);
+    assert.equal((await post('/setup/admin/confirm')).status, 303);
+    assert.equal(readLaunchConfig(h.store).env.PROPR_ADMIN_USERS, 'admin');
+    assert.ok(!JSON.stringify(readLaunchConfig(h.store)).includes('gho_synthetic'));
+    assert.ok(!h.logs.join('\n').includes(token));
+    assert.equal((await h.request(path)).status, 200);
+});
+
+for (const succeeds of [true, false]) {
+    test(`pairing tab waits without redirects or new credentials during hosted activation (${succeeds ? 'success' : 'failure'})`, async () => {
+        const redeemStarted = Promise.withResolvers<void>(), finishRedeem = Promise.withResolvers<void>();
+        const activateStarted = Promise.withResolvers<void>(), finishActivate = Promise.withResolvers<void>();
+        const token = 'prt_' + 't'.repeat(43), code = 'pie_' + 'C'.repeat(43);
+        const registration = '30677363-2b89-4044-8684-ceec566980a7';
+        const tokenId = 'c41b92a3-5474-4019-afd3-e84ed3f0aa51';
+        const calls: string[] = [];
+        let verifier = '';
+        const h = await startWizard({ hostedGates: { proof: 'enabled', enroll: 'enabled' }, hostedFetch: async (target, init) => {
+            const url = new URL(String(target));
+            calls.push(url.pathname);
+            if (url.pathname === '/v1/relay-tokens/enroll/redeem') {
+                verifier = JSON.parse(String(init?.body)).code_verifier;
+                redeemStarted.resolve();
+                await finishRedeem.promise;
+                return Response.json({ status: 'pending', origin: PUBLIC_URL, token, expires_in: 600, challenge_path: '/.well-known/propr-instance', activation_path: '/v1/relay-tokens/enroll/activate' });
+            }
+            if (url.pathname === '/v1/relay-tokens/enroll/activate') {
+                assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer ' + token);
+                activateStarted.resolve();
+                await finishActivate.promise;
+                return succeeds
+                    ? Response.json({ status: 'verified', origin: PUBLIC_URL, token_id: tokenId, installation_id: 77, account_login: 'octo', label: 'fly:propr-test.fly.dev', registration })
+                    : Response.json({ error: 'failed' }, { status: 503 });
+            }
+            if (url.pathname === '/v1/installation-token') return Response.json({ token: 'ghs_test_installation' });
+            if (url.pathname === '/installation/repositories') return Response.json({ repositories: [{ full_name: 'fixture/repository' }] });
+            throw new Error('Unexpected request');
+        } });
+        const cookie = await claim(h), route = '/setup/connect/hosted';
+        const post = (path: string) => h.request(path, { method: 'POST', cookie });
+        assert.equal((await post(route)).headers.get('location'), route);
+        const first = load(await (await h.request(route, { cookie })).text());
+        const handoff = new URL(first('a[href^="https://connect.propr.dev/instance-enroll"]').attr('href')!);
+        const pairingCode = first('#hosted-pairing-code').text();
+        assert.match(pairingCode, /^\d{6}$/);
+        assert.equal(calls.length, 0);
+        const callbackPath = '/setup/enroll/callback?code=' + code + '&state=' + handoff.searchParams.get('state');
+        // The confirmation tab owns the callback while the original tab is still refreshing.
+        const callback = h.request(callbackPath, { cookie });
+        async function expectWaiting() {
+            for (const path of [route, '/setup', '/setup']) {
+                const response = await h.request(path, { cookie });
+                assert.equal(response.status, 200, 'a claimant read during activation must not redirect to itself');
+                assert.equal(response.headers.get('location'), null);
+                assert.equal(response.headers.get('cache-control'), 'no-store');
+                assert.equal(response.headers.get('x-frame-options'), 'DENY');
+                const html = await response.text(), page = load(html);
+                assert.match(page('.card').text(), /Finishing setup/);
+                assert.match(page('meta[http-equiv="refresh"]').attr('content')!, /^3;url=\/setup$/);
+                assert.equal(page('form,#hosted-pairing-code,a[href*="instance-enroll"]').length, 0);
+                assert.ok(!page('.card').text().includes(pairingCode));
+                for (const privateValue of [handoff.searchParams.get('state')!, handoff.searchParams.get('code_challenge')!, verifier, token, code]) {
+                    assert.ok(!html.includes(privateValue), 'no enrollment data in the waiting page');
+                }
+            }
+            for (const foreignCookie of [undefined, SETUP_CLAIM_COOKIE + '=invalid']) {
+                const unclaimed = await h.request(route, { cookie: foreignCookie });
+                assert.equal(unclaimed.status, 403);
+                assert.doesNotMatch(await unclaimed.text(), /Finishing setup/);
+            }
+            assert.equal(readLaunchConfig(h.store).env.PROPR_GH_RELAY_TOKEN, undefined);
+            // Writes and duplicate callbacks remain fenced. They can safely return
+            // to /setup, which now renders a finite waiting response.
+            assert.equal((await post(route)).headers.get('location'), '/setup');
+            assert.equal((await post(route + '/cancel')).headers.get('location'), '/setup');
+            assert.equal((await h.request(callbackPath, { cookie })).headers.get('location'), '/setup');
+        }
+        try {
+            await redeemStarted.promise;
+            await expectWaiting();
+            assert.deepEqual(calls, ['/v1/relay-tokens/enroll/redeem']);
+            const probe = '/.well-known/propr-instance?nonce=' + 'A'.repeat(43);
+            assert.equal((await h.request(probe)).status, 404, 'no provisional proof before redemption');
+            finishRedeem.resolve();
+            await activateStarted.promise;
+            await expectWaiting();
+            assert.equal((await h.request(probe)).status, 200, 'proof remains available during activation');
+            assert.deepEqual(calls, ['/v1/relay-tokens/enroll/redeem', '/v1/relay-tokens/enroll/activate']);
+        } finally {
+            // Always release the held real HTTP callback, including on an assertion failure.
+            finishRedeem.resolve();
+            finishActivate.resolve();
+            await callback.catch(() => undefined);
+        }
+        const result = await callback;
+        assert.equal(result.status, succeeds ? 303 : 400);
+        const saved = readLaunchConfig(h.store);
+        assert.equal(saved.env.PROPR_GH_RELAY_TOKEN, succeeds ? token : undefined);
+        assert.equal(saved.connect?.originRegistration, succeeds ? registration : undefined);
+        assert.equal((await h.request(route, { cookie })).headers.get('location'), '/setup');
+        for (let tab = 0; tab < 2; tab++) {
+            const page = load(await (await h.request('/setup', { cookie })).text());
+            assert.doesNotMatch(page('.card').text(), /Finishing setup/);
+            assert.equal(page('#hosted-pairing-code').length, 0);
+            assert.equal(page('form[action="/setup/admin/device"]').length + page('form[action="/setup/admin/hosted"]').length > 0, succeeds);
+            assert.equal(page('form[action="/setup/connect/hosted"]').length > 0, !succeeds);
+        }
+    });
+}
+
+test('claimed pairing page does not leak or renew attempts; expiry, retries and cancellation clear obsolete codes', async () => {
+    const h = await startWizard({ hostedGates: { proof: 'enabled', enroll: 'enabled' }, hostedFetch: async () => assert.fail('no relay calls before consent') });
+    const cookie = await claim(h);
+    const route = '/setup/connect/hosted';
+    const post = () => h.request(route, { method: 'POST', cookie });
+    const read = async () => load(await (await h.request(route, { cookie })).text());
+    const href = ($: ReturnType<typeof load>) => new URL($('a[href^="https://connect.propr.dev/instance-enroll"]').attr('href')!);
+    const callback = (url: URL) => '/setup/enroll/callback?code=pie_' + 'A'.repeat(43) + '&state=' + url.searchParams.get('state');
+    assert.equal((await h.request(route, { cookie })).headers.get('location'), '/setup');
+    assert.equal((await post()).headers.get('location'), route);
+    const first = href(await read());
+    const unclaimed = await h.request(route);
+    assert.equal(unclaimed.status, 403);
+    assert.doesNotMatch(await unclaimed.text(), /id="hosted-pairing-code"|instance-enroll/);
+    assert.equal((await h.request(route + '?code=untrusted', { cookie })).status, 200);
+    assert.equal(href(await read()).href, first.href);
+    assert.equal((await post()).headers.get('location'), route);
+    const retry = href(await read());
+    assert.notEqual(retry.searchParams.get('state'), first.searchParams.get('state'));
+    assert.notEqual(retry.searchParams.get('code_challenge'), first.searchParams.get('code_challenge'));
+    assert.equal((await h.request(callback(first), { cookie })).status, 400);
+    assert.equal(href(await read()).href, retry.href);
+    assert.equal((await h.request(route + '/cancel', { method: 'POST', cookie, origin: 'null' })).status, 403);
+    assert.equal(href(await read()).href, retry.href);
+    assert.equal((await h.request(route + '/cancel', { method: 'POST', cookie })).headers.get('location'), '/setup');
+    assert.equal((await h.request(route, { cookie })).headers.get('location'), '/setup');
+    assert.equal((await h.request(callback(retry), { cookie })).status, 400);
+    await post();
+    const expiring = href(await read());
+    h.advance(300_000);
+    assert.equal((await h.request(route, { cookie })).headers.get('location'), '/setup');
+    assert.equal((await h.request(callback(expiring), { cookie })).status, 400);
+    assert.equal(readLaunchConfig(h.store).env.PROPR_GH_RELAY_TOKEN, undefined);
+});
+
+test('hosted enrollment does not appear on an ordinary or custom relay; it makes no calls', async () => {
+    for (const opts of [{}, { hostedGates: { proof: 'enabled', enroll: 'enabled' }, relayUrl: 'https://relay.example/v1' }]) {
+        const h = await startWizard({ ...opts, hostedFetch: () => { throw new Error('unexpected network request'); } });
+        const cookie = await claim(h);
+        assert.doesNotMatch(await (await h.request('/setup', { cookie })).text(), /action="\/setup\/connect\/hosted"/);
+        assert.equal((await h.request('/setup/connect/hosted', { method: 'POST', cookie })).headers.get('location'), '/setup');
+    }
+});
+
+test('a hosted callback error offers a clean setup page for retries without relaxing the Origin check', async () => {
+    const h = await startWizard({ hostedGates: { proof: 'enabled', enroll: 'enabled', signIn: 'enabled' } });
+    const cookie = await claim(h);
+    for (const path of ['/setup/enroll/callback', '/setup/admin/hosted/callback']) {
+        for (const claimant of [cookie, undefined]) {
+            const error = await h.request(path + '?state=old&code=sensitive-synthetic-code', { cookie: claimant });
+            assert.equal(error.status, claimant ? 400 : 403);
+            assert.equal(error.headers.get('referrer-policy'), 'no-referrer');
+            assert.equal(error.headers.get('cache-control'), 'no-store');
+            const html = await error.text();
+            assert.doesNotMatch(html, /<form\b|sensitive-synthetic-code/);
+            const back = load(html)('a[href="/setup"]').attr('href');
+            assert.equal(back, '/setup');
+            const clean = await h.request(back!, { cookie });
+            assert.equal(clean.headers.get('referrer-policy'), 'same-origin');
+            assert.match(await clean.text(), /action="\/setup\/connect\/hosted"/);
+        }
+    }
+    assert.equal((await h.request('/setup/connect/hosted', { method: 'POST', cookie, origin: 'null' })).status, 403);
+    assert.equal((await h.request('/setup/connect/hosted', { method: 'POST', cookie })).status, 303);
 });

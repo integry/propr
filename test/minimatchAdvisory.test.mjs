@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import semver from 'semver';
 
 /**
- * GHSA-g3hv-75wg-m249 (minimatch < 11.0.1) is fixed by Repomix's upstream
+ * GHSA-g3hv-75wg-m249 (minimatch < 11.0.1) and GHSA-p9q2-3w37-w9wr
+ * (minimatch >=11.0.0 <11.0.25) are fixed by Repomix's upstream
  * minimatch 11 requirement and the desktop packager's scoped @electron/asar override; both resolve
  * minimatch 11 (and glob 14, which needs it). These checks keep the lockfile
  * on patched versions and exercise the matching those consumers rely on.
@@ -15,7 +16,7 @@ import semver from 'semver';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));
-const PATCHED_MINIMATCH = [11, 0, 1];
+const PATCHED_MINIMATCH = [11, 0, 25];
 const PATCHED_GLOB = [14, 0, 2];
 
 function atLeast(version, minimum) {
@@ -41,11 +42,11 @@ function resolveInLock(from, name) {
 const entries = name => Object.entries(lock.packages)
     .filter(([key]) => key === `node_modules/${name}` || key.endsWith(`/node_modules/${name}`));
 
-test('no runtime dependency resolves a minimatch affected by GHSA-g3hv-75wg-m249', () => {
+test('no runtime dependency resolves a minimatch affected by GHSA-g3hv-75wg-m249 or GHSA-p9q2-3w37-w9wr', () => {
     const runtime = entries('minimatch').filter(([, entry]) => !entry.dev && !entry.devOptional);
     assert.ok(runtime.length > 0, 'Repomix should still resolve a runtime minimatch');
     for (const [key, entry] of runtime) {
-        assert.ok(atLeast(entry.version, PATCHED_MINIMATCH), `${key}@${entry.version} is below 11.0.1`);
+        assert.ok(atLeast(entry.version, PATCHED_MINIMATCH), `${key}@${entry.version} is below 11.0.25`);
     }
 });
 
