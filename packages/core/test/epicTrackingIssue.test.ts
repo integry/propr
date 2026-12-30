@@ -71,6 +71,7 @@ const target = { draftId: PLAN, owner: 'acme', repo: 'repo' };
 function defaultResponder(route: string, parameters: Record<string, unknown>): Promise<{ data: unknown }> {
     if (route === 'POST /repos/{owner}/{repo}/issues') return Promise.resolve({ data: { number: TRACKING, id: 9000 } });
     if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') return Promise.resolve({ data: { id: 5000 + Number(parameters.issue_number) } });
+    if (route === 'GET /repos/{owner}/{repo}/issues') return Promise.resolve({ data: [] });
     return Promise.resolve({ data: {} });
 }
 
@@ -315,6 +316,12 @@ test('a creation whose outcome is unknown is looked up before a replacement; one
     respond = (route, parameters) => route === 'GET /repos/{owner}/{repo}/issues' ? Promise.reject(httpError(502)) : defaultResponder(route, parameters);
     assert.equal(await ensureEpicTrackingIssue(target, { database, request, log, enabled: true }), null);
     assert.equal(routes('POST /repos/{owner}/{repo}/issues').length, 1);
+
+    // A malformed listing is also unverifiable, never proof that no issue exists.
+    respond = (route, parameters) => route === 'GET /repos/{owner}/{repo}/issues' ? Promise.resolve({ data: {} }) : defaultResponder(route, parameters);
+    assert.equal(await ensureEpicTrackingIssue(target, { database, request, log, enabled: true }), null);
+    assert.equal(routes('POST /repos/{owner}/{repo}/issues').length, 1);
+    assert.ok((await storedContext()).epicTrackingIssueCreation);
 
     respond = (route, parameters) => route === 'GET /repos/{owner}/{repo}/issues' ? Promise.resolve({ data: [] }) : defaultResponder(route, parameters);
     assert.equal(await ensureEpicTrackingIssue(target, { database, request, log, enabled: true }), TRACKING);
