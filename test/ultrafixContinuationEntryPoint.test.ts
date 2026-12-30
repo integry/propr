@@ -241,6 +241,26 @@ describe('Ultrafix continuation entry point', () => {
         assert.equal(result.score, null);
     });
 
+    test('a two-reviewer cycle with one clean nine cannot finish even if the fetched review is clean', async () => {
+        const redis = createUltrafixRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 42, goal: 8 }, false);
+        mockOctokitRequest.mock.mockImplementation(async () => ({ data: { labels: [{ name: 'ultrafix' }], head: { sha: 'reviewed-head' } } }));
+        mockGetPendingReviewState.mock.mockImplementation(async () => ({
+            latestScore: 9, reviewStatus: 'valid_clean' as never, hasPendingReview: false, unprocessedComments: [], isPartial: false,
+        }));
+        mockGetCheckRunsStatus.mock.mockImplementationOnce(async () => ({ count: 1, allPassing: true, anyPending: false, anyFailed: false }));
+        const result = await continueUltrafixLoop({
+            owner: 'acme', repo: 'web', pullRequestNumber: 42, completedAction: 'review', reviewedHead: 'reviewed-head',
+            ultrafixMeta: { mode: 'ultrafix', goal: 8, reviewPanelSize: 2 },
+            redisClient: redis as never, correlatedLogger: logger as never, correlationId: 'incomplete-panel',
+            currentReviewCommentIds: [101], currentReviewResultCount: 2, currentReviewPanelComplete: false,
+        });
+        assert.equal(result.nextAction, 'review');
+        assert.equal(result.score, null);
+        assert.equal((await loadState(redis as never, 'acme', 'web', 42))?.active, true);
+        assert.equal(mockEnableAutoMerge.mock.callCount(), 0);
+    });
+
     for (const phase of ['fetching comments', 'terminal transition'] as const) {
         test(`a head move during ${phase} cannot settle or hand off the previous clean score`, async () => {
             const redis = createUltrafixRedis();

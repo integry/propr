@@ -243,6 +243,9 @@ async function collectReviewOutput(
             currentReviewPanelComplete: params.currentReviewPanelComplete,
         });
         if (!await reviewedHeadStillCurrent(params, octokit)) return invalidReview();
+        // Keep the worker's assigned-roster proof authoritative even if a
+        // comment parser reports a clean score. Known blockers still take precedence.
+        if (pendingState.reviewStatus === 'valid_clean' && params.currentReviewPanelComplete === false) return invalidReview();
         let disputedFindings: UltrafixDisputedFinding[] = [];
         let stall: UltrafixStallFields | undefined;
         let validationCandidates: UltrafixValidationCandidates | undefined;
