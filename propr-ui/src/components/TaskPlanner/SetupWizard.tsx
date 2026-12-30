@@ -17,7 +17,8 @@ import { ContextLevelSlider } from './ContextLevelSlider';
 import { ContextRepositoriesSection } from './ContextRepositoriesSection';
 import { CostPreview } from './CostPreview';
 import { SmartFileSelection } from './SmartFileSelection';
-import { SetupGenerateLabel, ModelSelector } from './SetupWizardComponents';
+import { ModelSelector } from './SetupWizardComponents';
+import { SetupGenerateLabel } from './SetupWizardGenerateLabel';
 import { useSelectedModelMaxTokens } from './useSelectedModelMaxTokens';
 import type { RepoSelection } from '../RepositorySelector';
 import {
