@@ -135,6 +135,8 @@ export function updateRepositoryCancelCiWorkflows(repos: ManagedRepo[], repoId: 
 }
 
 export interface RepositoryAutoAssign {
+  afterUltrafix: boolean;
+  label: string;
   enabled: boolean;
   defaultAssignee: string | null;
   requestReview: boolean;
@@ -159,6 +161,8 @@ export function parseAutoAssignDefaultAssignee(value: unknown): string | null | 
 export function resolveRepositoryAutoAssign(repos: readonly ManagedRepo[], repositoryKey: string): RepositoryAutoAssign {
   const entries = repos.filter(repo => getRepositoryConfigKey(repo.name) === repositoryKey);
   return {
+    afterUltrafix: entries.some(repo => repo.autoAssignAfterUltrafix === true),
+    label: entries.map(repo => repo.autoAssignLabel?.trim()).find(Boolean) ?? '',
     enabled: entries.some(repo => repo.autoAssignPullRequests === true),
     defaultAssignee: entries.map(repo => parseAutoAssignDefaultAssignee(repo.autoAssignDefaultAssignee)).find(login => typeof login === 'string') ?? null,
     requestReview: entries.some(repo => repo.autoAssignRequestReview === true)
@@ -199,11 +203,10 @@ export function toggleRepositoryAutoAssignReview(repos: ManagedRepo[], repoId: s
     : repo);
 }
 
-export function toggleRepositoryAutoAssignTiming(repos: ManagedRepo[], repoId: string): ManagedRepo[] {
+export function updateRepositoryAutoAssignTiming(repos: ManagedRepo[], repoId: string, autoAssignAfterUltrafix: boolean): ManagedRepo[] {
   const targetRepo = repos.find(repo => repo.id === repoId);
   if (!targetRepo) return repos;
   const repositoryKey = getRepositoryConfigKey(targetRepo.name);
-  const autoAssignAfterUltrafix = !repos.some(repo => getRepositoryConfigKey(repo.name) === repositoryKey && repo.autoAssignAfterUltrafix);
   return repos.map(repo => getRepositoryConfigKey(repo.name) === repositoryKey
     ? { ...repo, autoAssignAfterUltrafix }
     : repo);
@@ -272,7 +275,8 @@ export function buildRepositoriesForDisplay(repos: ManagedRepo[]): ManagedRepo[]
       ...repo,
       autoAssignPullRequests: autoAssign.enabled,
       autoAssignDefaultAssignee: autoAssign.defaultAssignee,
-      autoAssignAfterUltrafix: repo.autoAssignAfterUltrafix,
+      autoAssignAfterUltrafix: autoAssign.afterUltrafix,
+      autoAssignLabel: autoAssign.label,
       autoAssignRequestReview: autoAssign.requestReview,
       prTitleStatus: resolveRepositoryPrTitleStatus(repos, getRepositoryConfigKey(repo.name)),
       autoFollowupOnFailedCi: autoCiFollowupByRepository.get(getRepositoryConfigKey(repo.name)) === true,

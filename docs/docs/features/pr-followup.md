@@ -118,10 +118,12 @@ When work on a ProPR pull request completes, ProPR can assign the pull request t
 | Option | Where | Values |
 |---|---|---|
 | Assign pull requests | Repositories → repository → Automation → **Assign the pull request when ProPR finishes**, MCP `update_repository_configuration` (`autoAssignPullRequests`), `propr repo add\|toggle owner/repo --auto-assign <on\|off>` | on / off (default off) |
+| Assignment timing | **Assignment timing** under that option (`autoAssignAfterUltrafix`) | On open/update (default, false) or after UltraFix passes (true) |
+| Handoff label | **Label to apply after UltraFix passes** (`autoAssignLabel`) | Existing repository label name, or empty to skip labeling (default) |
 | Default assignee | The **Assignee** field under that option, MCP `update_repository_configuration` (`autoAssignDefaultAssignee`), `propr repo add\|toggle owner/repo --auto-assign-to <login\|none>` | A GitHub login, or empty for the source issue author (default empty) |
 | Request a review | **Also request a review from the assignee** under that option, MCP `update_repository_configuration` (`autoAssignRequestReview`), `propr repo add\|toggle owner/repo --auto-assign-review <on\|off>` | on / off (default off) |
 
-There is no instance default: each repository opts in for itself. The options are repository-wide, so every branch entry of a monitored repository shares them. `none` (or `null` through MCP, or clearing the **Assignee** field) removes the default assignee. A leading `@` is accepted, and a value that is not a valid GitHub login is rejected. Clients that do not send a field never change it. MCP `get_repository_configuration` returns all three fields, and `propr repo list` shows them in its **Auto-assign PRs** column, for example `Off` or `On (@octocat, review)`.
+There is no instance default: each repository opts in for itself. The options are repository-wide, so every branch entry of a monitored repository shares them. `none` (or `null` through MCP, or clearing the **Assignee** field) removes the default assignee. A leading `@` is accepted, and a value that is not a valid GitHub login is rejected. Clients that do not send a field never change it. MCP `get_repository_configuration` returns all five fields, and `propr repo list` summarizes assignment in its **Auto-assign PRs** column, for example `Off` or `On (@octocat, review)`.
 
 ### When it runs
 
@@ -166,6 +168,8 @@ Each decision is recorded on the task timeline (event `pull_request.auto_assignm
 | `disabled` | `disabled for the repository` | Automatic assignment is off for this repository. Nothing is read from GitHub. |
 | `already_assigned` | `already handled for head <sha>` | This commit was already handled, for example by an earlier attempt or a redelivery. |
 | `already_assigned` | `<login> is already assigned` | The target is already assigned. Only the review request, if enabled, is considered. |
+| `skipped` | `different assignment timing configured` | This event does not match the repository’s assignment timing. |
+| `skipped` | `PR not ready or reviewed head changed` | The PR is no longer ready for handoff or its current head differs from the reviewed commit. |
 | `skipped` | `another attempt for head <sha> is in progress` | Another worker is handling this commit right now. |
 | `skipped` | `the pull request has no linked source issue` | No default assignee, and no source issue to take the author from. |
 | `skipped` | `the source issue has no author` | No default assignee, and GitHub returned no author for the source issue. |

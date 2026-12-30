@@ -9,7 +9,7 @@ const loginName = 'Default assignee for integry/propr';
 const reviewName = 'Request a review from the assignee for integry/propr';
 
 const renderControl = (overrides: Partial<MonitoredRepo> = {}, isReadOnly = false) => {
-  const handlers = { onToggle: vi.fn(), onUpdateLabel: vi.fn(), onUpdateTarget: vi.fn(), onToggleTiming: vi.fn(), onToggleReview: vi.fn() };
+  const handlers = { onToggle: vi.fn(), onUpdateLabel: vi.fn(), onUpdateTarget: vi.fn(), onUpdateTiming: vi.fn(), onToggleReview: vi.fn() };
   render(<RepositoryAutoAssignControl repo={{ ...repo, ...overrides }} {...handlers} isReadOnly={isReadOnly} />);
   return handlers;
 };
@@ -31,7 +31,7 @@ describe('RepositoryAutoAssignControl', () => {
     const select = screen.getByRole('combobox', { name: /Assignment timing/ });
     expect((select as HTMLSelectElement).value).toBe('immediate');
     fireEvent.change(select, { target: { value: 'passed' } });
-    expect(handlers.onToggleTiming).toHaveBeenCalledWith('repo-1');
+    expect(handlers.onUpdateTiming).toHaveBeenCalledWith('repo-1', true);
   });
 
   it('commits the login on blur, not on every keystroke', () => {

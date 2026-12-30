@@ -28,7 +28,7 @@ import {
   parseWorkflowSelection,
   resolveRepositoryAutoAssign,
   toggleRepositoryAutoAssign,
-  toggleRepositoryAutoAssignTiming,
+  updateRepositoryAutoAssignTiming,
   toggleRepositoryAutoAssignReview,
   resolveRepositoryPrTitleStatus,
   toggleRepositoryPrTitleStatus,
@@ -91,7 +91,7 @@ export interface UseRepositoryManagementResult {
   handleToggleAutoAssign: (repoId: string) => void;
   handleUpdateAutoAssignLabel: (id: string, label: string) => void;
   handleUpdateAutoAssignTarget: (repoId: string, login: string | null) => void;
-  handleToggleAutoAssignTiming: (repoId: string) => void;
+  handleUpdateAutoAssignTiming: (repoId: string, afterUltrafix: boolean) => void;
   handleToggleAutoAssignReview: (repoId: string) => void;
   handleTogglePrTitleStatus: (repoId: string) => void;
   handleUpdateVisualPreview: (repoId: string, settings: VisualPreviewSettings) => void;
@@ -489,8 +489,8 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
       // Not in the Add Repository modal: new repositories default off; new branches inherit.
       autoAssignPullRequests: autoAssign.enabled,
       autoAssignDefaultAssignee: autoAssign.defaultAssignee,
-      autoAssignLabel: repos.find(entry => getRepositoryConfigKey(entry.name) === repositoryKey && entry.autoAssignLabel)?.autoAssignLabel,
-      autoAssignAfterUltrafix: repos.some(entry => getRepositoryConfigKey(entry.name) === repositoryKey && entry.autoAssignAfterUltrafix),
+      autoAssignLabel: autoAssign.label,
+      autoAssignAfterUltrafix: autoAssign.afterUltrafix,
       autoAssignRequestReview: autoAssign.requestReview,
       prTitleStatus: resolveRepositoryPrTitleStatus(currentRepos, repositoryKey),
       visualPreview,
@@ -613,9 +613,9 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
     performAutoSave(newRepos);
   };
 
-  const handleToggleAutoAssignTiming = (repoId: string) => {
+  const handleUpdateAutoAssignTiming = (repoId: string, afterUltrafix: boolean) => {
     if (!canManageRepositories) return;
-    const newRepos = toggleRepositoryAutoAssignTiming(repos, repoId);
+    const newRepos = updateRepositoryAutoAssignTiming(repos, repoId, afterUltrafix);
     if (newRepos === repos) return;
     setRepos(newRepos);
     performAutoSave(newRepos);
@@ -677,7 +677,7 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
   return {
     repos, loading, error, availableRepos, indexingStatuses, saveStatus, showHiddenRepos,
     filteredRepos, hiddenCount, loadRepos, handleStopIndexing, handleReindexRepo, handleAddRepo,
-    handleRemoveRepo, handleToggleRepo, handleToggleAutoCiFollowup, handleToggleCancelCiDuringFollowup, handleUpdateCancelCiWorkflows, handleUpdateNonBlockingChecks, handleToggleNotifications, handleUpdateBranchOverride, handleToggleAutoAssign, handleUpdateAutoAssignLabel, handleUpdateAutoAssignTarget, handleToggleAutoAssignTiming, handleToggleAutoAssignReview, handleTogglePrTitleStatus, handleUpdateVisualPreview, handleToggleStar, handleToggleHidden, handleToggleShowHidden,
+    handleRemoveRepo, handleToggleRepo, handleToggleAutoCiFollowup, handleToggleCancelCiDuringFollowup, handleUpdateCancelCiWorkflows, handleUpdateNonBlockingChecks, handleToggleNotifications, handleUpdateBranchOverride, handleToggleAutoAssign, handleUpdateAutoAssignLabel, handleUpdateAutoAssignTarget, handleUpdateAutoAssignTiming, handleToggleAutoAssignReview, handleTogglePrTitleStatus, handleUpdateVisualPreview, handleToggleStar, handleToggleHidden, handleToggleShowHidden,
     handleRetry, setError
   };
 }

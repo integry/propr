@@ -8,14 +8,14 @@ export interface RepositoryAutoAssignHandlers {
   onToggle: (repoId: string) => void;
   onUpdateLabel: (id: string, label: string) => void;
   onUpdateTarget: (repoId: string, login: string | null) => void;
-  onToggleTiming: (repoId: string) => void;
+  onUpdateTiming: (repoId: string, afterUltrafix: boolean) => void;
   onToggleReview: (repoId: string) => void;
 }
 
 export const RepositoryAutoAssignControl: React.FC<RepositoryAutoAssignHandlers & {
   repo: MonitoredRepo;
   isReadOnly: boolean;
-}> = ({ repo, onUpdateLabel, onToggle, onUpdateTarget, onToggleReview, onToggleTiming, isReadOnly }) => {
+}> = ({ repo, onUpdateLabel, onToggle, onUpdateTarget, onToggleReview, onUpdateTiming, isReadOnly }) => {
   const stored = repo.autoAssignDefaultAssignee ?? null;
   // Compared by value so a poll that re-renders the bar keeps unsaved typing.
   const [login, setLogin] = useState(stored ?? '');
@@ -52,7 +52,7 @@ export const RepositoryAutoAssignControl: React.FC<RepositoryAutoAssignHandlers 
         <div className="ml-4 mt-1 mb-2 flex min-w-0 flex-col items-stretch gap-1 border-l-2 border-slate-200 pl-4">
           <label>Assignment timing
             <select value={repo.autoAssignAfterUltrafix ? 'passed' : 'immediate'} disabled={isReadOnly}
-              onChange={() => onToggleTiming(repo.id)}>
+              onChange={event => onUpdateTiming(repo.id, event.currentTarget.value === 'passed')}>
               <option value="immediate">On open or update</option>
               <option value="passed">After UltraFix passes</option>
             </select>
