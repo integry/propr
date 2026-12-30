@@ -150,7 +150,8 @@ export async function resolveReviewEvidenceHead(
         // even a late score of that older ancestor cannot hide a descendant
         // failure. Ignore scores of unrelated branches entirely.
         const scoredHeads = new Set(scores.map(row => row.head_sha));
-        const selected = [...proof.heads].find(candidate => scoredHeads.has(candidate)) ?? reviewed;
+        // Legacy unbound review inheritance still uses its latest scored anchor.
+        const selected = completedHeadSha ? [...proof.heads].find(candidate => scoredHeads.has(candidate)) ?? reviewed : reviewed;
         return { head: selected, match: 'inherited', anchor: reviewed };
     } catch {
         return { head, match: 'unavailable' };

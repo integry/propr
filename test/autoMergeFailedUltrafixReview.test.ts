@@ -250,6 +250,11 @@ test('a bound review inherits repeated verified updates only along its own compl
     await reviewed({ head: 'irrelevant-newer-head', score: 9 });
     await reviewed({ head: HEAD, score: 9 }); // A late review of the older anchor cannot overrule the more specific intermediate head.
     assert.deepEqual(await evaluate(), { eligibility: 'ineligible', reason: 'review_failed' }, 'the newest review of an intermediate verified head cannot be hidden by the older completion');
+    const stateKey = `ultrafix:state:${OWNER}:${REPO}:${PR}`;
+    const boundState = await redis.get(stateKey);
+    await redis.del(stateKey);
+    assert.deepEqual(await evaluate(), { eligibility: 'eligible', reason: 'pr_label' }, 'legacy unbound matching retains its newest recorded anchor');
+    await redis.set(stateKey, boundState!);
     await reviewed({ head: NEW_HEAD, score: 9 });
     assert.deepEqual(await evaluate(), { eligibility: 'eligible', reason: 'pr_label' }, 'a newer passing round on the verified intermediate head lifts that review failure');
     await reviewed({ head: third, score: 6, blockers: 1 });
