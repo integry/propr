@@ -67,7 +67,8 @@ export interface UltrafixContinuationParams {
     currentJobId?: string;
     /** Review comment IDs posted by the current job. Empty means the current review produced no usable output. */
     currentReviewCommentIds?: number[];
-    /** Number of review results the current job attempted to post. */
+    reviewedHead?: string;
+    /** Number of required reviewers, including assignments without a usable result. */
     currentReviewResultCount?: number;
     /** The completed step stopped on a reported blocker: the loop ends instead of recording the step. */
     blockedStep?: boolean;
@@ -192,6 +193,7 @@ interface CollectedReviewOutput {
     latestScore: number | null;
     reviewStatus: ReviewOutputStatus;
     isPartial: boolean;
+    unresolvedReviewComments?: number[];
     /** Category of every remaining blocker in the current result set. */
     findingCategories: ReviewFindingCategory[];
     /** Findings of this review raised a third time after a decline. */
@@ -216,6 +218,12 @@ async function collectReviewOutput(
             { ...retryConfigs.githubApi, correlationId },
             'get_authenticated_octokit_ultrafix_score',
         );
+        if (params.reviewedHead) {
+            const pr = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: pullRequestNumber });
+            if (pr.data.head.sha !== params.reviewedHead) {
+                return { latestScore: null, reviewStatus: 'invalid', isPartial: false, findingCategories: [] };
+            }
+        }
         const allComments = await fetchAllComments(octokit, owner, repo, pullRequestNumber);
         const pendingState = await getPendingReviewState(allComments, {
             repoOwner: owner, repoName: repo, pullRequestNumber, redisClient, correlatedLogger,
@@ -275,6 +283,7 @@ async function collectReviewOutput(
             reviewStatus: pendingState.reviewStatus,
             isPartial: pendingState.isPartial,
             findingCategories,
+            unresolvedReviewComments: pendingState.unprocessedComments.filter(comment => comment.actionableFindings.length > 0).map(comment => comment.id),
             ...(disputedFindings.length > 0 && { disputedFindings }),
             ...(stall && { stall }),
             ...(validationCandidates && { validationCandidates }),
@@ -447,6 +456,7 @@ export async function continueUltrafixLoop(
             reviewStatus,
             isPartial,
             decisionReason: decision.reason,
+            unresolvedReviewComments: review.unresolvedReviewComments,
             styleFindingsOnly: decision.styleFindingsOnly,
             disputedFindings: decision.disputedFindings,
             stalled: decision.stalled,

@@ -150,6 +150,7 @@ describe('Ultrafix continuation entry point', () => {
         mockQueueGetJobs.mock.resetCalls();
         mockGetIssueQueue.mock.resetCalls();
         mockOctokitRequest.mock.resetCalls();
+        mockOctokitRequest.mock.mockImplementation(defaultOctokitRequest);
         mockGetCurrentPRHead.mock.resetCalls();
         mockGetCheckRunsStatus.mock.resetCalls();
         mockAreAllChecksPassing.mock.resetCalls();
@@ -216,6 +217,25 @@ describe('Ultrafix continuation entry point', () => {
         assert.ok(mockGetIssueQueue.mock.callCount() >= 2, 'readiness and enqueue both resolve the lazy queue');
         assert.equal(mockQueueAdd.mock.calls[0].arguments[1].commandMode, 'fix');
         assert.equal(await loadDeferredContinuation(redis as never, 'acme', 'web', 42), null);
+    });
+
+    test('a review on a superseded head retries the panel without consuming its findings', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 42, goal: 8 }, false);
+        mockOctokitRequest.mock.mockImplementation(async () => ({
+            data: { labels: [{ name: 'ultrafix' }], head: { sha: 'new-head' } },
+        }));
+        mockGetCheckRunsStatus.mock.mockImplementationOnce(async () => ({
+            count: 1, allPassing: true, anyPending: false, anyFailed: false,
+        }));
+        const result = await continueUltrafixLoop({
+            owner: 'acme', repo: 'web', pullRequestNumber: 42, completedAction: 'review',
+            ultrafixMeta: { mode: 'ultrafix', goal: 8, reviewPanelSize: 2 },
+            redisClient: redis as never, correlatedLogger: logger as never, correlationId: 'stale-panel',
+            reviewedHead: 'old-head', currentReviewCommentIds: [101, 102], currentReviewResultCount: 2,
+        });
+        assert.equal(result.nextAction, 'review');
+        assert.equal(result.score, null);
     });
 
     test('a published final fix gets one verifying review, with the pinned model and no further fix', async () => {

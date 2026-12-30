@@ -102,7 +102,7 @@ export interface JobResult {
 
 async function handleUltrafixContinuation(
     action: UltrafixAction,
-    params: { job: Job<CommentJobData>; stateManager: WorkerStateManager; taskId: string; redisClient: Redis; repoOwner: string; repoName: string; pullRequestNumber: number; correlatedLogger: Logger; correlationId: string; currentReviewCommentIds: number[]; currentReviewResultCount: number; settlement: ReviewTaskSettlement; epicIncomplete?: { mergedCount: number; totalCount: number } }
+    params: { job: Job<CommentJobData>; stateManager: WorkerStateManager; taskId: string; redisClient: Redis; repoOwner: string; repoName: string; pullRequestNumber: number; correlatedLogger: Logger; correlationId: string; reviewedHead?: string; currentReviewCommentIds: number[]; currentReviewResultCount: number; settlement: ReviewTaskSettlement; epicIncomplete?: { mergedCount: number; totalCount: number } }
 ): Promise<void> {
     if (!params.job.data.ultrafixMeta) return;
     if (!ownsReviewTaskSettlement(await params.stateManager.getTaskState(params.taskId), params.settlement)) return;
@@ -112,7 +112,7 @@ async function handleUltrafixContinuation(
             owner: repoOwner, repo: repoName, pullRequestNumber, completedAction: action, userId: job.data.userId,
             ultrafixMeta: job.data.ultrafixMeta!, redisClient, correlatedLogger, correlationId,
             currentJobId: job.id,
-            currentReviewCommentIds: params.currentReviewCommentIds, currentReviewResultCount: params.currentReviewResultCount,
+            reviewedHead: params.reviewedHead, currentReviewCommentIds: params.currentReviewCommentIds, currentReviewResultCount: params.currentReviewResultCount,
             ...(params.epicIncomplete && { epicIncomplete: params.epicIncomplete }),
         });
         correlatedLogger.info({ pullRequestNumber, ...continuationResult }, `Ultrafix loop continuation after ${action}`);
@@ -208,8 +208,10 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         reason: 'Starting review processing', historyMetadata: { commandMode: 'review' },
     });
 
+    let requiredPanelSize = job.data.ultrafixMeta?.reviewPanelSize ?? 1;
     const assignments = await resolveReviewAssignments(job.data.requestedModels, llm, correlatedLogger, buildReviewPanelOptions({
         octokit: state.octokit, repoOwner, repoName, pullRequestNumber, headSha: prData!.data.head.sha,
+        onPanelSize: size => { requiredPanelSize = size; },
         ultrafixMeta: job.data.ultrafixMeta, correlationId, onInheritedModelError: error => rejectUnresolvedPRCommentModel(error, state.unprocessedComments),
     }));
     correlatedLogger.info({ pullRequestNumber, assignmentCount: assignments.length, models: assignments.map(a => a.model) }, 'Resolved review assignments');
@@ -420,8 +422,12 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const { result, settlement } = await publishOwnedReviewReceipt({ params, dotReviewRun, taskUrl, reviewResults, scoreContext });
     if (!settlement) return result;
     correlatedLogger.info({ pullRequestNumber, successCount: result.reviewsPosted, failCount: result.reviewsFailed, totalReviews: assignments.length }, 'Review processing finished');
-    const currentReviewCommentIds = reviewResults.flatMap(result => result.commentId === undefined ? [] : [result.commentId]);
-    await handleUltrafixContinuation('review', { job, stateManager, taskId, redisClient, repoOwner, repoName, pullRequestNumber, correlatedLogger, correlationId, currentReviewCommentIds, currentReviewResultCount: reviewResults.length,
+    const currentReviewCommentIds = assignments.flatMap(assignment => {
+        const result = reviewResults.find(({ assignment: actual }) =>
+            actual.agentAlias === assignment.agentAlias && actual.model === assignment.model);
+        return result?.analysisResult.success && result.commentId !== undefined ? [result.commentId] : [];
+    });
+    await handleUltrafixContinuation('review', { job, stateManager, taskId, redisClient, repoOwner, repoName, pullRequestNumber, correlatedLogger, correlationId, reviewedHead: prData!.data.head.sha, currentReviewCommentIds, currentReviewResultCount: Math.max(requiredPanelSize, assignments.length),
         settlement, epicIncomplete: partialEpicCounts(epicProgress) });
     return result;
 }
