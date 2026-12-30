@@ -24,10 +24,10 @@
 import { randomUUID } from 'node:crypto';
 import logger from '../utils/logger.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
-import { getCheckRunsStatusForRepo, getUltrafixStateRedis } from './checkRunHelpers.js';
+import { getCheckRunsStatusForRepo, getCurrentPRHead, getUltrafixStateRedis } from './checkRunHelpers.js';
 import { recordAutoMergeDecisionEvent } from '../services/autoMergeGate.js';
 import { deferForRetry, type UpToDateRedis } from './autoMergeUpToDateRetry.js';
-import { claimTurn, leaveTurn, keys, RELEASE_IF_OWNER_SCRIPT, ELIGIBLE_TTL_SECONDS, UPDATE_TURN_TTL_SECONDS } from './autoMergeUpdateTurn.js';
+import { claimTurn, leaveTurn, settleFailedUpdateTurn, keys, RELEASE_IF_OWNER_SCRIPT, ELIGIBLE_TTL_SECONDS, UPDATE_TURN_TTL_SECONDS } from './autoMergeUpdateTurn.js';
 export { autoMergeUpdateTurnKey, autoMergeRepositoryOwnershipKey, ELIGIBLE_TTL_SECONDS, UPDATE_TURN_TTL_SECONDS } from './autoMergeUpdateTurn.js';
 export type { UpToDateRedis } from './autoMergeUpToDateRetry.js';
 import { describeAutoMergeDecision, type AutoMergeDecision, type AutoMergeUpToDateReason } from '../workflow/autoMergePolicy.js';
@@ -47,6 +47,8 @@ export interface UpToDateDependencies {
     queueConflictResolution?: (input: { owner: string; repo: string; prNumber: number }) => Promise<{ queued: boolean; reason?: string }>;
     /** Whether blocking checks failed on a head; defaults to the repository-aware check summary. */
     checksFailed?: (owner: string, repo: string, ref: string) => Promise<boolean>;
+    /** Confirm the failing CI evidence is still on the current PR head before releasing its turn. */
+    confirmCurrentHead?: (target: Pick<UpToDateTarget, 'owner' | 'repo' | 'prNumber' | 'headSha'>) => Promise<boolean>;
     /** How often a live holder renews its merge ownership; defaults to a third of its TTL. */
     ownershipRenewIntervalMs?: number;
 }
@@ -130,10 +132,10 @@ function parseJson<T>(raw: string | null): T | null {
     }
 }
 
-async function readMarker(redis: UpToDateRedis, key: string, strict = false): Promise<BranchUpdateMarker | null> {
+async function readMarker(redis: UpToDateRedis, key: string, strict = false): Promise<{ marker: BranchUpdateMarker; raw: string } | null> {
     const raw = await redis.get(key);
     const marker = parseJson<BranchUpdateMarker>(raw);
-    if (marker && typeof marker.fromHead === 'string' && Number.isFinite(marker.requestedAt)) return marker;
+    if (raw !== null && marker && typeof marker.fromHead === 'string' && Number.isFinite(marker.requestedAt)) return { marker, raw };
     if (strict && raw !== null) throw new Error('Invalid branch update marker');
     return null;
 }
@@ -247,7 +249,7 @@ async function handleUpdateFailure(
 async function existingUpdateWait(target: UpToDateTarget, state: { now: number; redis: UpToDateRedis }, deps: UpToDateDependencies): Promise<boolean> {
     const { owner, repo, prNumber, headSha } = target;
     const { now, redis } = state;
-    const marker = await readMarker(redis, keys(owner, repo, prNumber).marker, target.updateBeforeCi);
+    const marker = (await readMarker(redis, keys(owner, repo, prNumber).marker, target.updateBeforeCi))?.marker;
     // Another evaluator may have just updated this branch between the CI
     // observation and acquisition of the repository lock. Do not restart CI
     // on that newly produced head, even if the base has moved in the meantime.
@@ -355,7 +357,7 @@ export async function ensureUpToDateBeforeMerge(
     await countUpdate(redis, k.updates, now);
     // Progress: the turn now lasts an hour from this update. A turn that already
     // expired (and may have been taken over) is not renewed.
-    if (await redis.get(k.turn) === String(prNumber)) await redis.expire(k.turn, UPDATE_TURN_TTL_SECONDS);
+    await redis.eval(RENEW_IF_OWNER_SCRIPT, 1, k.turn, String(prNumber), UPDATE_TURN_TTL_SECONDS);
     await redis.set(k.marker, JSON.stringify({ fromHead: headSha, baseSha, requestedAt: now } satisfies BranchUpdateMarker), 'EX', MARKER_TTL_SECONDS);
     await recordDecision(target, 'updated_branch', {
         action: 'branch_updated', baseSha, detail: `head was ${comparison.behindBy} commit(s) behind ${target.baseRef}`,
@@ -482,12 +484,13 @@ export async function noteCiWaitAfterBranchUpdate(
     try {
         const redis = defaultRedis(deps);
         const k = keys(target.owner, target.repo, target.prNumber);
-        const marker = await readMarker(redis, k.marker, true);
+        const snapshot = await readMarker(redis, k.marker, true);
         // No update, or the update has not produced a new head yet.
-        if (!marker || marker.fromHead === target.headSha) return false;
+        if (!snapshot || snapshot.marker.fromHead === target.headSha) return false;
+        const { marker, raw } = snapshot;
         if (await (deps.checksFailed ?? defaultChecksFailed)(target.owner, target.repo, target.headSha)) {
-            await leaveTurn(redis, { ...target, baseRef: '' });
-            await redis.del(k.marker);
+            const current = deps.confirmCurrentHead ?? (async pr => await getCurrentPRHead(pr.owner, pr.repo, pr.prNumber) === pr.headSha);
+            if (!await current(target) || !await settleFailedUpdateTurn(redis, target, raw)) return true;
             await recordDecision(target, 'waiting_for_ci_updated_head', {
                 action: 'waiting', baseSha: marker.baseSha, detail: 'blocking checks failed on the updated head',
             }, deps);

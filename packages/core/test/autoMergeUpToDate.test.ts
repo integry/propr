@@ -50,6 +50,14 @@ function fakeRedis(options: { expiring?: boolean } = {}) {
         async zrem(key: string, member: string) { return sets.get(key)?.delete(member) ? 1 : 0; },
         /** The token-checked renew/release and the deferred-settle scripts, by their commands. */
         async eval(script: string, _keys: number, key: string, ...args: Array<string | number>) {
+            if (_keys === 5 && script.includes('zrem')) {
+                const [merging, turn, eligible, seen, raw, pr] = args.map(String);
+                if (!live(key) || values.get(key) !== raw || live(merging)) return 0;
+                if (live(turn) && values.get(turn) === pr) { values.delete(turn); expiresAt.delete(turn); }
+                values.delete(key); expiresAt.delete(key); sets.get(eligible)?.delete(pr);
+                values.delete(seen); expiresAt.delete(seen);
+                return 1;
+            }
             if (script.includes('zscore')) {
                 const score = sets.get(key)?.get(String(args[0]));
                 return score !== undefined && score <= Number(args[1]) && sets.get(key)!.delete(String(args[0])) ? 1 : 0;
@@ -109,6 +117,7 @@ function deps(github: ReturnType<typeof fakeGitHub>, extra: Partial<Deps> = {}):
         },
         queueConflictResolution: async () => ({ queued: false, reason: 'auto_resolve_disabled' }),
         checksFailed: async () => false,
+        confirmCurrentHead: async () => true,
         ...extra,
     };
 }
@@ -520,4 +529,52 @@ test('an unreadable prior branch update marker cannot admit a redundant early up
     await assert.rejects(updateBranchBeforeCi(target(7), settings, deps(github)), /Invalid branch update marker/);
     assert.equal(github.updates.length, 0);
     assert.equal(await redis.get(autoMergeUpdateTurnKey('Org', 'Repo')), null);
+});
+
+
+test('a stale failed-CI observer cannot delete a newer marker or its renewed turn', async () => {
+    const github = fakeGitHub({ 7: { behindBy: 1 }, 9: { behindBy: 2 } });
+    const pr = target(7);
+    const turn = autoMergeUpdateTurnKey(pr.owner, pr.repo);
+    const marker = 'auto-merge:up-to-date:marker:org/repo#7';
+    await updateBranchBeforeCi(pr, settings, deps(github));
+    const oldMarker = await redis.get(marker);
+    let releaseFailure!: (failed: boolean) => void, observed!: () => void;
+    const observedOld = new Promise<void>(resolve => { observed = resolve; });
+    const heldFailure = new Promise<boolean>(resolve => { releaseFailure = resolve; });
+    const stale = noteCiWaitAfterBranchUpdate(target(7, 'head-7-updated'), deps(github, { checksFailed: () => { observed(); return heldFailure; } }));
+    await observedOld;
+    clock += 1000;
+    // The branch receives a newer update while the old CI lookup is held.
+    assert.equal(await mergeWhenUpToDate(target(7, 'head-7-newer'), settings, async () => {}, deps(github)), 'updated');
+    const newMarker = await redis.get(marker);
+    assert.notEqual(newMarker, oldMarker);
+    releaseFailure(true);
+    assert.equal(await stale, true);
+    assert.equal(await redis.get(marker), newMarker);
+    assert.equal(await redis.get(turn), '7');
+    assert.equal(decisions.some(d => d.detail === 'blocking checks failed on the updated head'), false, 'no stale failure journal');
+    assert.equal(await updateBranchBeforeCi(target(9), settings, deps(github)), 'waiting');
+});
+
+test('failed updated-head CI cannot release the turn while a newer comparison/update owns the repository lease', async () => {
+    const github = fakeGitHub({ 7: { behindBy: 1 } });
+    const pr = target(7), turn = autoMergeUpdateTurnKey(pr.owner, pr.repo), lease = autoMergeRepositoryOwnershipKey(pr.owner, pr.repo);
+    const marker = 'auto-merge:up-to-date:marker:org/repo#7';
+    await updateBranchBeforeCi(pr, settings, deps(github));
+    const oldMarker = await redis.get(marker);
+    redis.values.set(lease, '7:live-update');
+    const failed = deps(github, { checksFailed: async () => true });
+    assert.equal(await noteCiWaitAfterBranchUpdate(target(7, 'head-7-updated'), failed), true);
+    assert.equal(await redis.get(marker), oldMarker);
+    assert.equal(await redis.get(turn), '7');
+    redis.values.delete(lease);
+    // Failure is no longer on the current head: no cleanup, even with no owner.
+    assert.equal(await noteCiWaitAfterBranchUpdate(target(7, 'head-7-updated'), { ...failed, confirmCurrentHead: async () => false }), true);
+    assert.equal(await redis.get(marker), oldMarker);
+    assert.equal(await redis.get(turn), '7');
+    // Confirmed current failed head, unchanged marker and no serializer owner.
+    assert.equal(await noteCiWaitAfterBranchUpdate(target(7, 'head-7-updated'), failed), true);
+    assert.equal(await redis.get(marker), null);
+    assert.equal(await redis.get(turn), null);
 });

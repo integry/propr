@@ -49,13 +49,21 @@ await mock.module('ioredis', {
                 }),
                 zrem: mock.fn(async (key: string, member: string) => (redisSortedSets.get(key)?.delete(member) ? 1 : 0)),
                 // The up-to-date gate's token-checked renew/release scripts; TTLs are not simulated.
-                eval: mock.fn(async (script: string, _keys: number, key: string, token: string, settleBefore?: number) => {
+                eval: mock.fn(async (script: string, _keys: number, key: string, ...args: Array<string | number>) => {
+                    if (_keys === 5 && script.includes('zrem')) {
+                        const [merging, turn, eligible, seen, raw, pr] = args.map(String);
+                        if (redisValues.get(key) !== raw || redisValues.has(merging)) return 0;
+                        if (redisValues.get(turn) === pr) redisValues.delete(turn);
+                        redisValues.delete(key); redisSortedSets.get(eligible)?.delete(pr); redisValues.delete(seen);
+                        return 1;
+                    }
+                    const [token, settleBefore] = args;
                     // The retry set's settle: remove the member unless it was deferred again after `settleBefore`.
                     if (script.includes("'zscore'")) {
-                        const score = redisSortedSets.get(key)?.get(token);
-                        return score !== undefined && score <= Number(settleBefore) && redisSortedSets.get(key)!.delete(token) ? 1 : 0;
+                        const score = redisSortedSets.get(key)?.get(String(token));
+                        return score !== undefined && score <= Number(settleBefore) && redisSortedSets.get(key)!.delete(String(token)) ? 1 : 0;
                     }
-                    if (redisValues.get(key) !== token) return 0;
+                    if (redisValues.get(key) !== String(token)) return 0;
                     if (script.includes("'del'")) redisValues.delete(key);
                     return 1;
                 }),
