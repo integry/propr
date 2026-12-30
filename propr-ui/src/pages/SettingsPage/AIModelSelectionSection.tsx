@@ -224,7 +224,9 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
           )}
         </SettingsField>
 
-        <PlanReviewSettings settings={settings} planGenerationOptions={planGenerationOptions} onSettingChange={onSettingChange} />
+        <PlanReviewSettings settings={settings} planGenerationOptions={planGenerationOptions.filter(opt =>
+          !enabledModelAgents.some(agent => agent.type === 'dot' && opt.value.startsWith(agent.alias + ':'))
+          && !opt.value.split(':').slice(1).join(':').startsWith('dot-'))} onSettingChange={onSettingChange} />
 
         <SettingsField
           label="Summarization model"

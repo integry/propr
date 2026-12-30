@@ -8,6 +8,7 @@ import { expandSyntheticPoolCandidates, eligiblePanelCandidates } from '../synth
 import { refinePlan } from './refinement.js';
 import { combinePlanAuthors } from './planAuthorship.js';
 import { loadPrReviewModel, loadUltrafixReviewModels, loadSyntheticAgents, loadSettings } from '../../config/configManager.js';
+import { catalogModelList } from '../../config/modelCatalogView.js';
 import { getOpenRouterId, resolveModelAlias } from '../../config/modelAliases.js';
 import { resolveConfiguredModel } from '../../config/configuredModel.js';
 import { AgentRegistry } from '../../agents/AgentRegistry.js';
@@ -25,7 +26,7 @@ async function loadReviewerCandidates(settings: Awaited<ReturnType<typeof loadSe
   await registry.ensureInitialized();
   const expanded = await Promise.allSettled(pool.map(async label => {
     const members = expandSyntheticPoolCandidates(label, synthetic, registry);
-    if (members) return (await eligiblePanelCandidates(members)).map(member => member.label);
+    if (members) return (await eligiblePanelCandidates(members.filter(member => reviewerModelIdentity(member.label)))).map(member => member.label);
     const model = await resolveConfiguredModel(label.trim().replace('~', ':'));
     return registry.getAgentByAlias(parseRoutingModel(model).requestedAgentAlias)?.config.enabled ? [model] : [];
   }));
@@ -51,9 +52,22 @@ function parsePeerReview(raw: string) {
 
 /** Across different physical CLIs, the same catalog OpenRouter identity is
  * still the same model: e.g. native Claude and Pi's Anthropic route. */
-function reviewerModelIdentity(label: string): string {
-  const resolved = resolveModelAlias(parseRoutingModel(label).requestedModel ?? label);
-  return getOpenRouterId(resolved).trim().toLowerCase();
+function reviewerModelIdentity(label: string): string | undefined {
+  const { requestedAgentAlias, requestedModel } = parseRoutingModel(label);
+  if (!requestedModel?.trim() || requestedAgentAlias === 'dot'
+    || AgentRegistry.getInstance().getAgentByAlias(requestedAgentAlias)?.config.type === 'dot') return undefined;
+  const resolved = resolveModelAlias(requestedModel);
+  // Dot's advertised model is a routing label, not evidence of the worker's
+  // actual model. Likewise a raw unknown identifier is not evidence that
+  // two models differ. getOpenRouterId falls back to the raw ID for pricing.
+  if (resolved.toLowerCase().startsWith('dot-')) return undefined;
+  const identity = getOpenRouterId(resolved).trim().toLowerCase();
+  return identity && catalogModelList().some(model => model.openRouterId.trim().toLowerCase() === identity)
+    ? identity : undefined;
+}
+
+function knownAuthors(authors: readonly string[] | undefined): authors is readonly string[] {
+  return !!authors?.length && authors.every(author => reviewerModelIdentity(author) !== undefined);
 }
 
 function selectReviewerModels(candidates: string[], authors: readonly string[], size: number) {
@@ -92,14 +106,17 @@ async function reviewOneModel({ input, model, cycle, plan, authorModels, depende
     const context = input.context.slice(0, Math.max(0, limit - instructions.length - material.length - 32));
     const prompt = [instructions, material, 'Repository context:', context].join('\n');
     await input.assertCurrent?.();
+    const requested = reviewerModelIdentity(model);
+    if (!requested || !knownAuthors(authorModels) || authorModels.some(author => reviewerModelIdentity(author) === requested)) {
+      return { model, error: 'Reviewer physical identity was unavailable, changed or overlapped an author', findings: [] };
+    }
     let physicalModels: readonly string[] | undefined;
     const raw = await dependencies.analyze({ prompt, model, correlationId: input.correlationId ?? draftId,
       taskId: draftId, worktreePath: '', githubToken: '', executionType: 'plan-generation', requireAgent: true,
       onPhysicalModels: actual => { physicalModels = actual; },
       metadata: { peerReview: true, cycle }, issueRef: { number: 0, repoOwner, repoName } });
-    const requested = reviewerModelIdentity(model);
-    const authorIdentities = new Set(authorModels!.map(reviewerModelIdentity));
-    if (!physicalModels?.length || physicalModels.some(actual => {
+    const authorIdentities = new Set(authorModels.map(reviewerModelIdentity));
+    if (!knownAuthors(authorModels) || reviewerModelIdentity(model) !== requested || !physicalModels?.length || physicalModels.some(actual => {
       const id = reviewerModelIdentity(actual);
       return !id || id !== requested || authorIdentities.has(id);
     })) {
@@ -124,11 +141,11 @@ export async function reviewPlanPanel(input: PanelInput, dependencies = defaultD
   const cycles: Record<string, unknown>[] = [];
   const { settings } = input;
   try {
-    if (!authorModels?.length) return { plan, authorModels, cycles: [{ skipped: 'Plan authorship unavailable' }] };
+    if (!knownAuthors(authorModels)) return { plan, authorModels, cycles: [{ skipped: 'Plan authorship unavailable: physical model identity is unverified' }] };
     const maxCycles = panelCycleLimit(input);
     for (let cycle = 0; cycle < maxCycles; cycle++) {
       await input.assertCurrent?.();
-      if (!authorModels?.length) { cycles.push({ skipped: 'Refined plan authorship unavailable' }); break; }
+      if (!knownAuthors(authorModels)) { cycles.push({ skipped: 'Refined plan authorship unavailable: physical model identity is unverified' }); break; }
       // An earlier cycle or refinement may have consumed the members' headroom.
       // Re-read eligible candidates before each cycle, not once for the whole panel.
       const candidates = await dependencies.loadCandidates(settings);
@@ -168,7 +185,7 @@ async function validatePeerRefinement({ input, refined, plan, authorModels, reco
   const validated = validateImportedPlan(revised);
   if (JSON.stringify(validated) === JSON.stringify(plan)) return null;
   const nextAuthors = combinePlanAuthors(authorModels, refined.authorModels);
-  if (!nextAuthors) { record.error = 'Refinement authorship unavailable; kept prior plan'; return null; }
+  if (!knownAuthors(nextAuthors)) { record.error = 'Refinement authorship unavailable; kept prior plan'; return null; }
   return { validated, nextAuthors };
 }
 

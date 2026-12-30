@@ -101,6 +101,7 @@ const generator: import('../src/services/taskPlanning/planDeferredGeneration.js'
 };
 
 beforeEach(async () => {
+    await database('mcp_records').whereIn('kind', ['planner_operation', 'planner_stop']).delete();
     for (const table of ['repository_events', 'task_draft_dependencies', 'plan_issues', 'task_drafts']) {
         await database(table).delete();
     }
@@ -501,12 +502,25 @@ test('a stop after generatePlan committed and before the generated step was reco
         await save({ onPrerequisitesLanded: setting, ...(setting === 'generate_and_start' ? { executionSettings: SETTINGS } : {}), requestedBy: MCP_REQUESTER });
         deferred.uninstallDeferredPlanGeneration();
         await recordPlanLanding({ draftId: A, baseBranch: null, epicPrNumber: null, mergeSha: null }, { database, log });
-        // The state generatePlan's completion commit leaves (Review, this run's trace and items) with the marker still at `generating`.
+        // Recreate the actual claim + terminal generation transaction, then
+        // simulate a crash before any post-commit event or outer finally.
+        const { claimPlannerOperation, hasOutstandingPlannerOperation } = await import('../src/services/taskPlanning/plannerOperationFence.js');
+        const { persistGenerationCompletion } = await import('../src/services/taskPlanningService.js');
+        const runId = `run-stopped-${setting}`;
         const config = JSON.parse((await plan()).context_config);
-        await database('task_drafts').where({ draft_id: B }).update({
-            status: 'review', plan_json: JSON.stringify(ITEMS), generation_trace: JSON.stringify({ runId: 'run-stopped', steps: [] }),
-            context_config: JSON.stringify({ ...config, deferredGeneration: { runId: 'run-stopped', step: 'generating', startedAt: new Date().toISOString() } }),
-        });
+        const trace = JSON.stringify({ runId, steps: [] });
+        const context = JSON.stringify({ ...config, deferredGeneration: { runId, step: 'generating', startedAt: new Date().toISOString() } });
+        assert.equal(await database.transaction(trx => claimPlannerOperation(trx, { draftId: B, runId, operation: 'generation' }, async () =>
+            Number(await trx('task_drafts').where({ draft_id: B, status: 'draft' }).update({
+                status: 'generating', generation_trace: trace, context_config: context,
+            })) === 1)), true);
+        assert.equal(await hasOutstandingPlannerOperation(database, B), true);
+        assert.equal(await persistGenerationCompletion({ database, draftId: B, runId, expectedTrace: trace,
+            updates: { status: 'review', plan_json: JSON.stringify(ITEMS), context_config: context } }), true);
+        assert.equal(await hasOutstandingPlannerOperation(database, B), false, 'terminal CAS committed the exact stop receipt');
+        const receipt = await database('mcp_records').where({ kind: 'planner_stop', id: runId }).first('value');
+        assert.equal(JSON.parse(receipt.value).draftId, B);
+
         const outcomes = await deferred.advanceReadyDeferredPlans({ database, log });
         assert.equal(outcomes[B], setting === 'generate' ? 'generated' : 'started', setting);
         assert.equal(generations.length, 0, 'not generated again');

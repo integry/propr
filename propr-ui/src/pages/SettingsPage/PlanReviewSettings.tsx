@@ -14,12 +14,12 @@ export function PlanReviewSettings({ settings, planGenerationOptions, onSettingC
       label="Enable plan peer review" checked={settings.planner_peer_review_enabled} onChange={onSettingChange}
       helperText="Review generated plans before they enter manual review or start deferred execution." />
     <SettingsField label="Plan reviewer models" htmlFor="planner_peer_review_models"
-      helperText="Leave empty to use the Ultrafix reviewer pool or configured review model.">
+      helperText="Leave empty to use the Ultrafix reviewer pool or configured review model. Only distinct, identifiable physical models qualify; Dot and unverified routes are skipped.">
       <select multiple id="planner_peer_review_models" name="planner_peer_review_models" className={SETTINGS_CONTROL}
         value={settings.planner_peer_review_models} onChange={onSettingChange}>
         {planGenerationOptions.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
         {settings.planner_peer_review_models.filter(value => !planGenerationOptions.some(opt => opt.value === value))
-          .map(value => <option key={value} value={value}>{getModelDisplayName(value.split(':').slice(1).join(':') || value)}</option>)}
+          .map(value => <option key={value} value={value}>{getModelDisplayName(value.split(':').slice(1).join(':') || value)} (unavailable or unverified)</option>)}
       </select>
     </SettingsField>
     <SettingsField label="Reviewers per plan" htmlFor="planner_peer_review_panel_size">

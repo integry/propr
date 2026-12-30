@@ -22,6 +22,7 @@ import { loadSettings } from '../config/configManager.js';
 import { resolveConfiguredModel } from '../config/configuredModel.js';
 import { buildPlanImportSource } from './taskPlanning/planImport.js';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
+import { recordCompletedGenerationStop } from './taskPlanning/plannerOperationFence.js';
 import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
 import { withCurrentDeferredConfig } from './taskPlanning/planDeferredGenerationSetting.js';
 
@@ -72,7 +73,12 @@ export async function persistGenerationCompletion(options: GenerationCompletionO
     status: 'generating',
     generation_trace: expectedTrace,
   }).update({ ...values, plan_cause: options.initialPlan && values.status === 'review' ? 'refinement' : 'generation' })) === 1;
-  if (typeof updates.context_config !== 'string') return complete(database, updates);
+  const finish = async (trx: Knex, values: Record<string, unknown>) => {
+    const committed = await complete(trx, values);
+    if (committed && values.status === 'review') await recordCompletedGenerationStop(trx, draftId, runId);
+    return committed;
+  };
+  if (typeof updates.context_config !== 'string') return database.transaction(trx => finish(trx, updates));
   // The context was read when the generation began: a deferred-generation setting saved meanwhile
   // (turning the automation off) and the chain's marker are kept as they are now, not restored from it.
   return database.transaction(async trx => {
@@ -82,13 +88,13 @@ export async function persistGenerationCompletion(options: GenerationCompletionO
     try {
       next = JSON.parse(updates.context_config as string) as Record<string, unknown>;
     } catch {
-      return complete(trx, updates);
+      return finish(trx, updates);
     }
     if (options.initialPlan) {
       const claimed = await complete(trx, { plan_json: JSON.stringify(options.initialPlan) });
       if (!claimed) return false;
     }
-    return complete(trx, { ...updates, context_config: JSON.stringify(withCurrentDeferredConfig(next, row.context_config)) });
+    return finish(trx, { ...updates, context_config: JSON.stringify(withCurrentDeferredConfig(next, row.context_config)) });
   });
 }
 

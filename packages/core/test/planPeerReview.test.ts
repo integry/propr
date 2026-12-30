@@ -7,7 +7,7 @@ after(closeConnection);
 
 const input = {
   draftId: 'peer-review-test', repository: 'acme/repo', worktreePath: '', githubToken: '',
-  generationModel: 'author:model', authorModels: ['author:model'], brief: 'Document the change', context: 'docs/',
+  generationModel: 'author:claude-opus-5-6', authorModels: ['author:claude-opus-5-6'], brief: 'Document the change', context: 'docs/',
   plan: [{ id: 'docs', title: 'Docs', body: 'Write docs', implementation: 'Edit docs' }],
   settings: { planner_peer_review_max_cycles: 2 },
 };
@@ -16,7 +16,7 @@ test('distinct reviewers start concurrently, attribute spend to the draft and bo
   const calls: string[] = [];
   let refining = 0;
   const result = await reviewPlanPanel(input, {
-    loadCandidates: async () => ['author:model', 'other:model', 'one:first', 'another:first', 'one:first', 'two:second'],
+    loadCandidates: async () => ['author:claude-opus-5-6', 'other:claude-opus-5-6', 'one:claude-sonnet-5-6', 'another:claude-sonnet-5-6', 'one:claude-sonnet-5-6', 'two:gpt-6.3-astra'],
     analyze: async call => {
       calls.push(call.model);
       call.onPhysicalModels?.([call.model]);
@@ -24,7 +24,7 @@ test('distinct reviewers start concurrently, attribute spend to the draft and bo
       assert.equal(calls.length % 2, 0);
       assert.equal(call.taskId, input.draftId);
       assert.equal(call.executionType, 'plan-generation');
-      if (call.model === 'two:second') throw new Error('unavailable');
+      if (call.model === 'two:gpt-6.3-astra') throw new Error('unavailable');
       return JSON.stringify({ score: 48, verdict: 'revise', findings: [
         { severity: 'major', target: 'docs', flaw: 'Missing install instructions', fix: 'Add setup steps' },
       ] });
@@ -36,7 +36,7 @@ test('distinct reviewers start concurrently, attribute spend to the draft and bo
       return { plan: [{ ...options.currentPlan[0], title: 'Revised ' + refining }], action: 'modified', summary: 'Added setup steps', model: input.generationModel, authorModels: input.authorModels };
     },
   });
-  assert.deepEqual(calls, ['one:first', 'two:second', 'one:first', 'two:second']);
+  assert.deepEqual(calls, ['one:claude-sonnet-5-6', 'two:gpt-6.3-astra', 'one:claude-sonnet-5-6', 'two:gpt-6.3-astra']);
   assert.equal(refining, 2);
   assert.equal(result.plan[0].title, 'Revised 2');
   assert.equal(result.cycles.length, 2);
@@ -44,14 +44,14 @@ test('distinct reviewers start concurrently, attribute spend to the draft and bo
 });
 
 test('unavailable or author-only panels preserve the valid plan', async () => {
-  for (const candidates of [[], [input.generationModel], ['one:first']]) {
+  for (const candidates of [[], [input.generationModel], ['one:claude-sonnet-5-6']]) {
     let calls = 0;
     const result = await reviewPlanPanel(input, {
       loadCandidates: async () => candidates,
       analyze: async call => { calls++; call.onPhysicalModels?.([call.model]); return 'malformed'; },
       refine: async () => assert.fail('no actionable findings'),
     });
-    assert.equal(calls, candidates.includes('one:first') ? 1 : 0);
+    assert.equal(calls, candidates.includes('one:claude-sonnet-5-6') ? 1 : 0);
     assert.equal(result.plan, input.plan);
     assert.equal(result.cycles.length, 1);
   }
@@ -61,10 +61,10 @@ test('the actual fallback and repair authors are excluded, then the new refiner 
   const calls: string[] = [];
   let round = 0;
   const result = await reviewPlanPanel({
-    ...input, generationModel: 'virtual:preferred', authorModels: ['fallback:real-author', 'repair:repair-model'],
+    ...input, generationModel: 'virtual:preferred', authorModels: ['fallback:gpt-6.3-astra', 'repair:claude-haiku-5-5'],
     overrides: { panelSize: 1, maxCycles: 2 },
   }, {
-    loadCandidates: async () => ['other:real-author', 'repair:repair-model', 'peer:first', 'peer:second'],
+    loadCandidates: async () => ['other:gpt-6.3-astra', 'repair:claude-haiku-5-5', 'peer:claude-opus-5-6', 'peer:claude-sonnet-5-6'],
     analyze: async options => {
       calls.push(options.model);
       options.onPhysicalModels?.([options.model]);
@@ -74,11 +74,11 @@ test('the actual fallback and repair authors are excluded, then the new refiner 
     },
     refine: async options => ({
       plan: [{ ...options.currentPlan[0], title: 'Revised ' + ++round }], action: 'modified',
-      summary: 'Test', model: 'peer:first', authorModels: ['peer:first'],
+      summary: 'Test', model: 'peer:claude-opus-5-6', authorModels: ['peer:claude-opus-5-6'],
     }),
   });
-  assert.deepEqual(calls, ['peer:first', 'peer:second']);
-  assert.deepEqual(result.authorModels, ['fallback:real-author', 'repair:repair-model', 'peer:first']);
+  assert.deepEqual(calls, ['peer:claude-opus-5-6', 'peer:claude-sonnet-5-6']);
+  assert.deepEqual(result.authorModels, ['fallback:gpt-6.3-astra', 'repair:claude-haiku-5-5', 'peer:claude-opus-5-6']);
 });
 
 test('missing physical author evidence is not replaced by a configured route', async () => {
@@ -96,7 +96,7 @@ test('withdrawal between review and refinement prevents further model work', asy
   const result = await reviewPlanPanel({ ...input, assertCurrent: async () => {
     if (!active) throw new Error('cancelled');
   } }, {
-    loadCandidates: async () => ['one:first'],
+    loadCandidates: async () => ['one:claude-sonnet-5-6'],
     analyze: async call => {
       call.onPhysicalModels?.([call.model]);
       active = false;
@@ -117,7 +117,7 @@ test('native Claude/Codex and cross-CLI Pi routes of the same catalog model are 
   }, {
     loadCandidates: async () => [
       'pi:pi-anthropic/claude-opus-5-6', 'pi:pi-openai-codex/gpt-6.3-astra',
-      'claude:claude-opus-5-6', 'codex:gpt-6.3-astra', 'other:independent',
+      'claude:claude-opus-5-6', 'codex:gpt-6.3-astra', 'other:claude-sonnet-5-6',
     ],
     analyze: async call => {
       calls.push(call.model); call.onPhysicalModels?.([call.model]);
@@ -125,16 +125,16 @@ test('native Claude/Codex and cross-CLI Pi routes of the same catalog model are 
     },
     refine: async () => assert.fail('no findings'),
   });
-  assert.deepEqual(calls, ['other:independent']);
-  assert.match(JSON.stringify(result.cycles), /independent/);
+  assert.deepEqual(calls, ['other:claude-sonnet-5-6']);
+  assert.match(JSON.stringify(result.cycles), /claude-sonnet-5-6/);
 });
 
 test('actual reviewer identity must be observed and agree with the independent requested physical model', async () => {
-  for (const actual of [undefined, 'pi:pi-anthropic/claude-opus-5-6', 'other:rerouted-model']) {
+  for (const actual of [undefined, 'pi:pi-anthropic/claude-opus-5-6', 'other:rerouted-model', 'other:gpt-6.3-astra', 'dot:dot-gpt-6.3-astra']) {
     const result = await reviewPlanPanel({
       ...input, authorModels: ['claude:claude-opus-5-6'], overrides: { panelSize: 1, maxCycles: 1 },
     }, {
-      loadCandidates: async () => ['other:independent'],
+      loadCandidates: async () => ['other:claude-sonnet-5-6'],
       analyze: async call => {
         if (actual) call.onPhysicalModels?.([actual]);
         return JSON.stringify({ score: 10, verdict: 'revise', findings: [
@@ -146,4 +146,31 @@ test('actual reviewer identity must be observed and agree with the independent r
     assert.equal(result.plan, input.plan);
     assert.match(JSON.stringify(result.cycles), /Reviewer physical identity/);
   }
+});
+
+test('opaque or unknown author provenance skips the whole panel before candidate lookup', async () => {
+  for (const author of ['dot:dot-gpt-6.3-astra', 'custom-alias:dot-gpt-6.3-astra', 'unrecognized:unknown', 'unqualified']) {
+    const result = await reviewPlanPanel({ ...input, authorModels: [...input.authorModels, author] }, {
+      loadCandidates: async () => assert.fail('unknown author must not start a panel'),
+      analyze: async () => assert.fail('unexpected spend'),
+      refine: async () => assert.fail('unexpected spend'),
+    });
+    assert.equal(result.plan, input.plan);
+    assert.match(JSON.stringify(result.cycles), /authorship unavailable/);
+  }
+});
+
+test('unverified reviewer candidates do not consume model calls or panel slots', async () => {
+  const calls: string[] = [];
+  const result = await reviewPlanPanel({ ...input, overrides: { panelSize: 1, maxCycles: 1 } }, {
+    loadCandidates: async () => ['some-dot:dot-gpt-6.3-astra', 'custom:unknown-model', 'one:claude-sonnet-5-6'],
+    analyze: async call => {
+      calls.push(call.model);
+      call.onPhysicalModels?.([call.model]);
+      return JSON.stringify({ score: 100, verdict: 'approve', findings: [] });
+    },
+    refine: async () => assert.fail('unexpected refinement'),
+  });
+  assert.deepEqual(calls, ['one:claude-sonnet-5-6']);
+  assert.match(JSON.stringify(result.cycles), /approve/);
 });

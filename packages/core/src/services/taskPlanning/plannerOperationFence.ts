@@ -90,3 +90,21 @@ export async function recordPlannerStop(database: Knex, draftId: string, runId: 
     console.error('[planner] Could not persist execution stop', { draftId, runId, error });
   }
 }
+
+/** A successful terminal generation CAS is proof that every model call has
+ * returned. Persist that proof in the same transaction, before the final
+ * event/outer finally can be interrupted. Legacy runs without a marker keep
+ * their existing receipt path; no status-only or expiry-based release. */
+export async function recordCompletedGenerationStop(transaction: Knex, draftId: string, runId: string): Promise<void> {
+  const marker = await transaction('mcp_records').where({ kind: ACTIVE, id: draftId }).first('value');
+  if (!marker || marker.value === 'null') return;
+  const active = object(marker.value);
+  if (active?.draftId !== draftId || active.runId !== runId || active.operation !== 'generation') {
+    throw new Error('Generation completion does not own the active planner operation');
+  }
+  await transaction('mcp_records').insert({ kind: STOP, id: runId,
+    value: JSON.stringify({ draftId, runId, stoppedAt: Date.now() }) }).onConflict(['kind', 'id']).ignore();
+  // Neither a conflicting receipt nor a failed insert may release this
+  // operation. Throwing rolls the terminal draft update back with the receipt.
+  if (!await stopped(transaction, draftId, runId)) throw new Error('Generation completion stop receipt could not be verified');
+}

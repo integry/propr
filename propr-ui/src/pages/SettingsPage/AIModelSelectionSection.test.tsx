@@ -151,6 +151,10 @@ describe('AIModelSelectionSection', () => {
           alias: 'balanced',
           enabled: true,
           supportedModels: ['virtual-code']
+        }, {
+          alias: 'remote-worker', type: 'dot', kind: 'direct', enabled: true, supportedModels: ['dot-gpt-6.3-astra']
+        }, {
+          alias: 'native', type: 'codex', kind: 'direct', enabled: true, supportedModels: ['gpt-6.3-astra']
         }]}
         onSettingChange={event => {
           submittedSettings.push({ name: event.target.name, value: event.target.value });
@@ -172,6 +176,12 @@ describe('AIModelSelectionSection', () => {
         .toHaveValue('balanced:virtual-code');
     }
 
+    const review = screen.getByLabelText('Plan reviewer models');
+    expect(within(review).queryByRole('option', { name: /remote-worker/ })).not.toBeInTheDocument();
+    expect(within(review).getByRole('option', { name: /native/ })).toHaveValue('native:gpt-6.3-astra');
+    expect(within(screen.getByLabelText('Plan generation model')).getByRole('option', { name: /remote-worker/ }))
+      .toHaveValue('remote-worker:dot-gpt-6.3-astra');
+    expect(screen.getByText(/Dot and unverified routes are skipped/)).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Plan generation model'), {
       target: { value: 'balanced:virtual-code' },
     });
