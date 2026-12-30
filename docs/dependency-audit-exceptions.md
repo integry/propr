@@ -24,6 +24,12 @@ lockfile and this matching behaviour. Repomix 1.20.0 now declares `minimatch ^11
 therefore been removed and the lockfile resolves 11.0.31. The remaining
 `@electron/asar@4` override stays until its upstream declares minimatch 11.
 
+GHSA-p9q2-3w37-w9wr (moderate, `minimatch >=11.0.0 <11.0.25`, superlinear
+compile-time CPU in `mergeRows`) was remediated 2026-12-30 by moving the
+`@electron/asar@4` override from 11.0.10 to 11.0.31, the version Repomix
+already resolves. `test/minimatchAdvisory.test.mjs` now requires 11.0.25 or
+later on these paths.
+
 The audits stay fail-closed, and the wrapper's thresholds are unchanged. The
 following dev-only paths still use vulnerable minimatch. The runtime audit omits
 them and they are below the packaging audit's `high` threshold:
