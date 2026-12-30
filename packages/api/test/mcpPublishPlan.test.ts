@@ -526,6 +526,7 @@ test('a resume takes over a lapsed claim left by a restarted runtime and adopts 
     { claimedAt, renewedAt: new Date(Date.now() - takeoverAfterMs + 30_000).toISOString() });
   await db('task_drafts').where({ draft_id: id }).update({ status: 'executing', context_config: JSON.stringify(renewing) });
   await db('plan_issues').insert({ draft_id: id, repository, issue_number: 71 });
+  const seedReceipt = await db('plan_issues').where({ draft_id: id, issue_number: 71 }).first('plan_item_id', 'depends_on_issues');
   // The container died mid-POST, so its receipt never stored a result.
   await recordAttempt(db, { id: 'restart-attempt', state: 'unknown', lifecycle: 'unknown', claimedAt });
   assert.equal(publicationOwnerStopped(renewing.publication.owner), false, 'the old PID namespace cannot be inspected');
@@ -560,6 +561,9 @@ test('a resume takes over a lapsed claim left by a restarted runtime and adopts 
   ].entries()) {
     postCount = 0;
     await db('plan_issues').where({ draft_id: id }).whereNot({ issue_number: 71 }).delete();
+    // These are two independent legacy restart scenarios: restore the original receipt as well
+    // as the original no-ID plan, rather than pairing it with the first scenario's generated ID.
+    await db('plan_issues').where({ draft_id: id, issue_number: 71 }).update(seedReceipt);
     await db('task_drafts').where({ draft_id: id }).update({ status: 'executing', plan_json: JSON.stringify(tasks),
       context_config: JSON.stringify(restartedRuntimeClaim('restart-original', 'restart-attempt', times)) });
     const lapsed = await db('task_drafts').where({ draft_id: id }).first();
