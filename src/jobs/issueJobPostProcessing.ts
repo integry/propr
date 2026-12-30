@@ -13,7 +13,7 @@ import { getAuthenticatedOctokit, linkPRToPlanIssue } from '@propr/core';
 import { safeUpdateLabels } from '@propr/core';
 import { generateCompletionComment } from '@propr/core';
 import { redactSecrets } from '@propr/core';
-import { agentFailureLine, isUnfinishedRun, UNFINISHED_RUN_HEADLINE } from '@propr/shared';
+import { withGithubTaskBadge, agentFailureLine, isUnfinishedRun, UNFINISHED_RUN_HEADLINE } from '@propr/shared';
 import { validatePRCreation } from '@propr/core';
 import type { RepoValidationResult, PRValidationResult } from '@propr/core';
 import type { IssueJobData, IssuePublicationCheckpoint } from '@propr/core';
@@ -84,13 +84,13 @@ async function handleUnpublishableAgentFailure(options: {
         number: issueRef.number,
         repoOwner: issueRef.repoOwner,
         repoName: issueRef.repoName,
-    }, { publishedAs: 'issue_comment', ...(taskId ? { taskUrl: taskPageUrl(taskId) } : {}) });
+    }, { publishedAs: 'issue_comment' });
     const replacementSection = options.retainReservedWorktree ? '' : await prepareProviderReplacement({ taskId, error: claudeResult.error ?? errorMessage, fromAgentExecution: true, terminationReason: resolveAgentTerminationReason(claudeResult) ?? null, correlatedLogger });
     await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
         owner: issueRef.repoOwner,
         repo: issueRef.repoName,
         issue_number: issueRef.number,
-        body: `❌ **AI processing failed before producing publishable work.**\n\n${formatFailureCause(errorMessage)}${formatErrorBlock('System Error', errorMessage)}${completionComment}${replacementSection}`,
+        body: withGithubTaskBadge(`❌ **AI processing failed before producing publishable work.**\n\n${formatFailureCause(errorMessage)}${formatErrorBlock('System Error', errorMessage)}${completionComment}${replacementSection}`, taskPageUrl(taskId)),
     });
 
     return { success: false, pr: null, updatedLabels: [], error: errorMessage };

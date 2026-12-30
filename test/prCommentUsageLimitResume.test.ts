@@ -408,7 +408,8 @@ describe('request receipts in filterUnprocessedComments', () => {
 
     test('the production starting receipt alone leaves the request unprocessed', () => {
         assert.ok(startingBody.includes(`${REQUEST_ID}✓`) && startingBody.includes(startedMarker));
-        assert.match(startingBody, /\[View Task Progress\]\(https:\/\/propr\.example\/tasks\/t1\)/);
+        assert.match(startingBody.split('\n')[0], /href="https:\/\/propr\.example\/tasks\/t1"/);
+        assert.equal(startingBody.split('https://propr.example/tasks/t1').length - 1, 1);
         assert.match(startingBody, /alt="View task"/);
         assert.ok(startingBody.indexOf('<picture>') < startingBody.indexOf(startedMarker));
         assert.deepEqual(remaining([bot(startingBody)]), [REQUEST_ID]);

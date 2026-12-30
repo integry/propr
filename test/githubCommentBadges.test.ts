@@ -15,10 +15,10 @@ test('review and task badges have static assets, accessible names, dark mode and
         [review, 'View in ProPR', 'view-in-propr', '136'],
         [task, 'View task', 'view-task', '108'],
     ] as const) {
-        assert.match(navigation.badge, /^<p align="right"><a href="https?:\/\//);
+        assert.match(navigation.badge, /^<a href="https?:\/\//);
         assert.ok(navigation.badge.includes(`media="(prefers-color-scheme: dark)" srcset="${assetRoot}${name}-dark.svg"`));
-        assert.ok(navigation.badge.includes(`src="${assetRoot}${name}-light.svg" alt="${label}" width="${width}" height="30"`));
-        assert.ok(navigation.badge.endsWith('</picture></a></p>'));
+        assert.ok(navigation.badge.includes(`<img align="right" src="${assetRoot}${name}-light.svg" alt="${label}" width="${width}" height="30"`));
+        assert.ok(navigation.badge.endsWith('</picture></a>'));
         assert.equal((navigation.badge.match(/<a /g) ?? []).length, 1);
         assert.doesNotMatch(navigation.badge, /<(?:script|form|button)\b|\bon\w+\s*=|\bstyle=/i);
         for (const theme of ['light', 'dark']) {
@@ -45,5 +45,5 @@ test('dangerous URL characters are escaped and Markdown parentheses cannot break
     assert.equal(navigation.text, '[View task](https://propr.example/tasks/a%28b%29?view=%22%3E&amp;x=1)');
     assert.match(navigation.badge, /href="https:\/\/propr\.example\/tasks\/a\(b\)\?view=%22%3E&amp;x=1"/);
     assert.equal((navigation.badge.match(/href=/g) ?? []).length, 1);
-    assert.equal(githubTaskNavigationBlock('https://propr.example/tasks/a(b)?view=%22%3E&x=1', 'View task'), `${navigation.text}\n\n${navigation.badge}`);
+    assert.equal(githubTaskNavigationBlock('https://propr.example/tasks/a(b)?view=%22%3E&x=1', 'View task'), navigation.badge);
 });
