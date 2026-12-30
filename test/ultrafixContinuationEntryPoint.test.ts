@@ -236,7 +236,15 @@ describe('Ultrafix continuation entry point', () => {
         assert.deepEqual((mockQueueAdd.mock.calls.at(-1)?.arguments as unknown as [string, { requestedModels: string[] }])[1].requestedModels, ['pinned-reviewer']);
         assert.equal((await loadState(redis as never, 'acme', 'web', 86))?.terminalReviewCommit, 'published-sha');
 
-        const afterReview = await continueUltrafixLoop({ ...params, completedAction: 'review', currentReviewCommentIds: [862], currentReviewResultCount: 1 });
+        mockOctokitRequest.mock.mockImplementation(async () => ({
+            data: { labels: [{ name: 'ultrafix' }], head: { sha: 'published-sha' } },
+        }));
+        assignPassedPullRequest.mock.resetCalls();
+        const afterReview = await continueUltrafixLoop({
+            ...params, completedAction: 'review', reviewedHead: 'published-sha', reviewTaskId: 'final-review',
+            currentReviewCommentIds: [862], currentReviewResultCount: 1,
+        });
+        assert.equal(assignPassedPullRequest.mock.callCount(), 0);
         assert.equal(afterReview.outcome, 'cycles_exhausted');
         assert.equal(afterReview.score, 5);
         assert.equal(mockQueueAdd.mock.callCount(), 1);
