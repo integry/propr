@@ -307,7 +307,7 @@ async function resumeClaimedContinuation(
     const snapshot = await loadStateSnapshot(redisClient, owner, repo, pr);
     let result: ContinuationResult;
     try {
-        result = await resumeClaimedDeferredStep(prId, claimed, { redisClient, correlatedLogger, claim, state: snapshot?.state ?? null });
+        result = await resumeClaimedDeferredStep(prId, claimed, { redisClient, correlatedLogger, claim, state: snapshot?.state ?? null, snapshotRaw: snapshot?.raw });
     } catch (err) {
         await restoreClaimedDeferred(prId, claimed, snapshot, { redisClient, correlatedLogger });
         throw err;
@@ -375,7 +375,7 @@ function buildDeferredUltrafixMeta(
 async function resumeClaimedDeferredStep(
     prId: { owner: string; repo: string; pr: number },
     deferred: UltrafixDeferredContinuation,
-    ctx: { redisClient: Redis; correlatedLogger: Logger; claim: ResumeClaim; state: UltrafixLoopState | null },
+    ctx: { redisClient: Redis; correlatedLogger: Logger; claim: ResumeClaim; state: UltrafixLoopState | null; snapshotRaw?: string },
 ): Promise<ContinuationResult> {
     const { owner, repo, pr } = prId;
     const { redisClient, correlatedLogger, claim, state } = ctx;
@@ -402,12 +402,20 @@ async function resumeClaimedDeferredStep(
         if (!await claim.confirm()) return { continued: false, reason: RESUME_CLAIM_LOST_REASON };
         // The previous review spent an attempt; a stale deferral must not
         // create an extra review beyond the existing loop budget.
-        const decision = determineNextAction(state, null, 'invalid');
+        const decision = determineNextAction({ ...state, lastAction: 'review' }, null, 'invalid');
         if (decision.action === null) {
+            if (!ctx.snapshotRaw || (await loadStateSnapshot(redisClient, owner, repo, pr))?.raw !== ctx.snapshotRaw
+                || await loadDeferredContinuation(redisClient, owner, repo, pr) || !await claim.confirm()) {
+                return { continued: false, reason: 'ultrafix_superseded' };
+            }
             return finishUltrafixLoop({ params: { ...params, reviewedHead: undefined }, state, latestScore: null,
                 reviewStatus: 'invalid', isPartial: false, decisionReason: `${REVIEWED_HEAD_CHANGED}: ${decision.reason}` });
         }
-        const saved = await saveDeferredContinuation(redisClient, { ...deferred, reviewedHead: undefined, nextAction: 'review', reason: REVIEWED_HEAD_CHANGED });
+        if (!ctx.snapshotRaw) return { continued: false, reason: 'ultrafix_superseded' };
+        const replacement = { ...deferred, reviewedHead: undefined, nextAction: 'review', reason: REVIEWED_HEAD_CHANGED };
+        const saved = await restoreDeferredContinuationIfUnchanged(redisClient, prId,
+            { workEpoch: workEpoch ?? 0, rawState: ctx.snapshotRaw }, JSON.stringify(replacement), claim.binding);
+        if (saved) await indexUltrafixResumeCandidate(redisClient, prId);
         return saved ? { continued: false, deferred: true, reason: REVIEWED_HEAD_CHANGED, nextAction: 'review', workEpoch: workEpoch ?? 0 }
             : { continued: false, reason: 'deferred_cancelled' };
     };
@@ -443,12 +451,13 @@ async function resumeClaimedDeferredStep(
     const delayMs = (state.pauseSeconds || 60) * 1000;
     let enqueued: boolean;
     try {
-        enqueued = await enqueueNextStep(params, deferred.nextAction, delayMs, getNextStepNumber(state, deferred.nextAction));
+        enqueued = await enqueueNextStep(params, deferred.nextAction, delayMs, getNextStepNumber(state, deferred.nextAction), claim.confirm);
     } catch (error) {
         if (!(error instanceof ReviewedHeadChangedError)) throw error;
         return replaceStaleStep();
     }
     if (!enqueued) {
+        if (!await claim.confirm()) return { continued: false, reason: RESUME_CLAIM_LOST_REASON };
         return { continued: false, reason: NEXT_STEP_ALREADY_QUEUED_REASON, nextAction: deferred.nextAction, cycleCount: state.cycleCount };
     }
 

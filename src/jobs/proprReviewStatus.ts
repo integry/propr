@@ -365,7 +365,7 @@ export function parseStoredLoopVerdict(raw: string | null): StoredLoopVerdict | 
  * whose plan is still incomplete) never shows success.
  */
 export async function publishUltrafixLoopEndStatus(
-    input: { owner: string; repo: string; pullRequestNumber: number; goalReached: boolean; expectedHeadSha?: string; redis: Pick<Redis, 'get' | 'del'> },
+    input: { owner: string; repo: string; pullRequestNumber: number; goalReached: boolean; expectedHeadSha?: string; redis: Pick<Redis, 'get' | 'del'> & Partial<Pick<Redis, 'eval'>> },
     deps: ReviewStatusDeps = {},
 ): Promise<ReviewStatusPublishOutcome | 'skipped'> {
     const { owner, repo, pullRequestNumber, goalReached, redis } = input;
@@ -375,7 +375,14 @@ export async function publishUltrafixLoopEndStatus(
         if (!raw) return 'skipped';
         const stored = parseStoredLoopVerdict(raw);
         if (stored && input.expectedHeadSha && stored.headSha !== input.expectedHeadSha) return 'skipped';
-        await redis.del(key);
+        if (input.expectedHeadSha) {
+            // A subsequent review may have replaced this head's verdict after
+            // the GET. Never delete or publish that newer loop's evidence.
+            if (!redis.eval || Number(await redis.eval(
+                "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end return redis.call('DEL', KEYS[1])",
+                1, key, raw,
+            )) !== 1) return 'skipped';
+        } else await redis.del(key);
         if (!stored) return 'skipped';
         return await publishReviewStatus(loopEndPublication(owner, repo, stored, goalReached), deps);
     } catch (error) {

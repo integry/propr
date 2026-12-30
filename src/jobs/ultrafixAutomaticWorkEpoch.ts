@@ -101,6 +101,9 @@ return epoch
 // Marked so test doubles can tell it apart from the plain conditional save.
 const RESTORE_DEFERRED_IF_UNCHANGED_SCRIPT = `
 -- restore deferred if loop unchanged
+if #KEYS == 4 and redis.call('GET', KEYS[4]) ~= ARGV[4] then
+    return 0
+end
 local current_epoch = redis.call('GET', KEYS[1]) or '0'
 if current_epoch ~= ARGV[1] then
     return 0
@@ -379,16 +382,19 @@ export async function restoreDeferredContinuationIfUnchanged(
     identity: { owner: string; repo: string; pr: number },
     expected: { workEpoch: number; rawState: string },
     serializedDeferred: string,
+    claim?: { key: string; token: string },
 ): Promise<boolean> {
     const restored = await redis.eval(
         RESTORE_DEFERRED_IF_UNCHANGED_SCRIPT,
-        3,
+        claim ? 4 : 3,
         getUltrafixAutomaticWorkEpochKey(identity.owner, identity.repo, identity.pr),
         `${ULTRAFIX_STATE_KEY_PREFIX}:${identity.owner}:${identity.repo}:${identity.pr}`,
         getUltrafixDeferredKey(identity.owner, identity.repo, identity.pr),
+        ...(claim ? [claim.key] : []),
         String(expected.workEpoch),
         expected.rawState,
         serializedDeferred,
+        ...(claim ? [claim.token] : []),
     );
     return Number(restored) === 1;
 }

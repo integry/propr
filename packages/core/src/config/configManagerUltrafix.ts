@@ -312,6 +312,7 @@ export async function loadUltrafixReviewModels(options?: ConfigReadOptions): Pro
         logger.warn({ stored_value: stored }, 'Invalid ultrafix_review_models in DB, using default');
         return [];
     }
+    if (options?.fresh && stored.some(m => typeof m !== 'string' || m.trim().length === 0)) throw new Error('Invalid ultrafix_review_models setting');
     return [...new Set(stored.filter((m): m is string => typeof m === 'string' && m.trim().length > 0).map(m => m.trim()))];
 }
 

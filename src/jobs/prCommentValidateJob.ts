@@ -8,6 +8,8 @@
  * GitHub token is the read-only one every follow-up agent gets, and the
  * worktree is removed with everything the agent wrote by the job's cleanup.
  */
+import { assertBoundStepHead, assertCurrentBoundStep } from './ultrafixBoundStepExecution.js';
+import { ReviewedHeadChangedError } from './ultrafixReviewedHead.js';
 import type { Redis } from 'ioredis';
 import { formatGitHubActor } from '@propr/shared';
 import {
@@ -133,6 +135,7 @@ async function runValidationAgent(params: ExecuteValidationParams, octokit: Octo
     // Recorded at once, so the job's cleanup discards the worktree and everything written in it.
     state.localRepoPath = prepared.localRepoPath;
     state.worktreeInfo = prepared.worktreeInfo;
+    await assertCurrentBoundStep(job, correlatedLogger, prepared.worktreeInfo.worktreePath);
     const prompt = buildValidationPrompt({ pullRequestNumber, repoOwner, repoName, headSha, selection, ...scope });
     const agentCapacity = await checkJobAgentCapacity(job, [executionAgent], { taskId });
     await admitAgentCapacity(job);
@@ -180,6 +183,8 @@ async function runOrSettleValidation(
         if (!claudeResult.success) throw new Error(claudeResult.error || 'The validation run did not complete');
         return { claudeResult };
     } catch (error) {
+        if (error instanceof ReviewedHeadChangedError) throw error;
+        await assertCurrentBoundStep(params.job, params.context.correlatedLogger);
         // An Ultrafix loop does not stop on a failed validation: it fixes every selected finding instead.
         if ((error as Error).name === 'UnavailableUltrafixPin' || (params.job.data.ultrafixMeta?.pins && (error as Error).name === 'UsageLimitError')) throw error;
         const settled = ultrafix && await settleFailedUltrafixValidation({
@@ -206,6 +211,7 @@ export async function executeValidationProcessing(params: ExecuteValidationParam
         return { status: 'skipped', reason: validation.reason, pullRequestNumber };
     }
     const prData = validation.prData!;
+    assertBoundStepHead(job, prData.data.head.sha);
     state.unprocessedComments = validation.unprocessedComments!;
     params.llm = job.data.ultrafixMeta?.fixModel ?? validation.llm;
     state.authorsText = buildCombinedComment(state.unprocessedComments).commentAuthors.map(formatGitHubActor).join(', ');
@@ -232,6 +238,7 @@ export async function executeValidationProcessing(params: ExecuteValidationParam
     const run = await runOrSettleValidation(params, octokit, { prData, selection, scope, ultrafix, executionAgent });
     if ('settled' in run) return run.settled;
     const { claudeResult } = run;
+    await assertCurrentBoundStep(job, correlatedLogger);
 
     const { verdicts, declined } = resolveValidationReports(claudeResult.validatedFindings, selection, correlatedLogger,
         { scopeExclusionsGiven: Boolean(scope.scopeExclusions || scope.scopeDecisions) });
@@ -247,6 +254,7 @@ export async function executeValidationProcessing(params: ExecuteValidationParam
         owner: repoOwner, repo: repoName, comment_id: state.startingWorkComment!.data.id, body,
     }) as { data: { html_url: string } };
     if (declined.length > 0) {
+        await assertCurrentBoundStep(job, correlatedLogger);
         // A not-reproduced or out-of-scope finding is consumed and recorded as declined, exactly like a `/fix` decline.
         await markReviewFindingsProcessed(declinedComments(selection.comments, declined), {
             repoOwner, repoName, pullRequestNumber, redisClient, correlatedLogger, prProcessingLockKey: lockKey, prProcessingLockToken: lockToken, declined,

@@ -57,6 +57,7 @@ export interface FailedStepJobData {
     pullRequestNumber?: number;
     ultrafixMeta?: Pick<UltrafixCommandMeta, 'workEpoch'> | null;
     commandMode?: string;
+    ultrafixReviewedHead?: string;
 }
 
 /** How one exhausted step changes the loop state, and what the sweep is asked to do about it. */
@@ -109,7 +110,7 @@ export async function recordUltrafixDiskPressureRefusal(
     if (!action) return null;
     const recorded = await recordStepFailure(redis, data, {
         reason: DISK_PRESSURE_RETRY_REASON,
-        nextState: state => recordDiskPressureRefusalInState(state, action, now, details),
+        nextState: state => recordDiskPressureRefusalInState(state, action, now, details, data.ultrafixReviewedHead),
         notBefore: state => {
             const wait = getDiskPressureWait(state);
             return wait && !wait.exhausted ? wait.retryAt : undefined;

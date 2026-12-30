@@ -14,6 +14,9 @@ test('strict panel read surfaces malformed storage and DB failure instead of sil
     assert.equal(settings.panelSize, 2);
     await db('system_configs').where({ key: 'ultrafix_review_panel_size' }).update({ value: '"invalid"' });
     await assert.rejects(loadUltrafixReviewPanelSettings({ fresh: true }), /Invalid ultrafix_review_panel_size/);
+    await db('system_configs').where({ key: 'ultrafix_review_panel_size' }).update({ value: '2' });
+    await db('system_configs').insert({ key: 'ultrafix_review_models', value: JSON.stringify(['review:r', 42]) });
+    await assert.rejects(loadUltrafixReviewPanelSettings({ fresh: true }), /Invalid ultrafix_review_models/);
     await db.schema.dropTable('system_configs');
     await assert.rejects(loadUltrafixReviewPanelSettings({ fresh: true }));
 });

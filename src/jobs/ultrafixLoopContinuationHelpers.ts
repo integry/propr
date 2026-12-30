@@ -1,4 +1,5 @@
 import { reviewedHeadStillCurrent, REVIEWED_HEAD_CHANGED, ReviewedHeadChangedError } from './ultrafixReviewedHead.js';
+import { clearUltrafixStateIfUnchanged } from './ultrafixAutomaticWorkEpoch.js';
 import { createHash } from 'node:crypto';
 import { ultrafixInstructionText, type UltrafixOutcome } from '@propr/shared';
 import {
@@ -118,6 +119,8 @@ export async function finishUltrafixLoop(input: {
             finalScore: latestScore,
             workEpoch,
             outcome,
+            ...(params.reviewedHead && { reviewGuard: { headSha: params.reviewedHead,
+                confirm: () => reviewedHeadStillCurrent(params), onMoved: () => { headChanged = true; } } }),
             // A blocked fix never completed, so the loop stopped in that fix's cycle.
             ...(blocked ? { endedOn: { action: 'fix' as const, completed: false } } : {}),
         });
@@ -150,7 +153,9 @@ export async function finishUltrafixLoop(input: {
             return true;
         }
 
-        const stateCleared = await clearUltrafixStateIfCurrent(redisClient, identity, workEpoch);
+        const stateCleared = params.reviewedHead
+            ? await clearUltrafixStateIfUnchanged(redisClient, identity, { workEpoch, rawState: JSON.stringify(completedState) })
+            : await clearUltrafixStateIfCurrent(redisClient, identity, workEpoch);
         if (!stateCleared) return false;
         await clearDeferredContinuationIfCurrent(redisClient, identity, workEpoch);
         await removeUltrafixLabel(owner, repo, pullRequestNumber, correlatedLogger);
@@ -246,6 +251,7 @@ export async function enqueueNextStep(
     nextAction: UltrafixAction,
     delayMs: number,
     stepNumber: number,
+    confirmClaim?: () => Promise<boolean>,
 ): Promise<boolean> {
     const { owner, repo, pullRequestNumber, ultrafixMeta, correlatedLogger } = params;
     const nextCorrelationId = generateCorrelationId();
@@ -285,6 +291,7 @@ export async function enqueueNextStep(
         if (!await reviewedHeadStillCurrent(params)) throw new ReviewedHeadChangedError();
         if (!await isUltrafixAutomaticWorkCurrent(params.redisClient, { owner, repo, pr: pullRequestNumber }, ultrafixMeta?.workEpoch ?? 0)) return false;
     }
+    if (confirmClaim && !await confirmClaim()) return false;
     try {
         await issueQueue.add('processPullRequestComment', {
             ...(params.userId ? { userId: params.userId } : {}),
@@ -296,6 +303,7 @@ export async function enqueueNextStep(
             commandMode,
             commandInstructions: ultrafixInstructionText(ultrafixMeta?.instructions),
             ultrafixMeta,
+            ...(nextAction !== 'review' && params.reviewedHead && { ultrafixReviewedHead: params.reviewedHead }),
             comments: [{
                 id: 0,
                 body: `/${nextAction}\nTriggered automatically by the ultrafix loop.`,

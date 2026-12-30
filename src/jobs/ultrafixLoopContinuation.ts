@@ -404,6 +404,7 @@ export async function continueUltrafixLoop(
         });
     }
 
+    if (completedAction === 'validate' && !await reviewedHeadStillCurrent(params)) return retryMovedReview(params, state);
     // 2. Record the completed action
     let updatedState = await recordAction(redisClient, {
         owner, repo, pr: pullRequestNumber, action: completedAction, workEpoch, publishedFixCommit: params.publishedFixCommit,
@@ -411,8 +412,10 @@ export async function continueUltrafixLoop(
         declinedFindings: params.declinedFindings,
         unresolvedFindings: params.unresolvedFindings,
         validation: params.validationResult,
+        ...(completedAction === 'validate' && params.reviewedHead && { canRecord: () => reviewedHeadStillCurrent(params) }),
     });
     if (!updatedState) {
+        if (completedAction === 'validate' && !await reviewedHeadStillCurrent(params)) return retryMovedReview(params, state);
         // One epoch read decides both fields, so they cannot disagree when the
         // epoch moves between two separate Redis reads.
         const stillCurrent = await isUltrafixAutomaticWorkCurrent(
@@ -518,7 +521,7 @@ async function retryMovedReview(params: UltrafixContinuationParams, state: Ultra
     if (!cleared) return { continued: false, reason: 'ultrafix_superseded' };
     const retryParams = { ...params, reviewedHead: undefined, currentReviewCommentIds: [], currentReviewResultCount: 0,
         currentReviewPanelComplete: false, epicIncomplete: undefined };
-    const decision = determineNextAction(state, null, 'invalid');
+    const decision = determineNextAction({ ...state, lastAction: 'review' }, null, 'invalid');
     if (decision.action === null) {
         return finishUltrafixLoop({ params: retryParams, state, latestScore: null, reviewStatus: 'invalid', isPartial: false,
             decisionReason: `${REVIEWED_HEAD_CHANGED}: ${decision.reason}` });

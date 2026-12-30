@@ -82,7 +82,10 @@ const HANDLERS: Array<[marker: string, handler: ScriptHandler]> = [
         return 1;
     }],
     ['-- restore deferred if loop unchanged', (store, args) => {
-        const [epochKey, stateKey, deferredKey, expectedEpoch, expectedState, value] = args;
+        const [epochKey, stateKey, deferredKey] = args;
+        const claimBound = args.length === 8;
+        const [expectedEpoch, expectedState, value] = args.slice(claimBound ? 4 : 3);
+        if (claimBound && store.get(args[3]) !== args[7]) return 0;
         if (epochOf(store, epochKey) !== expectedEpoch) return 0;
         if (store.get(stateKey) !== expectedState) return 0;
         if (store.has(deferredKey)) return 0;

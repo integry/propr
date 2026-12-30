@@ -1,3 +1,4 @@
+import { reviewedHeadStillCurrent } from './ultrafixReviewedHead.js';
 import { restoredUltrafixRoles } from '@propr/shared';
 /**
  * Ultrafix Stranded Loop Re-arming
@@ -159,7 +160,15 @@ async function rearmFromSnapshot(
     const currentEpoch = await getUltrafixAutomaticWorkEpoch(redisClient, owner, repo, pr);
     // A disk-pressure wait is only the loop's own while no other work advanced
     // the epoch; a superseded wait gives way to an ordinary recovery review.
-    const diskPressureWait = getCurrentDiskPressureWait(snapshot.state, currentEpoch);
+    let diskPressureWait = getCurrentDiskPressureWait(snapshot.state, currentEpoch);
+    if (diskPressureWait?.action === 'fix') {
+        // Old review-derived waits cannot authorize another head. Initial
+        // manually requested fixes have no completed review to bind yet.
+        const stale = diskPressureWait.reviewedHead
+            ? !await reviewedHeadStillCurrent({ owner, repo, pullRequestNumber: pr, reviewedHead: diskPressureWait.reviewedHead, correlatedLogger })
+            : snapshot.state.reviewCount > 0;
+        if (stale) diskPressureWait = null;
+    }
     const recoveryState = diskPressureWait ? snapshot.state : handOverDiskPressureWait(snapshot.state, null, currentEpoch);
     const decision = evaluateStrandedLoopRearm(recoveryState);
     if (decision.action === 'skip') return { continued: false, reason: 'no_active_loop' };
@@ -246,13 +255,14 @@ function takeOwnership({ prId, ctx, snapshot, currentEpoch, ownHandoff, diskPres
     );
 }
 
-function buildRearmParams({ prId, ctx, snapshot }: RearmAttempt, workEpoch: number): UltrafixContinuationParams {
+function buildRearmParams({ prId, ctx, snapshot, diskPressureWait }: RearmAttempt, workEpoch: number): UltrafixContinuationParams {
     const { state } = snapshot;
     return {
         owner: prId.owner,
         repo: prId.repo,
         pullRequestNumber: prId.pr,
         completedAction: state.lastAction ?? 'review',
+        ...(diskPressureWait?.reviewedHead && { reviewedHead: diskPressureWait.reviewedHead }),
         ...(state.userId ? { userId: state.userId } : {}),
         ultrafixMeta: {
             mode: 'ultrafix',
@@ -355,6 +365,7 @@ async function enqueueRearmReview(attempt: RearmAttempt): Promise<RearmAttemptRe
         action,
         (owned.pauseSeconds || 60) * 1000,
         getNextStepNumber(owned, action),
+        ctx.claim.confirm,
     );
     if (!enqueued) return { continued: false, reason: 'rearm_duplicate' };
 

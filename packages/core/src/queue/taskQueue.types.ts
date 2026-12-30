@@ -236,6 +236,8 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     commandCommentType?: 'review' | 'issue';
     /** Ultrafix-specific settings when commandMode is 'ultrafix' */
     ultrafixMeta?: UltrafixCommandMeta;
+    /** Exact review head authorizing an automatically queued fix or validation. */
+    ultrafixReviewedHead?: string;
     /** The plugin `prompt` command this one-shot follow-up carries out; its instruction replaces the comment text. */
     pluginCommand?: PluginCommandRun;
     /** Initial step only: reselect after the jobs seen at intake settle under the PR lease. */

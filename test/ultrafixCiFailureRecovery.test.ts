@@ -1609,7 +1609,7 @@ describe('Ultrafix steps refused at admission for disk pressure', () => {
         mockOctokitRequest.mock.resetCalls();
         // GitHub accepts every comment with an id, as it does in production.
         mockOctokitRequest.mock.mockImplementation(async (route: string) => (
-            route.startsWith('GET') ? { data: { labels: prLabels.map(name => ({ name })) } } : { data: { id: 9001 } }
+            route.startsWith('GET') ? { data: { labels: prLabels.map(name => ({ name })), head: { sha: prHead } } } : { data: { id: 9001 } }
         ));
         mockSafeRemoveLabel.mock.resetCalls();
         setCheckRunDeps({
@@ -1677,7 +1677,7 @@ describe('Ultrafix steps refused at admission for disk pressure', () => {
         const [review] = pendingSteps(170, 'review');
         review.state = 'completed';
         const result = await continueUltrafixLoop({
-            owner: OWNER, repo: REPO, pullRequestNumber: 170, completedAction: 'review',
+            owner: OWNER, repo: REPO, pullRequestNumber: 170, completedAction: 'review', reviewedHead: prHead,
             ultrafixMeta: review.data.ultrafixMeta, redisClient: redis as never, correlatedLogger: logger as never,
             correlationId: review.data.correlationId, currentJobId: review.id,
         });
@@ -1703,7 +1703,7 @@ describe('Ultrafix steps refused at admission for disk pressure', () => {
         const [review] = pendingSteps(171, 'review');
         review.state = 'completed';
         await continueUltrafixLoop({
-            owner: OWNER, repo: REPO, pullRequestNumber: 171, completedAction: 'review',
+            owner: OWNER, repo: REPO, pullRequestNumber: 171, completedAction: 'review', reviewedHead: prHead,
             ultrafixMeta: review.data.ultrafixMeta, redisClient: redis as never, correlatedLogger: logger as never,
             correlationId: review.data.correlationId, currentJobId: review.id,
         });
@@ -1789,7 +1789,7 @@ describe('Ultrafix steps refused at admission for disk pressure', () => {
         const [review] = pendingSteps(pr, 'review');
         review.state = 'completed';
         return continueUltrafixLoop({
-            owner: OWNER, repo: REPO, pullRequestNumber: pr, completedAction: 'review',
+            owner: OWNER, repo: REPO, pullRequestNumber: pr, completedAction: 'review', reviewedHead: prHead,
             ultrafixMeta: review.data.ultrafixMeta, redisClient: redis as never, correlatedLogger: logger as never,
             correlationId: review.data.correlationId, currentJobId: review.id,
         });

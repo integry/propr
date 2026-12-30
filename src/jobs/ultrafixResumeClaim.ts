@@ -103,6 +103,7 @@ export async function renewResumeClaim(
  * have been taken by another trigger) stops instead of acting on stale state.
  */
 export interface ResumeClaim {
+    readonly binding: { key: string; token: string };
     confirm(): Promise<boolean>;
     /**
      * Release the PR's retry obligation, atomically conditional on this claim
@@ -322,6 +323,7 @@ async function runWithHeldClaim(
     // someone else meanwhile.
     let knownRetry: string | null = null;
     const claim: ResumeClaim = {
+        binding: { key: claimKey, token },
         async confirm() {
             if (lost) return false;
             try {
