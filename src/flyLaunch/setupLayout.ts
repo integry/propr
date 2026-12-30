@@ -83,9 +83,10 @@ a{color:var(--primary)}a:hover{color:var(--primary-hover)}.ext{margin-left:2px;f
 main{max-width:680px;margin:0 auto;padding:20px 16px 48px}
 header.brand{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:4px 0 20px}
 header.brand img{display:block;height:32px;width:auto}
-.on-fly{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--faint);padding:3px 10px;border:1px solid var(--line);border-radius:999px;background:var(--card)}
+.on-fly{display:inline-flex;max-width:100%;align-items:center;gap:6px;font-size:13px;color:var(--faint);padding:3px 10px;border:1px solid var(--line);border-radius:999px;background:var(--card)}
 .on-fly::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--fly)}
 .on-fly a{color:var(--fly);font-weight:600;text-decoration:none}.on-fly a:hover{text-decoration:underline;color:var(--fly)}
+.on-fly .host,.pairing-host{overflow-wrap:anywhere}
 .on-fly .host{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--muted)}
 h1{font-size:20px;line-height:1.3;color:var(--strong);margin:0 0 4px;font-weight:600}h2{font-size:17px;color:var(--strong);margin:0 0 12px;font-weight:600}
 .sub{color:var(--muted);margin:0 0 20px}

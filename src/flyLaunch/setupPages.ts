@@ -162,7 +162,7 @@ export function hostedPairingPage(instance: InstanceInfo, consent: HostedConsent
         // expired attempt redirects back to setup; a refresh never replaces a code.
         refreshSeconds: Math.min(10, consent.expiresInSeconds),
         refreshUrl: '/setup/connect/hosted',
-        body: `<p>You started enrollment from <strong>${escapeHtml(instance.host)}</strong>. Keep this page open while you confirm in ProPR Connect.</p>
+        body: `<p>You started enrollment from <strong class="pairing-host">${escapeHtml(instance.host)}</strong>. Keep this page open while you confirm in ProPR Connect.</p>
 <code id="hosted-pairing-code" class="pairing-code" aria-label="Pairing code">${escapeHtml(consent.pairingCode)}</code>
 <p><strong>Only approve if both pages show the same six-digit code and exact Fly address, and you started setup here yourself.</strong> If you received the enrollment link from someone else, or the codes differ, do not approve.</p>
 <p class="hint">Enrollment grants the instance full relay access to your installation. This comparison code expires in five minutes; each new attempt replaces the previous one.</p>
