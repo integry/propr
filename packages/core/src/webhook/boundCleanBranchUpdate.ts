@@ -12,8 +12,8 @@ const TRIAL_QUERY = `query BoundReviewMergeTrial($owner:String!,$repo:String!,$n
 }`;
 
 type ProofTarget = { owner: string; repo: string; prNumber: number; headSha: string; baseRef: string };
-type DispatchTarget = ProofTarget & { isForeignBranchUpdate?: () => Promise<boolean>; confirmPollAdmission?: (action: 'update-branch') => Promise<boolean>; log?: Pick<typeof logger, 'warn'> };
-export interface BoundUpdateOwnership { key: string; token: string; turnKey: string }
+type DispatchTarget = ProofTarget & { isForeignBranchUpdate?: () => Promise<boolean>; confirmPollAdmission?: (action: 'update-branch' | 'handle-conflict') => Promise<boolean>; log?: Pick<typeof logger, 'warn'> };
+export interface BoundUpdateOwnership { key: string; token: string; turnKey: string; eligibleKey: string; seenKey: string }
 export interface BoundReviewProofDependencies {
     recordDispatch?: typeof recordCleanBranchDispatch;
     discardDispatch?: typeof discardCleanBranchDispatch;
@@ -32,17 +32,29 @@ interface TrialPR {
     potentialMergeCommit?: { tree: { oid: string }; parents: { nodes: { oid: string }[] } } | null;
 }
 interface TrialClient { graphql?<T>(query: string, params: Record<string, unknown>): Promise<T> }
+type BoundTrial = { kind: 'conflict' } | { kind: 'clean'; base: string; tree: string };
+export type BoundUpdatePreparation = { kind: 'conflict' } | { kind: 'ready'; proof: BoundUpdateProof };
 
-async function readBoundTrial(client: TrialClient, target: ProofTarget, baseSha: string) {
+async function readBoundTrial(client: TrialClient, target: ProofTarget, baseSha: string): Promise<BoundTrial | null> {
     if (!client.graphql) return null;
     const { owner, repo, prNumber, headSha, baseRef } = target;
     const result = await client.graphql<{ repository?: { nameWithOwner?: string; pullRequest?: TrialPR | null } | null }>(TRIAL_QUERY, { owner, repo, number: prNumber });
     const repository = `${owner}/${repo}`.toLowerCase();
     const pr = result?.repository?.pullRequest;
     if (result?.repository?.nameWithOwner?.toLowerCase() !== repository || pr?.headRepository?.nameWithOwner?.toLowerCase() !== repository
-        || pr.state !== 'OPEN' || pr.isDraft !== false || pr.mergeable !== 'MERGEABLE' || pr.headRefOid !== headSha
+        || pr.state !== 'OPEN' || pr.isDraft !== false || pr.headRefOid !== headSha
         || pr.baseRefOid !== baseSha || pr.baseRefName !== baseRef) return null;
-    return observedCleanTrial({ headRefOid: headSha, baseRefOid: baseSha, potentialMergeCommit: pr.potentialMergeCommit });
+    return classifyBoundTrial(pr, headSha, baseSha);
+}
+
+function classifyBoundTrial(pr: TrialPR, headSha: string, baseSha: string): BoundTrial | null {
+    // Conflict is an affirmative observation about this exact open candidate,
+    // not the absence of a clean trial. UNKNOWN, inconsistent or incomplete
+    // responses must still fail closed.
+    if (pr.mergeable === 'CONFLICTING' && pr.potentialMergeCommit === null) return { kind: 'conflict' };
+    if (pr.mergeable !== 'MERGEABLE') return null;
+    const trial = observedCleanTrial({ headRefOid: headSha, baseRefOid: baseSha, potentialMergeCommit: pr.potentialMergeCommit });
+    return trial ? { kind: 'clean', ...trial } : null;
 }
 
 // Atomically maintain the exact repository turn and merge-owner fence. An
@@ -67,18 +79,18 @@ return 0
 
 /** Prepare the same signed-tree provenance consumed by matchCleanBranchReview
  * before a bound review's normal require_up_to_date update can be dispatched. */
-export async function prepareBoundUpdateProof(input: {
+async function prepareBoundUpdateProof(input: {
     target: ProofTarget; baseSha?: string; ownership?: BoundUpdateOwnership;
     redis: Pick<UpToDateRedis, 'eval'>; client: TrialClient; deps?: BoundReviewProofDependencies;
-}): Promise<BoundUpdateProof | null> {
+}): Promise<BoundUpdatePreparation | null> {
     const { target, baseSha, ownership, redis, client, deps } = input;
     if (!baseSha || !ownership) return null;
     const trial = await readBoundTrial(client, target, baseSha);
-    if (!trial) return null;
+    if (!trial || trial.kind === 'conflict') return trial;
     const { owner, repo, prNumber, headSha } = target;
     const repository = `${owner}/${repo}`;
     const attemptId = `bound-clean:${randomUUID()}`;
-    const marker = cleanTrialMarker({ repository, prNumber, head: headSha }, trial, attemptId);
+    const marker = cleanTrialMarker({ repository, prNumber, head: headSha }, { base: trial.base, tree: trial.tree }, attemptId);
     const discardWitness = () => (deps?.discardDispatch ?? discardCleanBranchDispatch)(attemptId);
     // As with the clean sweep, an absent/expired Redis witness for a known
     // dispatch must never make that update look like an ordinary manual head.
@@ -96,22 +108,51 @@ export async function prepareBoundUpdateProof(input: {
         await discardUnsentCleanProof(redis, marker, discardWitness);
         return null;
     }
-    return {
+    return { kind: 'ready', proof: {
         confirm: async () => Number(await redis.eval(CONFIRM_TRIAL, 3, ownership.key, ownership.turnKey, marker.key,
             ownership.token, String(prNumber), observed)) === 1,
         discard: () => observed === marker.value ? discardUnsentCleanProof(redis, marker, discardWitness) : discardWitness(),
-    };
+    } };
 }
 
-/** Release a refused turn only while this exact repository merge owner is
- * still current; a replacement owner may already hold the same PR's turn. */
-export async function releaseBoundTurnIfOwned(redis: Pick<UpToDateRedis, 'eval'>, ownership: BoundUpdateOwnership, prNumber: number): Promise<void> {
-    await redis.eval(`
-        if redis.call('GET', KEYS[1]) == ARGV[1] and redis.call('GET', KEYS[2]) == ARGV[2] then
-            return redis.call('DEL', KEYS[2])
+/** Bound evaluations use their unique merge-owner token as the seen receipt.
+ * Enrollment is fenced too: a suspended former owner cannot reinsert itself. */
+export async function enrollBoundUpdate(redis: Pick<UpToDateRedis, 'eval'>, ownership: BoundUpdateOwnership, prNumber: number, ttlSeconds: number): Promise<boolean> {
+    return Number(await redis.eval(`
+        if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+        redis.call('ZADD', KEYS[2], ARGV[2], ARGV[2])
+        redis.call('SET', KEYS[3], ARGV[1], 'EX', ARGV[3])
+        return 1
+    `, 3, ownership.key, ownership.eligibleKey, ownership.seenKey, ownership.token, String(prNumber), ttlSeconds)) === 1;
+}
+
+/** Withdraw this exact enrollment and its retained turn atomically, even when
+ * the turn expired during the proof read. Never delete a replacement owner's
+ * or a newer enrollment's receipt. Only 'released' authorizes conflict work. */
+export async function releaseBoundTurnIfOwned(redis: Pick<UpToDateRedis, 'eval'>, ownership: BoundUpdateOwnership, prNumber: number): Promise<'released' | 'withdrawn' | 'stale'> {
+    const status = Number(await redis.eval(`
+        if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+        local seen = redis.call('GET', KEYS[4])
+        if seen and seen ~= ARGV[1] then return 0 end
+        redis.call('ZREM', KEYS[3], ARGV[2])
+        redis.call('DEL', KEYS[4])
+        if redis.call('GET', KEYS[2]) == ARGV[2] then
+            redis.call('DEL', KEYS[2])
+            return 1
         end
-        return 0
-    `, 2, ownership.key, ownership.turnKey, ownership.token, String(prNumber));
+        return 2
+    `, 4, ownership.key, ownership.turnKey, ownership.eligibleKey, ownership.seenKey, ownership.token, String(prNumber)));
+    return status === 1 ? 'released' : status === 2 ? 'withdrawn' : 'stale';
+}
+
+export async function admitBoundConflict(target: DispatchTarget, redis: Pick<UpToDateRedis, 'eval'>, ownership?: BoundUpdateOwnership): Promise<boolean> {
+    if (!ownership) return false;
+    const admitted = !await target.isForeignBranchUpdate?.()
+        && (!target.confirmPollAdmission || await target.confirmPollAdmission('handle-conflict'));
+    // Re-check the exact owner after asynchronous admission, and release the
+    // ineligible turn even when polling/peer admission no longer allows work.
+    const released = await releaseBoundTurnIfOwned(redis, ownership, target.prNumber);
+    return admitted && released === 'released';
 }
 
 export async function discardBoundProof(proof: BoundUpdateProof, target: DispatchTarget): Promise<void> {
@@ -126,12 +167,14 @@ async function confirmBoundDispatch(target: DispatchTarget, proof: BoundUpdatePr
 
 /** A final ownership/turn and proof check follows every awaited trial, SQL
  * and polling/peer-admission read. No request may follow an unknown proof. */
-export async function prepareConfirmedBoundProof(input: Parameters<typeof prepareBoundUpdateProof>[0] & { target: DispatchTarget }): Promise<BoundUpdateProof | null> {
+export async function prepareConfirmedBoundProof(input: Parameters<typeof prepareBoundUpdateProof>[0] & { target: DispatchTarget }): Promise<BoundUpdatePreparation | null> {
     const { target } = input;
     let proof: BoundUpdateProof | null = null;
     try {
-        proof = await prepareBoundUpdateProof(input);
-        if (proof && await confirmBoundDispatch(target, proof)) return proof;
+        const preparation = await prepareBoundUpdateProof(input);
+        if (!preparation || preparation.kind === 'conflict') return preparation;
+        proof = preparation.proof;
+        if (await confirmBoundDispatch(target, proof)) return preparation;
     } catch (error) {
         (target.log ?? logger).warn({ owner: target.owner, repo: target.repo, prNumber: target.prNumber, error: (error as Error).message }, 'Bound clean-branch proof unavailable');
     }

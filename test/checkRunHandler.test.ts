@@ -64,9 +64,20 @@ await mock.module('ioredis', {
                         const [turnKey, proofKey, owner, pr, value] = [token, settleBefore, ...more].map(String);
                         return Number(redisValues.get(key) === owner && redisValues.get(turnKey) === pr && redisValues.get(proofKey) === value);
                     }
-                    if (_keys === 2 && script.includes("redis.call('DEL', KEYS[2])")) {
-                        const [turnKey, owner, pr] = [token, settleBefore, ...more].map(String);
-                        return Number(redisValues.get(key) === owner && redisValues.get(turnKey) === pr && redisValues.delete(turnKey));
+                    if (_keys === 3 && script.includes("redis.call('ZADD', KEYS[2]")) {
+                        const [eligibleKey, seenKey, owner, pr] = [token, settleBefore, ...more].map(String);
+                        if (redisValues.get(key) !== owner) return 0;
+                        (redisSortedSets.get(eligibleKey) ?? redisSortedSets.set(eligibleKey, new Map()).get(eligibleKey)!).set(pr, Number(pr));
+                        redisValues.set(seenKey, owner);
+                        return 1;
+                    }
+                    if (_keys === 4 && script.includes("redis.call('ZREM', KEYS[3]")) {
+                        const [turnKey, eligibleKey, seenKey, owner, pr] = [token, settleBefore, ...more].map(String);
+                        if (redisValues.get(key) !== owner || (redisValues.has(seenKey) && redisValues.get(seenKey) !== owner)) return 0;
+                        redisSortedSets.get(eligibleKey)?.delete(pr);
+                        redisValues.delete(seenKey);
+                        if (redisValues.get(turnKey) === pr) { redisValues.delete(turnKey); return 1; }
+                        return 2;
                     }
                     if (_keys === 1 && script.includes("redis.call('DEL', KEYS[1])") && script.includes('return 1')) {
                         if (redisValues.get(key) === token) redisValues.delete(key);
@@ -3093,6 +3104,47 @@ describe('auto_merge.require_up_to_date', () => {
             cleanDispatchWitnesses.clear();
         }
     });
+
+    for (const mode of ['queued', 'disabled', 'unknown', 'wrong-head'] as const) {
+        test(`bound check-run conflict fallback uses only a verified exact trial: ${mode}`, async () => {
+            resetMocks();
+            useUpToDatePolicy();
+            mockBehindPR({ behindBy: 1 });
+            cleanDispatchWitnesses.clear();
+            const head = 'abc123sha';
+            redisValues.set('ultrafix:state:test-owner:test-repo:42', JSON.stringify({ active: false, workEpoch: 0,
+                completionStatus: 'succeeded', completedHeadSha: head, completedAt: '2026-12-01T00:01:00Z' }));
+            mockLoadPullRequestScoreHistory.mock.mockImplementation(async () => [{ task_id: 'bound-review', head_sha: head, source: 'ultrafix',
+                score: 9, goal: 8, goal_reached: 1, blocker_count: 0, created_at: '2026-12-01T00:00:00Z' }] as never);
+            const graphClient = mockOctokit as typeof mockOctokit & { graphql?: (query: string, params: Record<string, unknown>) => Promise<unknown> };
+            graphClient.graphql = async () => ({ repository: { nameWithOwner: 'test-owner/test-repo', pullRequest: {
+                state: 'OPEN', isDraft: false, mergeable: mode === 'unknown' ? 'UNKNOWN' : 'CONFLICTING',
+                headRefOid: mode === 'wrong-head' ? 'other-head' : head, baseRefOid: 'base-tip', baseRefName: 'main',
+                headRepository: { nameWithOwner: 'test-owner/test-repo' }, potentialMergeCommit: null,
+            } } });
+            mockPolledConflictResolver.mock.resetCalls();
+            let queued = false;
+            mockPolledConflictResolver.mock.mockImplementation(async () => {
+                if (mode === 'disabled') return { outcome: 'skipped', reason: 'auto_resolve_disabled' };
+                const result = queued ? { outcome: 'skipped', reason: 'already_queued' } : { outcome: 'queued', reason: 'queued' };
+                queued = true;
+                return result;
+            });
+            try {
+                for (let i = 0; i < 2; i++) await handleCheckRunEvent(createMockCheckRunPayload({ headSha: head }), `bound-conflict-${i}`);
+                assert.equal(updateCalls().length, 0);
+                assert.equal(mergeCalls().length, 0);
+                assert.equal(cleanDispatchWitnesses.size, 0);
+                const confirmed = mode === 'queued' || mode === 'disabled';
+                assert.equal(mockPolledConflictResolver.mock.callCount(), confirmed ? 2 : 0);
+                assert.deepEqual(recordedReasons(), [[confirmed ? 'waiting_branch_update_conflict' : 'waiting_base_comparison_unavailable', 'waiting']]);
+                assert.equal(calls('POST /repos/{owner}/{repo}/issues/{issue_number}/comments').length, mode === 'disabled' ? 1 : 0);
+            } finally {
+                delete graphClient.graphql;
+                mockPolledConflictResolver.mock.mockImplementation(async () => ({ outcome: 'skipped', reason: 'auto_resolve_disabled' }));
+            }
+        });
+    }
 
     test('only the owner requests a behind-branch update for a PR with a verified origin', async t => {
         await setupPrOriginReceipt(t);
