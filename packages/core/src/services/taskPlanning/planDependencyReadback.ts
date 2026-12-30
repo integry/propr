@@ -7,6 +7,7 @@ import { loadPlanDependencyLinksReadback } from '../../config/configManagerPlanD
 import { listBlockedByIssues, type GitHubRequest, type PlanDependencyLinksResult } from '../planDependencyLinks.js';
 import { epicQueueSchedule, getEpicExecutionQueue, hasExternalBlockersColumn, isSettled, ownedIssue, parseExternalBlockers, type EpicExecutionQueue, type EpicQueueIssue } from './epicQueueState.js';
 import { externalBlockerLabel, type EpicExternalBlocker } from './epicQueueSchedule.js';
+import { blockerKey, blockerIdentity, sameBlockers, isClosedBlocker } from './planExternalBlockerIdentity.js';
 
 /**
  * Reads the GitHub "blocked by" links of a graph epic's not-yet-started issues back into
@@ -163,12 +164,6 @@ export function describeIssueCycle(cycle: readonly number[]): string {
 const sameRepository = (left: string, right: string) => left.toLowerCase() === right.toLowerCase();
 const sameNumbers = (left: readonly number[], right: readonly number[]) =>
   left.length === right.length && [...left].sort((a, b) => a - b).every((value, index) => value === [...right].sort((a, b) => a - b)[index]);
-const blockerKey = (blocker: Pick<EpicExternalBlocker, 'repository' | 'number'>) => `${blocker.repository.toLowerCase()}#${blocker.number}`;
-const blockerSignature = (blocker: EpicExternalBlocker) => JSON.stringify([blockerKey(blocker), blocker.id, blocker.declared === true]);
-function sameBlockers(left: readonly EpicExternalBlocker[], right: readonly EpicExternalBlocker[]): boolean {
-  const expected = right.map(blockerSignature).sort();
-  return left.length === right.length && left.map(blockerSignature).sort().every((signature, index) => signature === expected[index]);
-}
 
 async function readDeclaredBlocker(ref: { repository: string; number: number }, request?: GitHubRequest): Promise<EpicExternalBlocker | null> {
   const unknown: EpicExternalBlocker = { ...ref, id: null, declared: true };
@@ -216,7 +211,6 @@ async function declaredExternalBlockers(rows: readonly PlanIssueRow[], selected:
   }
   return result;
 }
-
 
 async function defaultRequest(): Promise<GitHubRequest> {
   const octokit = await getAuthenticatedOctokit();
@@ -458,14 +452,6 @@ export async function refreshGraphDependencyLinks(draftId: string, options: Omit
     logger.warn({ draftId, error: (error as Error).message }, 'Failed to read back the plan\'s GitHub "blocked by" links');
     return null;
   }
-}
-
-const blockerIdentity = (blocker: EpicExternalBlocker) => `${blockerKey(blocker)}@${blocker.id ?? 'unknown'}`;
-
-function isClosedBlocker(blocker: EpicExternalBlocker, data: unknown): boolean {
-  const issue = data as { state?: unknown; id?: unknown; pull_request?: unknown };
-  const exactId = typeof issue?.id === 'number' && Number.isSafeInteger(issue.id) && issue.id > 0 && (blocker.id === null || issue.id === blocker.id);
-  return issue?.state === 'closed' && !issue.pull_request && (exactId || (!blocker.declared && blocker.id !== null && issue.id === undefined));
 }
 
 async function collectClosedBlockers(queue: EpicExecutionQueue, blockers: readonly EpicExternalBlocker[], callerRequest?: GitHubRequest): Promise<Set<string>> {
