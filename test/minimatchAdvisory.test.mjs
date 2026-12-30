@@ -4,10 +4,11 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import semver from 'semver';
 
 /**
- * GHSA-g3hv-75wg-m249 (minimatch < 11.0.1) is fixed by scoped overrides in
- * package.json: Repomix and the desktop packager's @electron/asar 4 resolve
+ * GHSA-g3hv-75wg-m249 (minimatch < 11.0.1) is fixed by Repomix's upstream
+ * minimatch 11 requirement and the desktop packager's scoped @electron/asar override; both resolve
  * minimatch 11 (and glob 14, which needs it). These checks keep the lockfile
  * on patched versions and exercise the matching those consumers rely on.
  */
@@ -51,7 +52,11 @@ test('no runtime dependency resolves a minimatch affected by GHSA-g3hv-75wg-m249
 test('Repomix and the desktop packager asar resolve patched minimatch and glob', () => {
     const repomix = entries('repomix');
     assert.equal(repomix.length, 1);
-    assert.ok(atLeast(resolveInLock(repomix[0][0], 'minimatch').version, PATCHED_MINIMATCH));
+    const repomixMinimatch = resolveInLock(repomix[0][0], 'minimatch');
+    assert.ok(atLeast(repomixMinimatch.version, PATCHED_MINIMATCH));
+    assert.ok(semver.satisfies(repomixMinimatch.version, repomix[0][1].dependencies.minimatch), 'Repomix must resolve a version it supports');
+    const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+    assert.equal(manifest.overrides.repomix, undefined, 'Repomix now declares minimatch 11 upstream');
 
     const asar4 = entries('@electron/asar').filter(([, entry]) => entry.version.startsWith('4.'));
     assert.ok(asar4.length > 0, '@electron/packager should use @electron/asar 4');
@@ -70,6 +75,7 @@ test('the minimatch Repomix loads matches its ignore and include patterns as bef
     const { version } = JSON.parse(readFileSync(
         join(dirname(requireFromRepomix.resolve('minimatch')), '..', '..', 'package.json'), 'utf8'));
     assert.ok(atLeast(version, PATCHED_MINIMATCH), `Repomix loads minimatch ${version}`);
+    assert.ok(semver.satisfies(version, entries('repomix')[0][1].dependencies.minimatch), 'installed minimatch must match Repomix’s declared range');
 
     // Repomix's deferred ignore filter: `pattern` or `pattern/**`, always with dot: true.
     const ignored = (file, pattern) => minimatch(file, pattern, { dot: true }) ||
