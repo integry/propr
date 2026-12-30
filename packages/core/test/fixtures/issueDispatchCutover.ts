@@ -19,6 +19,7 @@ export const dispatchMigrations = [
 /** Minimal pre-existing app schema needed by cutover-specific ledger fixtures. */
 export async function addCutoverLegacyFixture(db: Knex) {
     await issueRetryRequests(db);
+    await db.schema.createTable('system_configs', t => { t.text('key').primary(); t.text('value'); });
     await db.schema.createTable('epic_execution_queue_issues', t => { t.increments('id'); });
     await db.schema.createTable('tasks', t => {
         t.text('task_id').primary(); t.text('task_type'); t.text('repository'); t.integer('issue_number');

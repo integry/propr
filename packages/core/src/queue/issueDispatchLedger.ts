@@ -5,6 +5,7 @@ import { enrollIssueWorktreeClaim } from './issueDispatchWorktreeAuthority.js';
 import type { Knex } from 'knex';
 import { readIssueDispatchMode } from './issueDispatchCutover.js';
 import type { DispatchProcessIdentity } from './issueDispatchProcessProof.js';
+import type { OrdinaryIssueQueueSnapshot, OrdinaryQueueDelivery } from './ordinaryIssueQueueLedger.js';
 
 const SLOTS = 'issue_dispatch';
 const ATTEMPTS = 'issue_dispatch_attempts';
@@ -126,13 +127,38 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
 
     /** Workers execute the stored payload, never the copy carried by Redis.
      * Returning from the same UPDATE closes the claim-to-payload read window. */
-    async function claimDelivery(identity: DispatchIdentity, jobId: string, kind: Job['kind'], runKey: string) {
+    async function claimFrom(client: Knex, { identity, jobId, kind }: OrdinaryQueueDelivery, runKey: string) {
         const token = randomUUID();
-        const [claimed] = await ready(database, identity, jobId).where({ kind })
+        const [claimed] = await ready(client, identity, jobId).where({ kind })
             .where(q => q.whereNull('run_key').orWhere({ run_key: runKey }))
-            .update({ state: 'running', claim_token: token, run_key: runKey, published_at: database.raw('coalesce(published_at, ?)', [now()]) })
+            .update({ state: 'running', claim_token: token, run_key: runKey, published_at: client.raw('coalesce(published_at, ?)', [now()]) })
             .returning(['payload', 'runtime_payload']);
         return claimed ? { owner: { identity, jobId, token }, payload: JSON.parse(claimed.runtime_payload ?? claimed.payload) as unknown } : null;
+    }
+
+    const claimDelivery = (identity: DispatchIdentity, jobId: string, kind: Job['kind'], runKey: string) => claimFrom(database, { identity, jobId, kind }, runKey);
+    const ordinaryQueueSnapshot = async (identity: DispatchIdentity, jobId: string, kind: Job['kind']) =>
+        (await import('./ordinaryIssueQueueLedger.js')).readOrdinaryIssueQueueSnapshot(database, { identity, jobId, kind }, now());
+
+    async function claimOrdinaryDelivery(delivery: OrdinaryQueueDelivery, runKey: string, snapshot: OrdinaryIssueQueueSnapshot) {
+        const { identity, jobId, kind } = delivery;
+        const { readOrdinaryIssueQueueSnapshot, sameOrdinaryIssueQueueSnapshot } = await import('./ordinaryIssueQueueLedger.js');
+        return database.transaction(async trx => {
+            // First statement acquires the writer lock without altering the receipt.
+            if (!await ready(trx, identity, jobId).where({ kind }).where(q => q.whereNull('run_key').orWhere({ run_key: runKey }))
+                .update({ state: 'pending' })) return { outcome: 'stale' as const };
+            const current = await readOrdinaryIssueQueueSnapshot(trx, delivery, now());
+            if (!sameOrdinaryIssueQueueSnapshot(snapshot, current)) return { outcome: 'changed' as const };
+            const claimed = await claimFrom(trx, delivery, runKey);
+            return claimed ? { outcome: 'claimed' as const, claimed } : { outcome: 'stale' as const };
+        });
+    }
+
+    /** Keep an unavailable/blocking dependency wait across Redis loss/restart.
+     * This is not a new occurrence or an effects-started retry. */
+    async function holdOrdinaryDelivery(identity: DispatchIdentity, jobId: string, kind: Job['kind'], until: number) {
+        return Boolean(await ready(database, identity, jobId).where({ kind })
+            .where(q => q.whereNull('run_key').orWhere({ run_key: jobId })).update({ hold_until: until }));
     }
 
     async function deferredUntil(identity: DispatchIdentity, jobId: string, kind: Job['kind']): Promise<number | null> {
@@ -402,5 +428,5 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
     const finishWithLocalStopObservation = (owner: DispatchOwnership, stop: StagedLocalWorktreeStop, detail: string) =>
         finishDurableIssueWithLocalStopObservation(database, owner, stop, { detail, now: now() });
 
-    return { finishWithLocalStopObservation, readGeneration, reserve, admit, claimDelivery, enrollWorktreeOwner, deferredUntil, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
+    return { finishWithLocalStopObservation, readGeneration, reserve, admit, claimDelivery, ordinaryQueueSnapshot, claimOrdinaryDelivery, holdOrdinaryDelivery, enrollWorktreeOwner, deferredUntil, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
 }

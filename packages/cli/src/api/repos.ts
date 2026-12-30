@@ -1,5 +1,5 @@
 import { matchesMonitoredBranch, selectMonitoredBranch, trimGitBranchInput } from '@propr/shared';
-import type { ConnectInlinePreviewPolicy, GitHubAttachmentCapacity, GitHubAttachmentPlanOverride } from '@propr/shared';
+import type { ConnectInlinePreviewPolicy, GitHubAttachmentCapacity, GitHubAttachmentPlanOverride, OrdinaryIssueQueueSettings } from '@propr/shared';
 /**
  * Repository Configuration API
  *
@@ -203,6 +203,7 @@ export interface MonitoredRepo {
    * Controls the title only. Omitted by older servers; treat omission as enabled.
    */
   prTitleStatus?: boolean;
+  ordinaryIssueQueue?: OrdinaryIssueQueueSettings;
 
   /**
    * GitHub login assigned instead of the issue author; null or omitted means
@@ -293,6 +294,7 @@ export interface AddRepoOptions {
 
   /** The PR state emoji in the title. Omitted keeps the stored repository-wide value (on by default). */
   prTitleStatus?: boolean;
+  ordinaryIssueQueue?: OrdinaryIssueQueueSettings;
 
   /** Login assigned instead of the issue author. Omitted keeps the stored value; null assigns the issue author. */
   autoAssignDefaultAssignee?: string | null;
@@ -344,6 +346,7 @@ export interface UpdateRepoOptions {
 
   /** The PR state emoji in the title. Omitted keeps the stored repository-wide value (on by default). */
   prTitleStatus?: boolean;
+  ordinaryIssueQueue?: OrdinaryIssueQueueSettings;
 
   /** Login assigned instead of the issue author. Omitted keeps the stored value; null assigns the issue author. */
   autoAssignDefaultAssignee?: string | null;
@@ -451,6 +454,7 @@ export async function addRepo(
     ...(options.autoAssignDefaultAssignee !== undefined && { autoAssignDefaultAssignee: options.autoAssignDefaultAssignee }),
     ...(options.autoAssignRequestReview !== undefined && { autoAssignRequestReview: options.autoAssignRequestReview }),
     ...(options.prTitleStatus !== undefined && { prTitleStatus: options.prTitleStatus }),
+    ...(options.ordinaryIssueQueue !== undefined && { ordinaryIssueQueue: options.ordinaryIssueQueue }),
     visualPreview: options.visualPreview ?? { enabled: false, types: ['image'] },
     alias: options.alias?.trim() || undefined,
     baseBranch: trimGitBranchInput(options.baseBranch ?? '') || undefined,
@@ -524,6 +528,7 @@ export async function updateRepo(
     ...(updates.autoAssignDefaultAssignee !== undefined && { autoAssignDefaultAssignee: updates.autoAssignDefaultAssignee }),
     ...(updates.autoAssignRequestReview !== undefined && { autoAssignRequestReview: updates.autoAssignRequestReview }),
     ...(updates.prTitleStatus !== undefined && { prTitleStatus: updates.prTitleStatus }),
+    ...(updates.ordinaryIssueQueue !== undefined && { ordinaryIssueQueue: updates.ordinaryIssueQueue }),
     ...(updates.visualPreview !== undefined && {
       visualPreview: {
         ...((updates.visualPreview.githubAttachmentPlan ?? existingRepo.visualPreview?.githubAttachmentPlan) !== undefined

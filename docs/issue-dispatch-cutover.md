@@ -201,3 +201,18 @@ clear the claim, change mode or unblock rollback. Resume the compatible durable
 workers to drain. The sweeper must check GitHub again: a verified marker settles
 the report without reposting, an uncertain read leaves it held, and only a
 clean absence allows a new send. Another ambiguous send needs its own proof.
+
+## Independent labelled issue scheduling
+
+After durable dispatch is active, open the repository's settings and configure **Ordinary issue queue**. The options are off by default. Enter priority labels highest first (for example `p1`, `p2`, `p3`), or leave the list empty to keep the normal ordering. An issue without a matching label ranks after the listed labels; if several match, the highest wins. Equal ranks retain their durable receipt insertion order. Labels are reread when a waiting issue reaches worker admission; changing them does not interrupt an admitted or running issue. GitHub observations are bounded by a short request deadline, and an unreadable candidate waits rather than blocking a ready one. This orders ready ordinary work within one repository, not all jobs or all agent/provider runtime capacity across repositories. An issue that is already executing, an explicit submission, plan/epic, goal child, publication or retry retains its existing scheduling path.
+
+Turn **Wait for GitHub blocked-by issues to close** on to require a complete dependency read and positive closed-state proof for every listed blocker, including cross-repository blockers. An open blocker, missing permission, malformed or incomplete response, exceeded page limit or read failure keeps that issue waiting; independently ready issues can proceed. The GitHub App installation must be able to read the dependency endpoint and each blocking issue. This uses links visible to that installation; GitHub cannot report links it silently hides from the caller. Waiting dependency checks retry after 30 seconds or the installation's cooldown, whichever is later. The same receipt survives worker restart or queue redelivery. A removed trigger or closed issue is still handled by the existing withdrawal guard; if a second read does not confirm withdrawal, the receipt is deferred for a fresh scheduling decision, never launched without dependency proof. No dependency or priority labels are changed by ProPR.
+
+CLI equivalent (replaces both options together):
+
+```sh
+propr repo toggle owner/repo --ordinary-issue-queue '{"priorityLabels":["p1","p2","p3"],"respectBlockedBy":true}'
+propr repo toggle owner/repo --ordinary-issue-queue '{"priorityLabels":[],"respectBlockedBy":false}'
+```
+
+Legacy dispatch does not provide equivalent atomic ordering. The settings API refuses activation unless durable mode is active, and restoring legacy mode requires disabling both options first. FIFO is the order in which authorized requests were durably reserved, not GitHub timestamps or the order of agent process startup after provider/capacity deferrals.

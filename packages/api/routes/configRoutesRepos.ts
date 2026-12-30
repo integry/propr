@@ -1,8 +1,9 @@
-import { matchesMonitoredBranch } from '@propr/shared';
+import { matchesMonitoredBranch, ordinaryIssueQueueEnabled, parseOrdinaryIssueQueueSettings } from '@propr/shared';
 import type * as configManager from '@propr/core';
 import type { RepoToMonitor } from '@propr/core';
 import type { Response } from 'express';
 import { configRevision } from './configRevision.js';
+import { ConfigRouteError } from './configHelpers.js';
 import { preserveRepoSettings, withDefaultRepoOptions } from './configRepoValidation.js';
 
 type RepoConfigStore = Pick<typeof configManager, 'loadMonitoredReposRaw' | 'loadGitHubAttachmentCapacity'>;
@@ -10,7 +11,7 @@ type RepoConfigStore = Pick<typeof configManager, 'loadMonitoredReposRaw' | 'loa
 /** Fields the server applies to every branch entry of a repository. */
 const REPOSITORY_WIDE_FIELDS = [
   'notificationsEnabled', 'autoResolveMergeConflicts', 'githubPrTemplateFallback', 'autoAssignPullRequests',
-  'autoAssignDefaultAssignee', 'autoAssignRequestReview', 'prTitleStatus', 'visualPreview', 'contextRepositories',
+  'autoAssignDefaultAssignee', 'autoAssignRequestReview', 'prTitleStatus', 'visualPreview', 'contextRepositories', 'ordinaryIssueQueue',
 ] as const;
 
 /**
@@ -63,4 +64,10 @@ export function setRepositoryRevision(res: Response, snapshot: unknown): void {
   // The existing origin validator still controls credentialed CORS.
   res.setHeader('Access-Control-Expose-Headers', 'X-ProPR-Config-Revision');
   res.setHeader('Cache-Control', 'no-store');
+}
+
+export async function assertOrdinaryQueueDispatchMode(repos: RepoToMonitor[], mode: () => Promise<'legacy' | 'transition' | 'durable'>): Promise<void> {
+  if (repos.some(repo => ordinaryIssueQueueEnabled(parseOrdinaryIssueQueueSettings(repo.ordinaryIssueQueue))) && await mode() !== 'durable') {
+    throw new ConfigRouteError(409, { error: 'Ordinary issue priority and blocked-by scheduling require durable issue dispatch. Complete the documented issue-dispatch cutover, or turn these options off.' });
+  }
 }

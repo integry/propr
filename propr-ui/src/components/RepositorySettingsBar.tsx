@@ -13,6 +13,7 @@ import { RepositoryAutoResolveConflictsControl } from './RepositoryAutoResolveCo
 import { NonBlockingChecksControl } from './NonBlockingChecksControl';
 import { RepositoryAutoAssignControl, type RepositoryAutoAssignHandlers } from './RepositoryAutoAssignControl';
 import { RepositoryPrTitleStatusControl } from './RepositoryPrTitleStatusControl';
+import { RepositoryOrdinaryIssueQueueControl, type OrdinaryIssueQueueUpdate } from './RepositoryOrdinaryIssueQueueControl';
 import { IndexingStatusIndicator } from './IndexingStatusIndicator';
 import { DeleteRepoDialog } from './DeleteRepoDialog';
 
@@ -227,16 +228,15 @@ interface RepositorySettingsBarProps {
   onUpdateBranchOverride?: (repoId: string, value: boolean | null, field?: RepositoryBranchOverride) => void;
   autoAssignHandlers?: RepositoryAutoAssignHandlers;
   onTogglePrTitleStatus?: (repoId: string) => void;
+  onUpdateOrdinaryIssueQueue?: OrdinaryIssueQueueUpdate;
   onUpdateVisualPreview: (repoId: string, settings: RepositoryVisualPreviewSettings) => void;
   isReadOnly: boolean;
 }
 
-const branchOverrideValue = (value: boolean | null | undefined) => String(value ?? 'inherit');
-
 export const RepositorySettingsBar: React.FC<RepositorySettingsBarProps> = ({
   repo, indexingStatus, onToggle, onRemove, onStopIndexing, onReindex,
   onToggleStar, onToggleHidden, onToggleAutoCiFollowup, onToggleCancelCiDuringFollowup, onUpdateCancelCiWorkflows, onUpdateNonBlockingChecks,
-  onToggleNotifications, onUpdateBranchOverride, autoAssignHandlers, onTogglePrTitleStatus, onUpdateVisualPreview, isReadOnly,
+  onToggleNotifications, onUpdateBranchOverride, autoAssignHandlers, onTogglePrTitleStatus, onUpdateOrdinaryIssueQueue, onUpdateVisualPreview, isReadOnly,
 }) => {
   const { isDemoMode } = useDemoMode();
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
@@ -313,7 +313,7 @@ export const RepositorySettingsBar: React.FC<RepositorySettingsBarProps> = ({
                 <>
                   <label className="flex items-center justify-between gap-4 py-2 text-xs">
                     Update cleanly behind PR branches
-                    <select disabled={isReadOnly} value={branchOverrideValue(repo.autoUpdateCleanBranches)}
+                    <select disabled={isReadOnly} value={String(repo.autoUpdateCleanBranches ?? 'inherit')}
                       onChange={event => onUpdateBranchOverride(repo.id,
                         event.target.value === 'inherit' ? null : event.target.value === 'true', 'autoUpdateCleanBranches')}>
                       <option value="inherit">Use instance default</option>
@@ -326,6 +326,7 @@ export const RepositorySettingsBar: React.FC<RepositorySettingsBarProps> = ({
               )}
               {autoAssignHandlers && <RepositoryAutoAssignControl key={`auto-assign-${repo.id}`} repo={repo} {...autoAssignHandlers} isReadOnly={isReadOnly} />}
               {onTogglePrTitleStatus && <RepositoryPrTitleStatusControl repo={repo} onToggle={onTogglePrTitleStatus} isReadOnly={isReadOnly} />}
+              <RepositoryOrdinaryIssueQueueControl repo={repo} onUpdate={onUpdateOrdinaryIssueQueue} isReadOnly={isReadOnly} />
               <RepositoryVisualPreviewControl key={repo.id} repo={repo} onUpdate={onUpdateVisualPreview} isReadOnly={isReadOnly} />
             </div>
           </div>

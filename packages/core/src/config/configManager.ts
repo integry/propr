@@ -4,7 +4,7 @@ import {
     type GitHubAttachmentCapacity, type GitHubAttachmentPlanOverride,
     type ManagedPreviewStorageStatus,
     type ConnectInlinePreviewPolicy,
-    type VisualPreviewOriginalCapability
+    type VisualPreviewOriginalCapability, type OrdinaryIssueQueueSettings
 } from '@propr/shared';
 import { getIssueQueue } from '../queue/taskQueue.js';
 import { createManagedPreviewStorageClient } from '../services/previewStorage/runtime.js';
@@ -31,6 +31,8 @@ export interface RepoToMonitor {
     enabled: boolean;
     /** Agent context reads: installation-wide (default), task only, or an explicit list. */
     contextRepositories?: 'all' | 'none' | string[];
+    /** Durable dispatch only; applies to independent label-triggered issues across this repository. */
+    ordinaryIssueQueue?: OrdinaryIssueQueueSettings;
     autoFollowupOnFailedCi?: boolean; // Defaults to false for legacy configurations
     cancelCiDuringFollowup?: boolean; // Defaults to false; cancels obsolete PR validation while a follow-up implements
     // Exactly which validation workflows that option may cancel: workflow file

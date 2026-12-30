@@ -151,6 +151,14 @@ async function switchEmptyLedger(
         // their protocol guard in their write transaction. External old
         // binaries/Redis are fenced separately by the operator.
         if (await trx(MODE_TABLE).where({ id: 1, mode: expected }).update({ mode: expected }) !== 1) return 'not_locked';
+        if (expected === 'durable' && next === 'legacy') {
+            const { readOrdinaryQueueRepositories } = await import('./ordinaryIssueQueueLedger.js');
+            const { ordinaryIssueQueueEnabled, parseOrdinaryIssueQueueSettings } = await import('@propr/shared');
+            const configured = await readOrdinaryQueueRepositories(trx);
+            if (configured.some(repo => ordinaryIssueQueueEnabled(parseOrdinaryIssueQueueSettings(repo.ordinaryIssueQueue)))) {
+                throw new Error('Disable ordinary issue priority and blocked-by scheduling before restoring legacy issue dispatch');
+            }
+        }
         const work = await inspectDurableDispatchWork(trx);
         if (work.slots.length || work.attempts.length || work.jobs.length || work.reports.length) {
             return { state: 'durable_work', work };

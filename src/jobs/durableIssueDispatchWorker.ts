@@ -228,23 +228,36 @@ class InterruptedWithdrawal extends UnrecoverableError {
     }
 }
 
+/** A scheduler observation can admit a withdrawn receipt only for cleanup.
+ * If the normal guard does not corroborate withdrawal, delay before effects;
+ * otherwise a transient removed/reapplied label could bypass dependency proof. */
+async function deferUnconfirmedOrdinaryWithdrawal(job: Job<IssueJobData>, withdrawalOnly: boolean): Promise<void> {
+    if (!withdrawalOnly) return;
+    await job.moveToDelayed(Date.now() + 500, job.token);
+    throw new DelayedError();
+}
+
 /** Readiness and GitHub lookup can be redriven until the first mutation.
  * A withdrawn child can create a task or clean up labels in the guard itself.
  * Fence that path before either write, not just before launching an agent. */
 async function guardChild(
-    job: Job<IssueJobData>, ledger: Ledger, owner: DispatchOwnership, beforeProcess?: MainJobPreflight,
+    job: Job<IssueJobData>, ledger: Ledger, owner: DispatchOwnership, options: { beforeProcess?: MainJobPreflight; withdrawalOnly: boolean },
 ): Promise<JobResult | null> {
     let withdrawalTask: string | undefined;
     const begin = async () => {
         if (!await ledger.beginEffects(owner, await currentDispatchProcessIdentity())) throw lostClaim();
     };
     try {
-        const stopped = await beforeProcess?.(job, async taskId => {
+        const stopped = await options.beforeProcess?.(job, async taskId => {
             await begin();
             if (!await ledger.bindTask(owner, taskId)) throw lostClaim();
             withdrawalTask = taskId;
         });
-        if (!stopped && !withdrawalTask) await begin();
+        if (!stopped) {
+            if (options.withdrawalOnly && withdrawalTask) throw new Error('Withdrawal did not confirm cancellation after writing its task');
+            await deferUnconfirmedOrdinaryWithdrawal(job, options.withdrawalOnly);
+            if (!withdrawalTask) await begin();
+        }
         return stopped ?? null;
     } catch (error) {
         if (!withdrawalTask || delayed(error)) throw error;
@@ -262,7 +275,7 @@ export async function processDurableIssueDispatch(
     /** Internal test/staging call only. No worker/config/queue payload enables this yet. */
     staged?: { stageWorktreeAuthority: true },
 ): Promise<JobResult> {
-    const receipt = await consumeIssueDispatch(ledger, job, (owner, payload) => terminalReceipts.run(owner, ledger.finish, async finish => {
+    const receipt = await consumeIssueDispatch(ledger, job, (owner, payload, admission) => terminalReceipts.run(owner, ledger.finish, async finish => {
         let canRetryAdmission = true;
         try {
             const scoped = processorJob(job, issueData(payload, owner, job.data.kind), owner, ledger);
@@ -271,7 +284,7 @@ export async function processDurableIssueDispatch(
                 await endIssueDiskPressureWait(scoped);
                 // Admission guard sees the durable parent as a readiness-only
                 // job; disk admission keeps the usual issue-job interface.
-                const stopped = child ? await guardChild(scoped, ledger, owner, beforeProcess)
+                const stopped = child ? await guardChild(scoped, ledger, owner, { beforeProcess, withdrawalOnly: admission.withdrawalOnly })
                     : await beforeProcess?.(Object.assign(Object.create(scoped) as Job<IssueJobData>, { name: DURABLE_ISSUE_JOB }));
                 if (stopped) {
                     canRetryAdmission = false;
@@ -288,6 +301,7 @@ export async function processDurableIssueDispatch(
                     if (!await finish('failed', withdrawal)) throw lostClaim();
                     return { status: 'cancelled', reason: withdrawal };
                 }
+                await deferUnconfirmedOrdinaryWithdrawal(scoped, admission.withdrawalOnly);
                 // A crash in any of the preceding read-only checks can be
                 // redriven. After this CAS, external requests may have landed.
                 if (!await ledger.beginEffects(owner, await currentDispatchProcessIdentity())) throw lostClaim();

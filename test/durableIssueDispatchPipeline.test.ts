@@ -59,16 +59,18 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
     const githubLabels = new Set<number>();
     const processing = new Set<number>();
     const closedIssues = new Map<number, { id: number; pull_request?: object }>();
+    const transientWithdrawal = new Set<number>();
     const github = {
         async request(route: string, input: { issue_number: number; labels?: string[] }) {
             if (!route.startsWith('GET ')) githubWrites.push({ route, issue: input.issue_number, labels: input.labels });
             if (route === 'GET /app') return { data: { slug: 'fixture' } };
             if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') {
                 githubReads.push(input.issue_number);
+                if (transientWithdrawal.delete(input.issue_number)) return { data: { id: input.issue_number, number: input.issue_number, state: 'closed', labels: [] } };
                 if (processing.has(input.issue_number)) return { data: { state: 'open', labels: ['AI', 'AI-processing'] } };
                 const closed = closedIssues.get(input.issue_number);
                 if (closed) return { data: { ...closed, state: 'closed', labels: [] } };
-                return { data: { id: input.issue_number, state: 'open', labels: githubLabels.has(input.issue_number) ? [{ name: 'AI' }] : [] } };
+                return { data: { id: input.issue_number, number: input.issue_number, state: 'open', labels: githubLabels.has(input.issue_number) ? [{ name: 'AI' }] : [] } };
             }
             if (route === 'POST /repos/{owner}/{repo}/issues/{issue_number}/labels') {
                 githubLabels.add(input.issue_number);
@@ -445,5 +447,44 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
         await until(async () => (await state(retry.jobId)) === 'completed', 'new generation runs despite the retained previous refusal');
         assert.equal(await state(child.id), 'failed');
         assert.deepEqual(reachedProcessor.filter(n => n === 44), [44]);
+    });
+
+    await t.test('ordinary withdrawal observation cannot bypass blocker proof when the normal parent or child guard does not confirm it', async () => {
+        await worker?.close();
+        worker = undefined;
+        await setPersistedConfig(db, 'repos_to_monitor', [{ id: 'fixture', name: 'Owner/Repo', enabled: true,
+            ordinaryIssueQueue: { priorityLabels: [], respectBlockedBy: true } }]);
+        const writesBefore = githubWrites.length;
+        for (const [n, execution] of [[60, false], [61, true]] as const) {
+            githubLabels.add(n);
+            transientWithdrawal.add(n);
+            const extra = { triggeringLabel: 'AI', durableTriggerEventId: '700', durableTriggerExclusions: [] };
+            const accepted = await reserve(n, 700, extra);
+            assert.equal(accepted.outcome, 'accepted');
+            let jobId = accepted.jobId;
+            if (execution) {
+                const parent = await ledger.claimDelivery(accepted.identity, jobId, 'parent', jobId);
+                assert.ok(parent);
+                assert.ok(await ledger.completeParent(parent.owner, [{ key: 'agent/model/main', payload: {
+                    repoOwner: 'Owner', repoName: 'Repo', number: n, isChildJob: true, ...extra,
+                } }]));
+                jobId = (await db('issue_dispatch_jobs').where({ dispatch_id: accepted.identity.dispatch_id, kind: 'execution' }).first('id')).id;
+            }
+            await core.deliverIssueDispatches(ledger, queue);
+            const job = await queue.getJob(jobId);
+            assert.ok(job);
+            let delayed = false;
+            job.token = 'fixture-lock';
+            job.moveToDelayed = async () => { delayed = true; };
+            await assert.rejects(processDurableIssueDispatch(job, async () => null), error => (error as Error).name === 'DelayedError');
+            assert.equal(delayed, true);
+            const waiting = await row(jobId);
+            assert.equal(waiting.state, 'pending');
+            assert.equal(waiting.effects_started_at, null);
+            assert.equal(waiting.runtime_started_at, null);
+            assert.equal(waiting.task_key, null);
+            await job.remove();
+        }
+        assert.equal(githubWrites.length, writesBefore);
     });
 });

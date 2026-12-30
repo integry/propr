@@ -282,3 +282,17 @@ Lifecycle claims are never stolen based on age. Crashed/unknown claims require i
 ### Migrating environment-managed configuration
 
 Register repositories with `propr repo add` or in **Repositories**. `GITHUB_REPOS_TO_MONITOR` is ignored, including on first boot. Move labels and follow-up keywords to **Settings → Workflow & PR rules**, move validation workflow selection to **Repositories → Automation**, and choose analysis and planner models in **Settings → AI models & reasoning**. ProPR detects the bot login from the GitHub App installation. Startup warnings identify retired variables still present in the environment. `DEFAULT_CLAUDE_MODEL` applies only to the legacy default Claude agent. Hosted worker entitlements use the deployment-provided `WORKER_CONCURRENCY`. Deployment-provided idle shutdown settings pin the Machine lifecycle policy.
+
+## Ordinary issue queue
+
+Repository settings offer opt-in scheduling for independent GitHub issues with a processing label. Enter **Priority labels** in descending order, one exact label per line (such as `p1`, `p2`, `p3`). An unmatched issue follows all listed priorities; equal priorities keep the original durable queue order. Editing a waiting issue's labels changes its rank at the next worker admission. Running work is not preempted.
+
+Enable **Wait for GitHub blocked-by issues to close** to wait for every visible blocker, even in another repository. The GitHub App needs read access to the dependency list and each blocker. Open, unreadable, incomplete, or over-limit dependency data holds that issue without preventing other ready work. Checks retry automatically, including after worker restart or GitHub cooldown. ProPR does not change dependency or priority labels.
+
+These options require the durable issue dispatch protocol; legacy dispatch cannot promise atomic priority ordering. The settings API refuses activation until the operator completes the [issue-dispatch cutover](https://github.com/integry/propr/blob/main/docs/issue-dispatch-cutover.md). Disable the options before rolling back to legacy mode. Plans, goals, explicit submissions and retries keep their existing scheduling paths. Priority applies within one repository at worker admission, not to unrelated repositories or physical runner startup.
+
+CLI (sets both options together):
+
+```bash
+propr repo toggle owner/repo --ordinary-issue-queue '{"priorityLabels":["p1","p2","p3"],"respectBlockedBy":true}'
+```

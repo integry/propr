@@ -1,4 +1,4 @@
-import { matchesMonitoredBranch } from "@propr/shared";
+import { matchesMonitoredBranch, ordinaryIssueQueueEnabled, parseOrdinaryIssueQueueSettings } from "@propr/shared";
 import { describeGitHubAttachmentCapacity, isGitHubLogin, resolveGitHubAttachmentCapacity, type GitHubAttachmentPlanOverride } from "@propr/shared";
 /**
  * Repository Management Commands
@@ -64,6 +64,13 @@ export function formatVisualPreviewShort(settings: VisualPreviewSettings | undef
 /** PR title status is on unless the repository explicitly turned it off. */
 export function formatPrTitleStatusShort(prTitleStatus: boolean | undefined): string {
   return prTitleStatus === false ? "off" : "on";
+}
+
+function formatOrdinaryIssueQueue(value: MonitoredRepo['ordinaryIssueQueue']): string {
+  const policy = parseOrdinaryIssueQueueSettings(value);
+  return ordinaryIssueQueueEnabled(policy)
+    ? `priority: ${policy.priorityLabels.join(' > ') || 'FIFO'}; blocked-by: ${policy.respectBlockedBy ? 'on' : 'off'}`
+    : 'Off';
 }
 
 /**
@@ -334,6 +341,12 @@ export function displayReposTable(repos: MonitoredRepo[], autoResolveDefault?: b
     console.log(row);
   }
 
+  const scheduled = repos.filter(repo => ordinaryIssueQueueEnabled(parseOrdinaryIssueQueueSettings(repo.ordinaryIssueQueue)));
+  if (scheduled.length) {
+    console.log("\nOrdinary issue queues (durable dispatch):");
+    for (const repo of scheduled) console.log(`  ${repo.name}: ${formatOrdinaryIssueQueue(repo.ordinaryIssueQueue)}`);
+  }
+
   // The long attachment-capacity explanation stays out of the table; list it
   // once per repository that publishes previews.
   const previewing = repos.filter((repo) => repo.visualPreview?.enabled);
@@ -420,6 +433,7 @@ Examples:
     .option("--auto-assign-to <login|none>", "GitHub login assigned instead of the issue author; none uses the issue author")
     .option("--auto-assign-review <on|off>", "Also request a GitHub review from the assigned user (default: off)")
     .option("--pr-title-status <on|off>", "Show the PR state as a leading emoji in the pull request title; controls the title only (default: on)")
+    .option("--ordinary-issue-queue <json>", "Durable-only independent issue queue policy JSON: {\"priorityLabels\":[\"p1\"],\"respectBlockedBy\":true}")
     .option("--visual-previews", "Enable visual previews for user-visible changes")
     .option("--github-attachment-plan <plan>", "GitHub attachment capacity: auto, free, paid (default: auto)")
     .option("--preview-types <types>", "Comma-separated preview types: image,video")
@@ -441,7 +455,7 @@ Examples:
     .action(
       async (
         fullName: string,
-        options: AutoAssignFlags & { prTitleStatus?: string; alias?: string; branch?: string; autoCiFollowup?: boolean; notifications?: boolean; autoResolveConflicts?: string; visualPreviews?: boolean; previewTypes?: string; previewInstructions?: string; githubAttachmentPlan?: string },
+        options: AutoAssignFlags & { ordinaryIssueQueue?: string; prTitleStatus?: string; alias?: string; branch?: string; autoCiFollowup?: boolean; notifications?: boolean; autoResolveConflicts?: string; visualPreviews?: boolean; previewTypes?: string; previewInstructions?: string; githubAttachmentPlan?: string },
         command: Command
       ) => {
         try {
@@ -476,6 +490,7 @@ Examples:
             : parseAutoResolveConflicts(options.autoResolveConflicts);
           const autoAssign = parseAutoAssignFlags(options);
           const prTitleStatus = parsePrTitleStatusFlag(options.prTitleStatus);
+          const ordinaryIssueQueue = options.ordinaryIssueQueue === undefined ? {} : { ordinaryIssueQueue: parseOrdinaryIssueQueueSettings(JSON.parse(options.ordinaryIssueQueue)) };
 
           const result = await addRepo(fullName, {
             alias: options.alias,
@@ -486,6 +501,7 @@ Examples:
             autoResolveMergeConflicts,
             ...autoAssign,
             ...prTitleStatus,
+            ...ordinaryIssueQueue,
             visualPreview: {
               ...(options.githubAttachmentPlan !== undefined ? { githubAttachmentPlan: parseAttachmentPlan(options.githubAttachmentPlan) } : {}),
               enabled: previewRequested,
@@ -511,6 +527,7 @@ Examples:
             console.log(`  Auto-resolve merge conflicts: ${formatAutoResolveConflicts(savedRepo?.autoResolveMergeConflicts ?? autoResolveMergeConflicts)}`);
             console.log(`  Auto-assign pull requests: ${formatAutoAssign(savedRepo ?? autoAssign)}`);
             console.log(`  PR title status: ${formatEnabled((savedRepo?.prTitleStatus ?? prTitleStatus.prTitleStatus) !== false)}`);
+            if (options.ordinaryIssueQueue !== undefined) console.log(`  Ordinary issue queue: ${formatOrdinaryIssueQueue(savedRepo?.ordinaryIssueQueue ?? ordinaryIssueQueue.ordinaryIssueQueue)}`);
             console.log(`  Visual previews: ${formatVisualPreview({
               ...(options.githubAttachmentPlan !== undefined ? { githubAttachmentPlan: parseAttachmentPlan(options.githubAttachmentPlan) } : {}),
               enabled: previewRequested,
@@ -639,6 +656,7 @@ Example:
     .option("--auto-assign-to <login|none>", "GitHub login assigned instead of the issue author; none uses the issue author again")
     .option("--auto-assign-review <on|off>", "Also request a GitHub review from the assigned user")
     .option("--pr-title-status <on|off>", "Show the PR state as a leading emoji in the pull request title, for every branch of the repository; controls the title only")
+    .option("--ordinary-issue-queue <json>", "Replace durable-only independent issue queue policy for all repository branches")
     .option("--visual-previews", "Enable visual previews")
     .option("--no-visual-previews", "Disable visual previews")
     .option("--github-attachment-plan <plan>", "GitHub attachment capacity: auto, free, paid (default: auto)")
@@ -649,7 +667,7 @@ Argument:
   fullName    Repository in owner/repo format
 
 Note:
-  Specify at least one monitoring, automatic CI follow-up, notification, merge-conflict auto-resolution, GitHub PR template, automatic assignment, PR title status, or visual preview option.
+  Specify at least one monitoring, automatic CI follow-up, notification, merge-conflict auto-resolution, GitHub PR template, automatic assignment, PR title status, ordinary issue queue, or visual preview option.
 
 Examples:
   $ propr repo toggle myorg/myrepo --enable
@@ -666,7 +684,7 @@ Examples:
     .action(
       async (
         fullName: string,
-        options: AutoAssignFlags & { prTitleStatus?: string; branch?: string; enable?: boolean; disable?: boolean; autoCiFollowup?: boolean; notifications?: boolean; autoResolveConflicts?: string; githubPrTemplate?: boolean; visualPreviews?: boolean; previewTypes?: string; previewInstructions?: string; githubAttachmentPlan?: string }
+        options: AutoAssignFlags & { ordinaryIssueQueue?: string; prTitleStatus?: string; branch?: string; enable?: boolean; disable?: boolean; autoCiFollowup?: boolean; notifications?: boolean; autoResolveConflicts?: string; githubPrTemplate?: boolean; visualPreviews?: boolean; previewTypes?: string; previewInstructions?: string; githubAttachmentPlan?: string }
       ) => {
         try {
           if (options.enable && options.disable) {
@@ -676,9 +694,9 @@ Examples:
             process.exit(1);
           }
 
-          if (!options.enable && !options.disable && options.autoCiFollowup === undefined && options.notifications === undefined && options.autoResolveConflicts === undefined && options.githubPrTemplate === undefined && options.visualPreviews === undefined && options.previewTypes === undefined && options.previewInstructions === undefined && options.githubAttachmentPlan === undefined && options.prTitleStatus === undefined && !hasAutoAssignFlags(options)) {
+          if (!options.enable && !options.disable && options.autoCiFollowup === undefined && options.notifications === undefined && options.autoResolveConflicts === undefined && options.githubPrTemplate === undefined && options.visualPreviews === undefined && options.previewTypes === undefined && options.previewInstructions === undefined && options.githubAttachmentPlan === undefined && options.prTitleStatus === undefined && options.ordinaryIssueQueue === undefined && !hasAutoAssignFlags(options)) {
             console.error(
-              "Error: Must specify a monitoring, automatic CI follow-up, notification, merge-conflict auto-resolution, GitHub PR template, automatic assignment, PR title status, or visual preview option."
+              "Error: Must specify a monitoring, automatic CI follow-up, notification, merge-conflict auto-resolution, GitHub PR template, automatic assignment, PR title status, ordinary issue queue, or visual preview option."
             );
             console.log("");
             console.log("Usage:");
@@ -709,6 +727,7 @@ Examples:
             : parseAutoResolveConflicts(options.autoResolveConflicts);
           const autoAssign = parseAutoAssignFlags(options);
           const prTitleStatus = parsePrTitleStatusFlag(options.prTitleStatus);
+          const ordinaryIssueQueue = options.ordinaryIssueQueue === undefined ? {} : { ordinaryIssueQueue: parseOrdinaryIssueQueueSettings(JSON.parse(options.ordinaryIssueQueue)) };
           const visualPreviewUpdate = options.visualPreviews !== undefined || options.previewTypes !== undefined || options.previewInstructions !== undefined || options.githubAttachmentPlan !== undefined
             ? {
                 ...(options.githubAttachmentPlan !== undefined && { githubAttachmentPlan: parseAttachmentPlan(options.githubAttachmentPlan) }),
@@ -730,6 +749,7 @@ Examples:
             ...(options.githubPrTemplate !== undefined && { githubPrTemplateFallback: options.githubPrTemplate }),
             ...autoAssign,
             ...prTitleStatus,
+            ...ordinaryIssueQueue,
             ...(visualPreviewUpdate && { visualPreview: visualPreviewUpdate }),
           });
 
@@ -765,6 +785,7 @@ Examples:
             if (prTitleStatus.prTitleStatus !== undefined) {
               console.log(`  PR title status: ${formatEnabled(prTitleStatus.prTitleStatus)}`);
             }
+            if (ordinaryIssueQueue.ordinaryIssueQueue !== undefined) console.log(`  Ordinary issue queue: ${formatOrdinaryIssueQueue(ordinaryIssueQueue.ordinaryIssueQueue)}`);
             if (visualPreviewUpdate) {
               const previewState = options.visualPreviews === false
                 ? 'Disabled'

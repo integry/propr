@@ -1,5 +1,5 @@
 import type { SpritePoolStatus } from '@propr/shared';
-import type { ConnectInlinePreviewPolicy, GitHubAttachmentCapacity, GitHubAttachmentPlanOverride } from '@propr/shared';
+import type { ConnectInlinePreviewPolicy, GitHubAttachmentCapacity, GitHubAttachmentPlanOverride, OrdinaryIssueQueueSettings } from '@propr/shared';
 import type { AuthenticatedInstanceUser, DotSubagentDefaults, ReasoningLevel } from '@propr/shared';
 export type { DotSubagentDefaults } from '@propr/shared';
 
@@ -153,6 +153,7 @@ export interface MonitoredRepo {
   autoAssignPullRequests?: boolean;
   /** Whether the pull request title shows the PR state as a leading emoji. Controls the title only. Missing values are on. */
   prTitleStatus?: boolean;
+  ordinaryIssueQueue?: OrdinaryIssueQueueSettings;
   /** GitHub login to assign; missing or null assigns the issue author. */
   autoAssignDefaultAssignee?: string | null;
   /** Whether a review is also requested from the assignee. Missing values are off. */

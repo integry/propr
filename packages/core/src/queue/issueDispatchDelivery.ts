@@ -1,6 +1,8 @@
 import type { Job, JobsOptions, Queue } from 'bullmq';
 import * as bullmq from 'bullmq';
 import type { DispatchIdentity, DispatchOwnership, issueDispatchLedger } from './issueDispatchLedger.js';
+import type { OrdinaryQueueDelivery } from './ordinaryIssueQueueLedger.js';
+import type { OrdinaryIssueRead } from './ordinaryIssueQueueAdmission.js';
 
 export const DURABLE_ISSUE_JOB = 'dispatchIssueV3';
 const RETAIN_SECONDS = 7 * 24 * 60 * 60;
@@ -73,14 +75,42 @@ export function deliverIssueDispatches(
     }, options);
 }
 
+type ConsumeJob = Pick<Job<IssueDispatchEnvelope>, 'name' | 'id' | 'data' | 'token' | 'moveToDelayed'>;
+type ConsumeOptions = { read?: OrdinaryIssueRead; now?: () => number };
+async function deferDelivery(job: ConsumeJob, until: number): Promise<never> {
+    if (!job.token) throw new Error('Cannot defer an issue dispatch without its queue lock');
+    await job.moveToDelayed(until, job.token);
+    throw new bullmq.DelayedError();
+}
+
+async function claimWithOrdinaryOrdering(ledger: Ledger, job: ConsumeJob, delivery: OrdinaryQueueDelivery, options: ConsumeOptions) {
+    const { identity, jobId, kind } = delivery;
+    const snapshot = await ledger.ordinaryQueueSnapshot(identity, jobId, kind);
+    if (!snapshot) {
+        const claimed = await ledger.claimDelivery(identity, jobId, kind, jobId);
+        return claimed ? { ...claimed, withdrawalOnly: false } : null;
+    }
+    const { decideOrdinaryIssueAdmission, ORDINARY_QUEUE_ORDER_RECHECK_MS } = await import('./ordinaryIssueQueueAdmission.js');
+    const decision = await decideOrdinaryIssueAdmission(snapshot, jobId, options);
+    if (decision.outcome === 'defer') {
+        if (decision.persist && !await ledger.holdOrdinaryDelivery(identity, jobId, kind, decision.until)) return null;
+        return deferDelivery(job, decision.until);
+    }
+    const ordered = await ledger.claimOrdinaryDelivery(delivery, jobId, snapshot);
+    if (ordered.outcome === 'changed') return deferDelivery(job, (options.now ?? Date.now)() + ORDINARY_QUEUE_ORDER_RECHECK_MS);
+    return ordered.outcome === 'claimed' ? { ...ordered.claimed, withdrawalOnly: decision.withdrawalOnly === true } : null;
+}
+
 /** A consumer launches only the SQLite-owned request, even if a queue delivery
  * was stale or carries different request data. The processor owns its terminal
  * and deferral policy; an ambiguous interruption deliberately leaves its claim
- * in place for reconciliation instead of launching a duplicate. */
+ * in place for reconciliation instead of launching a duplicate. A withdrawal-only
+ * admission may execute cleanup, never launch an agent on a contradictory read. */
 export async function consumeIssueDispatch<T>(
     ledger: Ledger,
-    job: Pick<Job<IssueDispatchEnvelope>, 'name' | 'id' | 'data' | 'token' | 'moveToDelayed'>,
-    execute: (claim: DispatchOwnership, payload: unknown) => Promise<T>,
+    job: ConsumeJob,
+    execute: (claim: DispatchOwnership, payload: unknown, admission: { withdrawalOnly: boolean }) => Promise<T>,
+    options: ConsumeOptions = {},
 ): Promise<{ outcome: 'stale' } | { outcome: 'processed'; result: T }> {
     const identity = job.data?.identity;
     const generation = identity?.generation;
@@ -94,12 +124,8 @@ export async function consumeIssueDispatch<T>(
     // Read the delay before trying the claim. If it has just elapsed, an
     // extra delayed delivery is harmless; a premature terminal ACK is not.
     const notBefore = await ledger.deferredUntil(exact, job.id, job.data.kind);
-    if (notBefore !== null) {
-        if (!job.token) throw new Error('Cannot defer an issue dispatch without its queue lock');
-        await job.moveToDelayed(notBefore, job.token);
-        throw new bullmq.DelayedError();
-    }
-    const claimed = await ledger.claimDelivery(exact, job.id, job.data.kind, job.id);
+    if (notBefore !== null) return deferDelivery(job, notBefore);
+    const claimed = await claimWithOrdinaryOrdering(ledger, job, { identity: exact, jobId: job.id, kind: job.data.kind }, options);
     if (!claimed) return { outcome: 'stale' };
-    return { outcome: 'processed', result: await execute(claimed.owner, claimed.payload) };
+    return { outcome: 'processed', result: await execute(claimed.owner, claimed.payload, { withdrawalOnly: claimed.withdrawalOnly }) };
 }
