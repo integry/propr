@@ -465,7 +465,7 @@ export async function recheckExternalBlockers(queue: EpicExecutionQueue, options
   const looked = new Set<string>();
   let configured: Set<string> | undefined;
   for (const blocker of candidates.flatMap(item => item.externalBlockers)) {
-    const key = blockerKey(blocker);
+    const key = `${blockerKey(blocker)}@${blocker.id ?? 'unknown'}`;
     if (blocker.declared && sameRepository(blocker.repository, queue.repository) && queue.issues.includes(blocker.number)) continue;
     if (looked.has(key)) continue;
     looked.add(key);
@@ -491,7 +491,7 @@ export async function recheckExternalBlockers(queue: EpicExecutionQueue, options
   if (!closed.size) return [];
   const released: number[] = [];
   for (const item of candidates) {
-    const remaining = item.externalBlockers.filter(blocker => !closed.has(blockerKey(blocker)));
+    const remaining = item.externalBlockers.filter(blocker => !closed.has(`${blockerKey(blocker)}@${blocker.id ?? 'unknown'}`));
     if (remaining.length === item.externalBlockers.length) continue;
     const updated = await ownedIssue(database, queue, item).whereNull('dispatched_at')
       .where({ external_blockers: JSON.stringify(item.externalBlockers) })

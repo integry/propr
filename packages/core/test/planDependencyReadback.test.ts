@@ -427,3 +427,15 @@ test('held background native read cannot reintroduce a declared foreign blocker 
   assert.deepEqual((await getEpicExecutionQueue('draft'))!.items[0].externalBlockers, [], 'stale background observation did not win');
   assert.deepEqual(JSON.parse((await database('plan_issues').where({ draft_id: 'draft', issue_number: 1 }).first()).depends_on_issues), [{ external: ref }]);
 });
+
+
+test('external closure proof cannot release another durable identity sharing the reference', async () => {
+  const ref = { repository: 'other/repo', number: 12, declared: true as const };
+  const { recheckExternalBlockers } = await import('../src/services/taskPlanning/planDependencyReadback.js');
+  const queue = await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1, 2], mode: 'graph',
+    externalBlockers: new Map([[1, [{ ...ref, id: 1200 }]], [2, [{ ...ref, id: 1201 }]]]) }, deps);
+  assert.deepEqual(await recheckExternalBlockers(queue, { database, request: async () => ({ data: { id: 1200, state: 'closed' } }) }), [1]);
+  const items = (await getEpicExecutionQueue('draft'))!.items;
+  assert.deepEqual(items[0].externalBlockers, []);
+  assert.equal(items[1].externalBlockers[0].id, 1201);
+});
