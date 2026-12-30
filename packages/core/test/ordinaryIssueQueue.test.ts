@@ -127,6 +127,54 @@ test('a new reservation/config edit invalidates an observed ordering beneath the
     assert.equal((await f.database('issue_dispatch_jobs').where('id', a.jobId).first()).state, 'pending');
 });
 
+test('enabling while a disabled ordinary delivery awaits claim cannot bypass the newly active dependency policy', async t => {
+    const f = await setup(t);
+    const candidate = await f.create(1);
+    await f.setPolicy(undefined);
+    f.links.set(1, () => [blocker(90, 'open')]);
+    const racing = { ...f.ledger, ordinaryQueueSnapshot: async (...args: Parameters<typeof f.ledger.ordinaryQueueSnapshot>) => {
+        const snapshot = await f.ledger.ordinaryQueueSnapshot(...args);
+        assert.ok(snapshot && !snapshot.settings.respectBlockedBy && !snapshot.settings.priorityLabels.length);
+        await f.setPolicy(policy);
+        return snapshot;
+    } };
+    assert.equal((await f.consume(candidate, racing)).outcome, 'defer');
+    assert.equal(f.calls.length, 0, 'disabled observations do not make GitHub reads');
+    assert.equal((await f.consume(candidate, f.restart)).outcome, 'defer');
+    assert.deepEqual(f.launches, []);
+    assert.equal((await f.database('issue_dispatch_jobs').where('id', candidate.jobId).first()).state, 'pending');
+});
+
+test('winner must re-prove a blocker that reopens while its waiting peers are read', async t => {
+    const f = await setup(t);
+    const a = await f.create(1), b = await f.create(2);
+    f.labels.set(1, ['AI', 'p1']); f.labels.set(2, ['AI', 'p2']);
+    f.links.set(1, () => [blocker(90)]);
+    f.state.set(`${repository}#90`, issue(90, [], 'closed'));
+    const racing: OrdinaryIssueRead = async (route, params) => {
+        if (route === BLOCKED_BY && params.issue_number === 2) f.state.set(`${repository}#90`, issue(90, [], 'open'));
+        return f.read(route, params);
+    };
+    assert.equal((await f.consume(a, f.restart, racing)).outcome, 'defer');
+    assert.ok(f.calls.filter(call => call.route === ISSUE && call.number === 90).length >= 2);
+    assert.equal((await f.consume(b)).outcome, 'processed');
+    assert.deepEqual(f.launches, [2]);
+});
+
+test('winner whose live priority changes during cohort read is re-ranked before it can claim', async t => {
+    const f = await setup(t);
+    const a = await f.create(1), b = await f.create(2);
+    f.labels.set(1, ['AI', 'p1']); f.labels.set(2, ['AI', 'p2']);
+    const racing: OrdinaryIssueRead = async (route, params) => {
+        if (route === ISSUE && params.issue_number === 2) f.labels.set(1, ['AI', 'p3']);
+        return f.read(route, params);
+    };
+    assert.equal((await f.consume(a, f.restart, racing)).outcome, 'defer');
+    assert.equal((await f.consume(b)).outcome, 'processed');
+    assert.equal((await f.consume(a)).outcome, 'processed');
+    assert.deepEqual(f.launches, [2, 1]);
+});
+
 test('blocked, unknown or cross-repo unauthorized high priority issues do not prevent ready work', async t => {
     const f = await setup(t);
     const a = await f.create(1), b = await f.create(2), c = await f.create(3);

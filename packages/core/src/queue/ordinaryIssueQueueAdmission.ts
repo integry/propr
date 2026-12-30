@@ -127,6 +127,7 @@ export type OrdinaryQueueDecision = { outcome: 'claim'; withdrawalOnly?: true } 
 export async function decideOrdinaryIssueAdmission(snapshot: OrdinaryIssueQueueSnapshot, jobId: string,
     options: { read?: OrdinaryIssueRead; now?: () => number } = {}): Promise<OrdinaryQueueDecision> {
     const now = options.now ?? Date.now;
+    if (!snapshot.settings.respectBlockedBy && snapshot.settings.priorityLabels.length === 0) return { outcome: 'claim' };
     let read = options.read;
     if (!read) {
         try {
@@ -156,6 +157,16 @@ export async function decideOrdinaryIssueAdmission(snapshot: OrdinaryIssueQueueS
     const eligible = snapshot.candidates.filter(item => verdicts.get(item.dispatchId)?.state === 'ready');
     eligible.sort((left, right) => (verdicts.get(left.dispatchId) as { rank: number }).rank - (verdicts.get(right.dispatchId) as { rank: number }).rank
         || left.fifo - right.fifo || left.jobOrder - right.jobOrder);
-    return eligible[0]?.jobId === jobId ? { outcome: 'claim' }
-        : { outcome: 'defer', until: now() + ORDINARY_QUEUE_ORDER_RECHECK_MS, persist: false };
+    if (eligible[0]?.jobId !== jobId) return { outcome: 'defer', until: now() + ORDINARY_QUEUE_ORDER_RECHECK_MS, persist: false };
+    if (!others.length) return { outcome: 'claim' };
+    // The arriving target was read before the cohort, possibly seconds ago.
+    // Recheck its current labels and complete dependency proof immediately
+    // before claim. A separate bounded read budget prevents a slow peer
+    // from consuming the winner's verification time or allowing stale work.
+    const fresh = await evaluate(current, snapshot, timeoutRead(read, AbortSignal.timeout(READ_TIMEOUT_MS)), now);
+    if (fresh.state === 'held') return { outcome: 'defer', until: fresh.retryAt, persist: true };
+    if (fresh.state !== 'ready' || fresh.rank !== currentVerdict.rank) {
+        return { outcome: 'defer', until: now() + ORDINARY_QUEUE_ORDER_RECHECK_MS, persist: false };
+    }
+    return { outcome: 'claim' };
 }

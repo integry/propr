@@ -57,7 +57,8 @@ export interface OrdinaryQueueDelivery { identity: DispatchIdentity; jobId: stri
 
 export async function readOrdinaryIssueQueueSnapshot(database: Knex, { identity, jobId, kind }: OrdinaryQueueDelivery, now: number): Promise<OrdinaryIssueQueueSnapshot | null> {
     const current = await ordinaryWaiting(database, now).where({ 'slot.issue': identity.issue, 'slot.generation': identity.generation,
-        'slot.dispatch_id': identity.dispatch_id, 'job.id': jobId, 'job.kind': kind }).first<WaitingRow>(...columns);
+        'slot.dispatch_id': identity.dispatch_id, 'job.id': jobId, 'job.kind': kind }).first<WaitingRow>(...columns,
+        database.raw('attempt.rowid as fifo'), database.raw('job.rowid as jobOrder'));
     if (!current) return null;
     const stored = JSON.parse(current.intent) as { occurrence: { repository: string; issueNumber: number } };
     const data = JSON.parse(current.payload) as IssueJobData;
@@ -66,7 +67,11 @@ export async function readOrdinaryIssueQueueSnapshot(database: Knex, { identity,
     const repository = stored.occurrence.repository.toLowerCase();
     const repos = await readOrdinaryQueueRepositories(database);
     const settings = resolveOrdinaryIssueQueueSettings(repos, repository);
-    if (!ordinaryIssueQueueEnabled(settings)) return null;
+    // A disabled ordinary receipt still needs the transactional policy check.
+    // Otherwise an off→on config change between this read and claimDelivery
+    // could bypass newly enabled dependency admission. No GitHub reads or
+    // cohort ranking are required while disabled.
+    if (!ordinaryIssueQueueEnabled(settings)) return { repository, settings, candidates: [decode(current)] };
     // With dependencies only, no ranking scan is needed. The current issue is
     // still fenced by the same exact receipt when the decision is committed.
     const query = ordinaryWaiting(database, now).whereRaw("lower(json_extract(attempt.intent, '$.occurrence.repository')) = ?", [repository]);
