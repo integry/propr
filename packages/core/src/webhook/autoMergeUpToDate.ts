@@ -279,6 +279,10 @@ async function requestBranchUpdate(target: UpToDateTarget, input: {
     const k = keys(owner, repo, prNumber);
     const durable = durableUpdateEnabled(target, settings);
     const now = durable ? (deps.now ?? Date.now)() : input.now;
+    // A worker can stop as soon as GitHub accepts the PUT. Retain the webhook
+    // or plan sweep obligation first; polling deliberately does not enroll one.
+    // Reservation still checks the exact lease and turn after this await.
+    if (durable) await deferForRetry(redis, target, now);
     const intent = durable ? await reservePendingUpdate(redis, target, { settings, baseSha, now }) : null;
     if (durable && !intent) {
         await deferForRetry(redis, target, now);

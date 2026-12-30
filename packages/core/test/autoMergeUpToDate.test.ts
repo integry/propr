@@ -612,6 +612,7 @@ for (const mode of ['early', 'green'] as const) {
                 assert.equal(JSON.parse(raw).baseSha, 'base-sha');
                 assert.match(JSON.parse(raw).requestId, /^7:/);
                 assert.equal(JSON.parse((await redis.get('auto-merge:up-to-date:updates:org/repo#7'))!).length, 1);
+                assert.deepEqual((await loadDeferredUpToDateCandidates(deps(github))).map(c => [c.repository, c.prNumber]), [['Org/Repo', 7]], 'retry obligation exists before PUT');
                 accepted++;
                 throw new Error('synthetic acknowledgement lost after acceptance');
             }
@@ -636,6 +637,7 @@ test('a crash after the accepted response but before journaling retains the pre-
     const pr = target(7), marker = 'auto-merge:up-to-date:marker:org/repo#7';
     await assert.rejects(updateBranchBeforeCi(pr, settings, deps(github, { recordDecision: async () => { throw new Error('synthetic crash after acceptance'); } })), /synthetic crash/);
     assert.equal(github.updates.length, 1); assert.ok(await redis.get(marker));
+    assert.deepEqual((await loadDeferredUpToDateCandidates(deps(github))).map(c => [c.repository, c.prNumber]), [['Org/Repo', 7]], 'crash retains the sweep obligation');
     assert.equal(await updateBranchBeforeCi(target(7, 'head-7-updated'), settings, deps(github)), 'waiting');
     assert.equal(github.updates.length, 1);
 });
@@ -676,4 +678,17 @@ test('a rejected retry cannot erase a previous possibly accepted update receipt'
     assert.equal(await redis.get(autoMergeUpdateTurnKey('Org', 'Repo')), '7');
     assert.equal(await updateBranchBeforeCi(target(7, 'head-7-updated'), settings, deps(github)), 'waiting');
     assert.equal(submissions, 2);
+});
+
+
+test('poll-only durable update survives a crash without enrolling the unconditional sweep', async () => {
+    const github = fakeGitHub({ 7: { behindBy: 1 } });
+    const pr = { ...target(7), retryViaPolling: true };
+    await assert.rejects(updateBranchBeforeCi(pr, settings, deps(github, { recordDecision: async () => { throw new Error('synthetic crash after acceptance'); } })), /synthetic crash/);
+    assert.equal(github.updates.length, 1);
+    assert.ok(await redis.get('auto-merge:up-to-date:marker:org/repo#7'));
+    assert.deepEqual(await loadDeferredUpToDateCandidates(deps(github)), []);
+    assert.equal(await updateBranchBeforeCi({ ...pr, headSha: 'head-7-updated' }, settings, deps(github)), 'waiting');
+    assert.equal(github.updates.length, 1);
+    assert.deepEqual(await loadDeferredUpToDateCandidates(deps(github)), []);
 });
