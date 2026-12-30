@@ -56,6 +56,7 @@ export interface RepoToMonitor {
     // GitHub login assigned instead of the issue author. null or undefined
     // means the issue author is assigned.
     autoAssignDefaultAssignee?: string | null;
+    autoAssignAfterUltrafix?: boolean;
     // Also request a GitHub review from the assigned user. Defaults to false.
     autoAssignRequestReview?: boolean;
     // Show the PR state as a leading emoji in the pull request title,

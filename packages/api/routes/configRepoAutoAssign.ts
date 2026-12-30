@@ -3,10 +3,10 @@ import type { RepoToMonitor } from '@propr/core';
 
 type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
-type AutoAssignField = 'autoAssignPullRequests' | 'autoAssignDefaultAssignee' | 'autoAssignRequestReview';
+type AutoAssignField = 'autoAssignPullRequests' | 'autoAssignDefaultAssignee' | 'autoAssignAfterUltrafix' | 'autoAssignRequestReview';
 type AutoAssignValue = boolean | string | null;
 
-const AUTO_ASSIGN_FIELDS: readonly AutoAssignField[] = ['autoAssignPullRequests', 'autoAssignDefaultAssignee', 'autoAssignRequestReview'];
+const AUTO_ASSIGN_FIELDS: readonly AutoAssignField[] = ['autoAssignPullRequests', 'autoAssignDefaultAssignee', 'autoAssignAfterUltrafix', 'autoAssignRequestReview'];
 
 function repositoryKeyOf(name: string): string {
   return name.trim().toLowerCase();
@@ -53,6 +53,7 @@ export function normalizeRepoAutoAssign(candidate: Partial<RepoToMonitor>, repoN
     value: {
       autoAssignPullRequests: candidate.autoAssignPullRequests === true,
       autoAssignDefaultAssignee: defaultAssignee.value ?? null,
+      autoAssignAfterUltrafix: candidate.autoAssignAfterUltrafix === true,
       autoAssignRequestReview: candidate.autoAssignRequestReview === true
     }
   };
@@ -68,6 +69,7 @@ export function withDefaultRepoAutoAssign(repo: RepoToMonitor): RepoToMonitor {
     ...repo,
     autoAssignPullRequests: repo.autoAssignPullRequests === true,
     autoAssignDefaultAssignee: normalizeStoredAutoAssignDefaultAssignee(repo.autoAssignDefaultAssignee),
+    autoAssignAfterUltrafix: repo.autoAssignAfterUltrafix === true,
     autoAssignRequestReview: repo.autoAssignRequestReview === true
   };
 }

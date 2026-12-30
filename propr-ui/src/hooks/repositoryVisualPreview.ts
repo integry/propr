@@ -199,6 +199,16 @@ export function toggleRepositoryAutoAssignReview(repos: ManagedRepo[], repoId: s
     : repo);
 }
 
+export function toggleRepositoryAutoAssignTiming(repos: ManagedRepo[], repoId: string): ManagedRepo[] {
+  const targetRepo = repos.find(repo => repo.id === repoId);
+  if (!targetRepo) return repos;
+  const repositoryKey = getRepositoryConfigKey(targetRepo.name);
+  const autoAssignAfterUltrafix = !repos.some(repo => getRepositoryConfigKey(repo.name) === repositoryKey && repo.autoAssignAfterUltrafix);
+  return repos.map(repo => getRepositoryConfigKey(repo.name) === repositoryKey
+    ? { ...repo, autoAssignAfterUltrafix }
+    : repo);
+}
+
 /** The PR title status is repository-wide and on by default: off when any branch entry turns it off, as the server resolves it. */
 export function resolveRepositoryPrTitleStatus(repos: readonly ManagedRepo[], repositoryKey: string): boolean {
   return !repos.some(repo => getRepositoryConfigKey(repo.name) === repositoryKey && repo.prTitleStatus === false);
@@ -262,6 +272,7 @@ export function buildRepositoriesForDisplay(repos: ManagedRepo[]): ManagedRepo[]
       ...repo,
       autoAssignPullRequests: autoAssign.enabled,
       autoAssignDefaultAssignee: autoAssign.defaultAssignee,
+      autoAssignAfterUltrafix: repo.autoAssignAfterUltrafix,
       autoAssignRequestReview: autoAssign.requestReview,
       prTitleStatus: resolveRepositoryPrTitleStatus(repos, getRepositoryConfigKey(repo.name)),
       autoFollowupOnFailedCi: autoCiFollowupByRepository.get(getRepositoryConfigKey(repo.name)) === true,

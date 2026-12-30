@@ -125,7 +125,9 @@ There is no instance default: each repository opts in for itself. The options ar
 
 ### When it runs
 
-Assignment is tied to work **completing**, never to work starting:
+With **After UltraFix passes**, assignment waits until UltraFix reaches its goal on the current head, every required reviewer passes with zero blockers, and required CI is green. This timing applies to eligible human and ProPR pull requests.
+
+With **On open or update** (the default), assignment happens when work completes:
 
 - **Implementation done.** When an implementation publishes its pull request and the issue moves to `<trigger>-done`. This also covers a final validation that finds or recreates a pull request that post-processing missed.
 - **Follow-up done.** When a follow-up, including `/fix`, pushes a commit. If the work was published to a continuation pull request, that pull request is assigned instead.

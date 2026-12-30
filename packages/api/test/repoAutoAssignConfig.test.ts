@@ -218,3 +218,9 @@ test('resolveRepositoryAutoAssignment fails closed when the configuration cannot
   });
   assert.deepEqual(resolved, { enabled: false, defaultAssignee: null, requestReview: false });
 });
+
+test('assignment timing persists across branch entries and older clients', () => {
+  const branches = ['main', 'release'].map(id => ({ id, name: 'integry/propr', enabled: true }));
+  const saved = write(branches, [branches[0], { ...branches[1], autoAssignAfterUltrafix: true }]);
+  assert.deepEqual(write(saved, branches).map(repo => repo.autoAssignAfterUltrafix), [true, true]);
+});

@@ -7,13 +7,14 @@ const toggleClassName = "relative shrink-0 w-7 h-4 bg-slate-200 rounded-full pee
 export interface RepositoryAutoAssignHandlers {
   onToggle: (repoId: string) => void;
   onUpdateTarget: (repoId: string, login: string | null) => void;
+  onToggleTiming: (repoId: string) => void;
   onToggleReview: (repoId: string) => void;
 }
 
 export const RepositoryAutoAssignControl: React.FC<RepositoryAutoAssignHandlers & {
   repo: MonitoredRepo;
   isReadOnly: boolean;
-}> = ({ repo, onToggle, onUpdateTarget, onToggleReview, isReadOnly }) => {
+}> = ({ repo, onToggle, onUpdateTarget, onToggleReview, onToggleTiming, isReadOnly }) => {
   const stored = repo.autoAssignDefaultAssignee ?? null;
   // Compared by value so a poll that re-renders the bar keeps unsaved typing.
   const [login, setLogin] = useState(stored ?? '');
@@ -33,7 +34,7 @@ export const RepositoryAutoAssignControl: React.FC<RepositoryAutoAssignHandlers 
       <label className="flex items-center justify-between gap-4 py-2 cursor-pointer">
         <span className="min-w-0">
           <span className="block">Assign the pull request when ProPR finishes</span>
-          <span className="mt-1 block text-slate-500">When ProPR opens or updates a pull request, assign it to someone so it lands in their review queue. Applies to every branch of this repository.</span>
+          <span className="mt-1 block text-slate-500">Choose when to assign eligible pull requests. Applies to every branch of this repository.</span>
         </span>
         <input
           type="checkbox"
@@ -48,6 +49,13 @@ export const RepositoryAutoAssignControl: React.FC<RepositoryAutoAssignHandlers 
 
       {enabled && (
         <div className="ml-4 mt-1 mb-2 flex min-w-0 flex-col items-stretch gap-1 border-l-2 border-slate-200 pl-4">
+          <label>Assignment timing
+            <select value={repo.autoAssignAfterUltrafix ? 'passed' : 'immediate'} disabled={isReadOnly}
+              onChange={() => onToggleTiming(repo.id)}>
+              <option value="immediate">On open or update</option>
+              <option value="passed">After UltraFix passes</option>
+            </select>
+          </label>
           <label className="block w-full min-w-0">
             <span className="mb-1 block">Assignee</span>
             <input

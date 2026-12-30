@@ -47,7 +47,7 @@ export type AutoAssignmentStatus = 'disabled' | 'skipped' | 'assigned' | 'alread
 export type ReviewRequestStatus = 'requested' | 'skipped' | 'failed';
 
 /** The completion that offered the assignment. */
-export type AutoAssignmentOpportunity = 'implementation_done' | 'followup_done';
+export type AutoAssignmentOpportunity = 'implementation_done' | 'followup_done' | 'ultrafix_passed';
 
 export interface AutoAssignmentOutcome {
     status: AutoAssignmentStatus;
@@ -106,6 +106,7 @@ export interface AutoAssignPullRequestOptions {
 }
 
 interface PullRequestState {
+    open: boolean;
     headSha: string;
     body: string | null;
     author: string | null;
@@ -153,13 +154,14 @@ function sourceIssue(options: AutoAssignPullRequestOptions, pullRequest: PullReq
 }
 
 async function readPullRequest(options: AutoAssignPullRequestOptions): Promise<PullRequestState> {
-    const response = await options.octokit.request<{ data: { head?: { sha?: unknown }; body?: unknown; user?: unknown; assignees?: unknown[] } }>('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
+    const response = await options.octokit.request<{ data: { state?: string; head?: { sha?: unknown }; body?: unknown; user?: unknown; assignees?: unknown[] } }>('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
         owner: options.owner, repo: options.repo, pull_number: options.prNumber,
     });
     const headSha = typeof response.data?.head?.sha === 'string' ? response.data.head.sha : '';
     if (!headSha) throw new Error(`Pull request #${options.prNumber} has no head SHA`);
     return {
         headSha,
+        open: response.data.state === 'open',
         body: typeof response.data?.body === 'string' ? response.data.body : null,
         author: loginOf(response.data?.user),
         assignees: (response.data?.assignees ?? []).map(loginOf).filter((login): login is string => !!login),
@@ -306,12 +308,18 @@ export async function autoAssignImplementationPullRequest(options: AutoAssignPul
             logger.info({ ...context, reason: 'disabled for the repository' }, 'Pull request auto-assignment skipped');
             return { status: 'disabled', reason: 'disabled for the repository', opportunity };
         }
+        if ((policy.afterUltrafix === true) !== (opportunity === 'ultrafix_passed')) {
+            return { status: 'skipped', reason: 'different assignment timing configured', opportunity };
+        }
         if (!options.taskId) {
             logger.info({ ...context, reason: 'no task to record the assignment on' }, 'Pull request auto-assignment skipped');
             return { status: 'skipped', reason: 'no task to record the assignment on', opportunity };
         }
 
         const pullRequest = await readPullRequest(options);
+        if (opportunity === 'ultrafix_passed' && (!pullRequest.open || options.headSha !== pullRequest.headSha)) {
+            return { status: 'skipped', reason: 'reviewed head changed', opportunity };
+        }
         const target = await resolveTarget(options, policy, pullRequest);
         if ('skipped' in target) {
             logger.info({ ...context, reason: target.skipped }, 'Pull request auto-assignment skipped');
@@ -334,6 +342,13 @@ export async function autoAssignImplementationPullRequest(options: AutoAssignPul
         }
         if (claimed.state === 'acquired') leaseKey = autoAssignmentLeaseKey(owner, repo, prNumber, headSha);
 
+        if (opportunity === 'ultrafix_passed') {
+            const current = await readPullRequest(options);
+            if (!current.open || current.headSha !== headSha) {
+                if (leaseKey) await release(options, leaseKey);
+                return { status: 'skipped', reason: 'pull request closed or reviewed head changed', opportunity };
+            }
+        }
         const outcome: AutoAssignmentOutcome = { opportunity, ...await assignAndRequestReview({ ...options, opportunity }, policy, target.assignee, pullRequest) };
         // Only a finished attempt suppresses retries; after a rejection or a
         // failed review request a retry of the same head tries again.

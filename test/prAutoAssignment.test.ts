@@ -74,7 +74,7 @@ async function request(route: string, parameters: Record<string, unknown>): Prom
         case 'GET /repos/{owner}/{repo}/issues/{issue_number}':
             return { data: { user: github.issueAuthor ? { login: github.issueAuthor } : null } };
         case 'GET /repos/{owner}/{repo}/pulls/{pull_number}':
-            return { data: { head: { sha: github.headSha }, user: { login: github.prAuthor }, assignees: github.assignees.map(login => ({ login })) } };
+            return { data: { state: 'open', head: { sha: github.headSha }, user: { login: github.prAuthor }, assignees: github.assignees.map(login => ({ login })) } };
         case 'POST /repos/{owner}/{repo}/issues/{issue_number}/assignees': {
             if (github.failAssign) throw Object.assign(new Error('GitHub is down'), { status: 502 });
             for (const login of parameters.assignees as string[]) {
@@ -442,4 +442,34 @@ describe('recordAutoAssignmentEvent', () => {
         });
         assert.equal(warnings.length, 1);
     });
+});
+
+test('delayed timing skips ordinary publications and stale heads, then assigns once', async () => {
+    Object.assign(policy, { afterUltrafix: true });
+    assert.equal((await run()).status, 'skipped');
+    assert.equal((await run({ opportunity: 'followup_done' })).status, 'skipped');
+    assert.equal((await run({ opportunity: 'ultrafix_passed', headSha: 'old' })).status, 'skipped');
+    assert.deepEqual(writes(), []);
+    const passed = { opportunity: 'ultrafix_passed', headSha: github.headSha };
+    assert.equal((await run(passed)).status, 'assigned');
+    assert.equal((await run(passed)).status, 'already_assigned');
+    assert.equal(setTaskAssignees.mock.callCount(), 1);
+});
+
+test('a push while claiming the reviewed head skips assignment', async () => {
+    Object.assign(policy, { afterUltrafix: true });
+    const originalHead = github.headSha;
+    const outcome = await run({
+        opportunity: 'ultrafix_passed', headSha: originalHead,
+        redis: {
+            ...redis,
+            set: async (...args: Parameters<typeof redis.set>) => {
+                github.headSha = 'new-revision';
+                return redis.set(...args);
+            },
+        },
+    });
+    assert.equal(outcome.status, 'skipped');
+    assert.deepEqual(writes(), []);
+    assert.equal(redisKeys.size, 0);
 });
