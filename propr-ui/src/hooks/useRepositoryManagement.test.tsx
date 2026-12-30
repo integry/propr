@@ -418,6 +418,22 @@ describe('useRepositoryManagement', () => {
     ]);
   });
 
+  it('reads and persists the ordinary issue queue policy across every branch entry without modifying other repositories', async () => {
+    const stored = { priorityLabels: ['p1'], respectBlockedBy: true };
+    mockGetRepoConfig.mockResolvedValue({ revision: 'read-revision', repos_to_monitor: [
+      { id: 'repo-main', name: 'integry/propr', enabled: true, baseBranch: 'main', ordinaryIssueQueue: stored },
+      { id: 'repo-release', name: 'INTEGRY/PROPR', enabled: true, baseBranch: 'release', ordinaryIssueQueue: stored },
+      { id: 'repo-other', name: 'integry/other', enabled: true },
+    ] });
+    const { result } = renderHook(() => useRepositoryManagement());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.repos.map(repo => repo.ordinaryIssueQueue)).toEqual([stored, stored, undefined]);
+    const changed = { priorityLabels: ['p3', 'p1'], respectBlockedBy: false };
+    act(() => result.current.handleUpdateOrdinaryIssueQueue('repo-release', changed));
+    await waitFor(() => expect(mockUpdateRepoConfig).toHaveBeenCalledTimes(1));
+    expect(mockUpdateRepoConfig.mock.calls[0][0].map(repo => repo.ordinaryIssueQueue)).toEqual([changed, changed, undefined]);
+  });
+
   it('displays the whole repository-wide selection the worker may cancel, not just the first entry\u2019s', async () => {
     mockGetRepoConfig.mockResolvedValue({
       revision: 'read-revision', repos_to_monitor: [

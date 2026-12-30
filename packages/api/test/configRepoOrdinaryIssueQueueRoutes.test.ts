@@ -61,3 +61,24 @@ test('durable ordinary issue queue settings persist in ordered, repository-wide 
   assert.equal(invalid.statusCode, 400);
   assert.equal(save.mock.calls.length, 2);
 });
+
+test('add-only setup cannot silently enable an ordinary queue policy on an existing legacy repository', async () => {
+  const previous = [{ id: 'main', name: 'fixture/repo', enabled: true, baseBranch: 'main' }];
+  const save = mock.fn(async (_repos: RepoToMonitor[]) => true);
+  const readMode = mock.fn(async () => 'legacy' as const);
+  const routes = createConfigRoutes({
+    redisClient: { set: async () => 'OK', eval: async () => 1, publish: async () => 1, lPush: async () => 1, lTrim: async () => 'OK' } as never,
+    configStore: {
+      loadMonitoredReposRaw: async () => previous, saveMonitoredRepos: save, clearRemovedRepositoryIndexData: async () => {}, readIssueDispatchMode: readMode,
+    },
+    database: { transaction: async callback => callback({} as never) } as never
+  });
+  const response = createResponse();
+  await routes.postRepos({ body: { addOnly: true, repos_to_monitor: [{ id: 'release', name: 'fixture/repo', enabled: true, baseBranch: 'release',
+    ordinaryIssueQueue: { priorityLabels: ['p1'], respectBlockedBy: true } }] } } as never, response as never);
+  assert.equal(response.statusCode, 200);
+  assert.equal(save.mock.calls.length, 1);
+  assert.equal(save.mock.calls[0].arguments[0].length, 2);
+  assert.ok(save.mock.calls[0].arguments[0].every(repo => repo.ordinaryIssueQueue === undefined));
+  assert.equal(readMode.mock.calls.length, 0, 'default-off configuration does not query dispatch activation');
+});
