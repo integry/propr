@@ -18,7 +18,7 @@
  */
 import type { Knex } from 'knex';
 import { randomUUID } from 'node:crypto';
-import { isUnsupportedIssueTypeError } from '../githubIssueService.js';
+import { isUnsupportedIssueTypeError } from '../githubIssueTypeError.js';
 import { db } from '../../db/connection.js';
 import logger from '../../utils/logger.js';
 import { loadEpicTrackingIssueEnabled } from '../../config/configManagerEpicTrackingIssue.js';
