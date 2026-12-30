@@ -67,7 +67,7 @@ test('actual peer and refinement entry points retain unconfirmed and held abort 
       const gate = new Promise<void>(resolve => { finish = resolve; });
       let live = false;
       let aborted = false;
-      const model = plannerFixtureRuntime(`planner-runtime-${action}-${mode}`, async () => {
+      const model = plannerFixtureRuntime(`plan-${action}-${mode}`, async () => {
         live = true; enter();
         if (mode === 'abort') await gate;
         if (mode === 'unconfirmed') throw new Error('provider connection lost');
