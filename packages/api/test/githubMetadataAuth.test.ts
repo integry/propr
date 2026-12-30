@@ -243,6 +243,43 @@ test('planner repository branch metadata uses the same resolved desktop authorit
   });
 });
 
+test('installation-scoped repository listing refreshes rejected browser credentials, never falling back to account repos', async () => {
+  globalThis.fetch = async () => Response.json({
+    access_token: 'refreshed-picker-token',
+    refresh_token: 'refreshed-picker-refresh-token',
+    expires_in: 3600,
+  });
+  const calls: string[] = [];
+  const routes = createGitHubRoutes({
+    redisClient: {} as never, taskQueue: {} as never, db: database,
+    getPickerInstallationId: () => '42',
+    resolveMetadataToken: async () => 'revoked-browser-token',
+    createMetadataOctokit: token => {
+      assert.equal(token, 'revoked-browser-token');
+      return {
+        request: async (route: string) => {
+          calls.push(route);
+          throw Object.assign(new Error('Bad credentials'), { status: 401 });
+        },
+        paginate: { iterator: () => assert.fail('an auth error must not trigger unverified fallback') },
+      } as never;
+    },
+  });
+  const request = browserRequest();
+  request.query = { scope: 'installation' };
+  const recorder = responseRecorder();
+  await routes.getRepos(request, recorder.response);
+  assert.deepEqual(calls, ['GET /user/installations/{installation_id}/repositories']);
+  assert.equal(recorder.record.status, 401);
+  assert.deepEqual(recorder.record.body, {
+    error: 'Token refreshed',
+    code: 'TOKEN_REFRESHED',
+    message: 'Your GitHub token has been refreshed. Please retry your request.',
+  });
+  assert.equal(request.user?.accessToken, 'refreshed-picker-token');
+  assert.equal(request.saveCalls, 1);
+});
+
 test('planner metadata refreshes a browser token rejected before its recorded expiry', async () => {
   globalThis.fetch = async () => Response.json({
     access_token: 'refreshed-browser-token',

@@ -18,7 +18,7 @@ import { IndexingUpdatePayload, trimGitBranchInput } from '@propr/shared';
 import { buildUpdatedStatus } from '../utils/indexingStatusHelpers';
 import { useCurrentUser, userHasPermission } from '../contexts/AuthContext';
 import { getAuthenticatedApiReadScopeGeneration, isCommittedConfigWriteError } from '../api/apiClient';
-import { StaleRepositoryConfigError } from '../api/configApi';
+import { StaleRepositoryConfigError, type GithubReposResponse } from '../api/configApi';
 import {
   buildRepositoriesForDisplay,
   defaultVisualPreview,
@@ -70,6 +70,7 @@ export interface UseRepositoryManagementResult {
   loading: boolean;
   error: string | null;
   availableRepos: string[];
+  suggestionScope?: GithubReposResponse['suggestionScope'] | 'unavailable';
   indexingStatuses: Record<string, RepositoryIndexingStatus>;
   saveStatus: 'idle' | 'saving' | 'saved' | 'error';
   showHiddenRepos: boolean;
@@ -110,7 +111,11 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
   const [repos, setRepos] = useState<Repo[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
-  const [availableRepos, setAvailableRepos] = useState<string[]>([]);
+  const [suggestions, setSuggestions] = useState<(GithubReposResponse & { accountId: typeof accountId; scope: number }) | null>(null);
+  const scope = getAuthenticatedApiReadScopeGeneration();
+  const currentSuggestions = canManageRepositories && suggestions?.accountId === accountId && suggestions?.scope === scope
+    ? suggestions : null;
+  const [suggestionsFailed, setSuggestionsFailed] = useState(false);
   const [indexingStatuses, setIndexingStatuses] = useState<Record<string, RepositoryIndexingStatus>>({});
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [showHiddenRepos, setShowHiddenRepos] = useState<boolean>(false);
@@ -273,18 +278,19 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
     });
   }, []);
 
-  const loadAvailableRepos = useCallback(async () => {
-    if (!canManageRepositories) {
-      setAvailableRepos([]);
-      return;
+  useEffect(() => {
+    let current = true;
+    setSuggestions(null);
+    setSuggestionsFailed(false);
+    if (canManageRepositories) {
+      void getAvailableGithubRepos('installation').then(data => {
+        if (current && scope === getAuthenticatedApiReadScopeGeneration()) setSuggestions({ ...data, accountId, scope });
+      }).catch(() => {
+        if (current && scope === getAuthenticatedApiReadScopeGeneration()) setSuggestionsFailed(true);
+      });
     }
-    try {
-      const data = await getAvailableGithubRepos();
-      setAvailableRepos((data as { repos?: string[] }).repos || []);
-    } catch (err) {
-      console.error('Failed to load available GitHub repos:', err);
-    }
-  }, [canManageRepositories]);
+    return () => { current = false; };
+  }, [accountId, canManageRepositories, scope]);
 
   const loadIndexingStatuses = useCallback(async () => {
     try {
@@ -315,9 +321,8 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
 
   useEffect(() => {
     void loadRepos().catch(() => undefined);
-    void loadAvailableRepos();
     void loadIndexingStatuses();
-  }, [accountId, loadRepos, loadAvailableRepos, loadIndexingStatuses]);
+  }, [accountId, loadRepos, loadIndexingStatuses]);
 
   useEffect(() => () => { invalidateSnapshot(); }, [invalidateSnapshot]);
 
@@ -652,7 +657,9 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
   const filteredRepos = showHiddenRepos ? reposForDisplay : reposForDisplay.filter(r => !r.hidden);
 
   return {
-    repos, loading, error, availableRepos, indexingStatuses, saveStatus, showHiddenRepos,
+    repos, loading, error, availableRepos: currentSuggestions?.repos ?? [],
+    suggestionScope: suggestionsFailed ? 'unavailable' : currentSuggestions?.suggestionScope,
+    indexingStatuses, saveStatus, showHiddenRepos,
     filteredRepos, hiddenCount, loadRepos, handleStopIndexing, handleReindexRepo, handleAddRepo,
     handleRemoveRepo, handleToggleRepo, handleToggleAutoCiFollowup, handleToggleCancelCiDuringFollowup, handleUpdateCancelCiWorkflows, handleUpdateNonBlockingChecks, handleToggleNotifications, handleUpdateBranchOverride, handleToggleAutoAssign, handleUpdateAutoAssignTarget, handleToggleAutoAssignReview, handleTogglePrTitleStatus, handleUpdateVisualPreview, handleToggleStar, handleToggleHidden, handleToggleShowHidden,
     handleRetry, setError

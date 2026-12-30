@@ -33,6 +33,14 @@ function renderPage(path: string) {
 }
 
 describe('SummaryBrowserPage branch navigation', () => {
+  test('keeps account-wide repository suggestions in File Summaries', async () => {
+    mockedGetAvailableGithubRepos.mockResolvedValue({ repos: ['acme/covered', 'other/account-only'] });
+    mockedGetInstanceCatalog.mockResolvedValue({ agents: [], repositories: [] });
+    const view = renderPage('/summaries');
+    await view.findByRole('button', { name: 'account-only other' });
+    expect(mockedGetAvailableGithubRepos).toHaveBeenCalledWith();
+  });
+
   test('uses the configured branch for a standalone repository route', async () => {
     mockedGetAvailableGithubRepos.mockResolvedValue({ repos: [] });
     mockedGetInstanceCatalog.mockResolvedValue({
