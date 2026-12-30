@@ -11,6 +11,8 @@ import {
   failDraftPublication,
   reviseDraftPublication,
   DraftPublicationError,
+  parseGenerationTrace,
+  reviewPlanPanel,
   generateCorrelationId,
   estimateLlmDuration,
   loadSettings,
@@ -43,6 +45,8 @@ import {
   GenerateRequestBody
 } from './plannerHelpers/index.js';
 import { claimPreparedGeneration } from './plannerHelpers/generationAdmission.js';
+import { refinementPlanUpdates } from './plannerHelpers/planRevisions.js';
+import { validPeerReviewOverride } from './plannerHelpers/validation.js';
 import { checkGenerationTextInputs, generationErrorStatus } from './plannerHelpers/generationTextInputs.js';
 import {
   handleGitHubRepositoryAccessError,
@@ -52,6 +56,7 @@ import {
 
 function validateGenerateRequest(body: GenerateRequestBody | null | undefined): string | undefined {
   const { draftId, contextRepositories, excludedFiles } = body ?? {};
+  if (!validPeerReviewOverride(body?.peerReview)) return 'Invalid peerReview configuration';
   if (!draftId) return 'draftId is required';
 
   const repoValidation = validateContextRepositories(contextRepositories);
@@ -88,11 +93,11 @@ async function getImportGenerationConfig(
   savedBaseBranch?: string,
 ): Promise<GenerateRequestBody> {
   const { baseBranch, generationModel } = body;
-  if (baseBranch || savedBaseBranch) return { baseBranch, generationModel };
+  if (baseBranch || savedBaseBranch) return { baseBranch, generationModel, peerReview: body.peerReview };
 
   const repositoryName = repository.toLowerCase();
   const configured = (await loadMonitoredReposRaw()).find(repo => repo.enabled && repo.name.toLowerCase() === repositoryName);
-  return { baseBranch: configured?.baseBranch || configured?.defaultBranch, generationModel };
+  return { baseBranch: configured?.baseBranch || configured?.defaultBranch, generationModel, peerReview: body.peerReview };
 }
 
 const generationErrorMessage = (error: unknown, fallback: string) => error instanceof Error ? error.message : fallback;
@@ -113,6 +118,54 @@ async function releaseFailedGenerationClaim(db: Knex, draftId: string, error: un
   } catch (updateError) {
     console.error('Failed to release generation claim:', updateError);
   }
+}
+
+export function createPeerReviewHandler(db: Knex, deps: PlannerActionAuthorizationDeps & {
+  review?: typeof reviewPlanPanel;
+  readSettings?: typeof loadSettings;
+} = {}) {
+  return async (req: Request, res: Response) => {
+    const check = checkDbAndAuth(db, req.user?.id);
+    if (!check.valid) { sendCheckError(res, check); return; }
+    const draftId = String(req.params.id);
+    const ownership = await verifyDraftOwnership(db, draftId, req.user!.id, [
+      'repository', 'plan_json', 'context_config', 'generated_context', 'initial_prompt', 'status', 'mcp_revision', 'generation_trace',
+    ]);
+    if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
+    const row = ownership.draft!;
+    if (row.status !== 'review') { res.status(409).json({ error: 'Draft must be in review' }); return; }
+    const repository = String(row.repository);
+    try {
+      const token = await (deps.resolveMetadataToken ?? resolveGitHubMetadataToken)(req);
+      await verifyPlannerRepositoryAccess({ repository, context_config: row.context_config }, undefined, token, deps.verifyRepositoryAccess ?? verifyGitHubRepositoryAccess);
+      const { worktreePath, authToken } = await (deps.setupRepository ?? setupRepoContext)({ repository }, token);
+      const config = parseExistingContextConfig(row.context_config as string);
+      const settings = await (deps.readSettings ?? loadSettings)();
+      const plan = JSON.parse(String(row.plan_json)) as Plan;
+      const trace = parseGenerationTrace(row.generation_trace);
+      const author = trace.steps.find(step => step.name === 'llm' || step.name === 'import')?.data?.generationModel;
+      const generationModel = await resolveConfiguredModel(author || config?.generationModel || settings.planner_generation_model);
+      const result = await (deps.review ?? reviewPlanPanel)({ plan, repository, generationModel, draftId, githubToken: authToken, worktreePath,
+        settings, overrides: config?.peerReview, correlationId: generateCorrelationId(), brief: String(row.initial_prompt), context: String(row.generated_context ?? '') });
+      const steps = [...(trace.steps ?? []), { name: 'peer_review', status: 'completed', data: { cycles: result.cycles } }];
+      const changed = await db.transaction(async trx => {
+        const expected = { draft_id: draftId, status: 'review', mcp_revision: row.mcp_revision };
+        const traceUpdate = { generation_trace: JSON.stringify({ ...trace, steps }), updated_at: trx.fn.now() };
+        if (result.plan === plan) return trx('task_drafts').where(expected).update(traceUpdate);
+        // An operation boundary preserves the pre-review snapshot even immediately after a manual edit.
+        const claimed = await trx('task_drafts').where(expected).update({ status: 'refining' });
+        if (!claimed) return 0;
+        return trx('task_drafts').where({ draft_id: draftId }).update({
+          ...refinementPlanUpdates(trx, 'modified', result.plan), ...traceUpdate, status: 'review',
+        });
+      });
+      if (!changed) { res.status(409).json({ error: 'Draft changed during peer review' }); return; }
+      res.json(result);
+    } catch (error) {
+      if (await handleGitHubRepositoryAccessError(req, res, error)) return;
+      res.status(500).json({ error: 'Could not complete plan peer review' });
+    }
+  };
 }
 
 export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorizationDeps = {}) {

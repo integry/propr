@@ -111,6 +111,10 @@ const AdminSettingsPage: React.FC = () => {
           settings={{
             analysis_model_fast: settings.analysis_model_fast,
             planner_context_model: settings.planner_context_model,
+            planner_peer_review_enabled: settings.planner_peer_review_enabled,
+            planner_peer_review_models: settings.planner_peer_review_models,
+            planner_peer_review_panel_size: settings.planner_peer_review_panel_size,
+            planner_peer_review_max_cycles: settings.planner_peer_review_max_cycles,
             planner_generation_model: settings.planner_generation_model,
             default_agent_alias: settings.default_agent_alias,
             model_reasoning_level: settings.model_reasoning_level,

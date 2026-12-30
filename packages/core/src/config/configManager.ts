@@ -112,6 +112,10 @@ interface ConfigSettings {
     worker_concurrency?: number;
     analysis_model_fast?: string;
     planner_context_model?: string;
+    planner_peer_review_enabled?: boolean;
+    planner_peer_review_models?: string[];
+    planner_peer_review_panel_size?: number;
+    planner_peer_review_max_cycles?: number;
     planner_generation_model?: string;
     [key: string]: unknown;
 }

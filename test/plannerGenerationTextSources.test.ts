@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, mock, test } from 'node:test';
-import type { AgentTaskOptions } from '../packages/core/src/agents/types.js';
+import type { AgentTaskOptions, AnalyzeOptions } from '../packages/core/src/agents/types.js';
 
 const root = await mkdtemp(path.join(tmpdir(), 'propr-plan-text-'));
 process.env.DB_FILENAME = path.join(root, 'test.sqlite');
@@ -36,8 +37,25 @@ const executeTask = async (options: AgentTaskOptions) => {
   await writeFile(path.join(options.worktreePath, 'tasks/001.json'), JSON.stringify(item));
   return { success: true };
 };
+const analysisCalls: string[] = [];
+async function analyze(prompt: string, options: AnalyzeOptions) {
+  const refining = options.executionType === 'plan-refinement';
+  assert.equal((await db('task_drafts').where({ draft_id: options.taskId }).first()).status, 'generating');
+  const { createLlmLogFromAnalysis, persistLlmLog } = await import('../packages/core/src/utils/llmLogger.js');
+  await persistLlmLog(createLlmLogFromAnalysis({
+    executionType: refining ? 'plan-refinement' : 'plan-generation', modelUsed: options.model!,
+    success: true, executionTimeMs: 10, costUsd: 0.25, draftId: options.taskId, repository: options.repository,
+  }));
+  analysisCalls.push(options.model!);
+  const finding = { severity: 'major', target: item.id, flaw: 'Missing a regression test', fix: 'Add a status endpoint test' };
+  if (refining) assert.match(prompt, /Add a status endpoint test/);
+  const result = refining
+    ? { action: 'modified', summary: 'Added regression coverage', plan: [{ ...item, title: 'Implement and test status' }] }
+    : { score: 55, verdict: 'revise', findings: [finding] };
+  return { success: true, modelUsed: options.model, response: JSON.stringify(result) };
+}
 mock.method(AgentRegistry, 'getInstance', () => ({
-  ensureInitialized: async () => {}, getDefaultAgent: () => ({ config: { alias: 'codex', defaultModel: 'gpt-5.3-codex' } }), beginRoutingSession: () => ({ select: async () => ({ physicalAgentAlias: 'codex', physicalModel: 'gpt-5.3-codex' }), executeTask }),
+  ensureInitialized: async () => {}, getAgentByAlias: () => ({ config: { enabled: true }, analyze }), getDefaultAgent: () => ({ config: { alias: 'codex', defaultModel: 'gpt-5.3-codex' } }), beginRoutingSession: () => ({ select: async () => ({ physicalAgentAlias: 'codex', physicalModel: 'gpt-5.3-codex' }), executeTask, analyze }),
 } as unknown as AgentRegistry));
 
 test('normal plan generation sends the uploaded Markdown to the file-writing agent and saves the same source in context', async () => {
@@ -64,6 +82,7 @@ test('normal plan generation sends the uploaded Markdown to the file-writing age
     generation_trace: JSON.stringify({ steps: [], runId: id }), status: 'generating' });
   const plan = await generatePlan({ draftId: id, runId: id, worktreePath: root, githubToken: '' });
   assert.equal(plan[0].title, item.title);
+  assert.equal(analysisCalls.length, 0);
   const draft = await db('task_drafts').where({ draft_id: id }).first();
   for (const prompt of [previewText, draft.generated_context, deliveredPrompt]) {
     assert.ok(prompt.includes(requirement));
@@ -96,4 +115,30 @@ test('legacy head-and-tail attachments require reattachment before preview, gene
 
   await writeFile(attachment.storedPath, 'A complete source can mention ... [TRUNCATED BY PROPR: REMOVED 75001 CHARS] ... as documentation.');
   assert.match((await loadPlannerTextSources([attachment], 1_000_000)).section, /A complete source/);
+});
+
+test('generatePlan reviews before completion, revises the plan and accounts for reviewer and refiner spend', async () => {
+  const draftId = '3df443a0-5987-43d1-88b6-ea075ef40842';
+  const { saveConfig } = await import('../packages/core/src/config/configStore.js');
+  await saveConfig('ultrafix_review_models', ['team:reviewer']);
+  await saveConfig('synthetic_agents', [{ id: randomUUID(), alias: 'team', defaultModel: 'reviewer',
+    models: [{ id: 'reviewer', members: [
+      { id: randomUUID(), directAgentAlias: 'codex', model: 'gpt-5.3-codex' },
+      { id: randomUUID(), directAgentAlias: 'first', model: 'model-a' },
+      { id: randomUUID(), directAgentAlias: 'second', model: 'model-b' },
+    ] }],
+  }]);
+  await db('task_drafts').insert({ draft_id: draftId, user_id: 'operator', repository: 'acme/cars', initial_prompt: requirement,
+    context_config: JSON.stringify({ generationModel: 'codex:gpt-5.3-codex', granularity: 'single', peerReview: { enabled: true } }),
+    generation_trace: JSON.stringify({ steps: [], runId: draftId }), status: 'generating' });
+  const plan = await generatePlan({ draftId, runId: draftId, worktreePath: root, githubToken: '' });
+  assert.equal(plan[0].title, 'Implement and test status');
+  assert.deepEqual(analysisCalls.slice().sort(), ['gpt-5.3-codex', 'model-a', 'model-b']);
+  const draft = await db('task_drafts').where({ draft_id: draftId }).first();
+  assert.equal(draft.status, 'review');
+  assert.match(draft.generation_trace, /Missing a regression test/);
+  const { listPlanRevisions } = await import('../packages/api/routes/plannerHelpers/planRevisions.js');
+  assert.deepEqual((await listPlanRevisions(db, draftId))[0].titles, [item.title]);
+  const { readPlanSpend } = await import('../packages/core/src/services/taskPlanning/planSpend.js');
+  assert.equal((await readPlanSpend(draftId))?.breakdown.planningUsd, 0.75);
 });

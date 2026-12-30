@@ -40,7 +40,8 @@ import { parseSearchWords, scoreDrafts, sortDraftsByScore, removeSearchScore } f
 import { buildIssueSummaryMap, parseDraftJsonFields, attachIssueSummaries, validateDraftUpdateMetadata } from './plannerDraftHelpers.js';
 import { readPlanSpendForResponse } from './planSpendRead.js';
 import { readPlanPauseAndCeiling } from './planSpendCeilingGate.js';
-import { createGenerateHandler, createRefineHandler, createFinalizeHandler, createReviseDraftHandler } from './plannerActionHandlers.js';
+import { validPeerReviewOverride } from './plannerHelpers/validation.js';
+import { createPeerReviewHandler, createGenerateHandler, createRefineHandler, createFinalizeHandler, createReviseDraftHandler } from './plannerActionHandlers.js';
 import { createAbortGenerationHandler, createAbortRefinementHandler } from './plannerAbortHandlers.js';
 import { createResetDraftToSetupHandler } from './plannerResetHandler.js';
 import {
@@ -263,6 +264,9 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       const { plan_json, context_config, status, name, chat_history, initial_prompt, dependsOnPlans } = req.body;
       const metadataError = validateDraftUpdateMetadata(status, name, initial_prompt);
       if (metadataError) { res.status(400).json({ error: metadataError }); return; }
+      if (!validPeerReviewOverride(context_config?.peerReview)) {
+        res.status(400).json({ error: 'Invalid peerReview configuration' }); return;
+      }
       const prerequisiteIds = parsePrerequisiteIds(dependsOnPlans);
       if (prerequisiteIds instanceof Error) { res.status(400).json({ error: prerequisiteIds.message }); return; }
       const applyDeferredGeneration = parseDeferredGenerationUpdate(req.body, { source: 'rest', ...restStartRequester(req) });
@@ -412,7 +416,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
   return {
     listRepositories, listDrafts, createDraft, getDraft, updateDraft, deleteDraft,
     uploadAttachment, deleteAttachment, getAttachmentContent, getRepositoryInfo,
-    getContextStats, previewContext, downloadContext, generate, refine, finalize,
+    getContextStats, previewContext, downloadContext, generate, peerReview: createPeerReviewHandler(db), refine, finalize,
     resetDraftToSetup, getIssues, implementIssue, updateIssue, getExecutionQueue, queueRemaining, cancelPendingStart,
     listBlockedEvents, skipQueueIssue, retryQueueIssue,
     validateContextRepository, abortGeneration, abortRefinement, reviseDraft,
