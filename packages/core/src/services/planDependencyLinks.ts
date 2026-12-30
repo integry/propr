@@ -220,7 +220,7 @@ export async function syncPlanDependencyLinks(options: SyncPlanDependencyLinksOp
       owner: ref.owner, repo: ref.repo, issue_number: ref.number,
     });
     const id = (response.data as { id?: unknown })?.id;
-    if (typeof id !== 'number') throw new Error(`GitHub returned no id for issue ${ref.owner}/${ref.repo}#${ref.number}`);
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) throw new Error(`GitHub returned no id for issue ${ref.owner}/${ref.repo}#${ref.number}`);
     ids.set(key, id);
     return id;
   };

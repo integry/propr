@@ -179,3 +179,16 @@ test('planItemExternalBlockers uses only structured blockedByIssues', () => {
     { owner: 'other', repo: 'repo', number: 12 },
   ]);
 });
+
+
+test('external references validate before storage and retain distinct repository identity in durable graphs', async () => {
+  const { normalizePlanItems, resolveStoredPlanIssueDependencies, serializeDependsOnIssues, parseStoredExternalIssueRefs, parseDependsOnIssues } = await import('../src/planItemGraph.js');
+  for (const bad of ['other/repo#9007199254740992', '#0', 'other/..#12', 'https://example.test/other/repo/issues/12', 'not-an-issue']) {
+    const result = normalizePlanItems([{ id: 'a', blockedByIssues: [bad] }]);
+    assert.equal(result.ok, false, bad);
+  }
+  const [entry] = resolveStoredPlanIssueDependencies([{ id: 'a', blockedByIssues: ['other/repo#12', '#20', 'Other/Repo#12'] }], [11], 'acme/repo');
+  const stored = serializeDependsOnIssues(entry.dependsOnIssues, entry.unresolvedDependsOn, entry.external);
+  assert.deepEqual(parseDependsOnIssues(stored), []);
+  assert.deepEqual(parseStoredExternalIssueRefs(stored), [{ repository: 'other/repo', number: 12 }, { repository: 'acme/repo', number: 20 }]);
+});

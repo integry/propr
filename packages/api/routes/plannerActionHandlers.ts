@@ -42,6 +42,7 @@ import {
   validateRefineInput,
   GenerateRequestBody
 } from './plannerHelpers/index.js';
+import { externalPlanIssueRequest } from './planExternalIssueAccess.js';
 import { claimPreparedGeneration } from './plannerHelpers/generationAdmission.js';
 import { checkGenerationTextInputs, generationErrorStatus } from './plannerHelpers/generationTextInputs.js';
 import {
@@ -374,7 +375,7 @@ export function createFinalizeHandler(db: Knex) {
     // Run execution in background
     (async () => {
       try {
-        const result = await executeDraft(draftId, userId, correlationId, claim);
+        const result = await executeDraft(draftId, userId, correlationId, claim, { externalIssueRequest: externalPlanIssueRequest(req) });
         if (result.alreadyExecuted) {
           console.log(`[finalize] Draft ${draftId} was already executed`);
         } else {

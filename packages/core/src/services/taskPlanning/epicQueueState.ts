@@ -126,8 +126,8 @@ export function parseExternalBlockers(value: string | null | undefined): EpicExt
   try {
     const parsed = JSON.parse(value);
     if (!Array.isArray(parsed)) return [];
-    return parsed.flatMap(entry => entry && typeof entry.repository === 'string' && Number.isSafeInteger(entry.number) && Number.isSafeInteger(entry.id)
-      ? [{ repository: entry.repository, number: entry.number, id: entry.id }] : []);
+    return parsed.flatMap(entry => entry && typeof entry.repository === 'string' && Number.isSafeInteger(entry.number) && entry.number > 0 && (entry.id === null || (Number.isSafeInteger(entry.id) && entry.id > 0))
+      ? [{ repository: entry.repository, number: entry.number, id: entry.id, ...(entry.declared === true ? { declared: true as const } : {}) }] : []);
   } catch {
     return [];
   }

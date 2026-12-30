@@ -18,8 +18,10 @@ export interface EpicExternalBlocker {
   /** `owner/repo` of the blocking issue. */
   repository: string;
   number: number;
-  /** The blocking issue's REST id. */
-  id: number;
+  /** REST id, or null until a locally declared reference can be read with authority. */
+  id: number | null;
+  /** Persisted declaration, independent of successful GitHub native-link sync. */
+  declared?: true;
 }
 
 export interface EpicScheduleIssue {
@@ -141,7 +143,7 @@ export function externalBlockerLabel(blocker: Pick<EpicExternalBlocker, 'reposit
 /** The blocked reason of an issue that waits on open issues outside the plan. */
 export function externalBlockerReason(blockers: readonly EpicExternalBlocker[]): string | null {
   if (!blockers.length) return null;
-  return `Waiting on ${blockers.map(externalBlockerLabel).join(', ')} outside this plan (a GitHub "blocked by" link); it starts once ${blockers.length === 1 ? 'that issue is' : 'those issues are'} closed.`;
+  return `Waiting on ${blockers.map(externalBlockerLabel).join(', ')} outside this plan (${blockers.some(blocker => blocker.declared) ? 'declared prerequisites' : 'a GitHub "blocked by" link'}); it starts once ${blockers.length === 1 ? 'that issue is' : 'those issues are'} closed.`;
 }
 
 /** Each issue's prerequisites in an execution of the given mode; `recorded` holds the graph's own edges. */

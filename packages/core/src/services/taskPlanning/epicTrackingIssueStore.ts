@@ -6,12 +6,15 @@
 import type { Knex } from 'knex';
 import logger from '../../utils/logger.js';
 import { getAuthenticatedOctokit } from '../../auth/githubAuth.js';
+import { lockPlanRow } from './planStartAdmission.js';
 
 export type TrackingIssueRequest = (route: string, parameters: Record<string, unknown>) => Promise<{ data: unknown }>;
 export type TrackingIssueLog = Pick<typeof logger, 'info' | 'warn' | 'debug'>;
 
 export const EPIC_TRACKING_ISSUE_KEY = 'epicTrackingIssue';
 export const SUB_ISSUES_KEY = 'epicTrackingIssueSubIssues';
+export const SUB_ISSUES_UNAVAILABLE_KEY = 'epicTrackingIssueSubIssuesUnavailable';
+export const BODY_ISSUES_KEY = 'epicTrackingIssueBodyIssues';
 export const CLAIM_KEY = 'epicTrackingIssueClaim';
 /**
  * A creation was attempted and its outcome is not recorded yet (`{ since: <ms> }`): GitHub may hold
@@ -46,15 +49,24 @@ export function pendingCreationSince(context: Record<string, unknown>): number |
     return typeof since === 'number' && Number.isFinite(since) ? since : null;
 }
 
+/** A generation-specific marker on publication-time creates; legacy pending claims have none. */
+export function pendingCreationMarker(context: Record<string, unknown>): string | undefined {
+    const marker = (context[CREATION_PENDING_KEY] as { marker?: unknown } | undefined)?.marker;
+    return typeof marker === 'string' && marker ? marker : undefined;
+}
+export function epicCreationMarker(marker: string): string { return `<!-- propr:epic-tracking-attempt ${marker} -->`; }
+
 /** The hidden line that ties a tracking issue to its plan, so an unrecorded creation can be found again. */
 export function epicTrackingIssueMarker(draftId: string): string {
     return `<!-- propr:epic-tracking-issue ${draftId} -->`;
 }
 
-export interface TrackingDraftRow { draft_id: string; repository: string; name?: string | null; initial_prompt?: string | null; context_config?: unknown }
+export interface TrackingDraftRow extends Record<string, unknown> { draft_id: string; repository: string; name?: string | null; initial_prompt?: string | null; context_config?: unknown }
+export type TrackingIssueFence = (row: TrackingDraftRow) => boolean;
+
 
 export async function readDraft(database: Knex, draftId: string): Promise<TrackingDraftRow | undefined> {
-    return await database('task_drafts').where({ draft_id: draftId }).first('draft_id', 'repository', 'name', 'initial_prompt', 'context_config') as TrackingDraftRow | undefined;
+    return await database('task_drafts').where({ draft_id: draftId }).first('*') as TrackingDraftRow | undefined;
 }
 
 export async function readPlanIssues(database: Knex, draftId: string): Promise<Array<{ number: number; done: boolean }>> {
@@ -63,14 +75,17 @@ export async function readPlanIssues(database: Knex, draftId: string): Promise<A
 }
 
 /** Rewrites the stored context (not a caller's earlier snapshot) in one transaction; `change` returning null writes nothing. */
-export async function updateContext(database: Knex, draftId: string, change: (context: Record<string, unknown>) => Record<string, unknown> | null): Promise<boolean> {
-    return await database.transaction(async trx => {
-        const stored = await trx('task_drafts').where({ draft_id: draftId }).first('context_config');
-        if (!stored) return false;
+export async function updateContext(database: Knex, draftId: string, change: (context: Record<string, unknown>) => Record<string, unknown> | null,
+    fence?: TrackingIssueFence): Promise<boolean> {
+    return database.transaction(async trx => {
+        const stored = await lockPlanRow<TrackingDraftRow>(trx, draftId, ['*']);
+        if (!stored || (fence && !fence(stored))) return false;
         const next = change(parseContext(stored.context_config));
         if (!next) return false;
-        await trx('task_drafts').where({ draft_id: draftId }).update({ context_config: JSON.stringify(next), updated_at: trx.fn.now() });
-        return true;
+        const row = trx('task_drafts').where({ draft_id: draftId });
+        if (stored.context_config == null) row.whereNull('context_config');
+        else row.where('context_config', stored.context_config);
+        return Boolean(await row.update({ context_config: JSON.stringify(next), updated_at: trx.fn.now() }));
     });
 }
 
@@ -81,8 +96,14 @@ export function withoutKeys(context: Record<string, unknown>, ...keys: string[])
 }
 
 /** Stores the tracking issue number, which also settles a pending creation and the creation claim. */
-export async function storeTrackingIssue(database: Knex, draftId: string, trackingIssue: number): Promise<void> {
-    await updateContext(database, draftId, stored => ({ ...withoutKeys(stored, CLAIM_KEY, CREATION_PENDING_KEY), [EPIC_TRACKING_ISSUE_KEY]: trackingIssue }));
+export async function storeTrackingIssue(database: Knex, draftId: string, trackingIssue: number, token: string,
+    fence?: TrackingIssueFence, bodyIssues?: readonly number[]): Promise<boolean> {
+    return updateContext(database, draftId, stored => {
+        const claim = stored[CLAIM_KEY] as { token?: unknown } | undefined;
+        if (claim?.token !== token || storedEpicTrackingIssue(stored) !== null) return null;
+        return { ...withoutKeys(stored, CLAIM_KEY, CREATION_PENDING_KEY), [EPIC_TRACKING_ISSUE_KEY]: trackingIssue,
+            ...(bodyIssues ? { [BODY_ISSUES_KEY]: bodyIssues } : {}) };
+    }, fence);
 }
 
 export async function defaultRequest(): Promise<TrackingIssueRequest> {
@@ -106,7 +127,7 @@ const LIST_MAX_PAGES = 10;
  * throws when the lookup failed or could not be completed, so no replacement is created on a guess.
  */
 export async function findCreatedTrackingIssue(
-    request: TrackingIssueRequest, { owner, repo, draftId, since }: { owner: string; repo: string; draftId: string; since: number },
+    request: TrackingIssueRequest, { owner, repo, draftId, since, marker: attempt }: { owner: string; repo: string; draftId: string; since: number; marker?: string },
 ): Promise<number | null> {
     const marker = epicTrackingIssueMarker(draftId);
     const from = since - CLOCK_SLACK_MS;
@@ -114,8 +135,10 @@ export async function findCreatedTrackingIssue(
         const { data } = await request('GET /repos/{owner}/{repo}/issues', {
             owner, repo, state: 'all', since: new Date(from).toISOString(), sort: 'created', direction: 'desc', per_page: LIST_PAGE_SIZE, page,
         });
-        const items = (Array.isArray(data) ? data : []) as Array<{ number?: unknown; body?: unknown; created_at?: unknown; pull_request?: unknown }>;
-        const found = items.find(item => !item.pull_request && typeof item.body === 'string' && item.body.includes(marker));
+        if (!Array.isArray(data) || data.some(item => !item || typeof item !== 'object' || positiveInteger(item.number) === null ||
+            (item.body != null && typeof item.body !== 'string'))) throw new Error('Unverifiable tracking issue lookup');
+        const items = data as Array<{ number?: unknown; body?: unknown; created_at?: unknown; pull_request?: unknown }>;
+        const found = items.find(item => !item.pull_request && typeof item.body === 'string' && item.body.includes(marker) && (!attempt || item.body.includes(epicCreationMarker(attempt))));
         if (found) return positiveInteger(found.number);
         const oldest = items.at(-1)?.created_at;
         // Newest first: once a page reaches issues created before the attempt, no older page can hold it.

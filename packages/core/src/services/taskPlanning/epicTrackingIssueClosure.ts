@@ -13,8 +13,8 @@ import logger from '../../utils/logger.js';
 import { subscribePlanLanded, type PlanLanding } from './planLanding.js';
 import { buildEpicTrackingIssueBody } from './epicTrackingIssue.js';
 import {
-    CLOSED_KEY, CREATION_PENDING_KEY, EPIC_TRACKING_ISSUE_KEY, defaultRequest, errorStatus, findCreatedTrackingIssue, parseContext,
-    pendingCreationSince, positiveInteger, readDraft, readPlanIssues, storeTrackingIssue, storedEpicTrackingIssue, updateContext, withoutKeys,
+    CLAIM_KEY, CLOSED_KEY, CREATION_PENDING_KEY, EPIC_TRACKING_ISSUE_KEY, defaultRequest, errorStatus, findCreatedTrackingIssue, parseContext,
+    pendingCreationSince, pendingCreationMarker, positiveInteger, readDraft, readPlanIssues, storedEpicTrackingIssue, updateContext, withoutKeys,
     type TrackingIssueLog as Log, type TrackingIssueRequest,
 } from './epicTrackingIssueStore.js';
 
@@ -37,8 +37,8 @@ let sweepCursor: { landedAt: string; draftId: string } | null = null;
 
 type OwedClosure = { draft_id: string; repository: string; landed_at: string };
 
-async function markClosed(database: Knex, draftId: string): Promise<void> {
-    await updateContext(database, draftId, context => context[CLOSED_KEY] ? null : { ...context, [CLOSED_KEY]: true });
+async function markClosed(database: Knex, draftId: string, trackingIssue: number): Promise<void> {
+    await updateContext(database, draftId, context => context[CLOSED_KEY] || storedEpicTrackingIssue(context) !== trackingIssue ? null : { ...context, [CLOSED_KEY]: true });
 }
 
 /**
@@ -52,10 +52,13 @@ async function landedTrackingIssue(
     if (stored !== null) return stored;
     const since = pendingCreationSince(context);
     if (since === null) return null;
-    const found = await findCreatedTrackingIssue(await lookup.request(), { owner: lookup.owner, repo: lookup.repo, draftId, since });
-    if (found !== null) await storeTrackingIssue(database, draftId, found);
-    else await updateContext(database, draftId, current => storedEpicTrackingIssue(current) === null ? withoutKeys(current, CREATION_PENDING_KEY) : null);
-    return found;
+    const marker = pendingCreationMarker(context);
+    const found = await findCreatedTrackingIssue(await lookup.request(), { owner: lookup.owner, repo: lookup.repo, draftId, since, marker });
+    const settled = await updateContext(database, draftId, current => {
+        if (storedEpicTrackingIssue(current) !== null || pendingCreationSince(current) !== since || pendingCreationMarker(current) !== marker) return null;
+        return { ...withoutKeys(current, CLAIM_KEY, CREATION_PENDING_KEY), ...(found !== null ? { [EPIC_TRACKING_ISSUE_KEY]: found } : {}) };
+    });
+    return settled ? found : null;
 }
 
 /**
@@ -92,10 +95,10 @@ export async function closeEpicTrackingIssueOnLanding(
             // access to the repository for a while, so it keeps the closure owed for the sweep.
             if (errorStatus(error) !== 410) throw error;
             log.warn({ draftId: landing.draftId, trackingIssue, status: 410 }, 'The epic tracking issue of a landed plan was deleted; not closing it');
-            await markClosed(database, landing.draftId);
+            await markClosed(database, landing.draftId, trackingIssue);
             return false;
         }
-        await markClosed(database, landing.draftId);
+        await markClosed(database, landing.draftId, trackingIssue);
         log.info({ draftId: landing.draftId, repository: landing.repository, trackingIssue }, 'Closed the epic tracking issue: the plan landed');
         return true;
     } catch (error) {

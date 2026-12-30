@@ -51,8 +51,13 @@ export function enforceGranularity(plan: Plan, granularity: Granularity, correla
   // The merged task keeps the first item id; every dependsOn pointed inside the
   // merged set, so none remains.
   const firstId = plan.find(task => typeof task.id === 'string' && task.id)?.id;
+  // In-plan edges collapse, but dependencies on already-existing issues do not.
+  const external = [...new Set(plan.flatMap(task => task.blockedByIssues ?? []))];
+  const types = [...new Set(plan.flatMap(task => typeof task.issueType === 'string' && task.issueType.trim() ? [task.issueType.trim()] : []))];
   const mergedTask: PlanItem = {
     ...(firstId ? { id: firstId } : {}),
+    ...(types.length === 1 ? { issueType: types[0] } : {}),
+    ...(external.length ? { blockedByIssues: external } : {}),
     title: generateMergedTitle(plan),
     body: mergeBodies(plan),
     implementation: mergeImplementations(plan)

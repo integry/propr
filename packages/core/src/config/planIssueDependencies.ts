@@ -1,5 +1,5 @@
 import type { Knex } from 'knex';
-import { resolvePlanItemIssueDependencies, serializeDependsOnIssues } from '@propr/shared';
+import { resolveStoredPlanIssueDependencies, serializeDependsOnIssues } from '@propr/shared';
 import { db } from '../db/connection.js';
 
 type PlanItemReference = { id?: unknown; dependsOn?: unknown; issue_number?: unknown };
@@ -18,11 +18,13 @@ export async function recordPlanIssueDependencies(
   plan: ReadonlyArray<PlanItemReference>,
   database: Knex = db,
 ): Promise<void> {
-  const resolved = resolvePlanItemIssueDependencies(plan,
-    plan.map(task => typeof task.issue_number === 'number' ? task.issue_number : null));
+  const draft = await database('task_drafts').where({ draft_id: draftId }).first('repository');
+  if (!draft) throw new Error('Plan no longer exists');
+  const resolved = resolveStoredPlanIssueDependencies(plan,
+    plan.map(task => typeof task.issue_number === 'number' ? task.issue_number : null), draft.repository);
   for (const entry of resolved) {
     if (entry.issueNumber === null) continue;
     await database('plan_issues').where({ draft_id: draftId, issue_number: entry.issueNumber })
-      .update({ plan_item_id: entry.itemId, depends_on_issues: serializeDependsOnIssues(entry.dependsOnIssues, entry.unresolvedDependsOn) });
+      .update({ plan_item_id: entry.itemId, depends_on_issues: serializeDependsOnIssues(entry.dependsOnIssues, entry.unresolvedDependsOn, entry.external) });
   }
 }

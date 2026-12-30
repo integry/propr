@@ -1,5 +1,6 @@
 import type { Response } from 'express';
 import type { FlatRequest } from '../requestTypes.js';
+import { planDependencyReadRequest } from './planExternalIssueAccess.js';
 import {
   db, readIssueDispatchMode,
   getPlanIssuesByDraftPaginated,
@@ -12,7 +13,7 @@ import {
   storeIssuePlanBudget,
   PlanIssueStatus, type PlanIssue
 } from '@propr/core';
-import { EPIC_ON_COMPLETE_REQUIRES_EPIC, epicOnCompleteRequiresEpic, parseProjectSlug } from '@propr/shared';
+import { EPIC_ON_COMPLETE_REQUIRES_EPIC, epicOnCompleteRequiresEpic, parseProjectSlug, parseStoredExternalIssueRefs } from '@propr/shared';
 import {
   handleMultiAgentImplementation,
   handleSingleAgentImplementation,
@@ -343,6 +344,18 @@ export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics 
       const { useEpic, autoMerge } = resolveImplementationSettings(target.implementationSettings, target.contextConfig);
       // A finalization policy belongs to an epic: refused before anything starts on a plan without one.
       if (epicOnCompleteRequiresEpic(target.implementationSettings.epicOnComplete, useEpic)) throw new ImplementationRequestError(400, EPIC_ON_COMPLETE_REQUIRES_EPIC);
+      // epicExecution: sequential (default) or graph; maxParallel: a graph's in-flight limit.
+      const scheduling = parseEpicScheduling(target.body as Record<string, unknown>, Boolean(useEpic), target.models?.length ?? 0);
+      const repository = `${target.owner}/${target.repo}`;
+      if (enqueueEpics && scheduling.mode !== 'graph') {
+        const selected = db('plan_issues').where({ draft_id: draftId });
+        if (useEpic || autoMerge) selected.where('status', PlanIssueStatus.PENDING);
+        else selected.where('issue_number', issueNumber);
+        const rows = await selected.select('depends_on_issues');
+        if (rows.some(row => parseStoredExternalIssueRefs(row.depends_on_issues).length)) {
+          throw new EpicQueueRequestError('Selected issues declare external prerequisites. Use graph epic execution so they cannot be bypassed.');
+        }
+      }
       const internal = planStartContext(req);
       // In durable mode this is a read-only routing snapshot; only the accepted parent may create the ref.
       const baseBranch = await preparePlanStartBaseBranch({ owner: target.owner, repo: target.repo, contextConfig: target.contextConfig,
@@ -352,15 +365,12 @@ export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics 
       const implement = (queue?: PlanStartContext['queue']) => implementLoadedIssue({ ...target, draftId, issueNumber, baseBranch,
         start: { expectedMode, ...internal, ...(queue && { queue }) }, planBudgetUsd: ceiling?.remainingUsd ?? null });
       const selectedHead = target.models?.[0] ?? buildEffectivePlanIssue(target.planIssue, target.body);
-      // epicExecution: sequential (default) or graph; maxParallel: a graph's in-flight limit.
-      const scheduling = parseEpicScheduling(target.body as Record<string, unknown>, Boolean(useEpic), target.models?.length ?? 0);
-      const repository = `${target.owner}/${target.repo}`;
       // Only the unattended (epic or auto-merge) paths call it; one issue started by hand runs no preflight.
       const preflight = restStartPreflight({ draftId, repository, mode: useEpic ? scheduling.mode : 'auto-merge', body: target.body });
       const queued = { draftId, issueNumber, repository, contextConfig: target.contextConfig, implement, preflight: preflight.run,
         headSelection: selectedHead.agent_alias && selectedHead.model_name ? { agent_alias: selectedHead.agent_alias, model_name: selectedHead.model_name } : undefined };
       if (enqueueEpics) await assertConsistentWithRunningEpic(draftId, Boolean(useEpic));
-      const result: unknown = enqueueEpics && useEpic ? await enqueueEpicImplementation({ ...queued, autoMerge, scheduling })
+      const result: unknown = enqueueEpics && useEpic ? await enqueueEpicImplementation({ ...queued, autoMerge, scheduling, dependencyRequest: planDependencyReadRequest(req, repository) })
         : enqueueEpics && autoMerge ? await enqueueAutoMergeImplementation(queued) : await implement();
       await recordStartedImplementationSettings(draftId, target.implementationSettings);
       res.json(await preflight.finish(withBaseBranch(result, baseBranch), req.user!.login || req.user!.id));

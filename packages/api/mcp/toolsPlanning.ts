@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { ensureEpicTrackingIssue, syncEpicTrackingIssue, loadEpicTrackingIssueEnabled, getConfigWithClient, DEPENDENCY_LINKS_READBACK_KEY, listPlanPrerequisites, readPlanWaitingState, getEpicExecutionQueue, readPlanDependencyReadbackSummary, readPlanPreflight, summarizeEpicQueue, storedEpicTrackingIssue, summarizePlanDependencyLinks } from '@propr/core';
+import { assertDraftPublicationEditable, DraftPublicationError, isUnsupportedIssueTypeError, epicTrackingSetupComplete, ensureEpicTrackingIssue, syncEpicTrackingIssue, loadEpicTrackingIssueEnabled, getConfigWithClient, DEPENDENCY_LINKS_READBACK_KEY, listPlanPrerequisites, readPlanWaitingState, getEpicExecutionQueue, readPlanDependencyReadbackSummary, readPlanPreflight, summarizeEpicQueue, storedEpicTrackingIssue, summarizePlanDependencyLinks } from '@propr/core';
 import { planItemIssueType, resolveEpicOnComplete, withPlanIssueDependencies } from '@propr/shared';
 import type { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import { McpError } from './config.js';
@@ -27,6 +27,14 @@ const target = { table: 'task_drafts', column: 'draft_id', arg: 'planId', owner:
 const columns = ['draft_id', 'repository', 'name', 'initial_prompt', 'plan_json', 'plan_cause', 'attachments', 'context_config', 'status', 'mcp_revision', 'paused', 'paused_at', 'pause_reason', 'pause_details', 'landed_at', 'created_at', 'updated_at'];
 
 type PublicationStep = 'authorize' | 'create_issue' | 'load_issues' | 'record_issue' | 'verify_claim' | 'complete';
+
+function issueUrlMatches(raw: unknown, repository: string, number: number): boolean {
+  if (typeof raw !== 'string' || !Number.isSafeInteger(number) || number <= 0) return false;
+  try {
+    const url = new URL(raw);
+    return url.origin === 'https://github.com' && url.pathname.toLowerCase() === `/${repository}/issues/${number}`.toLowerCase() && !url.search && !url.hash;
+  } catch { return false; }
+}
 
 function failureStage(step: PublicationStep, stage: McpErrorStage | null): McpErrorStage {
   if (step === 'authorize') return 'authorization';
@@ -79,7 +87,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       const spend = await readPlanSpendForResponse(args.planId, db);
       const context = parseContextConfig(draft.context_config);
       const revisions = await listPlanRevisions(db, args.planId);
-      return ok({ ...draft, context_config: undefined, plan_cause: undefined, landed_at: undefined, landedAt: draft.landed_at ?? null, epicTrackingIssue: storedEpicTrackingIssue(context), baseBranch: typeof context.baseBranch === 'string' && context.baseBranch.trim() ? context.baseBranch.trim() : null, epicOnComplete: resolveEpicOnComplete(context.epicOnComplete), publication: context.pendingPublicationEpic ? { state: 'pending_epic' } : publicationSummary(context.publication), dependencyLinks: summarizePlanDependencyLinks(context.dependencyLinks),
+      return ok({ ...draft, context_config: undefined, plan_cause: undefined, landed_at: undefined, landedAt: draft.landed_at ?? null, epicTrackingIssue: storedEpicTrackingIssue(context), baseBranch: typeof context.baseBranch === 'string' && context.baseBranch.trim() ? context.baseBranch.trim() : null, epicOnComplete: resolveEpicOnComplete(context.epicOnComplete), publication: context.pendingPublicationEpic || context.pendingEpicSetup ? { state: 'pending_epic' } : publicationSummary(context.publication), dependencyLinks: summarizePlanDependencyLinks(context.dependencyLinks),
         // Whether graph epics schedule by the GitHub "blocked by" links (read back) or by the stored copy, and why.
         dependencyLinksReadback: await readPlanDependencyReadbackSummary(args.planId, draft.context_config, db),
         attachments: attachments.map(({ id, originalName, mimeType, size }: Record<string, unknown>) => ({ id, originalName, mimeType, size })),
@@ -133,6 +141,13 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       // Content edits need an idle plan; prerequisites alone may change on a published plan that has not started.
       const editsContent = args.name !== undefined || args.prompt !== undefined || args.plan !== undefined;
       await db.transaction(async tx => {
+        if (editsContent && await tx('task_drafts').where({ draft_id: args.planId, user_id: principal.user.id, mcp_revision: args.expectedRevision }).first('draft_id')) {
+          try { await assertDraftPublicationEditable(tx, args.planId, principal.user.id, { planJson: args.plan }); }
+          catch (error) {
+            if (error instanceof DraftPublicationError) throw new McpError(error.code ?? 'PRECONDITION_FAILED', error.message, error.status);
+            throw error;
+          }
+        }
         const query = tx('task_drafts').where({ draft_id: args.planId, user_id: principal.user.id, mcp_revision: args.expectedRevision });
         if (editsContent || args.dependsOnPlans === undefined) query.whereIn('status', ['draft', 'review', 'approved', 'failed']);
         const changed = await query.update({
@@ -206,16 +221,21 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       const [owner, repo] = args.repository.split('/');
       // Epic helpers update the context themselves. Compare the current snapshot
       // when releasing the obligation so a concurrent change cannot be erased.
-      const finishEpic = async (token: string, children: number[]) => {
-        const pending = () => db('task_drafts').where({ draft_id: args.planId, repository: args.repository, status: 'executed' })
+      const epicClaimLost = () => new McpError('PUBLICATION_CLAIM_LOST', 'Epic publication no longer owns this plan revision.', 409);
+      const finishEpic = async (token: string, planJson: string, children: number[]) => {
+        // Context-only writes advance MCP's edit revision; the exact published plan bytes and
+        // unique server-owned token are the stable revision identity for this continuation.
+        const pending = () => db('task_drafts').where({ draft_id: args.planId, user_id: principal.user.id, repository: args.repository, status: 'executed', plan_json: planJson })
           .whereRaw("json_extract(context_config, '$.pendingPublicationEpic') = ?", [token]);
         const snapshot = await pending().first('context_config');
-        if (!snapshot) throw new McpError('PRECONDITION_FAILED', 'Epic publication state changed.', 409);
-        const trackingDeps = { database: db, request: async (route: string, params: Record<string, unknown>) => {
+        if (!snapshot) throw epicClaimLost();
+        const trackingDeps = { database: db, fence: (row: Record<string, unknown>) => row.draft_id === args.planId && row.user_id === principal.user.id &&
+          row.repository === args.repository && row.status === 'executed' && row.plan_json === planJson && parseContextConfig(row.context_config).pendingPublicationEpic === token,
+          request: async (route: string, params: Record<string, unknown>) => {
           const before = await pending().first('context_config');
           await policy.repository(principal, args.repository, !route.startsWith('GET '));
-          if (!before || !await pending().where({ context_config: before.context_config }).first('draft_id')) throw new McpError('PRECONDITION_FAILED', 'Epic publication state changed.', 409);
-          return principal.github.request(route, params);
+          if (!before || !await pending().where({ context_config: before.context_config }).first('draft_id')) throw epicClaimLost();
+          return withinPublicationLease(Date.now() + PUBLICATION_LEASE_MS, signal => principal.github.request(route, { ...params, request: { signal } }));
         } };
         let trackingIssue = storedEpicTrackingIssue(snapshot.context_config);
         if (trackingIssue === null) {
@@ -224,18 +244,30 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
           await syncEpicTrackingIssue(args.planId, trackingDeps);
         }
         const latest = await pending().first('context_config');
-        const context = parseContextConfig(latest?.context_config);
-        const attached = context.epicTrackingIssueSubIssues;
-        if (trackingIssue !== null && storedEpicTrackingIssue(context) === trackingIssue && Array.isArray(attached) && children.every(number => attached.includes(number))) {
+        if (!latest) throw epicClaimLost();
+        const context = parseContextConfig(latest.context_config);
+        if (epicTrackingSetupComplete(context, children)) {
           delete context.pendingPublicationEpic;
-          return Boolean(await pending().where({ context_config: latest.context_config }).update({ context_config: JSON.stringify(context) }));
+          const cleared = await pending().where({ context_config: latest.context_config }).update({ context_config: JSON.stringify(context) });
+          if (!cleared && !await pending().first('draft_id')) throw epicClaimLost();
+          return Boolean(cleared);
         }
         return false;
       };
       if (args.resume && draft.status === 'executed' && typeof initialContext.pendingPublicationEpic === 'string') {
+        const rows = await db('plan_issues').where({ draft_id: args.planId }).select('repository', 'issue_number', 'plan_item_id');
         const issues = storedTasks.map(task => ({ number: Number(task.issue_number), url: task.issue_url, title: task.title }));
-        const finished = await finishEpic(initialContext.pendingPublicationEpic, issues.map(issue => issue.number));
+        if (rows.length !== storedTasks.length || new Set(issues.map(issue => issue.number)).size !== issues.length || storedTasks.some((task, index) => {
+          const issue = issues[index];
+          return !Number.isSafeInteger(issue.number) || issue.number <= 0 || !task.id ||
+            !issueUrlMatches(issue.url, args.repository, issue.number) || rows.filter(row => row.repository === args.repository &&
+              row.issue_number === issue.number && row.plan_item_id === task.id).length !== 1;
+        })) throw new McpError('PRECONDITION_FAILED', 'Epic publication receipts no longer match the exact published plan; inspect the linked issues before retrying.', 409);
+        const finished = await finishEpic(initialContext.pendingPublicationEpic, String(draft.plan_json), issues.map(issue => issue.number));
         return ok({ planId: args.planId, issues, resumed: true, adopted: [], ...(!finished && { pendingEpicSetup: true }), dependencyLinks: initialContext.dependencyLinks });
+      }
+      if (initialContext.pendingPublicationEpic != null || initialContext.pendingEpicSetup === true) {
+        throw new McpError('PRECONDITION_FAILED', 'An Epic publication is unfinished. Resume its exact publication or deliberately revise before publishing again.', 409);
       }
       const assignedItemIds = tasks.some((task, index) => task.id !== storedTasks[index]?.id);
       const partial = args.resume ? partialPublication(initialContext.publication) : undefined;
@@ -363,30 +395,37 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
           returning id`, [args.repository, number, String(tasks[index]?.id ?? '') || null, args.planId, claimedRevision, activeContextJson]);
         if (!inserted.length) await assertClaim();
       };
-      const recordedRows: Array<{ issue_number: unknown }> = await (async () => {
-        try { return await db('plan_issues').where({ draft_id: args.planId }).select('issue_number').orderBy('id'); }
+      const recordedRows: Array<{ issue_number: number; repository: string; plan_item_id: string | null }> = await (async () => {
+        try { return await db('plan_issues').where({ draft_id: args.planId }).select('issue_number', 'repository', 'plan_item_id').orderBy('id'); }
         catch (error) {
           const firstMissing = tasks.findIndex((_task, index) => !created.has(index));
           const index = partial?.failedIndex ?? Math.max(firstMissing, 0);
           return fail(error, { index, title: String(tasks[index]?.title || `Task ${index + 1}`), step: 'load_issues' });
         }
       })();
-      const recorded = new Set<number>(recordedRows.map(row => Number(row.issue_number)));
-      for (const [index, task] of tasks.entries()) {
-        const number = Number(task.issue_number);
-        if (!created.has(index) && Number.isSafeInteger(number) && number > 0 && recorded.has(number)) {
-          created.set(index, { index, number, url: typeof task.issue_url === 'string'
-            ? task.issue_url : `https://github.com/${args.repository}/issues/${number}` });
+      const recorded = new Set<number>();
+      const invalidReceipt = () => new McpError('PRECONDITION_FAILED', 'Publication receipts do not match exact plan items. No new issue was created.', 409);
+      try {
+        if (created.size !== (priorPublication?.created.length ?? 0)) throw invalidReceipt();
+        const receiptNumbers = new Set<number>();
+        for (const [index, receipt] of created) {
+          if (!tasks[index] || !issueUrlMatches(receipt.url, args.repository, receipt.number) || receiptNumbers.has(receipt.number)) throw invalidReceipt();
+          receiptNumbers.add(receipt.number);
         }
-      }
-      const represented = new Set([...created.values()].map(issue => issue.number));
-      for (const row of recordedRows) {
-        const number = Number(row.issue_number);
-        if (represented.has(number)) continue;
-        const index = tasks.findIndex((_task, candidate) => !created.has(candidate));
-        if (index < 0) break;
-        created.set(index, { index, number, url: `https://github.com/${args.repository}/issues/${number}` });
-        represented.add(number);
+        for (const row of recordedRows) {
+          if (row.repository !== args.repository || !Number.isSafeInteger(row.issue_number) || row.issue_number <= 0 || recorded.has(row.issue_number)) throw invalidReceipt();
+          const number = row.issue_number;
+          const receipt = [...created.values()].find(issue => issue.number === number);
+          const linked = tasks.flatMap((task, index) => task.issue_number === number && issueUrlMatches(task.issue_url, args.repository, number) ? [index] : []);
+          const index = row.plan_item_id !== null ? tasks.findIndex(task => task.id === row.plan_item_id) : receipt?.index ?? (linked.length === 1 ? linked[0] : -1);
+          // A legacy row is safe only when a durable per-item receipt or explicit persisted task link establishes its identity.
+          if (index < 0 || (receipt && receipt.index !== index) || (created.has(index) && created.get(index)!.number !== number)) throw invalidReceipt();
+          if (!created.has(index)) created.set(index, { index, number, url: `https://github.com/${args.repository}/issues/${number}` });
+          recorded.add(number);
+        }
+      } catch (error) {
+        const index = Math.max(0, tasks.findIndex((_task, candidate) => !created.has(candidate)));
+        await fail(error, { index, title: String(tasks[index]?.title || `Task ${index + 1}`), step: 'load_issues' });
       }
       for (const issue of [...created.values()].sort((left, right) => left.index - right.index)) {
         if (recorded.has(issue.number)) continue;
@@ -431,7 +470,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
             return fail(error, { index, title: String(task.title), step: sent ? 'create_issue' : 'verify_claim', sideEffectsPossible: sent });
           };
           const response = await createIssue(planItemIssueType(task)).catch(async error => {
-            if (error?.status !== 404 && error?.status !== 422) return createFailure(error);
+            if (!isUnsupportedIssueTypeError(error)) return createFailure(error);
             try { await policy.repository(principal, args.repository, true); }
             catch (authError) { return fail(authError, { index, title: String(task.title), step: 'authorize' }); }
             await requireClaim({ index, title: String(task.title) });
@@ -448,7 +487,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
         } catch (error) { await fail(error, { index, title: String(task.title), step: 'record_issue' }); }
       }
       try {
-        const claim = { planId: args.planId, revision: claimedRevision, contextConfig: activeContextJson };
+        const claim = { planId: args.planId, repository: args.repository, revision: claimedRevision, contextConfig: activeContextJson };
         if (!await recordPublishedDependencies(db, claim, tasks, tasks.map((_task, index) => created.get(index)?.number))) await assertClaim();
       } catch (error) {
         if (error instanceof McpError && error.code === 'PUBLICATION_CLAIM_LOST') throw error;
@@ -483,7 +522,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
         }
       })();
       if (!completed) await requireClaim({ index: tasks.length - 1, title: String(tasks.at(-1)?.title || `Task ${tasks.length}`) });
-      const finished = !needsEpic || await finishEpic(activePublication.attemptId, issues.map(issue => issue.number));
+      const finished = !needsEpic || await finishEpic(activePublication.attemptId, JSON.stringify(linkedTasks), issues.map(issue => issue.number));
       return ok({ planId: args.planId, issues, resumed: Boolean(args.resume), adopted, ...(!finished && { pendingEpicSetup: true }), ...(dependencyLinks ? { dependencyLinks } : {}) });
     } });
 

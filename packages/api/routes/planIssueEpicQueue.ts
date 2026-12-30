@@ -100,11 +100,11 @@ export async function assertConsistentWithRunningEpic(draftId: string, useEpic: 
  * A graph epic reads the GitHub "blocked by" links of its pending issues first; they may rewire the stored
  * prerequisites (the issues are read again then). Other starts read nothing.
  */
-async function readBackGraphLinks(draftId: string, issues: core.PlanIssue[], scheduling: EpicScheduling | undefined):
+async function readBackGraphLinks(draftId: string, issues: core.PlanIssue[], scheduling: EpicScheduling | undefined, request?: core.GitHubRequest):
   Promise<{ issues: core.PlanIssue[]; readback: Partial<core.PlanDependencyReadbackResult> }> {
   if (scheduling?.mode !== 'graph') return { issues, readback: {} };
   const readback = await core.readBackPlanDependencyLinks(draftId,
-    { issues: issues.filter(issue => issue.status === core.PlanIssueStatus.PENDING).map(issue => issue.issue_number) });
+    { issues: issues.filter(issue => issue.status === core.PlanIssueStatus.PENDING).map(issue => issue.issue_number), request });
   return { issues: readback.changed?.length ? await core.getPlanIssuesByDraft(draftId) : issues, readback };
 }
 
@@ -150,6 +150,7 @@ export async function enqueueEpicImplementation(params: {
   contextConfig: Record<string, unknown> | null;
   headSelection?: { agent_alias: string; model_name: string };
   scheduling?: EpicScheduling;
+  dependencyRequest?: core.GitHubRequest;
   preflight?: StartPreflight;
   implement: (queue?: core.EpicExecutionQueue) => Promise<unknown>;
 }): Promise<unknown> {
@@ -168,7 +169,7 @@ export async function enqueueEpicImplementation(params: {
   if (loaded.some(issue => isInProgressStatus(issue.status))) {
     throw new EpicQueueRequestError('Wait for the running plan issues to finish before implementing the remaining epic.');
   }
-  const { issues, readback } = await readBackGraphLinks(draftId, loaded, params.scheduling);
+  const { issues, readback } = await readBackGraphLinks(draftId, loaded, params.scheduling, params.dependencyRequest);
   const published = issues.filter(issue => issue.status === PlanIssueStatus.PENDING).sort((left, right) => left.id - right.id);
   const { graph, pending } = await orderEpicStart({ issues, published, issueNumber, scheduling: params.scheduling, readback,
     preflight: params.preflight });

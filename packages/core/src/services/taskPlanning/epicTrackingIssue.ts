@@ -17,14 +17,16 @@
  * Every entry point here is best effort: a failure is logged and never stops the plan.
  */
 import type { Knex } from 'knex';
+import { randomUUID } from 'node:crypto';
+import { isUnsupportedIssueTypeError } from '../githubIssueService.js';
 import { db } from '../../db/connection.js';
 import logger from '../../utils/logger.js';
 import { loadEpicTrackingIssueEnabled } from '../../config/configManagerEpicTrackingIssue.js';
 import {
-    CLAIM_KEY, CLOCK_SLACK_MS, CREATION_PENDING_KEY, EPIC_TRACKING_ISSUE_KEY, SUB_ISSUES_KEY, defaultRequest, epicTrackingIssueMarker, errorStatus,
-    findCreatedTrackingIssue, parseContext, pendingCreationSince, positiveInteger, readDraft, readPlanIssues, storeTrackingIssue,
+    BODY_ISSUES_KEY, CLAIM_KEY, CLOCK_SLACK_MS, CREATION_PENDING_KEY, EPIC_TRACKING_ISSUE_KEY, SUB_ISSUES_KEY, SUB_ISSUES_UNAVAILABLE_KEY, defaultRequest, epicTrackingIssueMarker, epicCreationMarker, errorStatus,
+    findCreatedTrackingIssue, parseContext, pendingCreationSince, pendingCreationMarker, positiveInteger, readDraft, readPlanIssues, storeTrackingIssue,
     storedEpicTrackingIssue, updateContext, withoutKeys,
-    type TrackingDraftRow, type TrackingIssueLog as Log, type TrackingIssueRequest,
+    type TrackingDraftRow, type TrackingIssueFence, type TrackingIssueLog as Log, type TrackingIssueRequest,
 } from './epicTrackingIssueStore.js';
 
 export { EPIC_TRACKING_ISSUE_KEY, epicTrackingIssueMarker, storedEpicTrackingIssue, type TrackingIssueRequest };
@@ -44,11 +46,22 @@ export interface EpicTrackingIssueDeps {
     enabled?: boolean;
     log?: Log;
     now?: () => number;
+    /** Must still own the exact plan/publication after every remote await that writes a receipt. */
+    fence?: TrackingIssueFence;
 }
 
 function storedSubIssues(context: Record<string, unknown>): Set<number> {
     const value = context[SUB_ISSUES_KEY];
     return new Set(Array.isArray(value) ? value.map(positiveInteger).filter((n): n is number => n !== null) : []);
+}
+
+/** Native attachment or a successfully written tracking-body fallback covers each issue. */
+export function epicTrackingSetupComplete(raw: unknown, children: readonly number[]): boolean {
+    const context = parseContext(raw);
+    if (storedEpicTrackingIssue(context) === null) return false;
+    const attached = storedSubIssues(context);
+    const body = context[BODY_ISSUES_KEY];
+    return children.every(number => attached.has(number) || (context[SUB_ISSUES_UNAVAILABLE_KEY] === true && Array.isArray(body) && body.includes(number)));
 }
 
 /** The plan's brief shortened to one paragraph. */
@@ -64,12 +77,13 @@ export function summarizeEpicBrief(brief: string | null | undefined, maxLength =
 export interface EpicTrackingIssueBodyInput {
     /** The plan, written as a hidden marker so an unrecorded creation can be found again. */
     draftId?: string;
+    creationMarker?: string;
     brief: string | null | undefined;
     issues: ReadonlyArray<{ number: number; done?: boolean }>;
     epicPrNumber: number | null;
 }
 
-export function buildEpicTrackingIssueBody({ draftId, brief, issues, epicPrNumber }: EpicTrackingIssueBodyInput): string {
+export function buildEpicTrackingIssueBody({ draftId, creationMarker, brief, issues, epicPrNumber }: EpicTrackingIssueBodyInput): string {
     const summary = summarizeEpicBrief(brief);
     const taskList = issues.length
         ? issues.map(issue => `- [${issue.done ? 'x' : ' '}] #${issue.number}`).join('\n')
@@ -84,6 +98,7 @@ export function buildEpicTrackingIssueBody({ draftId, brief, issues, epicPrNumbe
         '---',
         '*Tracking issue created by ProPR. It is not processed: labels and comments on it start no task. ProPR closes it when the plan lands.*',
         ...(draftId ? [epicTrackingIssueMarker(draftId)] : []),
+        ...(creationMarker ? [epicCreationMarker(creationMarker)] : []),
     ].join('\n');
 }
 
@@ -119,7 +134,9 @@ export async function attachEpicSubIssues(
             attached.push(issueNumber);
         } catch (error) {
             const status = errorStatus(error);
-            if (status === 404 || status === 403) {
+            const headers = (error as { response?: { headers?: Record<string, string> } })?.response?.headers;
+            if ((status === 404 || status === 403) && (error as Error)?.name !== 'McpError' &&
+                headers?.['x-ratelimit-remaining'] !== '0' && !headers?.['retry-after']) {
                 log.warn({ owner, repo, trackingIssue, status, error: (error as Error)?.message },
                     'GitHub sub-issues are unavailable for this repository; the epic tracking issue keeps its task list instead');
                 return { attached, unavailable: true };
@@ -130,7 +147,10 @@ export async function attachEpicSubIssues(
                     const parent = await request('GET /repos/{owner}/{repo}/issues/{issue_number}/parent', { owner, repo, issue_number: issueNumber });
                     const { url } = parent.data as { url?: unknown };
                     const expectedPath = `/repos/${owner}/${repo}/issues/${trackingIssue}`.toLowerCase();
-                    if (typeof url === 'string' && new URL(url).pathname.toLowerCase().endsWith(expectedPath)) attached.push(issueNumber);
+                    if (typeof url === 'string') {
+                        const parsed = new URL(url);
+                        if (parsed.origin === 'https://api.github.com' && parsed.pathname.toLowerCase() === expectedPath) attached.push(issueNumber);
+                    }
                 } catch (readError) {
                     log.debug({ trackingIssue, issueNumber, error: (readError as Error)?.message }, 'Could not verify the current parent');
                 }
@@ -207,7 +227,7 @@ export async function ensureEpicTrackingIssue(
     try {
         if (!(deps.enabled ?? await loadEpicTrackingIssueEnabled())) return null;
         const draft = await readDraft(database, draftId);
-        if (!draft) return null;
+        if (!draft || (deps.fence && !deps.fence(draft)) || draft.repository.toLowerCase() !== `${owner}/${repo}`.toLowerCase()) return null;
         const existing = storedEpicTrackingIssue(draft.context_config);
         if (existing !== null) {
             // Reusing an existing Epic tracking issue (including one pre-linked on the plan):
@@ -215,14 +235,15 @@ export async function ensureEpicTrackingIssue(
             const context = parseContext(draft.context_config);
             const issues = await readPlanIssues(database, draftId);
             const known = storedSubIssues(context);
-            if (issues.some(issue => !known.has(issue.number))) {
+            if (issues.some(issue => !known.has(issue.number)) && !epicTrackingSetupComplete(context, issues.map(issue => issue.number))) {
                 const request = deps.request ?? await defaultRequest();
-                await attachMissingSubIssues({ draftId, owner, repo, trackingIssue: existing, issues, known }, { database, request, log });
+                await syncEpicTrackingIssue(draftId, { ...deps, database, request, log });
             }
             return existing;
         }
 
-        const claim = await claimCreation(database, draftId, deps.now ?? Date.now, publication);
+        const creationFence: TrackingIssueFence = row => (!deps.fence || deps.fence(row)) && (!publication || parseContext(row.context_config).useEpic === true);
+        const claim = await claimCreation(database, draftId, deps.now ?? Date.now, publication, creationFence);
         if ('existing' in claim) return claim.existing;
         if (!claim.token) {
             log.info({ draftId }, 'Another start is creating the epic tracking issue; not creating a second one');
@@ -234,23 +255,24 @@ export async function ensureEpicTrackingIssue(
         const epicPrNumber = positiveInteger(parseContext(draft.context_config).epicPrNumber);
         if (claim.pendingSince !== null) {
             // An earlier attempt may have created the issue without recording it: find it before creating another.
-            const recovered = await recoverUnrecordedCreation({ draftId, owner, repo, since: claim.pendingSince, epicPrNumber }, { ...deps, database, request, log });
+            const recovered = await recoverUnrecordedCreation({ draftId, owner, repo, since: claim.pendingSince, marker: claim.marker, token: claimToken, epicPrNumber }, { ...deps, fence: creationFence, database, request, log });
             if (recovered !== null) return recovered;
         }
         const issues = await readPlanIssues(database, draftId);
-        const mayCreate = publication ? async () => {
+        const mayCreate = async () => {
             const latest = await readDraft(database, draftId);
             const context = parseContext(latest?.context_config);
             const activeClaim = context[CLAIM_KEY] as { token?: unknown } | undefined;
-            return context.useEpic === true && storedEpicTrackingIssue(context) === null && activeClaim?.token === claimToken;
-        } : undefined;
-        const created = await createTrackingIssue(request, { draft, owner, repo, issues, epicPrNumber }, log, mayCreate);
+            return Boolean(latest && (!deps.fence || deps.fence(latest)) && (!publication || context.useEpic === true) &&
+                storedEpicTrackingIssue(context) === null && activeClaim?.token === claimToken);
+        };
+        const created = await createTrackingIssue(request, { draft, owner, repo, issues, epicPrNumber, creationMarker: claim.marker }, log, mayCreate);
         if (!('number' in created)) {
             await releaseClaim(database, draftId, claimToken, { settled: created.refused && claim.pendingSince === null, log });
             return null;
         }
         const trackingIssue = created.number;
-        await storeTrackingIssue(database, draftId, trackingIssue);
+        if (!await storeTrackingIssue(database, draftId, trackingIssue, claimToken, creationFence, issues.map(issue => issue.number))) return null;
         claimToken = null;
         log.info({ draftId, owner, repo, trackingIssue }, 'Created the epic tracking issue');
 
@@ -279,7 +301,9 @@ async function completeCreatedTrackingIssue(
 ): Promise<void> {
     const { database, request, log } = deps;
     await syncEpicTrackingIssue(draftId, { ...deps, written: { issues, epicPrNumber } });
-    const recordedEpicPR = positiveInteger(parseContext((await readDraft(database, draftId))?.context_config).epicPrNumber);
+    const current = await readDraft(database, draftId);
+    if (!current || (deps.fence && !deps.fence(current)) || storedEpicTrackingIssue(current.context_config) !== trackingIssue) return;
+    const recordedEpicPR = positiveInteger(parseContext(current.context_config).epicPrNumber);
     const linkedEpicPR = recordedEpicPR ?? epicPrNumber;
     if (linkedEpicPR) await linkTrackingIssueInEpicPR(request, { owner, repo, epicPrNumber: linkedEpicPR, trackingIssue }, log);
 }
@@ -290,16 +314,17 @@ async function completeCreatedTrackingIssue(
  * Null when GitHub holds none; throws when the lookup failed, so no replacement is created.
  */
 async function recoverUnrecordedCreation(
-    { draftId, owner, repo, since, epicPrNumber }: { draftId: string; owner: string; repo: string; since: number; epicPrNumber: number | null },
+    { draftId, owner, repo, since, marker, token, epicPrNumber }: { draftId: string; owner: string; repo: string; since: number; marker?: string; token: string; epicPrNumber: number | null },
     deps: EpicTrackingIssueDeps & { database: Knex; request: TrackingIssueRequest; log: Log },
 ): Promise<number | null> {
     const { database, request, log } = deps;
-    const recovered = await findCreatedTrackingIssue(request, { owner, repo, draftId, since });
+    const recovered = await findCreatedTrackingIssue(request, { owner, repo, draftId, since, marker });
     if (recovered === null) return null;
-    await storeTrackingIssue(database, draftId, recovered);
+    if (!await storeTrackingIssue(database, draftId, recovered, token, deps.fence)) throw new Error('Epic publication no longer owns its tracking receipt');
     log.info({ draftId, owner, repo, trackingIssue: recovered }, 'Recovered the epic tracking issue of an unrecorded creation');
     await syncEpicTrackingIssue(draftId, deps);
-    if (epicPrNumber) await linkTrackingIssueInEpicPR(request, { owner, repo, epicPrNumber, trackingIssue: recovered }, log);
+    const current = await readDraft(database, draftId);
+    if (epicPrNumber && current && (!deps.fence || deps.fence(current)) && storedEpicTrackingIssue(current.context_config) === recovered) await linkTrackingIssueInEpicPR(request, { owner, repo, epicPrNumber, trackingIssue: recovered }, log);
     return recovered;
 }
 
@@ -310,37 +335,39 @@ async function recoverUnrecordedCreation(
  * unrecorded creation, which must be looked up before creating another.
  */
 async function claimCreation(
-    database: Knex, draftId: string, now: () => number, publication: boolean,
-): Promise<{ existing: number } | { token: string | null; pendingSince: number | null }> {
-    const token = `${now()}-${Math.random().toString(36).slice(2)}`;
+    database: Knex, draftId: string, now: () => number, publication: boolean, fence?: TrackingIssueFence,
+): Promise<{ existing: number } | { token: string | null; pendingSince: number | null; marker?: string }> {
+    const token = randomUUID();
     let existing: number | null = null;
     let pendingSince: number | null = null;
+    let marker: string | undefined;
     const claimed = await updateContext(database, draftId, context => {
         existing = storedEpicTrackingIssue(context);
         if (existing !== null || (publication && context.useEpic !== true)) return null;
         const claim = context[CLAIM_KEY] as { at?: unknown } | undefined;
         if (claim && typeof claim.at === 'number' && now() - claim.at < CLAIM_LEASE_MS) return null;
         pendingSince = pendingCreationSince(context);
-        return { ...context, [CLAIM_KEY]: { token, at: now() }, [CREATION_PENDING_KEY]: { since: pendingSince ?? now() } };
-    });
+        marker = pendingSince === null && publication ? token : pendingCreationMarker(context);
+        return { ...context, [CLAIM_KEY]: { token, at: now() }, [CREATION_PENDING_KEY]: { since: pendingSince ?? now(), ...(marker ? { marker } : {}) } };
+    }, fence);
     if (existing !== null) return { existing };
-    return claimed ? { token, pendingSince } : { token: null, pendingSince: null };
+    return claimed ? { token, pendingSince, marker } : { token: null, pendingSince: null };
 }
 
 /**
  * Opens the tracking issue (no labels), setting GitHub's native Issue Type `Epic` with a clean
- * plan title. On repositories/orgs without GitHub Issue Types (`422` or `404`), retries once
+ * plan title. On a definite type-specific `422` or `404` rejection, retries once
  * without `type` using `[Epic] <plan name>`. `refused` when GitHub answered with a definite
  * refusal (a 4xx other than a timeout or rate limit), so no issue exists; otherwise unknown.
  */
 async function createTrackingIssue(
     request: TrackingIssueRequest,
-    { draft, owner, repo, issues, epicPrNumber }: { draft: TrackingDraftRow; owner: string; repo: string; issues: Array<{ number: number; done: boolean }>; epicPrNumber: number | null },
+    { draft, owner, repo, issues, epicPrNumber, creationMarker }: { draft: TrackingDraftRow; owner: string; repo: string; issues: Array<{ number: number; done: boolean }>; epicPrNumber: number | null; creationMarker?: string },
     log: Log,
     mayCreate?: () => Promise<boolean>,
 ): Promise<{ number: number } | { refused: boolean }> {
     const planTitle = draft.name || 'Unnamed Plan';
-    const body = buildEpicTrackingIssueBody({ draftId: draft.draft_id, brief: draft.initial_prompt, issues, epicPrNumber });
+    const body = buildEpicTrackingIssueBody({ draftId: draft.draft_id, creationMarker, brief: draft.initial_prompt, issues, epicPrNumber });
     if (mayCreate && !await mayCreate()) return { refused: true };
     try {
         const created = await request('POST /repos/{owner}/{repo}/issues', {
@@ -353,7 +380,7 @@ async function createTrackingIssue(
         return number === null ? { refused: false } : { number };
     } catch (error) {
         const status = errorStatus(error);
-        if (status === 422 || status === 404) {
+        if (isUnsupportedIssueTypeError(error)) {
             log.warn({ draftId: draft.draft_id, owner, repo, status, error: (error as Error)?.message },
                 'GitHub rejected native Epic issue type; retrying tracking issue without type');
             if (mayCreate && !await mayCreate()) return { refused: true };
@@ -391,9 +418,9 @@ async function releaseClaim(database: Knex, draftId: string, token: string, { se
     }
 }
 
-async function storeAttached(database: Knex, draftId: string, trackingIssue: number, attached: readonly number[], log: Log): Promise<void> {
+async function storeAttached(database: Knex, draftId: string, trackingIssue: number, attached: readonly number[], unavailable: boolean, log: Log, fence?: TrackingIssueFence): Promise<void> {
     try {
-        await updateContext(database, draftId, context => storedEpicTrackingIssue(context) !== trackingIssue ? null : ({ ...context, [SUB_ISSUES_KEY]: [...new Set([...storedSubIssues(context), ...attached])] }));
+        await updateContext(database, draftId, context => storedEpicTrackingIssue(context) !== trackingIssue ? null : ({ ...context, [SUB_ISSUES_KEY]: [...new Set([...storedSubIssues(context), ...attached])], ...(unavailable ? { [SUB_ISSUES_UNAVAILABLE_KEY]: true } : {}) }), fence);
     } catch (error) {
         log.debug({ draftId, error: (error as Error)?.message }, 'Could not record the attached sub-issues');
     }
@@ -409,14 +436,21 @@ const showsAlready = (written: { issues: ReadonlyArray<{ number: number; done: b
 
 /** Attaches the plan issues that are not recorded as sub-issues yet, and records those attached. */
 async function attachMissingSubIssues(
-    { draftId, owner, repo, trackingIssue, issues, known }:
-        { draftId: string; owner: string; repo: string; trackingIssue: number; issues: ReadonlyArray<{ number: number }>; known: ReadonlySet<number> },
-    { database, request, log }: { database: Knex; request: TrackingIssueRequest; log: Log },
+    { draftId, owner, repo, trackingIssue, issues, known, unavailable }:
+        { draftId: string; owner: string; repo: string; trackingIssue: number; issues: ReadonlyArray<{ number: number }>; known: ReadonlySet<number>; unavailable?: boolean },
+    { database, request, log, fence }: { database: Knex; request: TrackingIssueRequest; log: Log; fence?: TrackingIssueFence },
 ): Promise<void> {
     const missing = issues.map(issue => issue.number).filter(number => !known.has(number));
-    if (!missing.length) return;
-    const { attached } = await attachEpicSubIssues(request, { owner, repo, trackingIssue, issueNumbers: missing }, log);
-    if (attached.length) await storeAttached(database, draftId, trackingIssue, attached, log);
+    if (!missing.length || unavailable) return;
+    const guarded: TrackingIssueRequest = async (route, parameters) => {
+        const current = await readDraft(database, draftId);
+        if (!current || (fence && !fence(current)) || storedEpicTrackingIssue(current.context_config) !== trackingIssue) {
+            throw new Error('Epic tracking issue no longer belongs to this plan revision');
+        }
+        return request(route, parameters);
+    };
+    const { attached, unavailable: refused } = await attachEpicSubIssues(guarded, { owner, repo, trackingIssue, issueNumbers: missing }, log);
+    if (attached.length || refused) await storeAttached(database, draftId, trackingIssue, attached, refused, log, fence);
 }
 
 /**
@@ -441,23 +475,27 @@ export async function syncEpicTrackingIssue(
     try {
         const draft = await readDraft(database, draftId);
         const trackingIssue = storedEpicTrackingIssue(draft?.context_config);
-        if (!draft || trackingIssue === null) return;
+        if (!draft || trackingIssue === null || (deps.fence && !deps.fence(draft))) return;
         const [owner, repo] = draft.repository.split('/');
         if (!owner || !repo) return;
         const context = parseContext(draft.context_config);
         let issues = await readPlanIssues(database, draftId);
         const request = deps.request ?? await defaultRequest();
-        await attachMissingSubIssues({ draftId, owner, repo, trackingIssue, issues, known: storedSubIssues(context) }, { database, request, log });
+        await attachMissingSubIssues({ draftId, owner, repo, trackingIssue, issues, known: storedSubIssues(context), unavailable: context[SUB_ISSUES_UNAVAILABLE_KEY] === true }, { database, request, log, fence: deps.fence });
         // An epic PR this caller just opened wins over the plan's record, which may still name an earlier one.
         const linkedEpicPR = (stored: unknown) => positiveInteger(deps.epicPrNumber) ?? positiveInteger(parseContext(stored).epicPrNumber);
         let epicPrNumber = linkedEpicPR(draft.context_config);
         if (showsAlready(deps.written, issues, epicPrNumber)) return;
         for (let pass = 1; pass <= SYNC_MAX_PASSES; pass++) {
             try {
+                const before = await readDraft(database, draftId);
+                if (!before || (deps.fence && !deps.fence(before)) || storedEpicTrackingIssue(before.context_config) !== trackingIssue) return;
                 await request('PATCH /repos/{owner}/{repo}/issues/{issue_number}', {
                     owner, repo, issue_number: trackingIssue,
                     body: buildEpicTrackingIssueBody({ draftId, brief: draft.initial_prompt, issues, epicPrNumber }),
                 });
+                await updateContext(database, draftId, stored => storedEpicTrackingIssue(stored) === trackingIssue
+                    ? { ...stored, [BODY_ISSUES_KEY]: issues.map(issue => issue.number) } : null, deps.fence);
             } catch (error) {
                 log.warn({ draftId, trackingIssue, error: (error as Error)?.message }, 'Could not update the epic tracking issue body');
                 return;
@@ -465,7 +503,8 @@ export async function syncEpicTrackingIssue(
             // Read back what the body must show: a sync started before the epic PR opened would
             // otherwise leave its stale "not opened yet" over the link a concurrent sync wrote.
             const [current, stored] = await Promise.all([readPlanIssues(database, draftId), readDraft(database, draftId)]);
-            const currentEpicPR = linkedEpicPR(stored?.context_config);
+            if (!stored || (deps.fence && !deps.fence(stored)) || storedEpicTrackingIssue(stored.context_config) !== trackingIssue) return;
+            const currentEpicPR = linkedEpicPR(stored.context_config);
             if (sameIssues(current, issues) && currentEpicPR === epicPrNumber) return;
             issues = current;
             epicPrNumber = currentEpicPR;
@@ -491,7 +530,7 @@ export async function isEpicTrackingIssue(
     { database = db, log = logger, request }: { database?: Knex; log?: Log; request?: TrackingIssueRequest } = {},
 ): Promise<boolean> {
     if (!repository || !Number.isSafeInteger(issueNumber) || issueNumber <= 0) return false;
-    let pending: Array<{ draftId: string; since: number }>;
+    let pending: Array<{ draftId: string; since: number; marker?: string }>;
     try {
         const inRepository = () => database('task_drafts').whereRaw('lower(repository) = ?', [repository.toLowerCase()]);
         const row = await inRepository()
@@ -503,8 +542,9 @@ export async function isEpicTrackingIssue(
             .whereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${EPIC_TRACKING_ISSUE_KEY}') IS NULL`)
             .select('draft_id', 'context_config') as Array<{ draft_id: string; context_config: unknown }>;
         pending = rows.flatMap(draft => {
-            const since = pendingCreationSince(parseContext(draft.context_config));
-            return since === null ? [] : [{ draftId: draft.draft_id, since }];
+            const context = parseContext(draft.context_config);
+            const since = pendingCreationSince(context);
+            return since === null ? [] : [{ draftId: draft.draft_id, since, marker: pendingCreationMarker(context) }];
         });
     } catch (error) {
         log.debug({ repository, issueNumber, error: (error as Error)?.message }, 'Could not check whether the issue is an epic tracking issue');
@@ -530,7 +570,7 @@ export class EpicTrackingIssueLookupError extends Error {
  * {@link EpicTrackingIssueLookupError} when it cannot be read.
  */
 async function matchPendingCreation(
-    repository: string, issueNumber: number, pending: ReadonlyArray<{ draftId: string; since: number }>,
+    repository: string, issueNumber: number, pending: ReadonlyArray<{ draftId: string; since: number; marker?: string }>,
     { database, log, request }: { database: Knex; log: Log; request?: TrackingIssueRequest },
 ): Promise<boolean> {
     const [owner, repo] = repository.split('/');
@@ -545,12 +585,13 @@ async function matchPendingCreation(
     }
     if (issue.pull_request || typeof issue.body !== 'string') return false;
     const createdAt = typeof issue.created_at === 'string' ? Date.parse(issue.created_at) : NaN;
-    const owning = pending.find(({ draftId, since }) =>
-        (issue.body as string).includes(epicTrackingIssueMarker(draftId)) && !(createdAt < since - CLOCK_SLACK_MS));
+    const owning = pending.find(({ draftId, since, marker }) =>
+        (issue.body as string).includes(epicTrackingIssueMarker(draftId)) && (!marker || (issue.body as string).includes(epicCreationMarker(marker))) && !(createdAt < since - CLOCK_SLACK_MS));
     if (!owning) return false;
     try {
         // Adopted only while the plan still has no tracking issue; storing it settles the pending creation.
-        await updateContext(database, owning.draftId, context => storedEpicTrackingIssue(context) !== null ? null
+        await updateContext(database, owning.draftId, context => storedEpicTrackingIssue(context) !== null ||
+            pendingCreationSince(context) !== owning.since || pendingCreationMarker(context) !== owning.marker ? null
             : { ...withoutKeys(context, CLAIM_KEY, CREATION_PENDING_KEY), [EPIC_TRACKING_ISSUE_KEY]: issueNumber });
         log.info({ draftId: owning.draftId, repository, trackingIssue: issueNumber }, 'Recovered the epic tracking issue of an unrecorded creation at intake');
     } catch (error) {

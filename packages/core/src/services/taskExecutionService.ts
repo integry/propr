@@ -12,11 +12,11 @@ import { resolveConfiguredModel } from '../config/configuredModel.js';
 import { type PlanTask, type CreatedIssue } from './githubIssueService.js';
 import { publishPlanTask, type PublishFailure } from './taskExecutionPublishTask.js';
 import { recordPlanIssueDependencies } from '../config/planIssueDependencies.js';
-import { syncPlanDependencyLinks, type PlanDependencyLinksResult } from './planDependencyLinks.js';
-import { ensureEpicTrackingIssue, storedEpicTrackingIssue, syncEpicTrackingIssue } from './taskPlanning/epicTrackingIssue.js';
+import { syncPlanDependencyLinks, type GitHubRequest, type PlanDependencyLinksResult } from './planDependencyLinks.js';
+import { ensureEpicTrackingIssue, epicTrackingSetupComplete, storedEpicTrackingIssue, syncEpicTrackingIssue } from './taskPlanning/epicTrackingIssue.js';
 import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
 import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
-import { MARKER_KEY, PUBLICATION_RECEIPT_KEY } from './taskPlanning/planDeferredGenerationSetting.js';
+import { MARKER_KEY, PUBLICATION_RECEIPT_KEY, markerOf } from './taskPlanning/planDeferredGenerationSetting.js';
 import {
   assertExecutionPublicationClaim, claimDraftPublication, DraftPublicationError, inspectPublication, parseContextConfig, parsePublicationPlan,
   type ExecutionPublicationClaim, type TaskDraft, type TaskExecutionContextConfig
@@ -159,7 +159,7 @@ async function resolveExecutionClaim(draftId: string, userId: string, correlatio
   return claimDraftPublication(db, draftId, userId, { token: randomUUID(), deliberateRepublish: true });
 }
 
-export async function executeDraft(draftId: string, userId: string, correlationId?: string, admittedClaim?: ExecutionPublicationClaim): Promise<ExecutionResult> {
+export async function executeDraft(draftId: string, userId: string, correlationId?: string, admittedClaim?: ExecutionPublicationClaim, options: { externalIssueRequest?: GitHubRequest } = {}): Promise<ExecutionResult> {
   const correlatedLogger = correlationId ? logger.withCorrelation(correlationId) : logger;
   const eventPublisher = getEventPublisher();
 
@@ -239,7 +239,12 @@ export async function executeDraft(draftId: string, userId: string, correlationI
   // Best effort; failures are recorded per link and never fail the publication.
   try {
     dependencyLinks = await syncPlanDependencyLinks({
-      request: (route, parameters) => octokit.request(route, parameters),
+      request: (route, parameters) => {
+        const repository = `${parameters.owner}/${parameters.repo}`;
+        if (repository.toLowerCase() === draft.repository.toLowerCase()) return octokit.request(route, parameters);
+        if (!options.externalIssueRequest || !route.startsWith('GET ')) throw new Error('External prerequisite repository is not authorized by the caller');
+        return options.externalIssueRequest(route, parameters);
+      },
       owner,
       repo: repoName,
       plan: planJson,
@@ -255,9 +260,23 @@ export async function executeDraft(draftId: string, userId: string, correlationI
   const enabled = results.length > 0 && await loadEpicTrackingIssueEnabled();
   if (results.length) {
     const current = claim ? await db!.transaction(trx => assertExecutionPublicationClaim(trx, draftId, userId, claim))
-      : await db!('task_drafts').where({ draft_id: draftId }).first('context_config');
+      : await db!('task_drafts').where({ draft_id: draftId }).first('*');
     const config = parseContextConfig(current.context_config);
-    const deps = { request: (route: string, parameters: Record<string, unknown>) => octokit.request(route, parameters), log: correlatedLogger };
+    const fence = (row: Record<string, unknown>) => {
+      if (row.user_id !== userId || row.repository !== draft.repository || row.status !== 'executing' || row.plan_json !== current.plan_json) return false;
+      const context = parseContextConfig(row.context_config as TaskDraft['context_config']);
+      if (claim && 'token' in claim) return context.restPublicationAttempt === claim.token && !context.restPublicationStopped;
+      if (claim && 'deferred' in claim) {
+        const marker = markerOf(context);
+        return marker?.step === 'publishing' && marker.runId === claim.deferred.runId && marker.publishingAt === claim.deferred.publishingAt && !marker.publicationStopped;
+      }
+      return true;
+    };
+    const deps = { fence, request: async (route: string, parameters: Record<string, unknown>) => {
+      const current = await db!('task_drafts').where({ draft_id: draftId }).first('*');
+      if (!current || !fence(current)) throw new DraftPublicationError(409, 'Epic publication no longer owns this plan revision.', 'PUBLICATION_CLAIM_LOST');
+      return octokit.request(route, parameters);
+    }, log: correlatedLogger };
     if (enabled && config.useEpic && storedEpicTrackingIssue(config) === null) {
       await ensureEpicTrackingIssue({ draftId, owner, repo: repoName, publication: true }, { ...deps, enabled: true });
     } else {
@@ -273,10 +292,9 @@ export async function executeDraft(draftId: string, userId: string, correlationI
     if (!current) throw new Error('Draft no longer exists');
     const untracked = await recordUntrackedIssues(trx, draft, planJson, failures);
     const updatedConfig = buildExecutionContextConfig(parseContextConfig(current.context_config as TaskDraft['context_config']), results, failures);
-    const attached = updatedConfig.epicTrackingIssueSubIssues;
     const tracking = storedEpicTrackingIssue(updatedConfig);
     const pendingEpicSetup = results.length > 0 && (tracking !== null || (enabled && updatedConfig.useEpic === true)) &&
-      (tracking === null || !Array.isArray(attached) || !results.every(issue => attached.includes(issue.number)));
+      !epicTrackingSetupComplete(updatedConfig, results.map(issue => issue.number));
     if (pendingEpicSetup) updatedConfig.pendingEpicSetup = true;
     else delete updatedConfig.pendingEpicSetup;
     delete updatedConfig[DEPENDENCY_LINKS_READBACK_KEY];

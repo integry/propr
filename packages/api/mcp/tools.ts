@@ -5,7 +5,7 @@ import packageInfo from '../package.json' with { type: 'json' };
 import type { Knex } from 'knex';
 import type { Queue } from 'bullmq';
 import type { RedisClientType } from 'redis';
-import { agentSupportsSavedModel, EPIC_ON_COMPLETE_REQUIRES_EPIC, EPIC_ON_COMPLETE_VALUES, resolveEpicOnComplete, type EpicOnComplete, parseDependsOnIssues, parseTaskAssignmentFilter, parseUnresolvedDependsOn, type InstancePermission } from '@propr/shared';
+import { agentSupportsSavedModel, EPIC_ON_COMPLETE_REQUIRES_EPIC, EPIC_ON_COMPLETE_VALUES, resolveEpicOnComplete, type EpicOnComplete, parseDependsOnIssues, parseStoredExternalIssueRefs, parseTaskAssignmentFilter, parseUnresolvedDependsOn, type InstancePermission } from '@propr/shared';
 import {
   DEFAULT_GOAL_CHECKPOINT_INTERVAL_MINUTES, GOAL_BASE_BRANCH_MAX_LENGTH, GOAL_LAUNCH_STRATEGIES, MAX_GOAL_CHECKPOINT_INTERVAL_MINUTES,
   MAX_GOAL_PARALLEL_TASKS, MIN_GOAL_CHECKPOINT_INTERVAL_MINUTES, MIN_GOAL_PARALLEL_TASKS, validateGoalCheckpointInterval,
@@ -671,9 +671,14 @@ async function validatePlanImplementation(principal: McpPrincipal, args: Args,
 }
 
 /** Each plan issue's recorded prerequisites and the merged issues that satisfy prerequisites outside a selection. */
-async function planGraphInput(db: ToolDeps['db'], args: Args) {
-  if (args.epicExecution !== 'graph') return {};
+export async function planGraphInput(db: ToolDeps['db'], args: Args) {
   const rows = await db('plan_issues').where({ draft_id: args.planId }).select('issue_number', 'status', 'depends_on_issues');
+  if (args.epicExecution !== 'graph') {
+    if (rows.some(row => args.issues.includes(row.issue_number) && parseStoredExternalIssueRefs(row.depends_on_issues).length)) {
+      throw new McpError('PRECONDITION_FAILED', 'Selected issues declare external prerequisites. Start with useEpic: true and epicExecution: "graph" so they cannot be bypassed.', 409);
+    }
+    return {};
+  }
   return { dependencies: new Map<number, number[]>(rows.map(row => [row.issue_number, parseDependsOnIssues(row.depends_on_issues)])),
     unpublishedPrerequisites: new Map<number, string[]>(rows.map(row => [row.issue_number, parseUnresolvedDependsOn(row.depends_on_issues)])),
     mergedIssues: new Set<number>(rows.filter(row => row.status === 'merged').map(row => row.issue_number)) };
@@ -689,10 +694,14 @@ function graphQueueOptions(dispatch: EpicDispatch) {
  * issues replace their stored prerequisites, open issues outside the plan become external blockers. Sequential
  * and parallel starts read nothing. A read that fails or finds a cycle changes nothing (a cycle is a preflight error).
  */
-async function readBackGraphStartLinks(principal: McpPrincipal, args: Args): Promise<{ externalBlockers?: Map<number, EpicExternalBlocker[]>; cycle?: number[] }> {
+async function readBackGraphStartLinks(principal: McpPrincipal, args: Args, policy: ToolDeps['policy']): Promise<{ externalBlockers?: Map<number, EpicExternalBlocker[]>; cycle?: number[] }> {
   if (!args.useEpic || args.epicExecution !== 'graph') return {};
   return readBackPlanDependencyLinks(args.planId, { issues: args.issues,
-    request: (route, parameters) => principal.github.request(route, parameters) as Promise<{ data: unknown }> });
+    request: async (route, parameters) => {
+      const target = `${parameters.owner}/${parameters.repo}`;
+      if (target.toLowerCase() !== String(args.repository).toLowerCase()) await policy.repository(principal, target, false);
+      return principal.github.request(route, parameters) as Promise<{ data: unknown }>;
+    } });
 }
 
 /**
@@ -807,7 +816,7 @@ export function addPlanImplementationTool(
       const startAdmitted = async () => {
         const mode = await planDispatchMode(db, operationId);
         const durable = mode === 'durable';
-        const readback = await readBackGraphStartLinks(principal, args);
+        const readback = await readBackGraphStartLinks(principal, args, policy);
         const graphInput = await planGraphInput(db, args);
         const dispatch = await reportCycleBeforeDispatchRefusal(args, readback.cycle, () => planEpicDispatch({ issues: args.issues,
           planOrder: available.map(issue => issue.issue_number), useEpic: args.useEpic, epicExecution: args.epicExecution,

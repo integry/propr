@@ -1,6 +1,6 @@
 import type { Knex } from 'knex';
 import type { z } from 'zod';
-import { normalizePlanItems, resolvePlanItemIssueDependencies, serializeDependsOnIssues } from '@propr/shared';
+import { normalizePlanItems, resolveStoredPlanIssueDependencies, serializeDependsOnIssues } from '@propr/shared';
 import { logger, syncPlanDependencyLinks, type GitHubRequest, type PlanDependencyLinksResult } from '@propr/core';
 import { McpError } from './config.js';
 import type { McpPrincipal } from './policy.js';
@@ -52,6 +52,7 @@ export function publicationPlanItems<T>(tasks: T[]): T[] {
 /** The predicate that proves a publication attempt still owns its draft. */
 export interface PublicationClaim {
   planId: string;
+  repository: string;
   revision: number;
   contextConfig: string;
 }
@@ -66,12 +67,12 @@ export interface PublicationClaim {
 export async function recordPublishedDependencies(db: Knex, claim: PublicationClaim, tasks: unknown[],
   issueNumbers: Array<number | undefined>): Promise<boolean> {
   let complete = true;
-  for (const entry of resolvePlanItemIssueDependencies(tasks, issueNumbers)) {
+  for (const entry of resolveStoredPlanIssueDependencies(tasks, issueNumbers, claim.repository)) {
     if (entry.issueNumber === null) continue;
     const updated = await db('plan_issues').where({ draft_id: claim.planId, issue_number: entry.issueNumber })
       .whereExists(db('task_drafts').select(db.raw('1')).where({ draft_id: claim.planId, status: 'executing',
         mcp_revision: claim.revision, context_config: claim.contextConfig }))
-      .update({ plan_item_id: entry.itemId, depends_on_issues: serializeDependsOnIssues(entry.dependsOnIssues, entry.unresolvedDependsOn) });
+      .update({ plan_item_id: entry.itemId, depends_on_issues: serializeDependsOnIssues(entry.dependsOnIssues, entry.unresolvedDependsOn, entry.external) });
     if (!updated) complete = false;
   }
   return complete;

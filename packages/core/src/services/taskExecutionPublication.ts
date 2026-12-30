@@ -4,6 +4,7 @@ import type { CreatedIssue, PlanTask } from './githubIssueService.js';
 import type { TaskDraftConfig } from './planning/planningTypes.js';
 import type { PublishFailure } from './taskExecutionPublishTask.js';
 import type { PlanDependencyLinksResult } from './planDependencyLinks.js';
+import { BODY_ISSUES_KEY, CLAIM_KEY, CLOSED_KEY, CREATION_PENDING_KEY, EPIC_TRACKING_ISSUE_KEY, SUB_ISSUES_KEY, SUB_ISSUES_UNAVAILABLE_KEY } from './taskPlanning/epicTrackingIssueStore.js';
 import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
 import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
 import { markerOf, MARKER_KEY, PUBLICATION_RECEIPT_KEY, REQUESTER_KEY, SETTING_KEY, type DeferredMarker, type DeferredPublicationReceipt } from './taskPlanning/planDeferredGenerationSetting.js';
@@ -24,6 +25,7 @@ export interface TaskDraft {
 export type TaskExecutionContextConfig = Partial<TaskDraftConfig> & {
   useEpic?: boolean;
   pendingEpicSetup?: boolean;
+  pendingPublicationEpic?: string;
   epicTrackingIssueSubIssues?: number[];
   autoMerge?: boolean;
   runUltrafix?: boolean;
@@ -146,7 +148,7 @@ export async function inspectPublication(
   plan: PlanTask[],
   context: TaskExecutionContextConfig,
 ): Promise<PublicationInspection> {
-  if (context.publication != null || hasRestPublicationMarker(context)) uncertainPublication();
+  if (context.publication != null || context.pendingPublicationEpic != null || hasRestPublicationMarker(context)) uncertainPublication();
   const rows = await database('plan_issues').where({ draft_id: draft.draft_id })
     .select('repository', 'issue_number', 'plan_item_id') as LinkedRow[];
   const links = matchRows(rows, plan, draft.repository);
@@ -172,6 +174,7 @@ function withoutPublicationResults(context: TaskExecutionContextConfig): TaskExe
   delete next[PUBLICATION_RECEIPT_KEY];
   delete next.dependencyLinks;
   delete next[DEPENDENCY_LINKS_READBACK_KEY];
+  for (const key of EPIC_PUBLICATION_FIELDS) delete (next as Record<string, unknown>)[key];
   return next;
 }
 
@@ -276,7 +279,11 @@ export async function failDraftPublication(database: Knex, draftId: string, user
   });
 }
 
+const EPIC_PUBLICATION_FIELDS = ['pendingPublicationEpic', 'pendingEpicSetup', EPIC_TRACKING_ISSUE_KEY, CLAIM_KEY, CREATION_PENDING_KEY,
+  CLOSED_KEY, SUB_ISSUES_KEY, SUB_ISSUES_UNAVAILABLE_KEY, BODY_ISSUES_KEY] as const;
+
 const PUBLICATION_CONTEXT_FIELDS = [
+  'pendingPublicationEpic', 'pendingEpicSetup', CLAIM_KEY, CREATION_PENDING_KEY,
   'executionResults', 'executionFailures', 'executedAt', 'restPublicationAttempt', 'restPublicationStopped',
   'publication', 'dependencyLinks', DEPENDENCY_LINKS_READBACK_KEY, PUBLICATION_RECEIPT_KEY,
 ] as const;
@@ -309,7 +316,7 @@ function storedPublicationEvidence(draft: TaskDraft): boolean {
   if (draft.status === 'executing') return true;
   try {
     const context = contextRecord(draft.context_config);
-    if (hasPublicationContextFields(context)) return true;
+    if (hasPublicationContextFields(context) || EPIC_PUBLICATION_FIELDS.some(key => Object.hasOwn(context, key))) return true;
     // A real deferred publication is marked before its first POST. A stopped deferred
     // marker remains evidence even when the outcome returned the plan to Review.
     if (hasDeferredPublicationMarker(context)) return true;
@@ -337,7 +344,7 @@ export async function assertDraftPublicationEditable(
     'The plan has a publication or unresolved attempt. Inspect its issues and deliberately revise before changing its tasks, status, or stored context.', 'PUBLICATION_BUSY');
   let submittedContext: Record<string, unknown> = {};
   try { submittedContext = contextRecord(edits.contextConfig); } catch { /* The old generic input contract stores invalid context as-is. */ }
-  if (hasPublicationContextFields(submittedContext) || hasDeferredPublicationMarker(submittedContext) || hasIssueReferences(edits.planJson)) {
+  if (hasPublicationContextFields(submittedContext) || EPIC_PUBLICATION_FIELDS.some(key => Object.hasOwn(submittedContext, key)) || hasDeferredPublicationMarker(submittedContext) || hasIssueReferences(edits.planJson)) {
     throw new DraftPublicationError(400, 'Publication receipts and GitHub issue references are server-owned fields.', 'PUBLICATION_FIELDS_READ_ONLY');
   }
 }

@@ -84,12 +84,15 @@ const commentRetryConfig = {
   baseDelay: 2000, // Start with 2s delay to allow GitHub propagation
 };
 
-function isUnsupportedIssueTypeError(error: unknown): boolean {
-  const status = (error as { status?: unknown })?.status;
-  const details = error as { message?: string; response?: { data?: { errors?: Array<{ field?: string }> } } };
-  const errors = details.response?.data?.errors;
-  return status === 404 || (status === 422 && (/\btype\b/i.test(details.message ?? '') ||
-    (Array.isArray(errors) && errors.some(item => item?.field === 'type'))));
+/** Retry an untyped create only after a definite, type-specific rejection. */
+export function isUnsupportedIssueTypeError(error: unknown): boolean {
+  const details = error as { status?: unknown; message?: string; response?: { data?: { message?: string; errors?: Array<{ field?: string; message?: string }> } } };
+  if (details?.status !== 404 && details?.status !== 422) return false;
+  const data = details.response?.data;
+  const typeMessage = (message: unknown) => typeof message === 'string' &&
+    /\bissue types?\b|\btype\b.*\b(?:unavailable|unsupported|invalid|not found|not enabled|not allowed)\b|\bvalidation failed:\s*type\b/i.test(message);
+  return typeMessage(details.message) || typeMessage(data?.message) ||
+    (Array.isArray(data?.errors) && data.errors.some(item => item?.field === 'type' || typeMessage(item?.message)));
 }
 
 export async function createGitHubIssue(options: CreateIssueOptions): Promise<CreatedIssue> {

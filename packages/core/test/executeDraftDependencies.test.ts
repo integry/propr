@@ -934,3 +934,17 @@ test('REST retries incomplete Epic setup using the published issues', async () =
     assert.deepEqual(JSON.parse(stored.context_config).epicTrackingIssueSubIssues, children);
   }
 });
+
+
+test('REST/deferred publication keeps cross-repo prerequisites local without caller authorization', async () => {
+  const { parseStoredExternalIssueRefs } = await import('@propr/shared');
+  const draftId = 'rest-external-denied';
+  await insertDraft(draftId, [task('External', { id: 'external', blockedByIssues: ['other/fixture#12'] })]);
+  const result = await executeDraft(draftId, 'user-1');
+  assert.equal(result.success, true);
+  const saved = await database('task_drafts').where({ draft_id: draftId }).first();
+  const row = await database('plan_issues').where({ draft_id: draftId }).first();
+  assert.equal(JSON.parse(saved.context_config).dependencyLinks.links[0].status, 'failed');
+  assert.deepEqual(parseStoredExternalIssueRefs(row.depends_on_issues), [{ repository: 'other/fixture', number: 12 }]);
+  assert.equal(lookedUpIssueNumbers.includes(12), false, 'installation was not used for a foreign lookup');
+});

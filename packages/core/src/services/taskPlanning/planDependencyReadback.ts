@@ -1,8 +1,9 @@
 import type { Knex } from 'knex';
-import { parseDependsOnIssues, parseUnresolvedDependsOn, serializeDependsOnIssues } from '@propr/shared';
+import { parseDependsOnIssues, parseUnresolvedDependsOn, parseStoredExternalIssueRefs, serializeDependsOnIssues } from '@propr/shared';
 import { db } from '../../db/connection.js';
 import logger from '../../utils/logger.js';
 import { getAuthenticatedOctokit } from '../../auth/githubAuth.js';
+import { loadMonitoredReposRaw } from '../../config/configManager.js';
 import { loadPlanDependencyLinksReadback } from '../../config/configManagerPlanDependencyLinks.js';
 import { listBlockedByIssues, type GitHubRequest, type PlanDependencyLinksResult } from '../planDependencyLinks.js';
 import { epicQueueSchedule, getEpicExecutionQueue, hasExternalBlockersColumn, isSettled, ownedIssue, type EpicExecutionQueue } from './epicQueueState.js';
@@ -122,7 +123,7 @@ export async function readPlanDependencyReadbackSummary(draftId: string, context
   const rows: Array<{ depends_on_issues?: unknown }> = await database('plan_issues').where({ draft_id: draftId }).select('depends_on_issues');
   if (!rows.length) return null;
   return summarizePlanDependencyReadback(parseContext(contextConfig), {
-    hasStoredDependencies: rows.some(row => parseDependsOnIssues(row.depends_on_issues).length > 0),
+    hasStoredDependencies: rows.some(row => parseDependsOnIssues(row.depends_on_issues).length > 0 || parseStoredExternalIssueRefs(row.depends_on_issues).length > 0),
     enabled: await loadPlanDependencyLinksReadback(),
   });
 }
@@ -163,8 +164,47 @@ export function describeIssueCycle(cycle: readonly number[]): string {
 const sameRepository = (left: string, right: string) => left.toLowerCase() === right.toLowerCase();
 const sameNumbers = (left: readonly number[], right: readonly number[]) =>
   left.length === right.length && [...left].sort((a, b) => a - b).every((value, index) => value === [...right].sort((a, b) => a - b)[index]);
+const blockerKey = (blocker: Pick<EpicExternalBlocker, 'repository' | 'number'>) => `${blocker.repository.toLowerCase()}#${blocker.number}`;
 const sameBlockers = (left: readonly EpicExternalBlocker[], right: readonly EpicExternalBlocker[]) =>
-  sameNumbers(left.map(blocker => blocker.id), right.map(blocker => blocker.id));
+  left.length === right.length && left.every(blocker => right.some(other => blockerKey(blocker) === blockerKey(other) && blocker.id === other.id && blocker.declared === other.declared));
+
+/** A local declaration is never erased by a missing native link, denied read, or disabled read-back. */
+async function declaredExternalBlockers(rows: readonly PlanIssueRow[], selected: readonly number[], repository: string,
+  request?: GitHubRequest): Promise<Map<number, EpicExternalBlocker[]>> {
+  const result = new Map<number, EpicExternalBlocker[]>();
+  const observations = new Map<string, EpicExternalBlocker | null>();
+  for (const row of rows) {
+    if (!selected.includes(row.issue_number)) continue;
+    const refs = parseStoredExternalIssueRefs(row.depends_on_issues);
+    if (!refs.length) continue;
+    const pending: EpicExternalBlocker[] = [];
+    for (const ref of refs) {
+      const key = blockerKey(ref);
+      if (!observations.has(key)) {
+        let blocker: EpicExternalBlocker | null = { ...ref, id: null, declared: true };
+        // Never use the instance installation to look up a newly declared foreign reference.
+        // A caller-supplied request enforces its own repository grant before reading it.
+        if (request && !(sameRepository(ref.repository, repository) && ref.number === row.issue_number)) {
+          try {
+            const [owner, repo] = ref.repository.split('/');
+            const { data } = await request('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo, issue_number: ref.number });
+            const issue = data as { id?: unknown; state?: unknown; pull_request?: unknown };
+            if (!issue?.pull_request && typeof issue?.id === 'number' && Number.isSafeInteger(issue.id) && issue.id > 0) {
+              if (issue.state === 'closed') blocker = null;
+              else if (issue.state === 'open') blocker = { ...ref, id: issue.id, declared: true };
+            }
+          } catch { /* Denied or unknown remains a blocker, without leaking the read failure. */ }
+        }
+        observations.set(key, blocker);
+      }
+      const blocker = observations.get(key);
+      if (blocker) pending.push(blocker);
+    }
+    result.set(row.issue_number, pending);
+  }
+  return result;
+}
+
 
 async function defaultRequest(): Promise<GitHubRequest> {
   const octokit = await getAuthenticatedOctokit();
@@ -185,23 +225,24 @@ function unstartedQueueIssues(queue: EpicExecutionQueue, rows: readonly PlanIssu
 export async function readBackPlanDependencyLinks(draftId: string, options: PlanDependencyReadbackOptions & { queue?: EpicExecutionQueue | null } = {}):
   Promise<PlanDependencyReadbackResult> {
   const database = options.database ?? db;
-  if (!(options.enabled ?? await loadPlanDependencyLinksReadback())) return { status: 'disabled' };
+  const enabled = options.enabled ?? await loadPlanDependencyLinksReadback();
   const draft = await database('task_drafts').where({ draft_id: draftId }).first('repository', 'context_config');
-  if (!draft) return { status: 'nothing_to_read', reason: 'Plan not found.' };
+  if (!draft) return enabled ? { status: 'nothing_to_read', reason: 'Plan not found.' } : { status: 'disabled' };
   const rows: PlanIssueRow[] = await database('plan_issues').where({ draft_id: draftId })
     .select('issue_number', 'status', 'depends_on_issues').orderBy('id');
   const stored = new Map(rows.map(row => [row.issue_number, parseDependsOnIssues(row.depends_on_issues)]));
   const context = parseContext(draft.context_config);
-  const authority = planDependencyLinksAuthority(context.dependencyLinks, [...stored.values()].some(list => list.length > 0),
-    hasDependencyLinksReadback(context));
-  if (!authority.authoritative) return { status: 'not_authoritative', reason: authority.reason };
-
   const pendingRows = new Set(rows.filter(row => row.status === PENDING).map(row => row.issue_number));
   const toRead = options.queue ? unstartedQueueIssues(options.queue, rows)
     : (options.issues ?? []).filter(issue => pendingRows.has(issue));
-  if (!toRead.length) return { status: 'nothing_to_read' };
-
   const repository = String(draft.repository ?? options.queue?.repository ?? '');
+  const declared = await declaredExternalBlockers(rows, toRead, repository, options.request);
+  const fallback = declared.size ? { externalBlockers: declared } : {};
+  if (!enabled) return { status: 'disabled', ...fallback };
+  const authority = planDependencyLinksAuthority(context.dependencyLinks, [...stored.values()].some(list => list.length > 0) ||
+    rows.some(row => parseStoredExternalIssueRefs(row.depends_on_issues).length > 0), hasDependencyLinksReadback(context));
+  if (!authority.authoritative) return { status: 'not_authoritative', reason: authority.reason, ...fallback };
+  if (!toRead.length) return { status: 'nothing_to_read' };
   const [owner, repo] = repository.split('/');
   const planIssues = new Set(rows.map(row => row.issue_number));
   const dependsOn = new Map<number, number[]>();
@@ -213,14 +254,21 @@ export async function readBackPlanDependencyLinks(draftId: string, options: Plan
       const inPlan = (blocker: { repository: string; number: number }) => sameRepository(blocker.repository, repository) && planIssues.has(blocker.number);
       dependsOn.set(issue, [...new Set(blockers.filter(inPlan).map(blocker => blocker.number).filter(number => number !== issue))]);
       // A closed issue outside the plan no longer blocks anything.
-      externalBlockers.set(issue, blockers.filter(blocker => !inPlan(blocker) && blocker.state !== 'closed')
-        .map(({ repository: blockerRepository, number, id }) => ({ repository: blockerRepository, number, id })));
+      const external = blockers.filter(blocker => !inPlan(blocker) && blocker.state !== 'closed')
+        .map(({ repository: blockerRepository, number, id }): EpicExternalBlocker => ({ repository: blockerRepository, number, id }));
+      // An explicit rejected/unknown lookup remains held, even if a native link disappeared.
+      for (const blocker of declared.get(issue) ?? []) {
+        const existing = external.findIndex(other => blockerKey(other) === blockerKey(blocker));
+        if (existing < 0) external.push(blocker);
+        else external[existing] = blocker;
+      }
+      externalBlockers.set(issue, external);
     }
   } catch (error) {
     const message = (error as Error).message;
     logger.warn({ draftId, repository, error: message },
       'Could not read the plan\'s GitHub "blocked by" links; scheduling keeps the stored dependencies');
-    return { status: 'read_failed', reason: message };
+    return { status: 'read_failed', reason: message, ...fallback };
   }
 
   const graph = new Map(stored);
@@ -228,7 +276,7 @@ export async function readBackPlanDependencyLinks(draftId: string, options: Plan
   const cycle = findIssueCycle(graph);
   if (cycle) {
     logger.warn({ draftId, repository, cycle }, 'The plan\'s GitHub "blocked by" links form a cycle; scheduling keeps the stored dependencies');
-    return { status: 'cycle', cycle, reason: `The GitHub "blocked by" links form a cycle: ${describeIssueCycle(cycle)}.` };
+    return { status: 'cycle', cycle, reason: `The GitHub "blocked by" links form a cycle: ${describeIssueCycle(cycle)}.`, ...fallback };
   }
 
   const changed = await storeReadBack(database, { draftId, rows, queue: options.queue ?? null, dependsOn, externalBlockers });
@@ -295,7 +343,7 @@ async function storeIssue({ trx, draftId, rows, current, external }: StoreScope,
   if (!row || sameNumbers(parseDependsOnIssues(row.depends_on_issues), prerequisites)) return changed;
   // Only a still-unstarted issue is rewired; prerequisites that were never published are kept as recorded.
   const updated = await trx('plan_issues').where({ draft_id: draftId, issue_number: issue, status: PENDING })
-    .update({ depends_on_issues: serializeDependsOnIssues(prerequisites, parseUnresolvedDependsOn(row.depends_on_issues)) });
+    .update({ depends_on_issues: serializeDependsOnIssues(prerequisites, parseUnresolvedDependsOn(row.depends_on_issues), parseStoredExternalIssueRefs(row.depends_on_issues)) });
   // The execution row changed but the plan row did not: undo both.
   if (!updated && item) throw new ReadBackConflict(`Issue #${issue} changed while its links were stored.`);
   return changed || updated > 0;
@@ -360,16 +408,28 @@ export async function recheckExternalBlockers(queue: EpicExecutionQueue, options
     && (schedule.waiting.get(item.issueNumber) ?? []).length === 0 && (schedule.waitingExternal.get(item.issueNumber) ?? []).length > 0);
   if (!candidates.length) return [];
   const database = options.database ?? db;
-  const request = options.request ?? await defaultRequest();
-  const closed = new Set<number>();
-  const looked = new Set<number>();
+  let request = options.request;
+  const closed = new Set<string>();
+  const looked = new Set<string>();
+  let configured: Set<string> | undefined;
   for (const blocker of candidates.flatMap(item => item.externalBlockers)) {
-    if (looked.has(blocker.id)) continue;
-    looked.add(blocker.id);
+    const key = blockerKey(blocker);
+    if (looked.has(key)) continue;
+    looked.add(key);
+    // Unknown foreign references need a caller-authorized lookup, not the broad installation token.
+    if (!options.request && blocker.declared && !sameRepository(blocker.repository, queue.repository)) {
+      if (blocker.id === null) continue;
+      try {
+        configured ??= new Set((await loadMonitoredReposRaw()).filter(repo => repo.enabled).map(repo => repo.name.toLowerCase()));
+        if (!configured.has(blocker.repository.toLowerCase())) continue;
+      } catch { continue; }
+    }
     const [owner, repo] = blocker.repository.split('/');
     try {
-      const response = await request('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo, issue_number: blocker.number });
-      if ((response.data as { state?: unknown })?.state === 'closed') closed.add(blocker.id);
+      const response = await (request ??= await defaultRequest())('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo, issue_number: blocker.number });
+      const issue = response.data as { state?: unknown; id?: unknown; pull_request?: unknown };
+      if (issue?.state === 'closed' && !issue.pull_request && (blocker.id !== null ? issue.id === undefined || issue.id === blocker.id :
+        typeof issue.id === 'number' && Number.isSafeInteger(issue.id) && issue.id > 0)) closed.add(key);
     } catch (error) {
       logger.warn({ draftId: queue.draftId, blocker: externalBlockerLabel(blocker), error: (error as Error).message },
         'Could not look up an external blocker of an epic issue; it keeps blocking');
@@ -378,7 +438,7 @@ export async function recheckExternalBlockers(queue: EpicExecutionQueue, options
   if (!closed.size) return [];
   const released: number[] = [];
   for (const item of candidates) {
-    const remaining = item.externalBlockers.filter(blocker => !closed.has(blocker.id));
+    const remaining = item.externalBlockers.filter(blocker => !closed.has(blockerKey(blocker)));
     if (remaining.length === item.externalBlockers.length) continue;
     const updated = await ownedIssue(database, queue, item).whereNull('dispatched_at')
       .where({ external_blockers: JSON.stringify(item.externalBlockers) })

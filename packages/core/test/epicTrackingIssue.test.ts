@@ -673,7 +673,7 @@ for (const status of [404, 422]) {
       respond = (route, parameters) => {
           if (route === 'POST /repos/{owner}/{repo}/issues') {
               attempts += 1;
-              if (parameters.type) return Promise.reject(httpError(status));
+              if (parameters.type) return Promise.reject(Object.assign(new Error('Issue type unavailable'), { status }));
               return Promise.resolve({ data: { number: TRACKING, id: 9000 } });
           }
           return defaultResponder(route, parameters);
@@ -712,7 +712,7 @@ test('publication rechecks Epic mode before retrying an untyped tracking issue',
         await database('task_drafts').where({ draft_id: PLAN }).update({
             context_config: JSON.stringify({ ...await storedContext(), useEpic: false }),
         });
-        throw httpError(422);
+        throw Object.assign(new Error('Issue type unavailable'), { status: 422 });
     };
     const number = await ensureEpicTrackingIssue({ ...target, publication: true }, { database, request, log, enabled: true });
     assert.equal(number, null);
