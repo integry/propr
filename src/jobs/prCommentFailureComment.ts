@@ -1,5 +1,6 @@
-import { githubTaskNavigationBlock } from '@propr/shared';
+import { withGithubTaskBadge } from '@propr/shared';
 import { describeFailureCause } from './failureCause.js';
+import { formatFollowupPublicationComment } from './followupHandoffMarker.js';
 import { taskPageUrl } from './taskPageUrl.js';
 import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
 
@@ -15,8 +16,10 @@ interface FailureCommentRequest {
  * on GitHub: synthetic requests (an automatic `/review`, a retry) carry id 0.
  */
 export function buildFollowupFailureCommentBody(options: {
-    /** Handoff markers and publication status that lead the comment, if any. */
-    prefixes?: ReadonlyArray<string | null | undefined | false>;
+    /** Hidden handoff markers that lead the comment, if any. */
+    handoffMarkers?: string;
+    /** Visible fork-publication status that follows the heading/action row. */
+    publicationStatus?: string;
     authorsText: string;
     /** Sanitized error message, shown when there is no push-failure explanation. */
     errorMessage: string;
@@ -25,9 +28,7 @@ export function buildFollowupFailureCommentBody(options: {
     comments: readonly FailureCommentRequest[];
     taskId?: string;
 }): string {
-    const { prefixes = [], authorsText, errorMessage, pushFailureMarkdown, comments, taskId } = options;
-    const prefix = prefixes.filter(Boolean).join('\n\n');
-    const navigation = githubTaskNavigationBlock(taskPageUrl(taskId), 'View task');
+    const { handoffMarkers = '', publicationStatus, authorsText, errorMessage, pushFailureMarkdown, comments, taskId } = options;
     const cause = pushFailureMarkdown ? null : describeFailureCause(errorMessage);
     const detail = pushFailureMarkdown
         ?? `${cause ? `${cause}\n\n` : ''}\`\`\`\n${errorMessage}\n\`\`\``;
@@ -37,11 +38,10 @@ export function buildFollowupFailureCommentBody(options: {
         receiptIds.length ? `Comment ID${receiptIds.length > 1 ? 's' : ''}: ${receiptIds.map(id => `${id}✓`).join(', ')}` : '',
         evidence,
     ].filter(Boolean).join('\n');
-    return [
-        prefix ? `${prefix}\n\n` : '',
-        `❌ **Failed to apply follow-up changes** requested by ${authorsText}\n\n`,
+    const body = [
+        withGithubTaskBadge(`❌ **Failed to apply follow-up changes** requested by ${authorsText}\n\n`, taskPageUrl(taskId)),
         detail,
-        navigation ? `\n\n${navigation}` : '',
         footer ? `\n\n---\n${footer}` : '',
     ].join('');
+    return formatFollowupPublicationComment(body, handoffMarkers, publicationStatus);
 }
