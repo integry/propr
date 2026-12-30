@@ -409,7 +409,8 @@ async function resumeClaimedDeferredStep(
                 return { continued: false, reason: 'ultrafix_superseded' };
             }
             return finishUltrafixLoop({ params: { ...params, reviewedHead: undefined }, state, latestScore: null,
-                reviewStatus: 'invalid', isPartial: false, decisionReason: `${REVIEWED_HEAD_CHANGED}: ${decision.reason}` });
+                reviewStatus: 'invalid', isPartial: false, staleTerminalExpectation: { rawState: ctx.snapshotRaw, workEpoch: workEpoch ?? 0, claim: claim.binding },
+                decisionReason: `${REVIEWED_HEAD_CHANGED}: ${decision.reason}` });
         }
         if (!ctx.snapshotRaw) return { continued: false, reason: 'ultrafix_superseded' };
         const replacement = { ...deferred, reviewedHead: undefined, nextAction: 'review', reason: REVIEWED_HEAD_CHANGED };

@@ -1,5 +1,4 @@
 import { reviewedHeadStillCurrent, REVIEWED_HEAD_CHANGED, ReviewedHeadChangedError } from './ultrafixReviewedHead.js';
-import { clearUltrafixStateIfUnchanged } from './ultrafixAutomaticWorkEpoch.js';
 import { createHash } from 'node:crypto';
 import { ultrafixInstructionText, type UltrafixOutcome } from '@propr/shared';
 import {
@@ -15,6 +14,7 @@ import {
     clearDeferredContinuationIfCurrent,
     clearUltrafixStateIfCurrent,
     completeLoop,
+    getUltrafixStateKey,
     hasReviewReachedGoal,
     getUltrafixAutomaticWorkEpoch,
     hasFollowUpJobsForPR,
@@ -23,6 +23,7 @@ import {
     loadState,
     type UltrafixCiObservation,
     type UltrafixLoopState,
+    type StaleTerminalExpectation,
     type UltrafixReadinessResult,
 } from './ultrafixOrchestrationService.js';
 import type { UltrafixAction } from './ultrafixOrchestrationService.js';
@@ -68,6 +69,7 @@ export async function finishUltrafixLoop(input: {
     isPartial: boolean;
     decisionReason: string;
     unresolvedReviewComments?: number[];
+    staleTerminalExpectation?: StaleTerminalExpectation;
     /** The step stopped on a reported blocker. */
     blocked?: boolean;
     /** The review left only stylistic blockers, so no fix was scheduled. */
@@ -119,12 +121,16 @@ export async function finishUltrafixLoop(input: {
             finalScore: latestScore,
             workEpoch,
             outcome,
+            staleTerminalExpectation: input.staleTerminalExpectation,
             ...(params.reviewedHead && { reviewGuard: { headSha: params.reviewedHead,
                 confirm: () => reviewedHeadStillCurrent(params), onMoved: () => { headChanged = true; } } }),
             // A blocked fix never completed, so the loop stopped in that fix's cycle.
             ...(blocked ? { endedOn: { action: 'fix' as const, completed: false } } : {}),
         });
         if (!completedState) return false;
+        if ((params.reviewedHead || input.staleTerminalExpectation)
+            && (!await isUltrafixAutomaticWorkCurrent(redisClient, identity, workEpoch)
+                || await redisClient.get(getUltrafixStateKey(owner, repo, pullRequestNumber)) !== JSON.stringify(completedState))) return false;
         finalScore = completedState.finalScore;
         finalCycle = completedState.finalCycle ?? finalCycle;
         if (!goalReached) {
@@ -153,10 +159,13 @@ export async function finishUltrafixLoop(input: {
             return true;
         }
 
-        const stateCleared = params.reviewedHead
-            ? await clearUltrafixStateIfUnchanged(redisClient, identity, { workEpoch, rawState: JSON.stringify(completedState) })
+        // Keep the bound successful receipt across label removal and future
+        // epochs. A newer head must earn its own passing review.
+        const stateSettled = params.reviewedHead
+            ? (await isUltrafixAutomaticWorkCurrent(redisClient, identity, workEpoch)
+                && await redisClient.get(getUltrafixStateKey(owner, repo, pullRequestNumber)) === JSON.stringify(completedState))
             : await clearUltrafixStateIfCurrent(redisClient, identity, workEpoch);
-        if (!stateCleared) return false;
+        if (!stateSettled) return false;
         await clearDeferredContinuationIfCurrent(redisClient, identity, workEpoch);
         await removeUltrafixLabel(owner, repo, pullRequestNumber, correlatedLogger);
         await maybeEnableAutoMerge(

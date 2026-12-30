@@ -328,6 +328,27 @@ describe('Ultrafix continuation entry point', () => {
         });
     }
 
+    test('a successful reviewed-head completion is retained for downstream eligibility', async () => {
+        const redis = createUltrafixRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 42, goal: 8 }, false);
+        mockOctokitRequest.mock.mockImplementation(async () => ({ data: { labels: [{ name: 'ultrafix' }], head: { sha: 'reviewed-head' } } }));
+        mockGetPendingReviewState.mock.mockImplementation(async () => ({
+            latestScore: 9, reviewStatus: 'valid_clean' as never, hasPendingReview: false, unprocessedComments: [], isPartial: false,
+        }));
+        const result = await continueUltrafixLoop({
+            owner: 'acme', repo: 'web', pullRequestNumber: 42, completedAction: 'review', reviewedHead: 'reviewed-head',
+            ultrafixMeta: { mode: 'ultrafix', goal: 8 }, redisClient: redis as never, correlatedLogger: logger as never,
+            correlationId: 'bound-success', currentReviewCommentIds: [101], currentReviewResultCount: 1, currentReviewPanelComplete: true,
+        });
+        assert.equal(result.outcome, 'goal_reached');
+        const state = await loadState(redis as never, 'acme', 'web', 42);
+        assert.equal(state?.active, false);
+        assert.equal(state?.completedHeadSha, 'reviewed-head');
+        assert.equal(state?.completionStatus, 'succeeded');
+        assert.equal(state?.reviewCompletionClaim, undefined);
+        assert.equal(lastEpicFinalization()?.expectedHeadSha, 'reviewed-head');
+    });
+
     test('queued fix carries the exact reviewed head into its delayed worker payload', async () => {
         const redis = createUltrafixRedis();
         await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 42, goal: 8 }, false);
@@ -1286,6 +1307,29 @@ describe('stranded Ultrafix loop re-arming', () => {
         const retained = await loadDeferredContinuation(redis as never, prId.owner, prId.repo, prId.pr);
         assert.equal(retained?.nextAction, 'validate');
         assert.equal(retained?.reason, 'successor');
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+    });
+
+    test('exhausted stale deferred terminal CAS also preserves a newer same-epoch successor', async () => {
+        const redis = createRearmRedis();
+        const prId = { owner: 'acme', repo: 'web', pr: 57 };
+        await saveState(redis as never, {
+            ...createDefaultState({ ...prId, goal: 8, maxCycles: 1, pauseSeconds: 30 }), lastAction: 'review', reviewCount: 1,
+        });
+        await saveDeferredContinuation(redis as never, {
+            ...prId, nextAction: 'fix', reviewedHead: 'old-head', savedAt: new Date().toISOString(), reason: 'older', workEpoch: 0,
+        });
+        const evaluate = redis.eval.bind(redis);
+        redis.eval = async (script, count, ...args) => {
+            if (script.includes('local current_state') && script.includes('#KEYS >= 3') && count === 4) {
+                redis.store.set(args[2], JSON.stringify({ ...prId, nextAction: 'validate', reviewedHead: 'new-head', workEpoch: 0, reason: 'successor' }));
+            }
+            return evaluate(script, count, ...args);
+        };
+        mockOctokitRequest.mock.mockImplementation(async () => ({ data: { labels: [{ name: 'ultrafix' }], head: { sha: 'new-head' } } }));
+        await resumeDeferredContinuation(prId, redis as never, logger as never);
+        assert.equal((await loadDeferredContinuation(redis as never, prId.owner, prId.repo, prId.pr))?.reason, 'successor');
+        assert.equal((await loadState(redis as never, prId.owner, prId.repo, prId.pr))?.active, true);
         assert.equal(mockQueueAdd.mock.callCount(), 0);
     });
 

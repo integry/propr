@@ -43,7 +43,7 @@ export async function deferMovedBoundStep(job: Job<CommentJobData>, redis: Redis
         const { finishUltrafixLoop } = await import('./ultrafixLoopContinuationHelpers.js');
         const result = await finishUltrafixLoop({ params: { owner, repo, pullRequestNumber: pr, completedAction: 'review',
             redisClient: redis, ultrafixMeta, correlatedLogger, correlationId: job.data.correlationId }, state,
-            latestScore: null, reviewStatus: 'invalid', isPartial: false, decisionReason: `${REVIEWED_HEAD_CHANGED}: ${decision.reason}` });
+            staleTerminalExpectation: { rawState: raw, workEpoch }, latestScore: null, reviewStatus: 'invalid', isPartial: false, decisionReason: `${REVIEWED_HEAD_CHANGED}: ${decision.reason}` });
         return { stopped: result.outcome !== undefined, deferred: false };
     }
     const saved = await restoreDeferredContinuationIfUnchanged(redis, { owner, repo, pr }, { workEpoch, rawState: raw },

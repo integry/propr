@@ -60,7 +60,7 @@ await mock.module('../packages/core/src/config/configManagerUltrafix.js', {
     namedExports: { ...realUltrafixSettings, loadUltrafixRatingGoal: async () => GOAL },
 });
 
-const { getPRAutoMergeInfo } = await import('../packages/core/src/webhook/checkRunHelpers.js');
+const { getPRAutoMergeInfo, clearUltrafixLoopStateForLabelRemoval } = await import('../packages/core/src/webhook/checkRunHelpers.js');
 const { evaluateAutoMergeEligibilityWithReason } = await import('../packages/core/src/webhook/autoMergeEvaluation.js');
 const { invalidateUltrafixAutomaticWorkForComment } = await import('../src/jobs/ultrafixAutomaticWorkEpoch.js');
 
@@ -92,10 +92,11 @@ beforeEach(async () => {
 });
 
 /** The loop's own terminal state, as `completeLoop` saves it at its work epoch. */
-async function loopEnded(completionStatus: 'succeeded' | 'failed') {
+async function loopEnded(completionStatus: 'succeeded' | 'failed', completedHeadSha?: string) {
     const workEpoch = Number(await redis.get(`ultrafix:automatic-work-epoch:${OWNER}:${REPO}:${PR}`) ?? 0);
     await redis.set(`ultrafix:state:${OWNER}:${REPO}:${PR}`, JSON.stringify({
         active: false, workEpoch, completionStatus, completionReason: 'cycles_exhausted', finalScore: 6, completedAt: tick(),
+        ...(completedHeadSha && { completedHeadSha }),
     }));
 }
 
@@ -122,6 +123,38 @@ async function evaluate() {
     const prInfo = await getPRAutoMergeInfo(OWNER, REPO, PR);
     return evaluateAutoMergeEligibilityWithReason({ owner: OWNER, repoName: REPO, prNumber: PR, prInfo, log: log as never });
 }
+
+test('a provisional review-completion claim remains active/non-success to an independent merge decision', async () => {
+    github.prLabels = ['auto-merge', 'ultrafix'];
+    github.head = NEW_HEAD;
+    await redis.set(`ultrafix:state:${OWNER}:${REPO}:${PR}`, JSON.stringify({
+        // Even a malformed provisional terminal state is read as active.
+        active: false, workEpoch: 0, completionStatus: 'succeeded',
+        reviewCompletionClaim: { nonce: 'provisional', headSha: HEAD },
+    }));
+    const info = await getPRAutoMergeInfo(OWNER, REPO, PR);
+    assert.equal(info.hasActiveUltrafixLoop, true);
+    assert.equal(info.ultrafixCompletionStatus, null);
+    assert.deepEqual(await evaluate(), { eligibility: 'transient', reason: 'ultrafix_active' });
+});
+
+test('a verified bound completion requires persisted exact-head passing evidence and survives label removal', async () => {
+    github.prLabels = ['auto-merge', 'ultrafix'];
+    await loopEnded('succeeded', HEAD);
+    assert.deepEqual(await evaluate(), { eligibility: 'transient', reason: 'review_unavailable' });
+    await reviewed({ head: HEAD, score: 9, source: 'ultrafix', goalReached: true });
+    assert.deepEqual(await evaluate(), { eligibility: 'eligible', reason: 'pr_label' });
+    assert.equal(await clearUltrafixLoopStateForLabelRemoval(OWNER, REPO, PR), 'kept_succeeded');
+    github.prLabels = ['auto-merge'];
+    github.head = NEW_HEAD;
+    await manualCommand();
+    assert.equal((await getPRAutoMergeInfo(OWNER, REPO, PR)).ultrafixCompletedHeadSha, HEAD);
+    assert.deepEqual(await evaluate(), { eligibility: 'transient', reason: 'review_unavailable' });
+    await reviewed({ head: NEW_HEAD, score: 9, source: 'ultrafix', goalReached: true });
+    assert.deepEqual(await evaluate(), { eligibility: 'ineligible', reason: 'ultrafix_not_succeeded' });
+    await reviewed({ head: NEW_HEAD, score: 9 });
+    assert.deepEqual(await evaluate(), { eligibility: 'eligible', reason: 'pr_label' });
+});
 
 test('#4103: a failed loop stays failed after a manual /review raises the epoch, and the failing review keeps the PR ineligible', async () => {
     // Earlier work raised the epoch once; the loop ran and failed at epoch 1.

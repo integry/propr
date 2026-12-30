@@ -671,6 +671,7 @@ export interface PRAutoMergeInfo {
     ultrafixCompletionStatus?: 'succeeded' | 'failed' | null;
     /** When the loop reached its terminal state (ISO); a failed loop is lifted only by a later review. */
     ultrafixCompletedAt?: string | null;
+    ultrafixCompletedHeadSha?: string | null;
     ultrafixStateUnavailable?: boolean;
     isDraft: boolean;
     baseBranch: string;
@@ -824,11 +825,12 @@ export async function clearUltrafixLoopStateForLabelRemoval(
     owner: string,
     repoName: string,
     prNumber: number,
-): Promise<'cleared' | 'kept_failed'> {
+): Promise<'cleared' | 'kept_failed' | 'kept_succeeded'> {
     const state = await getUltrafixLoopState(owner, repoName, prNumber);
     // An unreadable state may hold a failed result; deleting it would unblock auto-merge.
     if (state?.unavailable) throw new Error('Failed to load Ultrafix loop state; preserving it after label removal');
     if (state && !state.active && state.completionStatus === 'failed') return 'kept_failed';
+    if (state && !state.active && state.completionStatus === 'succeeded' && state.completedHeadSha) return 'kept_succeeded';
     await clearUltrafixLoopState(owner, repoName, prNumber);
     return 'cleared';
 }
@@ -837,7 +839,7 @@ export async function getUltrafixLoopState(
     owner: string,
     repoName: string,
     prNumber: number
-): Promise<{ active: boolean; completionStatus: 'succeeded' | 'failed' | null; completedAt?: string | null; unavailable?: boolean } | null> {
+): Promise<{ active: boolean; completionStatus: 'succeeded' | 'failed' | null; completedAt?: string | null; completedHeadSha?: string | null; unavailable?: boolean } | null> {
     try {
         const [rawState, rawCurrentWorkEpoch] = await getUltrafixStateRedis().mget(
             getUltrafixStateKey(owner, repoName, prNumber),
@@ -845,19 +847,22 @@ export async function getUltrafixLoopState(
         );
         if (!rawState) return null;
 
-        const parsedState = JSON.parse(rawState) as { active?: unknown; completionStatus?: unknown; workEpoch?: unknown; completedAt?: unknown };
+        const parsedState = JSON.parse(rawState) as { active?: unknown; completionStatus?: unknown; workEpoch?: unknown; completedAt?: unknown; completedHeadSha?: unknown; reviewCompletionClaim?: unknown };
         const stateWorkEpoch = typeof parsedState.workEpoch === 'number' ? parsedState.workEpoch : 0;
         const currentWorkEpoch = Number(rawCurrentWorkEpoch ?? '0');
         const isCurrentWorkEpoch = stateWorkEpoch === currentWorkEpoch;
-        const storedCompletion = parsedState.completionStatus === 'succeeded' || parsedState.completionStatus === 'failed'
-            ? parsedState.completionStatus
-            : null;
+        const pending = Boolean(parsedState.reviewCompletionClaim);
+        const storedCompletion = !pending && (parsedState.completionStatus === 'succeeded' || parsedState.completionStatus === 'failed')
+            ? parsedState.completionStatus : null;
+        const completedHeadSha = storedCompletion === 'succeeded' && typeof parsedState.completedHeadSha === 'string' && parsedState.completedHeadSha
+            ? parsedState.completedHeadSha : null;
         return {
-            active: parsedState.active === true && isCurrentWorkEpoch,
+            active: (parsedState.active === true || pending) && isCurrentWorkEpoch,
             // A manual `/review` or `/fix` raises the work epoch to fence queued automatic work, but a
             // finished loop's failed result outlives it: only a later loop's result replaces it, so
             // auto-merge stays blocked until then or until a review of the current head reaches the goal.
-            completionStatus: storedCompletion === 'failed' || isCurrentWorkEpoch ? storedCompletion : null,
+            completionStatus: storedCompletion === 'failed' || completedHeadSha || isCurrentWorkEpoch ? storedCompletion : null,
+            ...(completedHeadSha && { completedHeadSha }),
             ...(typeof parsedState.completedAt === 'string' ? { completedAt: parsedState.completedAt } : {}),
         };
     } catch (error) {
@@ -908,6 +913,7 @@ export async function getPRAutoMergeInfo(owner: string, repoName: string, prNumb
             hasActiveUltrafixLoop: ultrafixState?.active ?? false,
             ultrafixCompletionStatus: ultrafixState?.completionStatus ?? null,
             ...(ultrafixState?.completedAt ? { ultrafixCompletedAt: ultrafixState.completedAt } : {}),
+            ...(ultrafixState?.completedHeadSha ? { ultrafixCompletedHeadSha: ultrafixState.completedHeadSha } : {}),
             ultrafixStateUnavailable: ultrafixState?.unavailable === true,
             isDraft,
             baseBranch,

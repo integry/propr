@@ -185,6 +185,7 @@ function autoMergeInfo(pr: PullRequestFacts, ultrafixState: UltrafixState): PRAu
         state: pr.state === 'open' ? 'open' : 'closed', hasLabel: pr.labels.includes('auto-merge'), hasUltrafixLabel: pr.labels.includes('ultrafix'),
         hasActiveUltrafixLoop: ultrafixState?.active ?? false, ultrafixCompletionStatus: ultrafixState?.completionStatus ?? null,
         ultrafixCompletedAt: ultrafixState?.completedAt ?? null,
+        ultrafixCompletedHeadSha: ultrafixState?.completedHeadSha ?? null,
         ultrafixStateUnavailable: ultrafixState?.unavailable === true, isDraft: pr.draft, baseBranch: pr.base, headBranch: pr.headRef, headSha: pr.head,
         mergeable: pr.mergeable, mergeableState: pr.mergeableState, autoMergeArmed: pr.autoMergeArmed,
     };
@@ -294,13 +295,13 @@ export async function evaluatePullRequestReadiness(
 
     const { review, scoresUnavailable } = reviewFacts(scores, ratingGoal, pr.head);
     const prInfo = autoMergeInfo(pr, ultrafixState);
-    const match = await inheritedReviewMatch({ pr, review, scores, ultrafixState, prInfo, octokit,
+    const match = ultrafixState?.completedHeadSha ? null : await inheritedReviewMatch({ pr, review, scores, ultrafixState, prInfo, octokit,
         observations: deps.observations, loadCleanBranchDispatch: deps.loadCleanBranchDispatch, repository, prNumber });
-    if (review && match === 'inherited') review.matchesCurrentHead = true;
+    if (review && match === 'inherited' && !ultrafixState?.completedHeadSha) review.matchesCurrentHead = true;
     // The review of the head comes from the scores already read, judged as the auto-merge path judges it.
     const readHeadReview = async () => {
         if (scores === null || ratingGoal === null || match === 'unavailable') throw new Error('review scores are unavailable');
-        return headReviewVerdict(scores, review?.matchesCurrentHead && review.reviewedHead ? review.reviewedHead : pr.head, ratingGoal);
+        return headReviewVerdict(scores, !ultrafixState?.completedHeadSha && review?.matchesCurrentHead && review.reviewedHead ? review.reviewedHead : pr.head, ratingGoal);
     };
     const eligibility = await evaluateAutoMergeEligibilityWithReason({
         owner, repoName: repo, prNumber, prInfo, log: quietLog, readLinkedIssueLabel, readHeadReview,
@@ -318,6 +319,7 @@ export async function evaluatePullRequestReadiness(
         aiReviewGate({ review, scoresUnavailable: scoresUnavailable || match === 'unavailable', ultrafixLabel }),
         ultrafixGate({
             labelPresent: ultrafixLabel, state: ultrafixState,
+            ...(ultrafixState?.completedHeadSha && { boundCompletionEligible: eligibility.reason !== 'ultrafix_not_succeeded' && eligibility.reason !== 'review_unavailable' && eligibility.reason !== 'review_failed' }),
             // A failed loop the eligibility no longer refuses for was lifted by a manual review that reached the goal.
             failureLiftedByReview: eligibility.reason !== 'ultrafix_failed' && eligibility.reason !== 'ultrafix_active',
         }),

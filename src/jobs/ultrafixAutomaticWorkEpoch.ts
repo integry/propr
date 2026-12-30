@@ -56,6 +56,12 @@ return 1
 `;
 
 const REPLACE_STATE_IF_UNCHANGED_SCRIPT = `
+if #KEYS >= 3 and redis.call('EXISTS', KEYS[3]) == 1 then
+    return 0
+end
+if #KEYS == 4 and redis.call('GET', KEYS[4]) ~= ARGV[4] then
+    return 0
+end
 local current_epoch = redis.call('GET', KEYS[1]) or '0'
 if current_epoch ~= ARGV[1] then
     return 0
@@ -329,15 +335,19 @@ export async function replaceUltrafixStateIfUnchanged(
     identity: { owner: string; repo: string; pr: number },
     expected: { workEpoch: number; rawState: string },
     serializedState: string,
+    terminalGuard?: { requireNoDeferred: true; claim?: { key: string; token: string } },
 ): Promise<boolean> {
     const saved = await redis.eval(
         REPLACE_STATE_IF_UNCHANGED_SCRIPT,
-        2,
+        terminalGuard ? (terminalGuard.claim ? 4 : 3) : 2,
         getUltrafixAutomaticWorkEpochKey(identity.owner, identity.repo, identity.pr),
         `${ULTRAFIX_STATE_KEY_PREFIX}:${identity.owner}:${identity.repo}:${identity.pr}`,
+        ...(terminalGuard ? [getUltrafixDeferredKey(identity.owner, identity.repo, identity.pr)] : []),
+        ...(terminalGuard?.claim ? [terminalGuard.claim.key] : []),
         String(expected.workEpoch),
         expected.rawState,
         serializedState,
+        ...(terminalGuard?.claim ? [terminalGuard.claim.token] : []),
     );
     return Number(saved) === 1;
 }

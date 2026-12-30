@@ -176,18 +176,22 @@ export function aiReviewGate(input: { review: ReviewSummary | null; scoresUnavai
 export interface UltrafixFacts {
     labelPresent: boolean;
     /** The loop state; null when none is recorded, `unavailable` when it could not be read. */
-    state: { active: boolean; completionStatus: 'succeeded' | 'failed' | null; completedAt?: string | null; unavailable?: boolean } | null;
+    state: { active: boolean; completionStatus: 'succeeded' | 'failed' | null; completedAt?: string | null; completedHeadSha?: string | null; unavailable?: boolean } | null;
     /** A manual review of the current head reached the goal after the loop failed, so the failure no longer blocks. */
     failureLiftedByReview?: boolean;
+    boundCompletionEligible?: boolean;
 }
 
-export function ultrafixGate({ labelPresent, state, failureLiftedByReview }: UltrafixFacts): ReadinessGate {
+export function ultrafixGate({ labelPresent, state, failureLiftedByReview, boundCompletionEligible }: UltrafixFacts): ReadinessGate {
     if (state?.unavailable) return gate('ultrafix', 'unknown', 'ultrafix_state_unavailable');
     if (state?.active) return gate('ultrafix', 'waiting', 'ultrafix_active');
     if (state?.completionStatus === 'failed' && failureLiftedByReview) {
         return gate('ultrafix', 'pass', 'ultrafix_failed_review_reached', 'The loop failed; a manual review of the current head reached the goal.');
     }
     if (state?.completionStatus === 'failed') return gate('ultrafix', 'fail', 'ultrafix_failed');
+    if (state?.completionStatus === 'succeeded' && state.completedHeadSha && boundCompletionEligible !== true) {
+        return gate('ultrafix', 'waiting', 'review_stale_head', 'The loop completed on a specific head; its current passing review must be verified.');
+    }
     if (state?.completionStatus === 'succeeded') return gate('ultrafix', 'pass', 'ultrafix_succeeded');
     if (labelPresent) return gate('ultrafix', 'waiting', 'ultrafix_pending', 'The ultrafix label is present but no loop has completed.');
     return gate('ultrafix', 'not_applicable', 'ultrafix_not_requested');

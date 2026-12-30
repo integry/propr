@@ -109,7 +109,12 @@ const HANDLERS: Array<[marker: string, handler: ScriptHandler]> = [
     ["local existing = redis.call('GET', KEYS[4])", invalidateForComment],
     // Epoch- and snapshot-conditional state replace/clear.
     ['local current_state', (store, args, script) => {
-        const [epochKey, stateKey, expectedEpoch, expectedState, value] = args;
+        const [epochKey, stateKey] = args;
+        const extended = script.includes('#KEYS >= 3') && args.length > 5;
+        const claimBound = extended && args.length === 8;
+        const [expectedEpoch, expectedState, value] = args.slice(claimBound ? 4 : extended ? 3 : 2);
+        if (extended && store.has(args[2])) return 0;
+        if (claimBound && store.get(args[3]) !== args[7]) return 0;
         if (epochOf(store, epochKey) !== expectedEpoch) return 0;
         if (store.get(stateKey) !== expectedState) return 0;
         if (script.includes("redis.call('DEL', KEYS[2])")) store.delete(stateKey);

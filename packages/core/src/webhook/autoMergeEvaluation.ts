@@ -145,7 +145,7 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
         try {
             if (ctx.readHeadReview) return await ctx.readHeadReview(`${owner}/${repoName}`, prNumber, prInfo.headSha);
             return await readHeadReviewFromScores(`${owner}/${repoName}`, prNumber, prInfo.headSha,
-                prInfo.ultrafixCompletionStatus === 'failed' ? undefined : prInfo.baseSha);
+                prInfo.ultrafixCompletionStatus === 'failed' || prInfo.ultrafixCompletedHeadSha ? undefined : prInfo.baseSha);
         } catch (error) {
             log.warn({ owner, repoName, prNumber, error: (error as Error).message }, 'Review scores of the PR head are unavailable');
             return 'unavailable' as const;
@@ -166,6 +166,14 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
     if (prInfo.hasActiveUltrafixLoop) {
         log.info({ owner, repoName, prNumber }, 'PR has an active ultrafix loop, skipping auto-merge');
         return result('transient', 'ultrafix_active');
+    }
+
+    if (prInfo.ultrafixCompletionStatus === 'succeeded' && prInfo.ultrafixCompletedHeadSha) {
+        const review = await readHeadReview();
+        if (review === 'unavailable' || review === null) return result('transient', 'review_unavailable');
+        if (prInfo.headSha !== prInfo.ultrafixCompletedHeadSha
+            && !reachedByManualReviewAfter(review, prInfo.ultrafixCompletedAt)) return result('ineligible', 'ultrafix_not_succeeded');
+        if (!review.goalReached) return result('ineligible', 'review_failed');
     }
 
     // A failed loop needs a human: only a later successful loop (which replaces the result) or a
