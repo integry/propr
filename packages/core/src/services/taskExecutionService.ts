@@ -115,7 +115,7 @@ async function publishPlanTasks(context: Omit<Parameters<typeof publishPlanTask>
       continue;
     }
     await context.beforeCreate();
-    const issue = await publishPlanTask({ ...context, task: planJson[i], taskIndex: i });
+    const issue = await publishPlanTask({ ...context, task: planJson[i], taskIndex: i, beforeFallback: context.beforeCreate });
     if (issue) {
       // Update the task with issue information
       planJson[i].issue_number = issue.number;

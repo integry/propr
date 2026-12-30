@@ -27,6 +27,7 @@ let createdIssues: Array<{ title: string; labels: string[]; createdAt?: string }
 let failIssueCreation = false;
 let failIssueListing = false;
 let onIssueCreated: (() => Promise<void>) | null = null;
+let beforeIssueRequest: ((parameters: Record<string, unknown>) => Promise<void>) | null = null;
 const listedIssue = (issue: { title: string; createdAt?: string }, index: number) => ({ number: 101 + index, title: issue.title,
     html_url: `https://github.com/acme/app/issues/${101 + index}`, created_at: issue.createdAt ?? new Date().toISOString() });
 const octokit = {
@@ -40,6 +41,7 @@ const octokit = {
             return { data: createdIssues[index] ? listedIssue(createdIssues[index], index) : {} };
         }
         if (route === 'POST /repos/{owner}/{repo}/issues') {
+            await beforeIssueRequest?.(parameters);
             if (failIssueCreation) throw Object.assign(new Error('Validation Failed'), { status: 422 });
             createdIssues.push({ title: String(parameters.title), labels: parameters.labels as string[] });
             await onIssueCreated?.();
@@ -120,6 +122,7 @@ beforeEach(async () => {
     failIssueCreation = false;
     failIssueListing = false;
     onIssueCreated = null;
+    beforeIssueRequest = null;
     await database('task_drafts').insert([
         { draft_id: A, user_id: OWNER, repository: 'acme/lib', name: 'Plan A', status: 'executed', context_config: '{}' },
         { draft_id: B, user_id: OWNER, repository: 'acme/app', name: 'Plan B', status: 'draft', initial_prompt: 'Build the follow-up on top of plan A.', context_config: '{"baseBranch":"main"}' },
@@ -365,6 +368,52 @@ test('an older deferred publication callback cannot adopt a renewed claim with t
     await assert.rejects(executeDraft(B, OWNER, old.runId), /no longer owns this plan/);
     assert.equal(createdIssues.length, 0);
     assert.equal((await plan()).status, 'executing');
+});
+
+test('a lapsed deferred publisher cannot retry a typed refusal after the real sweep renews its claim', async () => {
+    await interruptedPublication(Date.now());
+    const marker = JSON.parse((await plan()).context_config).deferredGeneration;
+    const old = { runId: String(marker.runId), publishingAt: String(marker.publishingAt) };
+    const typed = Promise.withResolvers<void>();
+    const releaseTyped = Promise.withResolvers<void>();
+    const renewed = Promise.withResolvers<{ runId: string; publishingAt: string }>();
+    const releaseRenewed = Promise.withResolvers<void>();
+    const attemptedTypes: unknown[] = [];
+    beforeIssueRequest = async parameters => {
+        attemptedTypes.push(parameters.type);
+        if (parameters.type) {
+            typed.resolve();
+            await releaseTyped.promise;
+            throw Object.assign(new Error('Validation Failed: type'), { status: 422 });
+        }
+    };
+    const { executeDraft } = await import('../src/services/taskExecutionService.js');
+    const oldPublisher = executeDraft(B, OWNER, old.runId, { deferred: old });
+    const rejected = assert.rejects(oldPublisher, (error: unknown) =>
+        error instanceof publication.DraftPublicationError && error.code === 'PUBLICATION_CLAIM_LOST');
+    await Promise.race([typed.promise, oldPublisher.then(() => { throw Error('did not enter typed POST'); })]);
+    // Simulate a different worker's real lease-recovery sweep while the old request awaits its
+    // definite rejection. No remote issue exists, so it legitimately renews publishingAt.
+    const takeover = deferred.advanceDeferredPlan(B, { database, log, now: lapsed, publish: async (_id, _owner, _runId, claim) => {
+        renewed.resolve(claim.deferred);
+        await releaseRenewed.promise;
+        return { success: false };
+    } });
+    try {
+        const claim = await Promise.race([renewed.promise, takeover.then(() => { throw Error('did not renew publication claim'); })]);
+        assert.equal(claim.runId, old.runId);
+        assert.notEqual(claim.publishingAt, old.publishingAt);
+        releaseTyped.resolve();
+        await rejected;
+        assert.deepEqual(attemptedTypes, ['Task'], 'the stale typed rejection cannot authorize another POST');
+        assert.equal(createdIssues.length, 0);
+        assert.equal(JSON.parse((await plan()).context_config).deferredGeneration.publishingAt, claim.publishingAt);
+    } finally {
+        releaseTyped.resolve();
+        releaseRenewed.resolve();
+        await Promise.allSettled([oldPublisher, takeover]);
+        beforeIssueRequest = null;
+    }
 });
 
 test('legacy stopped or lease-recovered deferred publication does not prove that the callback stopped', async () => {
