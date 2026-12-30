@@ -1,3 +1,4 @@
+import { beginPlannerRuntimeCall } from '../runtime/plannerRuntimeEvidence.js';
 import { applyDotMergeResolutions } from '../dot/dotMergeApply.js';
 import { randomUUID } from 'node:crypto';
 import { DOT_REVIEW_CLAIM_WINDOW_MS, DOT_REVIEW_UNCLAIMED_MESSAGE, normalizeDotSubagentDefaults } from '@propr/shared';
@@ -185,11 +186,15 @@ export class DotAgent implements Agent {
         const expiresAt = this.dependencies.now() + budget;
         await stop.check();
         let received = false;
+        let plannerResultConfirmed = false;
         let enqueued = false;
+        let completePlannerCall: (() => void) | undefined;
         const checkout = this.dependencies.checkout;
         try {
             await this.stageCheckout(request, { id, expiresAt }, checkoutPath, signal);
             await stop.check();
+            // An enqueue with a lost response may have reached the worker.
+            completePlannerCall = beginPlannerRuntimeCall();
             await this.dependencies.queue.enqueue({
                 ...request, model: model.replace(/^dot-/, ''), id, ...(scheduledReview ? { reviewResultTimeoutMs: budget, ...(reviewOwner && { reviewOwner }) } : { expiresAt }),
                 ...(dotSubagentDefaults && { dotSubagentDefaults }),
@@ -201,10 +206,14 @@ export class DotAgent implements Agent {
             const run = await this.awaitResult(id, stop, { ceiling, signal, scheduledReview })
                 .finally(() => reviewOwner?.assertCurrent());
             received = true;
+            plannerResultConfirmed = run.id === id && run.state === 'completed' && !!run.result;
             return run;
         } finally {
             if (enqueued && !received) await this.dependencies.queue.cancel(id).catch(() => undefined);
             if (checkoutPath && checkout) await checkout.remove(id).catch(() => undefined);
+            // Dot's exact terminal work result is its model-completion receipt.
+            // Cancellation/expiry without a result is not completion.
+            if (plannerResultConfirmed) completePlannerCall?.();
         }
     }
 

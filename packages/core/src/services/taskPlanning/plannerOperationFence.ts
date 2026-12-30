@@ -1,4 +1,5 @@
 import type { Knex } from 'knex';
+import { sealPlannerRuntimeEvidence, withPlannerRuntimeEvidence } from '../../agents/runtime/plannerRuntimeEvidence.js';
 
 type PlannerOperation = 'generation' | 'refinement' | 'peer_review';
 const ACTIVE = 'planner_operation';
@@ -80,10 +81,14 @@ export async function preservePlannerRunOnAbort(
 
 /** Only the exact execution's exit records stop. Its receipt survives draft
  * edits, resets, later runs and MCP receipt replay. */
+async function insertStop(database: Knex, draftId: string, runId: string): Promise<void> {
+  await database('mcp_records').insert({ kind: STOP, id: runId,
+    value: JSON.stringify({ draftId, runId, stoppedAt: Date.now() }) }).onConflict(['kind', 'id']).ignore();
+}
+
 export async function recordPlannerStop(database: Knex, draftId: string, runId: string): Promise<void> {
   try {
-    await database('mcp_records').insert({ kind: STOP, id: runId,
-      value: JSON.stringify({ draftId, runId, stoppedAt: Date.now() }) }).onConflict(['kind', 'id']).ignore();
+    await insertStop(database, draftId, runId);
   } catch (error) {
     // Missing evidence deliberately retains the fence; a later request must
     // not interpret a failed receipt as a stopped execution.
@@ -91,10 +96,10 @@ export async function recordPlannerStop(database: Knex, draftId: string, runId: 
   }
 }
 
-/** A successful terminal generation CAS is proof that every model call has
- * returned. Persist that proof in the same transaction, before the final
- * event/outer finally can be interrupted. Legacy runs without a marker keep
- * their existing receipt path; no status-only or expiry-based release. */
+/** The exact generation's terminal CAS may commit its run-scoped verified
+ * runtime stop receipt before the final event/outer finally is interrupted.
+ * An advisory reviewer or a fallback can return while its provider's stop is
+ * unknown: the result/status alone is never stop proof. */
 export async function recordCompletedGenerationStop(transaction: Knex, draftId: string, runId: string): Promise<void> {
   const marker = await transaction('mcp_records').where({ kind: ACTIVE, id: draftId }).first('value');
   if (!marker || marker.value === 'null') return;
@@ -102,9 +107,23 @@ export async function recordCompletedGenerationStop(transaction: Knex, draftId: 
   if (active?.draftId !== draftId || active.runId !== runId || active.operation !== 'generation') {
     throw new Error('Generation completion does not own the active planner operation');
   }
-  await transaction('mcp_records').insert({ kind: STOP, id: runId,
-    value: JSON.stringify({ draftId, runId, stoppedAt: Date.now() }) }).onConflict(['kind', 'id']).ignore();
+  const receipt = await transaction('mcp_records').where({ kind: STOP, id: runId }).first('value');
+  if (receipt && !await stopped(transaction, draftId, runId)) throw new Error('Generation completion stop receipt could not be verified');
+  if (!sealPlannerRuntimeEvidence(draftId, runId, true)) return;
+  await insertStop(transaction, draftId, runId);
   // Neither a conflicting receipt nor a failed insert may release this
   // operation. Throwing rolls the terminal draft update back with the receipt.
   if (!await stopped(transaction, draftId, runId)) throw new Error('Generation completion stop receipt could not be verified');
+}
+
+/** The planner entry points own the entire callback and receipt. Failure
+ * with no launched or only verifiably ended calls can settle; uncertainty
+ * stays held even when the planner catches a provider error. */
+export function withPlannerOperationCompletion<T>(database: Knex, draftId: string, runId: string, operation: () => Promise<T>): Promise<T> {
+  return withPlannerRuntimeEvidence(draftId, runId, async () => {
+    try { return await operation(); }
+    finally {
+      if (sealPlannerRuntimeEvidence(draftId, runId)) await recordPlannerStop(database, draftId, runId);
+    }
+  });
 }

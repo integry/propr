@@ -35,6 +35,31 @@ test('generation completion snapshots the generated plan and attributes peer ref
   assert.equal((await draft(database)).plan_cause, 'refinement');
 });
 
+test('a committed generation receipt permits the actual refinement or publication admission without the lost outer finally', async t => {
+  const { persistGenerationCompletion } = await import('../../core/src/services/taskPlanningService.js');
+  const { withPlannerRuntimeEvidence, witnessPlannerRuntime } = await import('../../core/src/agents/runtime/plannerRuntimeEvidence.js');
+  const { claimDraftOperation } = await import('../routes/plannerHelpers/operationGuard.js');
+  const { claimDraftPublication } = await import('@propr/core');
+  const database = await setup(t);
+  for (const action of ['refine', 'publish'] as const) {
+    await database('mcp_records').delete();
+    await setDraft(database, { status: 'draft', plan_json: null, generation_trace: null, refinement_result: null, context_config: '{}' });
+    const runId = `generate-before-${action}`;
+    const trace = JSON.stringify({ runId, steps: [] });
+    assert.equal(await claimDraftOperation(database, draftId, 'generating', { runId, updates: { generation_trace: trace } }), true);
+    await withPlannerRuntimeEvidence(draftId, runId, async () => {
+      await witnessPlannerRuntime(async (observe, starting) => {
+        starting(); const result = { exitCode: 0 };
+        await observe(result, async () => true); return result;
+      }, async () => {}, () => {});
+      assert.equal(await persistGenerationCompletion({ database, draftId, runId, expectedTrace: trace,
+        updates: { status: 'review', plan_json: plan('Generated'), context_config: '{}' } }), true);
+    });
+    if (action === 'refine') assert.equal(await claimDraftOperation(database, draftId, 'refining', { runId: 'refine-after-crash' }), true);
+    else assert.equal((await claimDraftPublication(database, draftId, '123', { token: 'publish-after-crash' })).alreadyExecuted, false);
+  }
+});
+
 test('on-demand panel claims the exact revision before spend, uses stored base and preserves outgoing revision', async t => {
   const { createPeerReviewHandler } = await import('../routes/plannerActionHandlers.js');
   const { planDigest, planAuthorModels } = await import('@propr/core');

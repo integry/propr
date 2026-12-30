@@ -2,12 +2,11 @@ import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
 import { preparePlanItemsFromModel } from '@propr/shared';
 import { assertDraftPublicationEditable, DraftPublicationError, parseGenerationTrace, reviewPlanPanel, planAuthorModels,
-  planDigest, runWithPlannerAbortContext, hasOutstandingPlannerOperation, generateCorrelationId, loadSettings,
+  planDigest, runWithPlannerAbortContext, hasOutstandingPlannerOperation, withPlannerOperationCompletion, generateCorrelationId, loadSettings,
   resolveConfiguredModel, parseExistingContextConfig, type Plan } from '@propr/core';
 import { checkDbAndAuth, sendCheckError, verifyDraftOwnership, claimDraftOperation, setupRepoContext, verifyPlannerRepositoryAccess } from './plannerHelpers/index.js';
 import { refinementPlanUpdates } from './plannerHelpers/planRevisions.js';
 import { validPeerReviewOverride } from './plannerHelpers/validation.js';
-import { recordPlannerStop } from './plannerHelpers/executionStop.js';
 import { isValidExpectedRevision, sendPublicationError } from './plannerHelpers/operationResponses.js';
 import { handleGitHubRepositoryAccessError, resolveGitHubMetadataToken, verifyGitHubRepositoryAccess } from '../githubMetadataAuth.js';
 
@@ -89,11 +88,17 @@ export function createPeerReviewHandler(db: Knex, deps: PeerReviewDeps = {}) {
 }
 
 
-async function runPeerReviewBackground(input: {
+type PeerReviewBackgroundInput = {
   db: Knex; deps: PeerReviewDeps; row: Record<string, unknown>; plan: Plan; authorModels: string[];
   repository: string; draftId: string; runId: string; config: ReturnType<typeof parseExistingContextConfig>; token: string;
   active: (db: Knex) => Knex.QueryBuilder; exact: (db: Knex) => Knex.QueryBuilder; assertCurrent: () => Promise<void>;
-}): Promise<void> {
+};
+
+function runPeerReviewBackground(input: PeerReviewBackgroundInput): Promise<void> {
+  return withPlannerOperationCompletion(input.db, input.draftId, input.runId, () => executePeerReview(input));
+}
+
+async function executePeerReview(input: PeerReviewBackgroundInput): Promise<void> {
   const { db, deps, row, plan, authorModels, repository, draftId, runId, config, token, active, exact, assertCurrent } = input;
   try {
     await assertCurrent();
@@ -126,5 +131,5 @@ async function runPeerReviewBackground(input: {
     await active(db).update({ status: 'review',
       refinement_result: JSON.stringify({ runId, operation: 'peer_review', status: 'failed', error: 'Peer review did not complete', timestamp: new Date().toISOString() }),
       updated_at: db.fn.now() });
-  } finally { await recordPlannerStop(db, draftId, runId); }
+  }
 }

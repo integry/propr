@@ -1,10 +1,9 @@
-import { recordPlannerStop } from './executionStop.js';
 /**
  * Utility functions for planner helpers.
  */
 
 import { Knex } from 'knex';
-import { generatePlan, getSafePlannerFailureMessage, getEventPublisher, parseGenerationTrace, buildDraftUpdateTraceSnapshot, runWithPlannerAbortContext } from '@propr/core';
+import { generatePlan, getSafePlannerFailureMessage, getEventPublisher, parseGenerationTrace, buildDraftUpdateTraceSnapshot, runWithPlannerAbortContext, withPlannerOperationCompletion } from '@propr/core';
 import type { DraftUpdateGenerationTrace } from '@propr/shared';
 import type { GenerateRequestBody, BackgroundGenerationOptions } from './types.js';
 import { VALID_GRANULARITIES } from './validation.js';
@@ -128,39 +127,39 @@ export async function runBackgroundGeneration(
 ): Promise<void> {
   const { db, draftId, worktreePath, authToken, correlationId, runId } = options;
   const executeGeneration = dependencies.generate ?? generatePlan;
-  try {
-    await runWithPlannerAbortContext(draftId, runId, () => (
-      executeGeneration({ draftId, worktreePath, githubToken: authToken, correlationId, runId })
-    ));
-    console.log(`[generate] Plan generation completed for draft ${draftId}`);
-  } catch (error) {
-    console.error('[generate] Plan generation failed', { draftId, error });
+  await withPlannerOperationCompletion(db, draftId, runId, async () => {
     try {
-      // Re-read and retry a CAS miss when a same-run trace update won the race.
-      // Abort or replacement runs still win because their status/run ID differs.
-      const failedTrace = await persistGenerationFailure(db, draftId, runId, error);
-      if (!failedTrace) return;
+      await runWithPlannerAbortContext(draftId, runId, () => (
+        executeGeneration({ draftId, worktreePath, githubToken: authToken, correlationId, runId })
+      ));
+      console.log(`[generate] Plan generation completed for draft ${draftId}`);
+    } catch (error) {
+      console.error('[generate] Plan generation failed', { draftId, error });
+      try {
+        // Re-read and retry a CAS miss when a same-run trace update won the race.
+        // Abort or replacement runs still win because their status/run ID differs.
+        const failedTrace = await persistGenerationFailure(db, draftId, runId, error);
+        if (!failedTrace) return;
 
-      // Emit failure event so the UI can transition without polling
-      const eventPublisher = (dependencies.getPublisher ?? getEventPublisher)();
-      const failureSnapshot = buildFailureTraceSnapshot(failedTrace);
-      const published = await eventPublisher.publishDraftUpdate({
-        draftId,
-        runId,
-        step: 'complete',
-        status: 'failed',
-        draftStatus: 'failed',
-        generationTrace: failureSnapshot
-      });
-      if (!published) {
-        console.warn(`[generate] Failed to publish failure event for draft ${draftId} — client will resync via safety-net poll`);
+        // Emit failure event so the UI can transition without polling
+        const eventPublisher = (dependencies.getPublisher ?? getEventPublisher)();
+        const failureSnapshot = buildFailureTraceSnapshot(failedTrace);
+        const published = await eventPublisher.publishDraftUpdate({
+          draftId,
+          runId,
+          step: 'complete',
+          status: 'failed',
+          draftStatus: 'failed',
+          generationTrace: failureSnapshot
+        });
+        if (!published) {
+          console.warn(`[generate] Failed to publish failure event for draft ${draftId} — client will resync via safety-net poll`);
+        }
+      } catch (dbError) {
+        console.error('[generate] Failed to update draft status after error', { draftId, error: dbError });
       }
-    } catch (dbError) {
-      console.error('[generate] Failed to update draft status after error', { draftId, error: dbError });
     }
-  } finally {
-    await recordPlannerStop(db, draftId, runId);
-  }
+  });
 }
 
 /**

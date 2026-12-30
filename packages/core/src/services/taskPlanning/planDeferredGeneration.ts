@@ -1,4 +1,4 @@
-import { claimPlannerOperation, hasOutstandingPlannerOperation, recordPlannerStop } from './plannerOperationFence.js';
+import { claimPlannerOperation, hasOutstandingPlannerOperation, withPlannerOperationCompletion } from './plannerOperationFence.js';
 /**
  * Deferred generation: a plan with a brief and no generated items can be generated when its last
  * prerequisite plan lands, against the base branch as it is then (`onPrerequisitesLanded`).
@@ -276,13 +276,17 @@ async function generateDeferredPlan(draft: DraftRow, setting: OnPrerequisitesLan
     if (claimed !== 'claimed') return claimed;
     log.info({ draftId, runId, setting }, 'Generating a deferred plan: its prerequisites have landed');
     const generate = options.generate ?? generatorOverride ?? defaultGenerator;
-    try {
-        await generate({ draftId, runId, repository: String(draft.repository), baseBranch: configuredDeferredBase(config), importing });
-    } catch (error) {
-        log.warn({ draftId, runId, error: (error as Error)?.message ?? String(error) }, 'The deferred generation of a plan failed');
-        await recordGenerationFailure({ draftId, runId, setting, error }, { database, log });
-        return 'generation_failed';
-    } finally { await recordPlannerStop(database, draftId, runId); }
+    const outcome = await withPlannerOperationCompletion(database, draftId, runId, async () => {
+        try {
+          await generate({ draftId, runId, repository: String(draft.repository), baseBranch: configuredDeferredBase(config), importing });
+          return 'generated' as const;
+        } catch (error) {
+          log.warn({ draftId, runId, error: (error as Error)?.message ?? String(error) }, 'The deferred generation of a plan failed');
+          await recordGenerationFailure({ draftId, runId, setting, error }, { database, log });
+          return 'generation_failed' as const;
+        }
+    });
+    if (outcome === 'generation_failed') return outcome;
     if (await hasOutstandingPlannerOperation(database, draftId)) return 'in_progress';
     const generated = await readDraft(database, draftId);
     const marker = generated ? markerOf(parseConfig(generated.context_config)) : null;

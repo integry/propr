@@ -4,7 +4,6 @@
 
 import type { Knex } from 'knex';
 import { claimPlannerOperation, hasOutstandingPlannerOperation, executeDockerCommand } from '@propr/core';
-import { randomUUID } from 'node:crypto';
 
 export const ACTIVE_DRAFT_OPERATION_STATUSES = ['generating', 'refining', 'executing'] as const;
 export const REFINEMENT_STALE_AFTER_MS = 35 * 60 * 1000;
@@ -114,8 +113,8 @@ export async function claimDraftOperation(
   db: Knex,
   draftId: string,
   status: 'generating' | 'refining',
-  { updates = {}, expectedRevision, runId = randomUUID(), operation = status === 'generating' ? 'generation' : 'refinement', requiredStatus }:
-    { updates?: Record<string, unknown>; expectedRevision?: number; runId?: string; operation?: 'generation' | 'refinement' | 'peer_review'; requiredStatus?: string } = {}
+  { updates = {}, expectedRevision, runId, operation = status === 'generating' ? 'generation' : 'refinement', requiredStatus }:
+    { updates?: Record<string, unknown>; expectedRevision?: number; runId: string; operation?: 'generation' | 'refinement' | 'peer_review'; requiredStatus?: string }
 ): Promise<boolean> {
   return db.transaction(trx => claimPlannerOperation(trx, { draftId, runId, operation }, async () => {
     const updated = await trx('task_drafts')

@@ -1,6 +1,7 @@
 import { AGENT_EXECUTION_RUNTIME_LABELS } from '@propr/shared';
 import { applyHostWorkspaceRequirement } from './hostWorkspaceRequirement.js';
 import { witnessIssueRuntime } from './issueExecutionEvidence.js';
+import { witnessPlannerRuntime } from './plannerRuntimeEvidence.js';
 import { noteStagedProviderInvocation } from './stagedWorktreeLocalStop.js';
 import { launchResolvedRun, type RunWitness } from './providerRunLaunch.js';
 import type { ExecutionResult } from '../../claude/docker/dockerExecutor.js';
@@ -339,7 +340,9 @@ export async function runAgent(
 ): Promise<ExecutionResult> {
     noteStagedProviderInvocation();
     return witnessIssueRuntime(options.taskId, spec.workspace.readOnly ? undefined : options.worktreePath || spec.workspace.hostPath,
-        (observe, starting) => runProviderAgent(config, spec, options, { witness: { observe, starting }, onStart: hooks?.onStart }));
+        (observe, starting) => witnessPlannerRuntime(
+            (observeRun, startingRun, observeFailure) => runProviderAgent(config, spec, options, { witness: { observe: observeRun, starting: startingRun, observeFailure }, onStart: hooks?.onStart }),
+            observe, starting));
 }
 
 async function runProviderAgent(

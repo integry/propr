@@ -1,4 +1,3 @@
-import { recordPlannerStop } from './executionStop.js';
 /**
  * Background execution of plan refinement, kicked off after the refine
  * endpoint has returned 202.
@@ -6,7 +5,7 @@ import { recordPlannerStop } from './executionStop.js';
 
 import { Knex } from 'knex';
 import { Redis } from 'ioredis';
-import { buildPlannerAbortSignalKey, refinePlan, RefinementOutputError, runWithPlannerAbortContext, parseGenerationTrace, planAuthorModels, combinePlanAuthors, planDigest } from '@propr/core';
+import { buildPlannerAbortSignalKey, refinePlan, RefinementOutputError, runWithPlannerAbortContext, withPlannerOperationCompletion, parseGenerationTrace, planAuthorModels, combinePlanAuthors, planDigest } from '@propr/core';
 import type { Plan } from '@propr/core';
 import { preparePlanItemsFromModel } from '@propr/shared';
 import { getRefineRepoContext } from './repoSetup.js';
@@ -92,10 +91,17 @@ async function persistActiveRefinement(
  * Persists the refined plan, or a failure record the UI can surface, unless
  * the user aborted the refinement in the meantime.
  */
-// eslint-disable-next-line complexity -- abort fencing and success/failure CAS persistence intentionally remain one lifecycle
-export async function runBackgroundRefinement(
+export function runBackgroundRefinement(
   options: BackgroundRefinementOptions,
   dependencies: BackgroundRefinementDependencies = {},
+): Promise<void> {
+  return withPlannerOperationCompletion(options.db, options.draftId, options.runId, () => executeBackgroundRefinement(options, dependencies));
+}
+
+// eslint-disable-next-line complexity -- abort fencing and success/failure CAS persistence intentionally remain one lifecycle
+async function executeBackgroundRefinement(
+  options: BackgroundRefinementOptions,
+  dependencies: BackgroundRefinementDependencies,
 ): Promise<void> {
   const { db, draftId, currentPlan, instruction, generationModel, correlationId, accessToken, runId } = options;
 
@@ -213,6 +219,6 @@ export async function runBackgroundRefinement(
       console.log(`[refine] Refinement run ${runId} is no longer active for draft ${draftId}, not saving failure`);
     }
   } finally {
-    try { await abortChecker.close(); } finally { await recordPlannerStop(db, draftId, runId); }
+    await abortChecker.close();
   }
 }

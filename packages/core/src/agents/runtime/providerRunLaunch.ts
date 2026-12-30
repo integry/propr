@@ -3,7 +3,8 @@ import { createWorkspaceTransport, runWithWorkspaceTransport } from '../../git/w
 import { stageAgentRunCredentials } from '../credentials/hostCredentialStaging.js';
 import { assertAgentRuntimeSupports } from './agentRuntimeRequirements.js';
 import { withComputeCost } from './computeUsage.js';
-import type { AgentRunOptions } from './dockerRuntime.js';
+import { DockerRuntime, type AgentRunOptions } from './dockerRuntime.js';
+import type { FailedStopEvidence } from './plannerRuntimeEvidence.js';
 import type { StopEvidence } from './issueExecutionEvidence.js';
 import { assertStagedLocalStartOpen, assertStagedLocalLaunchAuthority, noteStagedProviderPlacement, noteStagedProviderHostDrained } from './stagedWorktreeLocalStop.js';
 import type { ProviderAgentRuntime } from './registry.js';
@@ -11,7 +12,7 @@ import { remoteRunStops } from './remoteRunStop.js';
 import type { AgentRunHandle, AgentRunSpec, WorkspaceTransportMode } from './types.js';
 
 /** Observes a run's start and its finished execution for the issue's stop evidence. */
-export type RunWitness = { observe: StopEvidence; starting: () => void };
+export type RunWitness = { observe: StopEvidence; starting: () => void; observeFailure?: FailedStopEvidence };
 
 /** Launches a placed run on its runtime: host credential staging, remote stop forwarding and the workspace transport. */
 export async function launchResolvedRun(
@@ -25,23 +26,43 @@ export async function launchResolvedRun(
         ? stageAgentRunCredentials(resolved, { launchEnvironment: options.extraEnvVars })
         : undefined;
     const stops = remoteRunStops(runtime, options);
+    let launched: AgentRunHandle<ExecutionResult> | undefined;
     const onStart = (handle: AgentRunHandle<ExecutionResult>) => {
+        launched = handle;
         stops.watch(handle);
         onRunStart?.(handle);
     };
     let result: ExecutionResult;
+    let drained = false;
     try {
-        const runSpec = staged?.spec ?? resolved;
-        const runOptions = staged && Object.keys(staged.secretEnv).length > 0
-            ? { ...stops.options, extraEnvVars: { ...options.extraEnvVars, ...staged.secretEnv } }
-            : stops.options;
-        result = await runProviderTransport({ runtime, spec: runSpec, options: runOptions, mode, watch: onStart, witness });
-    } finally {
-        await stops.close();
-        await staged?.complete();
+        try {
+            const runSpec = staged?.spec ?? resolved;
+            const runOptions = staged && Object.keys(staged.secretEnv).length > 0
+                ? { ...stops.options, extraEnvVars: { ...options.extraEnvVars, ...staged.secretEnv } }
+                : stops.options;
+            result = await runProviderTransport({ runtime, spec: runSpec, options: runOptions, mode, watch: onStart, witness });
+        } finally {
+            await stops.close();
+            await staged?.complete();
+            drained = true;
+        }
+    } catch (error) {
+        await observeFailedDockerRun(runtime, launched, drained, witness.observeFailure);
+        throw error;
     }
     noteStagedProviderHostDrained();
     return result;
+}
+
+/** Docker's handle inspects the exact launch's daemon/name; a settled failed
+ * wait cannot launch it afterwards. Other runtimes' inspect() may only report
+ * their local promise state, so exceptional returns have no such proof. */
+async function observeFailedDockerRun(runtime: ProviderAgentRuntime, handle: AgentRunHandle<ExecutionResult> | undefined,
+    drained: boolean, observe: FailedStopEvidence | undefined): Promise<void> {
+    if (!observe || !drained || !handle || !(runtime instanceof DockerRuntime)) return;
+    await handle.wait().catch(() => undefined);
+    try { await handle.release?.(); } catch { return; }
+    await observe(() => inspectFinishedRun(handle));
 }
 
 async function runProviderTransport({ runtime, spec, options, mode, watch, witness }: {

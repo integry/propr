@@ -302,7 +302,7 @@ export type {
   ReadRepositoryFileResult,
   RepositoryRetrievalErrorKind,
 } from './services/repositoryRetrievalService.js';
-export { claimPlannerOperation, hasOutstandingPlannerOperation, preservePlannerRunOnAbort, recordPlannerStop } from './services/taskPlanning/plannerOperationFence.js';
+export { claimPlannerOperation, hasOutstandingPlannerOperation, preservePlannerRunOnAbort, recordPlannerStop, withPlannerOperationCompletion } from './services/taskPlanning/plannerOperationFence.js';
 export { reviewPlanPanel, planDigest, planAuthorModels, combinePlanAuthors, generatePlan, refinePlan, normalizeRefinedPlan, RefinementOutputError, REFINEMENT_OUTPUT_INVALID, generateContextPreview, checkoutBranch, PlanningFailedError, PlanImportInputError, BranchNotFoundError, buildFullContext } from './services/taskPlanningService.js';
 export type { GeneratePlanOptions, RefinePlanOptions, RefinePlanResult, RefinePlanEstimation, GenerateContextPreviewOptions, PreviewResult, PreviewStats, SmartFileSelection, TaskDraftConfig, Granularity } from './services/taskPlanningService.js';
 export type { IncompleteRefinedTask, NormalizedRefinedPlan, RefinementOutputDetails, RefinementOutputFailureReason } from './services/taskPlanningService.js';

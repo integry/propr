@@ -41,9 +41,15 @@ before(async () => {
 describe('planner operation guard', () => {
   test('a revision precondition is checked atomically with the refinement claim', async () => {
     await database('task_drafts').insert({ draft_id: 'revision-draft', user_id: 'user-1', status: 'review', mcp_revision: 2 });
-    assert.equal(await claimDraftOperation(database, 'revision-draft', 'refining', { expectedRevision: 1 }), false);
+    assert.equal(await claimDraftOperation(database, 'revision-draft', 'refining', { runId: 'stale-revision', expectedRevision: 1 }), false);
     assert.equal((await database('task_drafts').where({ draft_id: 'revision-draft' }).first()).status, 'review');
-    assert.equal(await claimDraftOperation(database, 'revision-draft', 'refining', { expectedRevision: 2 }), true);
+    assert.equal(await claimDraftOperation(database, 'revision-draft', 'refining', { runId: 'current-revision', expectedRevision: 2 }), true);
+  });
+  test('refuses a claim without an exact run identity instead of creating an orphan operation marker', async () => {
+    await database('task_drafts').insert({ draft_id: 'missing-run', user_id: 'user-1', status: 'review' });
+    await assert.rejects(() => claimDraftOperation(database, 'missing-run', 'generating', { runId: '' }), /run identity/);
+    assert.equal((await database('task_drafts').where({ draft_id: 'missing-run' }).first()).status, 'review');
+    assert.equal(await database('mcp_records').where({ kind: 'planner_operation', id: 'missing-run' }).first(), undefined);
   });
   test('recognizes statuses that represent active draft work', () => {
     assert.equal(isDraftOperationActive('generating'), true);
@@ -56,12 +62,12 @@ describe('planner operation guard', () => {
     await database('task_drafts').insert({ draft_id: 'draft-12345678', user_id: 'user-1', status: 'review' });
 
     const claims = await Promise.all([
-      claimDraftOperation(database, 'draft-12345678', 'generating'),
-      claimDraftOperation(database, 'draft-12345678', 'generating')
+      claimDraftOperation(database, 'draft-12345678', 'generating', { runId: 'generation-one' }),
+      claimDraftOperation(database, 'draft-12345678', 'generating', { runId: 'generation-two' })
     ]);
 
     assert.equal(claims.filter(Boolean).length, 1);
-    assert.equal(await claimDraftOperation(database, 'draft-12345678', 'refining'), false);
+    assert.equal(await claimDraftOperation(database, 'draft-12345678', 'refining', { runId: 'refinement' }), false);
     assert.equal((await database('task_drafts').where({ draft_id: 'draft-12345678' }).first()).status, 'generating');
   });
 
