@@ -584,3 +584,15 @@ test('a failed review request still delivers the label and permits a review retr
     assert.equal((await pass()).review?.status, 'requested');
     assert.deepEqual(github.labels, ['ready']);
 });
+
+test('an assignment exception still delivers the label and permits an assignment retry', async () => {
+    Object.assign(policy, { afterUltrafix: true, label: 'ready' });
+    const pass = () => run({ opportunity: 'ultrafix_passed', headSha: github.headSha });
+    github.failAssign = true;
+    assert.equal((await pass()).status, 'failed');
+    assert.deepEqual(github.labels, ['ready']);
+
+    github.failAssign = false;
+    assert.equal((await pass()).status, 'assigned');
+    assert.deepEqual(github.labels, ['ready']);
+});

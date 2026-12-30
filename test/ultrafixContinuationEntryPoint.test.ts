@@ -250,7 +250,7 @@ describe('Ultrafix continuation entry point', () => {
         assert.equal(mockQueueAdd.mock.callCount(), 1);
     });
 
-    for (const reason of ['checks_passing', 'checks_not_passing', 'waiting_for_ci']) test(`a clean final review publishes success and checks assignment timing with ${reason}`, async context => {
+    for (const reason of ['checks_passing', 'checks_not_passing', 'waiting_for_ci', 'no_ci', 'unavailable']) test(`a clean final review publishes success and checks assignment timing with ${reason}`, async context => {
         assignmentCi.mock.mockImplementationOnce(async () => ({ reason }));
         assignPassedPullRequest.mock.resetCalls();
         const redis = createUltrafixRedis();

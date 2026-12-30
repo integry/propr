@@ -333,16 +333,19 @@ export async function autoAssignImplementationPullRequest(options: AutoAssignPul
                 { head: headSha, label: policy.label, completedKey: labelKey });
             if (handled) await markCompleted(options, labelKey);
         };
+        try {
+            await applyHandoffLabel();
+        } catch (error) {
+            logger.warn({ ...context, error: (error as Error).message }, 'Could not apply UltraFix handoff label');
+        }
         const target = await resolveTarget(options, policy, pullRequest);
         if ('skipped' in target) {
-            await applyHandoffLabel();
             logger.info({ ...context, reason: target.skipped }, 'Pull request auto-assignment skipped');
             return { status: 'skipped', reason: target.skipped, opportunity };
         }
 
         const claimed = await claim(options, completedKey, autoAssignmentLeaseKey(owner, repo, prNumber, headSha));
         if (claimed.state === 'completed') {
-            await applyHandoffLabel();
             const reason = `already handled for head ${head}`;
             logger.info({ ...context, assignee: target.assignee, reason }, 'Pull request auto-assignment skipped: already assigned');
             return { status: 'already_assigned', reason, assignee: target.assignee, opportunity };
@@ -364,7 +367,6 @@ export async function autoAssignImplementationPullRequest(options: AutoAssignPul
         const outcome: AutoAssignmentOutcome = { opportunity, ...await assignAndRequestReview({ ...options, opportunity }, policy, target.assignee, pullRequest) };
         // Only a finished attempt suppresses retries; after a rejection or a
         // failed review request a retry of the same head tries again.
-        await applyHandoffLabel();
         if (isComplete(outcome)) {
             await markCompleted(options, completedKey);
         }
