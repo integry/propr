@@ -463,3 +463,23 @@ test('background declared foreign sweep reads only caller-verified identities in
   assert.equal(items[1].externalBlockers[0].id, null);
   assert.equal(items[2].externalBlockers[0].repository, 'disabled/repo');
 });
+
+
+test('a held closure lookup cannot remove a newer external identity recorded by authorized refresh', async () => {
+  const { recheckExternalBlockers } = await import('../src/services/taskPlanning/planDependencyReadback.js');
+  const ref = { repository: 'other/repo', number: 12 };
+  await database('plan_issues').where({ draft_id: 'draft', issue_number: 1 }).update({ depends_on_issues: JSON.stringify([{ external: ref }]) });
+  const queue = await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1], mode: 'graph',
+    externalBlockers: new Map([[1, [{ ...ref, declared: true, id: 1200 }]]]) }, deps);
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const stale = recheckExternalBlockers(queue, { database, request: async () => {
+    entered.resolve(); await release.promise; return { data: { id: 1200, state: 'closed' } };
+  } });
+  await Promise.race([entered.promise, stale.then(() => { throw Error('did not enter closure read'); })]);
+  try {
+    const result = await refreshGraphDependencyLinks('draft', { enabled: false, request: async () => ({ data: { id: 1201, state: 'open' } }) });
+    assert.deepEqual(result?.changed, [1]);
+  } finally { release.resolve(); }
+  assert.deepEqual(await stale, []);
+  assert.equal((await getEpicExecutionQueue('draft'))!.items[0].externalBlockers[0].id, 1201);
+});

@@ -5,7 +5,7 @@ import logger from '../../utils/logger.js';
 import { getAuthenticatedOctokit } from '../../auth/githubAuth.js';
 import { loadPlanDependencyLinksReadback } from '../../config/configManagerPlanDependencyLinks.js';
 import { listBlockedByIssues, type GitHubRequest, type PlanDependencyLinksResult } from '../planDependencyLinks.js';
-import { epicQueueSchedule, getEpicExecutionQueue, hasExternalBlockersColumn, isSettled, ownedIssue, type EpicExecutionQueue } from './epicQueueState.js';
+import { epicQueueSchedule, getEpicExecutionQueue, hasExternalBlockersColumn, isSettled, ownedIssue, parseExternalBlockers, type EpicExecutionQueue, type EpicQueueIssue } from './epicQueueState.js';
 import { externalBlockerLabel, type EpicExternalBlocker } from './epicQueueSchedule.js';
 
 /**
@@ -164,8 +164,11 @@ const sameRepository = (left: string, right: string) => left.toLowerCase() === r
 const sameNumbers = (left: readonly number[], right: readonly number[]) =>
   left.length === right.length && [...left].sort((a, b) => a - b).every((value, index) => value === [...right].sort((a, b) => a - b)[index]);
 const blockerKey = (blocker: Pick<EpicExternalBlocker, 'repository' | 'number'>) => `${blocker.repository.toLowerCase()}#${blocker.number}`;
-const sameBlockers = (left: readonly EpicExternalBlocker[], right: readonly EpicExternalBlocker[]) =>
-  left.length === right.length && left.every(blocker => right.some(other => blockerKey(blocker) === blockerKey(other) && blocker.id === other.id && blocker.declared === other.declared));
+const blockerSignature = (blocker: EpicExternalBlocker) => JSON.stringify([blockerKey(blocker), blocker.id, blocker.declared === true]);
+function sameBlockers(left: readonly EpicExternalBlocker[], right: readonly EpicExternalBlocker[]): boolean {
+  const expected = right.map(blockerSignature).sort();
+  return left.length === right.length && left.map(blockerSignature).sort().every((signature, index) => signature === expected[index]);
+}
 
 async function readDeclaredBlocker(ref: { repository: string; number: number }, request?: GitHubRequest): Promise<EpicExternalBlocker | null> {
   const unknown: EpicExternalBlocker = { ...ref, id: null, declared: true };
@@ -496,6 +499,16 @@ async function collectClosedBlockers(queue: EpicExecutionQueue, blockers: readon
   return closed;
 }
 
+async function storeClosedBlockers(database: Knex, queue: EpicExecutionQueue, item: EpicQueueIssue, remaining: EpicExternalBlocker[]): Promise<boolean> {
+  const ownedPending = () => ownedIssue(database, queue, item).whereNull('dispatched_at').where({ state: 'pending' });
+  const current = await ownedPending().first('external_blockers') as { external_blockers?: string | null } | undefined;
+  if (!current || !sameBlockers(parseExternalBlockers(current.external_blockers), item.externalBlockers)) return false;
+  // JSON object keys can have a different insertion order from the queue parser. The actual raw
+  // snapshot is the CAS token, but only after its complete semantic identity matches this observer.
+  return Boolean(await ownedPending().where({ external_blockers: current.external_blockers })
+    .update({ external_blockers: JSON.stringify(remaining), updated_at: Date.now() }));
+}
+
 /**
  * The sweep's recheck: unstarted graph issues whose only unmet prerequisites are open external
  * blockers get those blockers' states looked up (once per blocker per pass); closed ones are dropped,
@@ -514,9 +527,7 @@ export async function recheckExternalBlockers(queue: EpicExecutionQueue, options
   for (const item of candidates) {
     const remaining = item.externalBlockers.filter(blocker => !closed.has(blockerIdentity(blocker)));
     if (remaining.length === item.externalBlockers.length) continue;
-    const updated = await ownedIssue(database, queue, item).whereNull('dispatched_at')
-      .where({ external_blockers: JSON.stringify(item.externalBlockers) })
-      .update({ external_blockers: JSON.stringify(remaining), updated_at: Date.now() });
+    const updated = await storeClosedBlockers(database, queue, item, remaining);
     if (updated && !remaining.length) released.push(item.issueNumber);
   }
   return released;
