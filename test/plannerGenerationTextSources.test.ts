@@ -124,8 +124,9 @@ test('generatePlan reviews before completion, revises the plan and accounts for 
   await saveConfig('synthetic_agents', [{ id: randomUUID(), alias: 'team', defaultModel: 'reviewer',
     models: [{ id: 'reviewer', members: [
       { id: randomUUID(), directAgentAlias: 'codex', model: 'gpt-5.3-codex' },
-      { id: randomUUID(), directAgentAlias: 'first', model: 'model-a' },
-      { id: randomUUID(), directAgentAlias: 'second', model: 'model-b' },
+      // Only catalog-backed physical identities can establish an independent panel.
+      { id: randomUUID(), directAgentAlias: 'first', model: 'claude-sonnet-5-6' },
+      { id: randomUUID(), directAgentAlias: 'second', model: 'gpt-6.3-astra' },
     ] }],
   }]);
   await db('task_drafts').insert({ draft_id: draftId, user_id: 'operator', repository: 'acme/cars', initial_prompt: requirement,
@@ -133,7 +134,7 @@ test('generatePlan reviews before completion, revises the plan and accounts for 
     generation_trace: JSON.stringify({ steps: [], runId: draftId }), status: 'generating' });
   const plan = await generatePlan({ draftId, runId: draftId, worktreePath: root, githubToken: '' });
   assert.equal(plan[0].title, 'Implement and test status');
-  assert.deepEqual(analysisCalls.slice().sort(), ['gpt-5.3-codex', 'model-a', 'model-b']);
+  assert.deepEqual(analysisCalls.slice().sort(), ['claude-sonnet-5-6', 'gpt-5.3-codex', 'gpt-6.3-astra']);
   const draft = await db('task_drafts').where({ draft_id: draftId }).first();
   assert.equal(draft.status, 'review');
   assert.match(draft.generation_trace, /Missing a regression test/);
