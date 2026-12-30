@@ -236,6 +236,7 @@ async function clearStateForCurrentUltrafixLabelRemoval(
         () => clearUltrafixLoopStateForLabelRemoval(owner, repo, prNumber),
     );
     if (result === 'kept_failed') log.info({ owner, repo, prNumber }, 'Kept the failed Ultrafix result after label removal; auto-merge stays blocked');
+    if (result === 'kept_succeeded') log.info({ owner, repo, prNumber }, 'Kept the head-bound Ultrafix result after label removal');
     if (result === 'label_present') {
         log.info({ owner, repo, prNumber }, 'Ignoring stale Ultrafix label-removal event after label was re-added');
     } else if (result === 'unverified') {
