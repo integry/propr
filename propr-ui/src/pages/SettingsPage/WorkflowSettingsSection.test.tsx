@@ -184,6 +184,7 @@ it('reveals multi-agent review panel controls when reviewers per cycle is 2 or m
 it('defaults clean branch updates to off and exposes both enabled scopes', () => {
   const onSettingChange = vi.fn();
   render(<WorkflowSettingsSection settings={SETTINGS} onSettingChange={onSettingChange} />);
+  expect(screen.getByText(/auto_merge.update_before_ci with require_up_to_date/)).toBeInTheDocument();
   const select = screen.getByLabelText('Update cleanly behind PR branches');
   expect(select).toHaveValue('off');
   for (const mode of ['failing_or_active', 'all_open']) {

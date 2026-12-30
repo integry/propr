@@ -7,7 +7,7 @@ await mock.module('../src/db/connection.js', { namedExports: { db: () => { throw
 await mock.module('../src/auth/githubAuth.js', { namedExports: { getAuthenticatedOctokit: async () => { throw new Error('use the fake client'); } } });
 
 const {
-    ensureUpToDateBeforeMerge, mergeWhenUpToDate, noteCiWaitAfterBranchUpdate, BRANCH_UPDATE_PENDING_MS, UPDATE_TURN_TTL_SECONDS, MERGE_OWNERSHIP_TTL_SECONDS,
+    ensureUpToDateBeforeMerge, mergeWhenUpToDate, updateBranchBeforeCi, noteCiWaitAfterBranchUpdate, autoMergeRepositoryOwnershipKey, autoMergeUpdateTurnKey, BRANCH_UPDATE_PENDING_MS, UPDATE_TURN_TTL_SECONDS, MERGE_OWNERSHIP_TTL_SECONDS,
 } = await import('../src/webhook/autoMergeUpToDate.js');
 const { loadDeferredUpToDateCandidates, settleDeferredUpToDateCandidate, DEFERRED_RETRY_MAX_AGE_MS } = await import('../src/webhook/autoMergeUpToDateRetry.js');
 type Deps = import('../src/webhook/autoMergeUpToDate.js').UpToDateDependencies;
@@ -468,4 +468,56 @@ test('a live holder renews its ownership with its token while it works', async (
     assert.equal(await first, 'up_to_date');
     assert.equal(ownedAtMerge, true);
     assert.equal(await redis.get(ownership), null, 'released with its token');
+});
+
+
+test('early update keeps the existing turn through updated-head CI, including a concurrent base move', async () => {
+    const github = fakeGitHub({ 7: { behindBy: 1 }, 9: { behindBy: 2 } });
+    const t = target(7);
+    assert.equal(await updateBranchBeforeCi(t, settings, deps(github)), 'updated');
+    assert.equal(await updateBranchBeforeCi(t, settings, deps(github)), 'waiting');
+    // The branch changed while the first PUT was being recorded. Under the
+    // serializer, a new head carrying an earlier update marker must wait too.
+    assert.equal(await updateBranchBeforeCi(target(7, 'head-7-updated'), settings, deps(github)), 'waiting');
+    const current = fakeGitHub({ 7: { behindBy: 0 } });
+    assert.equal(await updateBranchBeforeCi(target(7, 'head-7-updated'), settings, deps(current)), 'waiting');
+    assert.equal(await redis.get(autoMergeUpdateTurnKey(t.owner, t.repo)), '7');
+    assert.equal(await updateBranchBeforeCi(target(9), settings, deps(github)), 'waiting');
+    assert.deepEqual(github.updates.map(u => u.pull_number), [7]);
+    assert.equal(await noteCiWaitAfterBranchUpdate(target(7, 'head-7-updated'), deps(github, { checksFailed: async () => true })), true);
+    assert.equal(await updateBranchBeforeCi(target(9), settings, deps(github)), 'updated');
+    assert.deepEqual(github.updates.map(u => u.pull_number), [7, 9]);
+});
+
+test('early update cannot mutate a branch or claim the turn after losing repository ownership during compare', async () => {
+    const github = fakeGitHub({ 7: { behindBy: 1 } });
+    const t = target(7), key = autoMergeRepositoryOwnershipKey(t.owner, t.repo);
+    const original = github.octokit.request;
+    github.octokit.request = async (route, args) => {
+        const result = await original(route, args);
+        if (route.includes('/compare/')) redis.values.set(key, '9:replacement-owner');
+        return result;
+    };
+    assert.equal(await updateBranchBeforeCi(t, settings, deps(github)), 'waiting');
+    assert.equal(github.updates.length, 0);
+    assert.equal(await redis.get(key), '9:replacement-owner');
+    assert.equal(await redis.get(autoMergeUpdateTurnKey(t.owner, t.repo)), null);
+});
+
+test('early update rechecks the turn right before the PUT, after asynchronously confirming admission', async () => {
+    const github = fakeGitHub({ 7: { behindBy: 1 } });
+    const t = target(7), turn = autoMergeUpdateTurnKey(t.owner, t.repo);
+    assert.equal(await updateBranchBeforeCi({ ...t, confirmPollAdmission: async () => { redis.values.set(turn, '9'); return true; } }, settings, deps(github)), 'waiting');
+    assert.equal(github.updates.length, 0);
+    assert.equal(await redis.get(turn), '9');
+});
+
+
+test('an unreadable prior branch update marker cannot admit a redundant early update', async () => {
+    const github = fakeGitHub({ 7: { behindBy: 1 } });
+    redis.values.set('auto-merge:up-to-date:marker:org/repo#7', 'not-json');
+    assert.equal(await noteCiWaitAfterBranchUpdate(target(7), deps(github)), true);
+    await assert.rejects(updateBranchBeforeCi(target(7), settings, deps(github)), /Invalid branch update marker/);
+    assert.equal(github.updates.length, 0);
+    assert.equal(await redis.get(autoMergeUpdateTurnKey('Org', 'Repo')), null);
 });

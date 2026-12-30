@@ -33,7 +33,8 @@ import {
 } from '../services/autoMergeGate.js';
 import { recordCheckMergeDecision, recordCheckMergeRefusal, recordPolicyRefusal, refuseForEligibility, withEvaluatedHead } from './checkMergeDecision.js';
 import type { AutoMergeDecision, AutoMergePolicyMethod } from '../workflow/autoMergePolicy.js';
-import { mergeWhenUpToDate, noteCiWaitAfterBranchUpdate, type MergeOwnershipCheck } from './autoMergeUpToDate.js';
+import { mergeWhenUpToDate, type MergeOwnershipCheck } from './autoMergeUpToDate.js';
+import { maybeUpdateBranchBeforeCi } from './autoMergeEarlyUpdate.js';
 import {
     acceptsPolledCandidate, acceptsPolledPolicySnapshot, confirmPolledCandidate, evaluateAutoMergeEligibility, evaluateAutoMergeEligibilityWithReason, policyRefusalOutcome,
     type AutoMergeEvaluationOutcome, type PolledAutoMergeLabel,
@@ -49,10 +50,8 @@ export interface StatusEventPayload {
     [key: string]: unknown;
 }
 
-export { mergePR, type MergePROptions, type MergePRResult };
-
 // Export types and internal functions for testing
-export type { PRMergeContext };
+export { mergePR, type MergePROptions, type MergePRResult, type PRMergeContext };
 
 // --- Ultrafix check_run hook ---
 
@@ -275,7 +274,7 @@ async function processPRAutoMerge(ctx: PRContext, headSha: string, options: Omit
     if (!ci.ready) {
         log.debug({ owner, repoName, prNumber, reason: ci.reason }, 'CI does not allow merging yet, skipping merge');
         // A head ProPR produced by updating the branch records that it waits for CI.
-        if (ci.reason !== 'unavailable') await noteCiWaitAfterBranchUpdate({ owner, repo: repoName, prNumber, headSha, log });
+        await maybeUpdateBranchBeforeCi({ ...mergeCtx, ignoreWorkIds: options.ignoreWorkIds }, ci);
         // Running or failed: the green event a re-run or new head produces may meet a transient refusal no event follows.
         return 'inconclusive';
     }

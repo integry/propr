@@ -184,6 +184,7 @@ const evaluateCurrentHead = async (input: { owner: string; repo: string; prNumbe
     pullRequest: { headSha: await getCurrentPRHead(input.owner, input.repo, input.prNumber) } as { headSha: string | null } | null,
 });
 const mockEvaluatePullRequestAutoMerge = mock.fn(evaluateCurrentHead);
+const mockEvaluateEarlyBranchUpdate = mock.fn(async (_input: Parameters<typeof evaluateCurrentHead>[0]): Promise<Awaited<ReturnType<typeof evaluateCurrentHead>> | null> => null);
 // Like the real resolver: the policy's method, else the repository default (squash here).
 const resolveWithPolicyMethod = async (input: { method?: 'merge' | 'squash' | 'rebase' }) => input.method ?? 'squash';
 const mockResolveDirectMergeMethod = mock.fn(resolveWithPolicyMethod);
@@ -202,6 +203,7 @@ const realPolicyGate = await import('../packages/core/src/services/autoMergeGate
 await mock.module('../packages/core/src/services/autoMergeGate.js', {
     namedExports: {
         evaluatePullRequestAutoMerge: mockEvaluatePullRequestAutoMerge,
+        evaluatePullRequestEarlyBranchUpdate: mockEvaluateEarlyBranchUpdate,
         resolveDirectMergeMethod: mockResolveDirectMergeMethod,
         recordAutoMergeDecisionEvent: mockRecordAutoMergeDecisionEvent,
         withdrawNativeAutoMergeForUpToDate: mockWithdrawNativeAutoMergeForUpToDate,
@@ -217,6 +219,15 @@ await mock.module('../packages/core/src/daemon/configLoader.js', { namedExports:
 } });
 
 // Import the modules under test
+const actualCheckRunHelpers = await import('../packages/core/src/webhook/checkRunHelpers.js');
+let earlyWork: 'idle' | 'active' | 'unknown' = 'idle';
+await mock.module('../packages/core/src/webhook/checkRunHelpers.js', { namedExports: {
+    ...actualCheckRunHelpers,
+    readActiveTasksForPR: async () => {
+        if (earlyWork === 'unknown') throw new Error('synthetic task read unavailable');
+        return { activeTasks: earlyWork === 'active' ? [{ taskId: 'active-task', state: 'processing' }] : [], queuedJobs: [] };
+    },
+} });
 const {
     mergePR,
     deleteBranch,
@@ -235,7 +246,7 @@ const {
     OPEN_PRS_HEAD_LOOKUP_MAX_PAGES,
     resetUltrafixStateRedisForTests,
     clearUltrafixLoopStateForLabelRemoval
-} = await import('../packages/core/src/webhook/checkRunHelpers.js');
+} = actualCheckRunHelpers;
 
 const {
     handleCheckRunEvent,
@@ -259,6 +270,7 @@ after(async () => {
 // Helper to reset all mocks
 function resetMocks(): void {
     automaticCiEnabled = false;
+    earlyWork = 'idle';
     mockOctokit.request.mock.resetCalls();
     mockRedisGet.mock.resetCalls();
     mockRedisGet.mock.mockImplementation(async () => null);
@@ -276,6 +288,8 @@ function resetMocks(): void {
     mockTriggerNextPendingIssue.mock.resetCalls();
     mockEvaluatePullRequestAutoMerge.mock.resetCalls();
     mockEvaluatePullRequestAutoMerge.mock.mockImplementation(evaluateCurrentHead);
+    mockEvaluateEarlyBranchUpdate.mock.resetCalls();
+    mockEvaluateEarlyBranchUpdate.mock.mockImplementation(async () => null);
     mockLoadPullRequestScoreHistory.mock.resetCalls();
     mockLoadPullRequestScoreHistory.mock.mockImplementation(noReviewScores);
     mockResolveDirectMergeMethod.mock.resetCalls();
@@ -567,7 +581,7 @@ describe('getCiMergeReadiness', () => {
     test('pending checks hold the merge', async () => {
         resetMocks();
         respond([{ name: 'build', status: 'in_progress', conclusion: null }]);
-        assert.deepStrictEqual(await readiness('sha', observedAt + NO_CI_GRACE_MS * 10), { ready: false, reason: 'checks_not_passing' });
+        assert.deepStrictEqual(await readiness('sha', observedAt + NO_CI_GRACE_MS * 10), { ready: false, reason: 'checks_not_passing', pendingWithoutFailure: true });
     });
 
     test('failed checks hold the merge, also while others still run', async () => {
@@ -614,7 +628,7 @@ describe('getCiMergeReadiness', () => {
         respond([]);
         assert.deepStrictEqual(await readiness('first', observedAt, observations), { ready: false, reason: 'waiting_for_ci' });
         respond([{ name: 'build', status: 'in_progress', conclusion: null }]);
-        assert.deepStrictEqual(await readiness('second', observedAt + NO_CI_GRACE_MS, observations), { ready: false, reason: 'checks_not_passing' });
+        assert.deepStrictEqual(await readiness('second', observedAt + NO_CI_GRACE_MS, observations), { ready: false, reason: 'checks_not_passing', pendingWithoutFailure: true });
         // The branch is reset to the first head after its original grace period passed.
         respond([]);
         assert.deepStrictEqual(await readiness('first', observedAt + 2 * NO_CI_GRACE_MS, observations), { ready: false, reason: 'waiting_for_ci' });
@@ -3602,18 +3616,22 @@ describe('polling an ordinary auto-merge PR without a check webhook or native ar
     function arrange(onBranchUpdate?: () => void) {
         resetMocks();
         const live = { state: 'open', draft: false, number: 42, labels: [{ name: 'auto-merge' }], auto_merge: null as object | null,
-            mergeable: true as boolean | null, mergeable_state: 'clean', base: { ref: 'main', repo: originRepository },
+            mergeable: true as boolean | null, mergeable_state: 'clean', base: { ref: 'main', sha: 'base-tip', repo: originRepository },
             head: { ref: 'feature', sha: 'current-head', repo: { owner: { login: 'test-owner' } } }, body: '' };
         mockEvaluatePullRequestAutoMerge.mock.mockImplementation(async input => ({
             decision: armedDecision, pullRequest: { headSha: await getCurrentPRHead(input.owner, input.repo, input.prNumber), baseRef: live.base.ref },
         }));
         let ci = 'in_progress';
+        let outcome = 'success';
         let behindBy = 0;
         mockOctokit.request.mock.mockImplementation(async (route: string, args: Record<string, unknown>) => {
             if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}') return { data: { ...live } };
             if (route.includes('/compare/')) return { data: { behind_by: behindBy, base_commit: { sha: 'base-tip' } } };
             if (route.includes('/update-branch')) { onBranchUpdate?.(); return { data: {} }; }
-            if (route.includes('check-runs')) return { data: { check_runs: [{ name: 'CI', status: ci, conclusion: ci === 'completed' ? 'success' : null }] } };
+            if (route.includes('check-runs')) {
+                if (ci === 'unavailable') throw new Error('synthetic CI unavailable');
+                return { data: { check_runs: ci === 'not_registered' ? [] : [{ name: 'CI', status: ci, conclusion: ci === 'completed' ? outcome : null }] } };
+            }
             if (route === 'PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge') {
                 assert.equal(args.sha, live.head.sha);
                 if (live.state !== 'open') throw Object.assign(new Error('PR is closed'), { status: 405 });
@@ -3622,7 +3640,8 @@ describe('polling an ordinary auto-merge PR without a check webhook or native ar
             }
             return { data: {} };
         });
-        return { live, green: () => { ci = 'completed'; }, behind: (count: number) => { behindBy = count; } };
+        return { live, green: () => { ci = 'completed'; outcome = 'success'; }, behind: (count: number) => { behindBy = count; },
+            failed: () => { ci = 'completed'; outcome = 'failure'; }, unavailable: () => { ci = 'unavailable'; }, unregistered: () => { ci = 'not_registered'; } };
     }
     async function poll(foreign: boolean | (() => boolean) = false, inCooldown = () => false) {
         await loadSweep(); // Install the daemon-to-core module wiring.
@@ -3635,6 +3654,159 @@ describe('polling an ordinary auto-merge PR without a check webhook or native ar
             },
         });
     }
+    function optInEarly() {
+        useUpToDatePolicy();
+        mockEvaluateEarlyBranchUpdate.mock.mockImplementation(async input => ({
+            decision: { ...armedDecision, upToDate: { maxBranchUpdatesPerHour: 3, updateBeforeCi: true } },
+            pullRequest: { headSha: await getCurrentPRHead(input.owner, input.repo, input.prNumber), baseRef: 'main', autoMergeArmed: false },
+        }));
+    }
+    const updateCalls = () => mockOctokit.request.mock.calls.filter(c => String(c.arguments[0]).includes('/update-branch'));
+    const turnKey = 'auto-merge:up-to-date:turn:test-owner/test-repo';
+    const ownershipKey = 'auto-merge:up-to-date:merging:test-owner/test-repo';
+
+    test('#4596 opt-in: the pending old head updates exactly once; only fresh green CI can merge', async () => {
+        const { live, green, behind } = arrange();
+        optInEarly();
+        live.mergeable_state = 'behind'; behind(2);
+        await poll(); await poll();
+        assert.equal(updateCalls().length, 1);
+        assert.equal((updateCalls()[0].arguments[1] as { expected_head_sha: string }).expected_head_sha, 'current-head');
+        assert.equal(mergeCalls().length, 0);
+        assert.equal(redisValues.get(turnKey), '42');
+        assert.equal(redisSortedSets.get('auto-merge:up-to-date:deferred')?.size ?? 0, 0, 'poll does not create an unconditional retry');
+        live.head.sha = 'updated-head'; live.mergeable_state = 'blocked'; behind(0);
+        await poll();
+        // A base move during the updated head's CI does not cause another update yet.
+        behind(1); await poll();
+        assert.equal(updateCalls().length, 1); assert.equal(redisValues.get(turnKey), '42');
+        assert.equal(mergeCalls().length, 0);
+        await handleCheckRunEvent(createMockCheckRunPayload({ headSha: 'current-head' }), 'stale-green');
+        assert.equal(mergeCalls().length, 0);
+        behind(0); live.mergeable_state = 'clean'; green(); await poll();
+        assert.equal(mergeCalls().length, 1);
+        const merged = mockOctokit.request.mock.calls.find(c => c.arguments[0] === 'PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge');
+        assert.equal((merged?.arguments[1] as { sha: string }).sha, 'updated-head');
+    });
+
+    test('#4596 check webhook with other checks still pending uses the same early update and durable retry', async () => {
+        const { live, behind } = arrange(); optInEarly();
+        live.mergeable_state = 'behind'; behind(2);
+        await handleCheckRunEvent(createMockCheckRunPayload({ headSha: 'current-head' }), 'one-green-check');
+        assert.equal(updateCalls().length, 1); assert.equal(mergeCalls().length, 0);
+        assert.ok(redisSortedSets.get('auto-merge:up-to-date:deferred')?.has('test-owner/test-repo#42'));
+        await handleCheckRunEvent(createMockCheckRunPayload({ headSha: 'current-head' }), 'another-green-check');
+        assert.equal(updateCalls().length, 1);
+    });
+
+    test('#4596 opt-in: a PR that becomes behind during pending CI can update without waiting for green', async () => {
+        const { live, behind } = arrange(); optInEarly();
+        live.mergeable_state = 'blocked';
+        await poll(); assert.equal(updateCalls().length, 0);
+        assert.equal(redisValues.get(turnKey), undefined, 'current head does not take a turn');
+        live.base.sha = 'moved-base'; behind(1); await poll();
+        assert.equal(updateCalls().length, 1); assert.equal(mergeCalls().length, 0);
+    });
+
+    test('#4596 defaults off: pending behind PR still waits for old CI when require_up_to_date has no early opt-in', async () => {
+        const { live, behind } = arrange(); useUpToDatePolicy();
+        live.mergeable_state = 'behind'; behind(1);
+        await poll(); assert.equal(updateCalls().length, 0);
+        assert.equal(mockEvaluateEarlyBranchUpdate.mock.callCount(), 1);
+        assert.equal(mockEvaluatePullRequestAutoMerge.mock.callCount(), 0, 'ordinary policy/diff gate still waits for CI');
+    });
+
+    for (const kind of ['failed', 'unavailable', 'active work', 'unknown work', 'review failure'] as const) {
+        test(`#4596 opt-in refuses ${kind} without taking a turn`, async () => {
+            const fixture = arrange(); optInEarly(); fixture.behind(2);
+            if (kind === 'failed') fixture.failed();
+            if (kind === 'unavailable') fixture.unavailable();
+            if (kind === 'active work') earlyWork = 'active';
+            if (kind === 'unknown work') earlyWork = 'unknown';
+            if (kind === 'review failure') mockLoadPullRequestScoreHistory.mock.mockImplementation(async () => [{ task_id: 'review', head_sha: 'current-head', score: 1, goal: 8, goal_reached: 0, blocker_count: 1, source: 'review' }] as never);
+            await poll(); assert.equal(updateCalls().length, 0); assert.equal(mergeCalls().length, 0);
+            assert.equal(redisValues.get(turnKey), undefined);
+        });
+    }
+
+    test('#4596 opt-in can update before old-head CI has registered', async () => {
+        const fixture = arrange(); optInEarly(); fixture.behind(2); fixture.unregistered();
+        await poll(); assert.equal(updateCalls().length, 1); assert.equal(mergeCalls().length, 0);
+    });
+
+    test('#4596 verified peer identity cannot update but the verified owner can', async t => {
+        await setupPrOriginReceipt(t);
+        const fixture = arrange(); optInEarly(); fixture.behind(2);
+        process.env.PROPR_INSTANCE_ID = 'instance-a';
+        await poll(); assert.equal(updateCalls().length, 0); assert.equal(redisValues.get(turnKey), undefined);
+        process.env.PROPR_INSTANCE_ID = 'instance-b';
+        await poll(); assert.equal(updateCalls().length, 1); assert.equal(redisValues.get(turnKey), '42');
+    });
+
+    test('#4596 competing candidate cannot update while another PR holds the update turn', async () => {
+        const { live, behind } = arrange(); optInEarly();
+        live.mergeable_state = 'behind'; behind(2);
+        redisValues.set(turnKey, '41');
+        await poll(); assert.equal(updateCalls().length, 0); assert.equal(redisValues.get(turnKey), '41');
+        redisValues.delete(turnKey);
+        await poll(); assert.equal(updateCalls().length, 1); assert.equal(redisValues.get(turnKey), '42');
+    });
+
+    for (const change of ['foreign', 'draft', 'native', 'ultrafix', 'epic-head', 'epic-base', 'dirty', 'unknown', 'no-label', 'retarget', 'head-change', 'base-change', 'cooldown', 'ownership-lost'] as const) {
+        test(`#4596 early update rechecks ordinary admission and ownership: ${change}`, async () => {
+            let cooldown = false;
+            const { live, behind } = arrange(); optInEarly(); behind(2);
+            let policyRead = false;
+            mockEvaluateEarlyBranchUpdate.mock.mockImplementation(async () => {
+                policyRead = true;
+                const pullRequest = { headSha: live.head.sha, baseRef: live.base.ref, autoMergeArmed: false };
+                if (change === 'retarget') live.base.ref = 'release';
+                if (change === 'head-change') live.head.sha = 'changed-head';
+                if (change === 'base-change') live.base.sha = 'changed-base';
+                if (change === 'cooldown') cooldown = true;
+                return { decision: { ...armedDecision, upToDate: { maxBranchUpdatesPerHour: 3, updateBeforeCi: true } }, pullRequest };
+            });
+            if (change === 'draft') live.draft = true;
+            if (change === 'native') live.auto_merge = {};
+            if (change === 'ultrafix') live.labels.push({ name: 'ultrafix' });
+            if (change === 'epic-head') live.head.ref = '1-epic-a-b-c';
+            if (change === 'epic-base') live.base.ref = '1-epic-a-b-c';
+            if (change === 'dirty') { live.mergeable = false; live.mergeable_state = 'dirty'; }
+            if (change === 'unknown') { live.mergeable = null; live.mergeable_state = 'unknown'; }
+            if (change === 'no-label') live.labels = [];
+            if (change === 'ownership-lost') {
+                // A competing comparison-through-merge owner prevents a PUT.
+                redisValues.set(ownershipKey, '41:other-owner');
+            }
+            await poll(change === 'foreign', () => cooldown);
+            assert.equal(updateCalls().length, 0); assert.equal(mergeCalls().length, 0);
+            if (['retarget', 'head-change', 'base-change', 'cooldown'].includes(change)) assert.equal(policyRead, true);
+            if (change === 'ownership-lost') assert.equal(redisValues.get(ownershipKey), '41:other-owner');
+        });
+    }
+
+    test('#4596 early update 422 head mismatch leaves turn for retry without conflict resolution', async () => {
+        const { live, behind } = arrange(() => { throw Object.assign(new Error('expected head sha does not match'), { status: 422 }); });
+        optInEarly(); live.mergeable_state = 'behind'; behind(2);
+        mockPolledConflictResolver.mock.resetCalls();
+        await poll(); assert.equal(updateCalls().length, 1);
+        assert.equal(redisValues.get(turnKey), undefined); assert.equal(mockPolledConflictResolver.mock.callCount(), 0);
+        assert.equal(mergeCalls().length, 0);
+    });
+
+    test('#4596 early update 422 delegates one positively dirty candidate to the existing resolver', async () => {
+        const { live, behind } = arrange(() => {
+            live.mergeable = false; live.mergeable_state = 'dirty';
+            throw Object.assign(new Error('Merge conflict'), { status: 422 });
+        });
+        optInEarly(); behind(2);
+        mockPolledConflictResolver.mock.resetCalls();
+        mockPolledConflictResolver.mock.mockImplementation(async () => ({ outcome: 'queued', reason: 'queued' }));
+        await poll(); await poll();
+        assert.equal(updateCalls().length, 1); assert.equal(mockPolledConflictResolver.mock.callCount(), 1);
+        assert.equal(redisValues.get(turnKey), undefined); assert.equal(mergeCalls().length, 0);
+    });
+
     test('pending CI waits; green CI merges only the freshly read SHA; stale rediscovery adds no merge', async () => {
         const fixture = arrange();
         await poll(); assert.equal(mergeCalls().length, 0);

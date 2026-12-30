@@ -27,6 +27,8 @@ import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { getCheckRunsStatusForRepo, getUltrafixStateRedis } from './checkRunHelpers.js';
 import { recordAutoMergeDecisionEvent } from '../services/autoMergeGate.js';
 import { deferForRetry, type UpToDateRedis } from './autoMergeUpToDateRetry.js';
+import { claimTurn, leaveTurn, keys, RELEASE_IF_OWNER_SCRIPT, ELIGIBLE_TTL_SECONDS, UPDATE_TURN_TTL_SECONDS } from './autoMergeUpdateTurn.js';
+export { autoMergeUpdateTurnKey, autoMergeRepositoryOwnershipKey, ELIGIBLE_TTL_SECONDS, UPDATE_TURN_TTL_SECONDS } from './autoMergeUpdateTurn.js';
 export type { UpToDateRedis } from './autoMergeUpToDateRetry.js';
 import { describeAutoMergeDecision, type AutoMergeDecision, type AutoMergeUpToDateReason } from '../workflow/autoMergePolicy.js';
 
@@ -57,9 +59,13 @@ export interface UpToDateTarget {
     baseRef: string;
     /** True only when the authenticated PR is assigned to another instance by the opt-in origin registry. */
     isForeignBranchUpdate?: () => Promise<boolean>;
+    /** Update-only attempt on an old head whose CI is not ready. Never release its turn on a current-head comparison. */
+    updateBeforeCi?: true;
+    /** Renew the serialization lease before a branch mutation. */
+    confirmMergeOwnership?: MergeOwnershipCheck;
     /** Polling owns its retry lifecycle; do not enroll this attempt in the independent sweep. */
     retryViaPolling?: boolean;
-    /** Recheck polling admission for the particular follow-up about to run. */
+    /** Recheck polling or early-update admission for the particular follow-up about to run. */
     confirmPollAdmission?: (action: 'update-branch' | 'handle-conflict') => Promise<boolean>;
     log?: Log;
 }
@@ -67,18 +73,9 @@ export interface UpToDateTarget {
 /** `up_to_date`: the head contains the latest base commit and may merge. Anything else: do not merge this head. */
 export type UpToDateOutcome = 'up_to_date' | 'updated' | 'waiting';
 
-const KEY_PREFIX = 'auto-merge:up-to-date';
 const HOUR_MS = 60 * 60_000;
 /** A requested update that has not produced a new head yet is not requested again for this long. */
 export const BRANCH_UPDATE_PENDING_MS = 10 * 60_000;
-/**
- * How long the repository's update turn survives after its holder's last
- * successful branch update. Only that progress renews it: observing the same
- * head still waiting for CI does not, so a stalled PR cannot keep the turn.
- */
-export const UPDATE_TURN_TTL_SECONDS = 60 * 60;
-/** How long a behind PR stays eligible for the turn without being re-evaluated. */
-export const ELIGIBLE_TTL_SECONDS = 10 * 60;
 /**
  * How long the repository's comparison-through-merge ownership survives when
  * its holder dies mid-operation; a live holder releases it when the merge
@@ -101,36 +98,6 @@ if redis.call('get', KEYS[1]) == ARGV[1] then
 end
 return 0
 `;
-/** Delete the key only while it still holds the caller's token. */
-const RELEASE_IF_OWNER_SCRIPT = `
-if redis.call('get', KEYS[1]) == ARGV[1] then
-    return redis.call('del', KEYS[1])
-end
-return 0
-`;
-
-const repoKey = (owner: string, repo: string) => `${owner}/${repo}`.toLowerCase();
-const keys = (owner: string, repo: string, prNumber?: number) => {
-    const scope = repoKey(owner, repo);
-    return {
-        turn: `${KEY_PREFIX}:turn:${scope}`,
-        merging: `${KEY_PREFIX}:merging:${scope}`,
-        eligible: `${KEY_PREFIX}:eligible:${scope}`,
-        seen: (pr: number | string) => `${KEY_PREFIX}:seen:${scope}#${pr}`,
-        updates: `${KEY_PREFIX}:updates:${scope}#${prNumber}`,
-        marker: `${KEY_PREFIX}:marker:${scope}#${prNumber}`,
-        last: `${KEY_PREFIX}:last:${scope}#${prNumber}`,
-    };
-};
-
-export function autoMergeUpdateTurnKey(owner: string, repo: string): string {
-    return keys(owner, repo).turn;
-}
-
-export function autoMergeRepositoryOwnershipKey(owner: string, repo: string): string {
-    return keys(owner, repo).merging;
-}
-
 function defaultRedis(deps: UpToDateDependencies): UpToDateRedis {
     return deps.redis ?? (getUltrafixStateRedis() as unknown as UpToDateRedis);
 }
@@ -163,9 +130,12 @@ function parseJson<T>(raw: string | null): T | null {
     }
 }
 
-async function readMarker(redis: UpToDateRedis, key: string): Promise<BranchUpdateMarker | null> {
-    const marker = parseJson<BranchUpdateMarker>(await redis.get(key));
-    return marker && typeof marker.fromHead === 'string' && Number.isFinite(marker.requestedAt) ? marker : null;
+async function readMarker(redis: UpToDateRedis, key: string, strict = false): Promise<BranchUpdateMarker | null> {
+    const raw = await redis.get(key);
+    const marker = parseJson<BranchUpdateMarker>(raw);
+    if (marker && typeof marker.fromHead === 'string' && Number.isFinite(marker.requestedAt)) return marker;
+    if (strict && raw !== null) throw new Error('Invalid branch update marker');
+    return null;
 }
 
 async function recentUpdates(redis: UpToDateRedis, key: string, now: number): Promise<number[]> {
@@ -176,34 +146,6 @@ async function recentUpdates(redis: UpToDateRedis, key: string, now: number): Pr
 async function countUpdate(redis: UpToDateRedis, key: string, now: number): Promise<void> {
     const updates = [...await recentUpdates(redis, key, now), now];
     await redis.set(key, JSON.stringify(updates), 'EX', HOUR_MS / 1000);
-}
-
-/** Give up the repository turn if this PR holds it, and leave the eligible set. */
-async function leaveTurn(redis: UpToDateRedis, target: UpToDateTarget): Promise<void> {
-    const k = keys(target.owner, target.repo, target.prNumber);
-    if (await redis.get(k.turn) === String(target.prNumber)) await redis.del(k.turn);
-    await redis.zrem(k.eligible, String(target.prNumber));
-    await redis.del(k.seen(target.prNumber));
-}
-
-/** The oldest (lowest-numbered) PR that was recently found eligible for an update. */
-async function oldestEligible(redis: UpToDateRedis, owner: string, repo: string): Promise<number | null> {
-    const k = keys(owner, repo);
-    for (const member of await redis.zrange(k.eligible, 0, -1)) {
-        if (await redis.get(k.seen(member))) return Number(member);
-        await redis.zrem(k.eligible, member);
-    }
-    return null;
-}
-
-async function isPullRequestOpen(octokit: UpToDateOctokit, owner: string, repo: string, prNumber: number): Promise<boolean> {
-    try {
-        const { data } = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: prNumber });
-        return (data as { state?: string }).state === 'open';
-    } catch {
-        // Unknown: keep the turn rather than let two updates race.
-        return true;
-    }
 }
 
 interface DecisionOptions {
@@ -261,31 +203,6 @@ async function compareWithBase(octokit: UpToDateOctokit, target: UpToDateTarget)
     return { behindBy: comparison.behind_by, ...(typeof comparison.base_commit?.sha === 'string' ? { baseSha: comparison.base_commit.sha } : {}) };
 }
 
-/** Whether this PR may take (or already holds) the repository's update turn; returns the PR it waits for otherwise. */
-async function claimTurn(
-    redis: UpToDateRedis, octokit: UpToDateOctokit, target: UpToDateTarget,
-): Promise<{ claimed: true } | { claimed: false; waitingFor: string }> {
-    const k = keys(target.owner, target.repo, target.prNumber);
-    const me = String(target.prNumber);
-    const holder = await redis.get(k.turn);
-    // Holding the turn already does not renew it; only a successful update does.
-    if (holder === me) return { claimed: true };
-    if (holder) {
-        if (await isPullRequestOpen(octokit, target.owner, target.repo, Number(holder))) return { claimed: false, waitingFor: `PR #${holder}` };
-        // The holder was merged or closed outside ProPR; its turn is over.
-        if (await redis.get(k.turn) === holder) await redis.del(k.turn);
-        await redis.zrem(k.eligible, holder);
-        await redis.del(k.seen(holder));
-    }
-    const oldest = await oldestEligible(redis, target.owner, target.repo);
-    if (oldest !== null && oldest !== target.prNumber) return { claimed: false, waitingFor: `PR #${oldest} (older)` };
-    const acquired = await redis.set(k.turn, me, 'EX', UPDATE_TURN_TTL_SECONDS, 'NX');
-    if (!acquired) return { claimed: false, waitingFor: `PR #${await redis.get(k.turn) ?? '?'}` };
-    // The holder is no longer waiting for a turn.
-    await redis.zrem(k.eligible, me);
-    return { claimed: true };
-}
-
 async function handleUpdateFailure(
     error: unknown, target: UpToDateTarget, seen: { baseSha?: string; now: number }, deps: UpToDateDependencies,
 ): Promise<UpToDateOutcome> {
@@ -303,6 +220,10 @@ async function handleUpdateFailure(
     }
     if (err.status === 422 && /conflict/i.test(message)) {
         if (target.confirmPollAdmission && !await target.confirmPollAdmission('handle-conflict')) return 'waiting';
+        if (target.confirmMergeOwnership && !await target.confirmMergeOwnership()) {
+            await deferForRetry(redis, target, now);
+            return 'waiting';
+        }
         let resolution: { queued: boolean; reason?: string } = { queued: false };
         try {
             resolution = await (deps.queueConflictResolution ?? defaultQueueConflictResolution)(target);
@@ -321,6 +242,39 @@ async function handleUpdateFailure(
     await recordDecision(target, 'waiting_branch_update_failed', { action: 'waiting', detail: message, baseSha }, deps);
     await deferForRetry(redis, target, now);
     return 'waiting';
+}
+
+async function existingUpdateWait(target: UpToDateTarget, state: { now: number; redis: UpToDateRedis }, deps: UpToDateDependencies): Promise<boolean> {
+    const { owner, repo, prNumber, headSha } = target;
+    const { now, redis } = state;
+    const marker = await readMarker(redis, keys(owner, repo, prNumber).marker, target.updateBeforeCi);
+    // Another evaluator may have just updated this branch between the CI
+    // observation and acquisition of the repository lock. Do not restart CI
+    // on that newly produced head, even if the base has moved in the meantime.
+    if (target.updateBeforeCi && marker && marker.fromHead !== headSha) return true;
+    if (marker && marker.fromHead === headSha && now - marker.requestedAt < BRANCH_UPDATE_PENDING_MS) {
+        await recordDecision(target, 'waiting_branch_update_pending', { action: 'waiting', baseSha: marker.baseSha }, deps);
+        await deferForRetry(redis, target, now);
+        return true;
+    }
+
+    return false;
+}
+
+async function admitBranchUpdate(target: UpToDateTarget, redis: UpToDateRedis, now: number): Promise<boolean> {
+    if (target.confirmPollAdmission && !await target.confirmPollAdmission('update-branch')) {
+        if (!target.confirmMergeOwnership || await target.confirmMergeOwnership()) await leaveTurn(redis, target);
+        return false;
+    }
+    if (target.confirmMergeOwnership && !await target.confirmMergeOwnership()) {
+        await deferForRetry(redis, target, now);
+        return false;
+    }
+    if (await redis.get(keys(target.owner, target.repo, target.prNumber).turn) !== String(target.prNumber)) {
+        await deferForRetry(redis, target, now);
+        return false;
+    }
+    return true;
 }
 
 /**
@@ -349,7 +303,12 @@ export async function ensureUpToDateBeforeMerge(
         return 'waiting';
     }
     const { baseSha } = comparison;
+    if (target.confirmMergeOwnership && !await target.confirmMergeOwnership()) {
+        await deferForRetry(redis, target, now);
+        return 'waiting';
+    }
     if (comparison.behindBy === 0) {
+        if (target.updateBeforeCi) return 'waiting';
         await leaveTurn(redis, target);
         await redis.del(k.marker);
         return 'up_to_date';
@@ -362,12 +321,7 @@ export async function ensureUpToDateBeforeMerge(
         return 'waiting';
     }
 
-    const marker = await readMarker(redis, k.marker);
-    if (marker && marker.fromHead === headSha && now - marker.requestedAt < BRANCH_UPDATE_PENDING_MS) {
-        await recordDecision(target, 'waiting_branch_update_pending', { action: 'waiting', baseSha: marker.baseSha }, deps);
-        await deferForRetry(redis, target, now);
-        return 'waiting';
-    }
+    if (await existingUpdateWait(target, { now, redis }, deps)) return 'waiting';
 
     // A rate-limited PR is not eligible, so it cannot hold up younger PRs.
     if ((await recentUpdates(redis, k.updates, now)).length >= settings.maxBranchUpdatesPerHour) {
@@ -389,10 +343,7 @@ export async function ensureUpToDateBeforeMerge(
         return 'waiting';
     }
 
-    if (target.confirmPollAdmission && !await target.confirmPollAdmission('update-branch')) {
-        await leaveTurn(redis, target);
-        return 'waiting';
-    }
+    if (!await admitBranchUpdate(target, redis, now)) return 'waiting';
     try {
         await octokit.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch', {
             owner, repo, pull_number: prNumber, expected_head_sha: headSha,
@@ -473,8 +424,8 @@ export async function mergeWhenUpToDate(
     const renewal = setInterval(() => { void stillOwned(); }, deps.ownershipRenewIntervalMs ?? MERGE_OWNERSHIP_TTL_SECONDS * 1000 / 3);
     renewal.unref?.();
     try {
-        let outcome = await ensureUpToDateBeforeMerge(target, settings, deps);
-        if (outcome === 'up_to_date') {
+        let outcome = await ensureUpToDateBeforeMerge({ ...target, confirmMergeOwnership: stillOwned }, settings, deps);
+        if (outcome === 'up_to_date' && !target.updateBeforeCi) {
             // The comparison is valid only while nobody else could have merged since.
             let refused = !await stillOwned();
             if (!refused) {
@@ -508,33 +459,43 @@ export async function mergeWhenUpToDate(
     }
 }
 
+/** Update a behind old head through exactly the same repository/turn serializer, never merge it. */
+export function updateBranchBeforeCi(
+    target: UpToDateTarget, settings: { maxBranchUpdatesPerHour: number }, deps: UpToDateDependencies = {},
+): Promise<UpToDateOutcome> {
+    return mergeWhenUpToDate({ ...target, updateBeforeCi: true }, settings, async () => {}, deps);
+}
+
 /**
  * Called when CI does not allow merging yet. For a PR whose branch ProPR
  * updated, records that it waits for CI on the updated head. The turn is kept but
  * not renewed, so it still expires an hour after the update if CI never settles;
- * failed blocking checks end the turn so the next PR can be updated.
+ * failed blocking checks end the turn so the next PR can be updated. Returns
+ * true when this is an updated head (or its marker could not be read), so an
+ * early update cannot restart its still-running CI.
  */
 export async function noteCiWaitAfterBranchUpdate(
     target: Omit<UpToDateTarget, 'baseRef'>,
     deps: UpToDateDependencies = {},
-): Promise<void> {
+): Promise<boolean> {
     const log = target.log ?? logger;
     try {
         const redis = defaultRedis(deps);
         const k = keys(target.owner, target.repo, target.prNumber);
-        const marker = await readMarker(redis, k.marker);
+        const marker = await readMarker(redis, k.marker, true);
         // No update, or the update has not produced a new head yet.
-        if (!marker || marker.fromHead === target.headSha) return;
+        if (!marker || marker.fromHead === target.headSha) return false;
         if (await (deps.checksFailed ?? defaultChecksFailed)(target.owner, target.repo, target.headSha)) {
             await leaveTurn(redis, { ...target, baseRef: '' });
             await redis.del(k.marker);
             await recordDecision(target, 'waiting_for_ci_updated_head', {
                 action: 'waiting', baseSha: marker.baseSha, detail: 'blocking checks failed on the updated head',
             }, deps);
-            return;
+            return true;
         }
         await recordDecision(target, 'waiting_for_ci_updated_head', { action: 'waiting', baseSha: marker.baseSha }, deps);
     } catch (error) {
         log.warn({ owner: target.owner, repo: target.repo, prNumber: target.prNumber, error: (error as Error).message }, 'Failed to note CI wait after a branch update');
     }
+    return true;
 }
