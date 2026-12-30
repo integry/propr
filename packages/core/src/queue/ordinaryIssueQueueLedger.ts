@@ -28,6 +28,8 @@ export interface OrdinaryIssueQueueSnapshot {
     /** Process cache scope; separate connections to the same SQLite file share it. */
     observationScope?: string;
     settings: OrdinaryIssueQueueSettings;
+    /** Durable revision of known label observations, fenced at claim time. */
+    labelRevision: number;
     candidates: OrdinaryWaitingIssue[];
 }
 
@@ -44,20 +46,28 @@ function observationScope(database: Knex): string {
 
 /** Read immutable, projected label receipts only. All other sources and an issue
  * whose first execution has begun keep their existing dispatch/admission paths. */
-function ordinaryWaiting(database: Knex, now: number) {
-    return database('issue_dispatch_jobs as job')
+function ordinaryWaiting(database: Knex, now?: number) {
+    const query = database('issue_dispatch_jobs as job')
         .join('issue_dispatch as slot', 'slot.dispatch_id', 'job.dispatch_id')
         .join('issue_dispatch_attempts as attempt', 'attempt.id', 'job.dispatch_id')
-        .where('job.state', 'pending').whereNull('attempt.started_at').whereNull('job.handoff_from')
+        .whereIn('job.state', now === undefined ? ['pending', 'running'] : ['pending']).whereNull('attempt.started_at').whereNull('job.handoff_from')
         .where(q => q.whereNull('job.run_key').orWhereRaw('job.run_key = job.id'))
-        .where(q => q.whereNull('job.not_before').orWhere('job.not_before', '<=', now))
-        .where(q => q.whereNull('job.hold_until').orWhere('job.hold_until', '<=', now))
         .whereRaw("json_extract(attempt.intent, '$.request.kind') = 'label'")
         .whereRaw("json_extract(attempt.intent, '$.occurrence.plan') is null and json_extract(attempt.intent, '$.occurrence.submission') is null")
         .whereRaw("json_extract(job.payload, '$.durableTriggerEventId') is not null")
         .whereRaw("json_extract(job.payload, '$.agentAdmissionParent') is null and json_extract(job.payload, '$.pluginCommand') is null")
         .whereRaw("json_extract(job.payload, '$.issuePublication') is null and json_extract(job.payload, '$.replacesTaskId') is null and json_extract(job.payload, '$.replacementBranch') is null")
         .whereRaw("json_extract(job.payload, '$.isRetryFromRateLimit') is not 1");
+    if (now !== undefined) void query.where(q => q.whereNull('job.not_before').orWhere('job.not_before', '<=', now))
+        .where(q => q.whereNull('job.hold_until').orWhere('job.hold_until', '<=', now));
+    return query;
+}
+
+/** Include temporarily held receipts: their next admission must use fresh observations. */
+export async function ordinaryWaitingIssueIds(database: Knex, repository: string): Promise<Set<string>> {
+    const rows = await ordinaryWaiting(database).whereRaw("lower(json_extract(attempt.intent, '$.occurrence.repository')) = ?", [repository])
+        .distinct<{ issue: string }[]>('slot.issue as issue');
+    return new Set(rows.map(row => row.issue));
 }
 
 const columns = ['job.id as jobId', 'job.dispatch_id as dispatchId', 'slot.issue as issue', 'job.kind as kind', 'job.payload as payload', 'attempt.intent as intent'];
@@ -86,14 +96,18 @@ export async function readOrdinaryIssueQueueSnapshot(database: Knex, { identity,
     // Otherwise an off→on config change between this read and claimDelivery
     // could bypass newly enabled dependency admission. No GitHub reads or
     // cohort ranking are required while disabled.
-    if (!ordinaryIssueQueueEnabled(settings)) return { repository, observationScope: observationScope(database), settings, candidates: [decode(current)] };
+    if (!ordinaryIssueQueueEnabled(settings)) return { repository, observationScope: observationScope(database), settings, labelRevision: 0, candidates: [decode(current)] };
     // With dependencies only, no ranking scan is needed. The current issue is
     // still fenced by the same exact receipt when the decision is committed.
     const query = ordinaryWaiting(database, now).whereRaw("lower(json_extract(attempt.intent, '$.occurrence.repository')) = ?", [repository]);
     if (!settings.priorityLabels.length) void query.where('job.id', jobId);
     const rows = await query.select<WaitingRow[]>(...columns, database.raw('attempt.rowid as fifo'), database.raw('job.rowid as jobOrder'))
         .orderBy('fifo').orderBy('jobOrder');
-    return { repository, observationScope: observationScope(database), settings, candidates: rows.map(decode) };
+    const revision = settings.priorityLabels.length ? await database('ordinary_issue_queue_label_observations')
+        .where({ repository }).first<{ revision: number }>('revision') : undefined;
+    const labelRevision = revision?.revision ?? 0;
+    if (!Number.isSafeInteger(labelRevision) || labelRevision < 0) throw new Error('Invalid ordinary issue label observation revision');
+    return { repository, observationScope: observationScope(database), settings, labelRevision, candidates: rows.map(decode) };
 }
 
 /** Compare the observed cohort beneath SQLite's writer lock. No GitHub IO or
@@ -101,6 +115,6 @@ export async function readOrdinaryIssueQueueSnapshot(database: Knex, { identity,
  * invalidates the ranking; a worker must re-observe before proceeding. */
 export function sameOrdinaryIssueQueueSnapshot(expected: OrdinaryIssueQueueSnapshot | null, actual: OrdinaryIssueQueueSnapshot | null): boolean {
     if (!expected || !actual) return expected === actual;
-    return expected.repository === actual.repository && JSON.stringify(expected.settings) === JSON.stringify(actual.settings)
+    return expected.repository === actual.repository && expected.labelRevision === actual.labelRevision && JSON.stringify(expected.settings) === JSON.stringify(actual.settings)
         && JSON.stringify(expected.candidates.map(item => item.jobId)) === JSON.stringify(actual.candidates.map(item => item.jobId));
 }

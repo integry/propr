@@ -1,9 +1,10 @@
+import { db } from '../db/connection.js';
+import { recordOrdinaryQueueWebhookObservation } from '../queue/ordinaryIssueQueueLabelObservations.js';
 import { cleanupClosedPullRequestBranch } from '../git/repoManager.js';
 import { retainPausedConnectIssueLabel, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
-import { cancelWithdrawnIntent } from '../services/taskIntent.js';
+import { handleIntentWithdrawal } from './intentWithdrawalWebhook.js';
 import { processIssueUpdate } from './issueUpdates.js';
 import { handlePausedIssueTrigger, recoverDirectTriggerFailure, resolveIssueTriggerLabels } from './issueTriggerRestoration.js';
-import { loadPrimaryProcessingLabels } from '../config/configManager.js';
 import logger from '../utils/logger.js';
 import { handlePlanIssueStatusUpdate, handlePlanPRUpdate, handlePlanPRCommentTracking, handlePlanPRCommentActivity, type CommentEventType } from './planIssueTracking.js';
 import { handleCheckRunEvent, handleCheckSuiteEvent, handleStatusEvent, reevaluatePRAutoMerge } from './checkRunHandler.js';
@@ -370,22 +371,6 @@ async function processStandardWebhookEvent(
     return { status: 'ignored', reason: 'unsupported_event' };
 }
 
-async function handleIntentWithdrawal(payload: unknown, eventType: WebhookEventType, deferGitHubCleanup: boolean): Promise<void> {
-    if (eventType === 'issues' && isIssuesEvent(payload) && !payload.issue.pull_request) {
-        const removedLabel = payload.action === 'unlabeled' ? payload.label?.name : undefined;
-        const triggerRemoved = removedLabel !== undefined && (await loadPrimaryProcessingLabels()).includes(removedLabel);
-        if (payload.action === 'closed' || triggerRemoved) {
-            const [repoOwner, repoName] = payload.repository.full_name.split('/');
-            await cancelWithdrawnIntent({ repoOwner, repoName, number: payload.issue.number, kind: 'issue', triggeringLabel: removedLabel },
-                payload.action === 'closed' ? 'cancelled_issue_closed' : 'cancelled_label_removed', webhookRedisClient ?? getUltrafixStateRedis(), { deferGitHubCleanup });
-        }
-    }
-    if (eventType === 'pull_request' && isPullRequestEvent(payload) && payload.action === 'closed' && !payload.pull_request.merged) {
-        const [repoOwner, repoName] = payload.repository.full_name.split('/');
-        await cancelWithdrawnIntent({ repoOwner, repoName, number: payload.pull_request.number, kind: 'pr' }, 'cancelled_pr_closed', webhookRedisClient ?? getUltrafixStateRedis(), { deferGitHubCleanup });
-    }
-}
-
 async function handleCiEvent(payload: unknown, eventType: WebhookEventType, correlationId: string,
     correlatedLogger: ReturnType<typeof logger.withCorrelation>): Promise<void> {
     try {
@@ -464,11 +449,13 @@ export async function processWebhookEvent(
     // Do not count, withdraw, or admit work for a comment with no attributable author.
     if (isUnattributableCommentEvent(eventType, payload)) return { status: 'ignored', reason: 'filtered_author' };
 
+    await recordOrdinaryQueueWebhookObservation(db, { repository, eventType, payload, deliveryId });
+
     const closedPrHead = getClosedSameRepoPullRequestHead(eventType, payload);
     if (closedPrHead) void cleanupClosedPullRequestBranch(closedPrHead);
 
     const blocker = await readIntakeBlocker?.();
-    await waitForIntentWithdrawal(handleIntentWithdrawal(payload, eventType, Boolean(blocker)), repository, correlatedLogger);
+    await waitForIntentWithdrawal(handleIntentWithdrawal(payload, eventType, Boolean(blocker), getWebhookRedis), repository, correlatedLogger);
     // A pause stops new work, not the authorized change journal for existing runs.
     // Keep trigger recovery and PR comment withdrawal, without other GitHub transitions.
     if (blocker) {

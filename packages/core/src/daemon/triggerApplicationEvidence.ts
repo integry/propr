@@ -2,6 +2,10 @@ import type { PaginatedOctokitInstance } from '../auth/githubAuth.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { withRetry, retryConfigs } from '../utils/retryHandler.js';
 
+export function issueLabelNames(issue: { labels: ReadonlyArray<{ name: string } | string> }): string[] {
+    return issue.labels.map(label => typeof label === 'string' ? label : label.name);
+}
+
 export interface TriggerActor {
     login: string;
     userId: string;

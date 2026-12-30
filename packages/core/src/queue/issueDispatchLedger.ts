@@ -5,6 +5,7 @@ import { enrollIssueWorktreeClaim } from './issueDispatchWorktreeAuthority.js';
 import type { Knex } from 'knex';
 import { readIssueDispatchMode } from './issueDispatchCutover.js';
 import type { DispatchProcessIdentity } from './issueDispatchProcessProof.js';
+import type { OrdinaryObservedIssue } from './ordinaryIssueQueueLabelObservations.js';
 import type { OrdinaryIssueQueueSnapshot, OrdinaryQueueDelivery } from './ordinaryIssueQueueLedger.js';
 
 const SLOTS = 'issue_dispatch';
@@ -139,6 +140,12 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
     const claimDelivery = (identity: DispatchIdentity, jobId: string, kind: Job['kind'], runKey: string) => claimFrom(database, { identity, jobId, kind }, runKey);
     const ordinaryQueueSnapshot = async (identity: DispatchIdentity, jobId: string, kind: Job['kind']) =>
         (await import('./ordinaryIssueQueueLedger.js')).readOrdinaryIssueQueueSnapshot(database, { identity, jobId, kind }, now());
+
+    async function recordOrdinaryQueueLabels(snapshot: OrdinaryIssueQueueSnapshot, issues: OrdinaryObservedIssue[]) {
+        if (!snapshot.settings.priorityLabels.length || !issues.length) return;
+        const { recordOrdinaryQueueLabelObservations } = await import('./ordinaryIssueQueueLabelObservations.js');
+        await recordOrdinaryQueueLabelObservations(database, snapshot.repository, issues, { workerRevision: snapshot.labelRevision });
+    }
 
     async function claimOrdinaryDelivery(delivery: OrdinaryQueueDelivery, runKey: string, snapshot: OrdinaryIssueQueueSnapshot | null, proof?: number | { deadlineAt?: number; stillCurrent?: () => boolean }) {
         const { identity, jobId, kind } = delivery;
@@ -441,5 +448,5 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
     const finishWithLocalStopObservation = (owner: DispatchOwnership, stop: StagedLocalWorktreeStop, detail: string) =>
         finishDurableIssueWithLocalStopObservation(database, owner, stop, { detail, now: now() });
 
-    return { finishWithLocalStopObservation, readGeneration, reserve, admit, claimDelivery, ordinaryQueueSnapshot, claimOrdinaryDelivery, holdOrdinaryDelivery, enrollWorktreeOwner, deferredUntil, pendingDeliveryState, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
+    return { finishWithLocalStopObservation, readGeneration, reserve, admit, claimDelivery, ordinaryQueueSnapshot, recordOrdinaryQueueLabels, claimOrdinaryDelivery, holdOrdinaryDelivery, enrollWorktreeOwner, deferredUntil, pendingDeliveryState, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
 }

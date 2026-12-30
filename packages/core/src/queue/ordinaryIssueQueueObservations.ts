@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
+import type { OrdinaryObservedIssue } from './ordinaryIssueQueueLabelObservations.js';
 import type { OrdinaryIssueQueueSnapshot, OrdinaryWaitingIssue } from './ordinaryIssueQueueLedger.js';
 
 /** A peer not examined in the available cohort budget has no verdict at all. */
-export type OrdinaryPeerVerdict = { state: 'ready'; rank: number } | { state: 'withdrawal' | 'exempt' } | { state: 'held'; retryAt: number };
+export type OrdinaryPeerVerdict = ({ state: 'ready'; rank: number } | { state: 'withdrawal' | 'exempt' } | { state: 'held'; retryAt: number })
+    & { observation?: OrdinaryObservedIssue };
 export type OrdinaryPeerObservation = OrdinaryPeerVerdict | { state: 'unevaluated' };
 
 // Keep a worker's installation-scoped observations bounded. The limit is for
@@ -36,7 +38,7 @@ export function distinctOrdinaryCandidates(snapshot: OrdinaryIssueQueueSnapshot)
 function scopeKey(snapshot: OrdinaryIssueQueueSnapshot): string {
     // Exact repository, policy, canonical receipts and ordered job identities;
     // never reuse a previous cohort after a claim, a hold or a new reservation.
-    return createHash('sha256').update(JSON.stringify([snapshot.observationScope, snapshot.repository, snapshot.settings,
+    return createHash('sha256').update(JSON.stringify([snapshot.observationScope, snapshot.repository, snapshot.settings, snapshot.labelRevision,
         snapshot.candidates.map(item => [item.jobId, item.dispatchId, item.issue, item.fifo, item.jobOrder])])).digest('hex');
 }
 

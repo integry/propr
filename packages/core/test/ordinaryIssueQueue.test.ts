@@ -14,6 +14,8 @@ import { installSqliteRetry } from '../src/db/sqliteRetry.js';
 import { rollbackIssueDispatch, readIssueDispatchMode } from '../src/queue/issueDispatchCutover.js';
 import { type OrdinaryIssueRead } from '../src/queue/ordinaryIssueQueueAdmission.js';
 import { MAX_ORDINARY_PRIORITY_COHORT, ORDINARY_OBSERVATION_BACKOFF_MS, ORDINARY_OBSERVATION_COMPLETE_REUSE_MS, ORDINARY_OBSERVATION_MAX_WAVE_MS, OrdinaryIssueQueueObservationCache } from '../src/queue/ordinaryIssueQueueObservations.js';
+import { up as migrateLabelObservations } from '../src/db/migrations/20261230010000_create_ordinary_issue_queue_label_observations.js';
+import { recordOrdinaryQueueLabelObservations, recordOrdinaryQueueWebhookObservation } from '../src/queue/ordinaryIssueQueueLabelObservations.js';
 import { addCutoverLegacyFixture, dispatchMigrations } from './fixtures/issueDispatchCutover.js';
 
 const policy = { priorityLabels: ['p1', 'p2', 'p3'], respectBlockedBy: true };
@@ -32,6 +34,7 @@ async function setup(t: TestContext, realTime = false) {
     t.after(async () => { await Promise.all([database.destroy(), second.destroy()]); await rm(dir, { force: true, recursive: true }); });
     await addCutoverLegacyFixture(database);
     for (const migration of dispatchMigrations) await migration.up(database);
+    await migrateLabelObservations(database);
     await database('issue_dispatch_mode').update({ mode: 'durable' });
     let time = 10_000;
     const now = realTime ? Date.now : () => time;
@@ -78,7 +81,7 @@ async function setup(t: TestContext, realTime = false) {
             return { outcome: 'defer' as const };
         }
     }
-    return { database, ledger, restart, setPolicy, create, labels, calls, state, links, read, launches, deferred, admissions, consume,
+    return { database, second, ledger, restart, setPolicy, create, labels, calls, state, links, read, launches, deferred, admissions, consume,
         now, advance: (delta: number) => { time += delta; } };
 }
 
@@ -151,12 +154,64 @@ test('completed cohort observations are shared by losing deliveries, but a live 
     for (let i = 0; i < 5; i++) assert.equal((await f.consume(a, f.restart, f.read, cache)).outcome, 'defer');
     assert.equal(f.calls.filter(call => call.number === 2).length, peerReads, 'losing deliveries never rescan the complete cohort');
     f.labels.set(1, ['AI', 'P1']);
+    assert.equal((await f.consume(a, f.restart, f.read, cache)).outcome, 'defer', 'newly observed rank invalidates the original claim revision');
     assert.equal((await f.consume(a, f.restart, f.read, cache)).outcome, 'processed');
     assert.ok(f.calls.filter(call => call.number === 2).length > peerReads, 'live rank change forces a fresh wave');
     assert.deepEqual(f.launches, [1]);
     assert.equal((await f.consume(c, f.ledger, f.read, cache)).outcome, 'defer');
     assert.equal((await f.consume(b, f.restart, f.read, cache)).outcome, 'processed');
     assert.deepEqual(f.launches, [1, 2]);
+});
+
+test('a known peer edit invalidates completed waves across worker processes and fences a claim already waiting on SQLite', async t => {
+    const f = await setup(t);
+    const a = await f.create(1), b = await f.create(2), c = await f.create(3);
+    f.labels.set(1, ['AI', 'p2']); f.labels.set(2, ['AI', 'p3']); f.labels.set(3, ['AI', 'p3']);
+    const left = new OrdinaryIssueQueueObservationCache(), right = new OrdinaryIssueQueueObservationCache();
+    // Losing c fills a complete wave which says a outranks b. Neither a nor
+    // b must deliver for a later observed edit to invalidate that wave.
+    assert.equal((await f.consume(c, f.ledger, f.read, left)).outcome, 'defer');
+    assert.equal((await f.consume(c, f.restart, f.read, right)).outcome, 'defer');
+    const old = await f.ledger.ordinaryQueueSnapshot(a.identity, a.jobId, a.kind);
+    assert.ok(old);
+    f.labels.set(2, ['AI', 'p1']);
+    const payload = { action: 'labeled', label: { name: 'p1' }, issue: issue(2, ['AI', 'p1']) };
+    await recordOrdinaryQueueWebhookObservation(f.second, { repository, eventType: 'issues', payload, deliveryId: 'event-2' });
+    const updated = await f.restart.ordinaryQueueSnapshot(a.identity, a.jobId, a.kind);
+    assert.equal(updated?.labelRevision, old.labelRevision + 1);
+    await recordOrdinaryQueueWebhookObservation(f.database, { repository, eventType: 'issues', payload, deliveryId: 'event-2' });  // replay
+    await recordOrdinaryQueueLabelObservations(f.database, repository, [issue(2, ['p1', 'AI'])]); // identical poll
+    assert.equal((await f.ledger.ordinaryQueueSnapshot(a.identity, a.jobId, a.kind))?.labelRevision, updated?.labelRevision);
+    assert.equal((await f.ledger.claimOrdinaryDelivery({ identity: a.identity, jobId: a.jobId, kind: a.kind }, a.jobId, old)).outcome, 'changed');
+    assert.equal((await f.consume(a, f.ledger, f.read, left)).outcome, 'defer');
+    assert.equal((await f.consume(a, f.restart, f.read, right)).outcome, 'defer');
+    assert.deepEqual(f.launches, []);
+    assert.equal((await f.consume(b, f.restart, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'processed');
+    assert.deepEqual(f.launches, [2]);
+    assert.equal(await f.database('issue_dispatch_attempts').count('* as n').first().then(row => row?.n), 3);
+});
+
+test('poll observations catch a rank returning to its prior poll value after a live worker read; disabled policy has no writes', async t => {
+    const f = await setup(t);
+    const a = await f.create(1), b = await f.create(2), c = await f.create(3);
+    f.labels.set(1, ['AI', 'p2']); f.labels.set(2, ['AI', 'p1']); f.labels.set(3, ['AI', 'p3']);
+    await f.setPolicy(undefined);
+    await recordOrdinaryQueueLabelObservations(f.database, repository, [issue(2, ['AI', 'p1'])]);
+    assert.equal(await f.database('ordinary_issue_queue_label_observations').count('* as n').first().then(row => row?.n), 0);
+    await f.setPolicy(policy);
+    await recordOrdinaryQueueLabelObservations(f.database, repository, [issue(2, ['AI', 'p1'])]);
+    const cache = new OrdinaryIssueQueueObservationCache();
+    f.labels.set(2, ['AI', 'p3']); // missed webhook; worker sees intervening rank
+    assert.equal((await f.consume(c, f.ledger, f.read, cache)).outcome, 'defer');
+    assert.equal((await f.consume(c, f.ledger, f.read, cache)).outcome, 'defer');
+    const before = await f.ledger.ordinaryQueueSnapshot(a.identity, a.jobId, a.kind);
+    assert.ok(before);
+    f.labels.set(2, ['AI', 'p1']);
+    await recordOrdinaryQueueLabelObservations(f.second, repository, [issue(2, ['AI', 'p1'])]);
+    assert.equal((await f.ledger.ordinaryQueueSnapshot(a.identity, a.jobId, a.kind))?.labelRevision, before.labelRevision + 1);
+    assert.equal((await f.consume(a, f.ledger, f.read, cache)).outcome, 'defer');
+    assert.equal((await f.consume(b, f.restart, f.read, cache)).outcome, 'processed');
+    assert.deepEqual(f.launches, [2]);
 });
 
 test('new receipt, completed cache expiry and a process restart all require fresh complete observations', async t => {
@@ -177,6 +232,7 @@ test('new receipt, completed cache expiry and a process restart all require fres
     const again = f.calls.filter(call => call.number === 2).length;
     const restarted = new OrdinaryIssueQueueObservationCache();
     f.labels.set(2, ['AI', 'p3']);
+    assert.equal((await f.consume(a, f.restart, f.read, restarted)).outcome, 'defer', 'restart observes a new durable rank revision');
     assert.equal((await f.consume(a, f.restart, f.read, restarted)).outcome, 'processed');
     assert.ok(f.calls.filter(call => call.number === 2).length > again, 'a new process/cache starts from no observations');
     assert.deepEqual(f.launches, [1]);

@@ -90,6 +90,12 @@ async function claimWithOrdinaryOrdering(ledger: Ledger, job: ConsumeJob, delive
     // Null can also mean a transient hold or an ineligible receipt at the
     // observed instant. It is not permission to bypass the writer-lock check.
     const decision: OrdinaryQueueDecision = snapshot ? await decideOrdinaryIssueAdmission(snapshot, jobId, options) : { outcome: 'claim' };
+    // Persist the actual live rank baseline before any claim, including peer
+    // observations shared by another delivery. A changed known fingerprint or
+    // intervening webhook/poll revision is fenced by the claim's original CAS.
+    if (snapshot && decision.observedIssues?.length && !(decision.outcome === 'claim' && decision.withdrawalOnly)) {
+        await ledger.recordOrdinaryQueueLabels(snapshot, decision.observedIssues);
+    }
     const preservePending = async (retryAt?: number) => {
         const pending = await ledger.pendingDeliveryState(identity, jobId, kind);
         if (!pending) return null;

@@ -591,3 +591,35 @@ test('Connect pause recovery holds an observation across installation or dispatc
     assert.equal((await core.readDueDeferredIssueLabels(redis, Number.MAX_SAFE_INTEGER, 5, 'connect')).length, 1);
     assert.equal((await attempts()).length, 0);
 });
+
+
+test('real webhook and poll ingress invalidate ordinary priority observations without a replacement dispatch', async () => {
+    await setPersistedConfig(db, 'repos_to_monitor', [{ name: 'acme/widgets', enabled: true,
+        ordinaryIssueQueue: { priorityLabels: ['p1', 'p2', 'p3'], respectBlockedBy: false } }]);
+    await core.loadReposFromConfig();
+    try {
+        labels = ['AI', 'p3']; events = [event(9901 + number, 'AI', alice)];
+        assert.equal((await deliver()).status, 'accepted');
+        const slot = (await ledger.unsettled()).find(item => item.issue === core.githubDispatchIdentity(issue().id));
+        assert.ok(slot);
+        const job = await db('issue_dispatch_jobs').where({ dispatch_id: slot.dispatch_id }).first();
+        const first = await ledger.ordinaryQueueSnapshot(slot, job.id, 'parent');
+        assert.ok(first);
+        labels = ['AI', 'p1'];
+        await deliver('p1'); // not a new processing-label application
+        const second = await ledger.ordinaryQueueSnapshot(slot, job.id, 'parent');
+        assert.equal(second?.labelRevision, first.labelRevision + 1);
+        assert.equal((await attempts()).length, 1);
+        assert.equal((await ledger.claimOrdinaryDelivery({ identity: slot, jobId: job.id, kind: 'parent' }, job.id, first)).outcome, 'changed');
+        await poll(); // same labels: no extra revision
+        assert.equal((await ledger.ordinaryQueueSnapshot(slot, job.id, 'parent'))?.labelRevision, second?.labelRevision);
+        labels = ['AI', 'p2'];
+        await poll();
+        assert.equal((await ledger.ordinaryQueueSnapshot(slot, job.id, 'parent'))?.labelRevision, first.labelRevision + 2);
+        assert.equal((await attempts()).length, 1);
+        assert.deepEqual(removed, []);
+    } finally {
+        await setPersistedConfig(db, 'repos_to_monitor', [{ name: 'acme/widgets', enabled: true }]);
+        await core.loadReposFromConfig();
+    }
+});
