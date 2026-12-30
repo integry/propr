@@ -12,7 +12,6 @@ const MAX_PAGES = 10;
 const READ_TIMEOUT_MS = 8_000;
 const WINNER_RECHECK_RESERVE_MS = 2_000;
 const BLOCKER_READ_BATCH = 4;
-const PEER_READ_TIMEOUT_MS = 2_000;
 const PEER_READ_CONCURRENCY = 4;
 export const ORDINARY_QUEUE_RECHECK_MS = 30_000;
 export const ORDINARY_QUEUE_ORDER_RECHECK_MS = 1_000;
@@ -148,11 +147,10 @@ async function scanMissingPeers(candidates: OrdinaryWaitingIssue[], snapshot: Or
         while (next < missing.length && !budget.aborted && cache.isCurrent(wave, generation)) {
             const item = missing[next++];
             if (wave.entries.has(item.dispatchId)) continue;
-            // A real attempted target timeout is unavailable evidence. The
-            // shorter shared cohort deadline can instead leave a target
-            // unevaluated; never store that as a held peer.
-            const target = AbortSignal.any([budget, AbortSignal.timeout(PEER_READ_TIMEOUT_MS)]);
-            const observed = await evaluate(item, snapshot, timeoutRead(read, target, budget), now);
+            // A cohort deadline is not a target-specific failure, even
+            // midway through several successful blocker pages. Leave that
+            // peer unevaluated; its own full-window delivery can finish it.
+            const observed = await evaluate(item, snapshot, timeoutRead(read, budget, budget), now);
             if (observed.state !== 'unevaluated') cache.recordPeer(wave, generation, item.dispatchId, observed);
         }
     }));
@@ -242,6 +240,8 @@ export async function decideOrdinaryIssueAdmission(snapshot: OrdinaryIssueQueueS
     const deadlineAt = performance.now() + READ_TIMEOUT_MS;
     const deadline = AbortSignal.timeout(READ_TIMEOUT_MS);
     const boundedRead = timeoutRead(read, deadline);
+    const cache = options.observationCache ?? ordinaryIssueQueueObservationCache;
+    const directStartedAt = cache.monotonicNow();
     const current = snapshot.candidates.find(item => item.jobId === jobId);
     if (!current) return deferOrdering(now);
     // Read the arriving delivery first, so a large or unhealthy cohort cannot
@@ -252,7 +252,6 @@ export async function decideOrdinaryIssueAdmission(snapshot: OrdinaryIssueQueueS
     if (currentVerdict.state === 'withdrawal') return liveClaim(deadlineAt, now, true);
     if (currentVerdict.state !== 'ready' || !snapshot.settings.priorityLabels.length) return liveClaim(deadlineAt, now);
     const candidates = distinctOrdinaryCandidates(snapshot);
-    const cache = options.observationCache ?? ordinaryIssueQueueObservationCache;
     const overfull = deferredObservation(snapshot, cache, candidates, now);
     if (overfull) return overfull;
     // A matrix sibling may have the same dispatch but still has its own FIFO
@@ -264,10 +263,11 @@ export async function decideOrdinaryIssueAdmission(snapshot: OrdinaryIssueQueueS
         return { outcome: 'defer', until: now() + Math.ceil(waitingMs), persist: false };
     }
     cache.recordDirect(wave, current.dispatchId, currentVerdict);
+    const directIsFinalProof = cache.peersObservedBefore(wave, candidates, current.dispatchId, directStartedAt);
     const peerBudget = Math.max(1, Math.floor(deadlineAt - performance.now() - WINNER_RECHECK_RESERVE_MS));
     const budget = AbortSignal.any([deadline, AbortSignal.timeout(peerBudget)]);
     if (!await fillObservationWave(candidates, snapshot, { cache, wave, read, now, budget })) return deferOrdering(now);
     if (winnerFor(snapshot, wave.entries) !== jobId) return deferOrdering(now);
-    if (candidates.length === 1) return liveClaim(deadlineAt, now, undefined, observationProof(cache, wave, wave.generation, now));
+    if (directIsFinalProof) return liveClaim(deadlineAt, now, undefined, observationProof(cache, wave, wave.generation, now));
     return confirmWinner(current, snapshot, currentVerdict.rank, { read: boundedRead, now, deadlineAt, cache, wave });
 }

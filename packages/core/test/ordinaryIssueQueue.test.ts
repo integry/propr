@@ -125,6 +125,22 @@ test('a larger-than-budget backlog never overtakes unread newest p1; two connect
     assert.ok(f.calls.length <= 2 * candidates.length + 24, `expected bounded incremental reads, got ${f.calls.length}`);
 });
 
+test('a slow but valid high-priority proof remains unevaluated, then its own full-window delivery can finish without a duplicate proof', { timeout: 35_000 }, async t => {
+    const f = await setup(t, true);
+    const low = await f.create(1), high = await f.create(2);
+    f.labels.set(1, ['AI', 'p3']); f.labels.set(2, ['AI', 'p1']);
+    const cache = new OrdinaryIssueQueueObservationCache();
+    const slow: OrdinaryIssueRead = async (route, params) => {
+        if (route === BLOCKED_BY && params.issue_number === 2) await sleep(6_500);
+        return f.read(route, params);
+    };
+    assert.equal((await f.consume(low, f.ledger, slow, cache)).outcome, 'defer', 'a budget-shortened peer proof is not a genuine failure');
+    assert.deepEqual(f.launches, []);
+    assert.equal((await f.consume(high, f.restart, slow, cache)).outcome, 'processed', 'the high-priority delivery gets its full proof deadline');
+    assert.deepEqual(f.launches, [2]);
+    assert.equal((await f.database('issue_dispatch_jobs').where('id', high.jobId).first()).hold_until, null);
+});
+
 test('completed cohort observations are shared by losing deliveries, but a live priority edit invalidates the wave', async t => {
     const f = await setup(t);
     const a = await f.create(1), b = await f.create(2), c = await f.create(3);

@@ -23,6 +23,7 @@ export interface OrdinaryObservationWave {
     completedAt: number | null;
     retryAt: number | null;
     entries: Map<string, OrdinaryPeerVerdict>;
+    observedAt: Map<string, number>;
     scanning: Promise<void> | null;
 }
 
@@ -44,7 +45,7 @@ function sameVerdict(left: OrdinaryPeerVerdict, right: OrdinaryPeerVerdict): boo
 }
 
 function newWave(key: string, scope: string, now: number): OrdinaryObservationWave {
-    return { key, scope, generation: 0, startedAt: now, completedAt: null, retryAt: null, entries: new Map(), scanning: null };
+    return { key, scope, generation: 0, startedAt: now, completedAt: null, retryAt: null, entries: new Map(), observedAt: new Map(), scanning: null };
 }
 
 /** Process-scoped, bounded, read-only coordination. No task/receipt authority
@@ -55,6 +56,8 @@ export class OrdinaryIssueQueueObservationCache {
     private readonly activeCohort = new Map<string, string>();
     private readonly overfullWarnings = new Map<string, number>();
     constructor(private readonly clock = () => performance.now()) {}
+
+    monotonicNow(): number { return this.clock(); }
 
     warnOverfull(repository: string): boolean {
         const now = this.clock();
@@ -75,6 +78,7 @@ export class OrdinaryIssueQueueObservationCache {
         wave.startedAt = now;
         wave.completedAt = null;
         wave.entries.clear();
+        wave.observedAt.clear();
     }
 
     private expired(wave: OrdinaryObservationWave, now: number): boolean {
@@ -112,6 +116,7 @@ export class OrdinaryIssueQueueObservationCache {
         // that observation before deciding a new winner after its expiry.
         for (const [id, verdict] of wave.entries) if (verdict.state === 'held' && verdict.retryAt <= wallNow) {
             wave.entries.delete(id);
+            wave.observedAt.delete(id);
             wave.completedAt = null;
             wave.generation++;
         }
@@ -128,10 +133,21 @@ export class OrdinaryIssueQueueObservationCache {
         // it with a completed or partial scan made against older observations.
         if (previous && !sameVerdict(previous, verdict)) this.reset(wave, this.clock());
         wave.entries.set(dispatchId, verdict);
+        wave.observedAt.set(dispatchId, this.clock());
     }
 
     recordPeer(wave: OrdinaryObservationWave, generation: number, dispatchId: string, verdict: OrdinaryPeerVerdict): void {
-        if (this.isCurrent(wave, generation) && !wave.entries.has(dispatchId)) wave.entries.set(dispatchId, verdict);
+        if (this.isCurrent(wave, generation) && !wave.entries.has(dispatchId)) {
+            wave.entries.set(dispatchId, verdict);
+            wave.observedAt.set(dispatchId, this.clock());
+        }
+    }
+
+    /** A current full proof begun after every peer observation already is
+     * the live winner recheck; do not require a second long duplicate read. */
+    peersObservedBefore(wave: OrdinaryObservationWave, candidates: OrdinaryWaitingIssue[], currentId: string, startedAt: number): boolean {
+        return candidates.every(item => item.dispatchId === currentId || (wave.entries.has(item.dispatchId)
+            && (wave.observedAt.get(item.dispatchId) ?? Infinity) < startedAt));
     }
 
     markComplete(wave: OrdinaryObservationWave, candidates: OrdinaryWaitingIssue[]): boolean {
