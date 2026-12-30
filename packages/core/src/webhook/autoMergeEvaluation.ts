@@ -4,6 +4,7 @@
  * decide. A deferred candidate may get no further event, so the sweep keeps its
  * retry entry unless the evaluation resolved it.
  */
+import type { PrOriginLookup } from '../intake/prOriginRegistry.js';
 import { matchCleanBranchReview } from './cleanBranchReview.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import type logger from '../utils/logger.js';
@@ -12,7 +13,7 @@ import { readEpicPlanCompletion, type EpicPlanCompletion } from '../services/epi
 import type { AutoMergeDecision } from '../workflow/autoMergePolicy.js';
 import { db } from '../db/connection.js';
 import { loadPullRequestScoreHistory } from '../services/reviewScoreStore.js';
-import { getUltrafixStateRedis, readLinkedIssueAutoMergeLabel, type PRAutoMergeInfo } from './checkRunHelpers.js';
+import { getPRAutoMergeInfo, getUltrafixStateRedis, readLinkedIssueAutoMergeLabel, type PRAutoMergeInfo } from './checkRunHelpers.js';
 import { headReviewVerdict, type HeadReview, type ReviewScoreFact } from './pullRequestReadinessGates.js';
 
 /**
@@ -34,6 +35,34 @@ export type AutoMergeEvaluationOutcome = 'resolved' | 'inconclusive';
  * or Ultrafix is still working on the PR.
  */
 export type AutoMergeEligibility = 'eligible' | 'ineligible' | 'transient';
+
+export interface PolledAutoMergeLabel {
+    origin?: PrOriginLookup;
+    /** Current monitoring/cooldown state, not the snapshot at listing time. */
+    mayProceed: () => boolean;
+}
+
+/** The polling list is only a discovery hint: recheck its label, native request and ownership on the live PR. */
+export function acceptsPolledCandidate(pr: PRAutoMergeInfo, number: number, poll?: PolledAutoMergeLabel): boolean {
+    return !poll || (poll.mayProceed() && pr.hasLabel && !pr.hasUltrafixLabel && !pr.autoMergeArmed && poll.origin?.(pr.originRepository, number) !== 'foreign');
+}
+
+/** The shared policy gate reads files from GitHub and may return an earlier PR snapshot.
+ * Check poll-specific admission again immediately before sending a mutation. */
+export async function confirmPolledCandidate(ctx: {
+    owner: string; repoName: string; prNumber: number; headSha: string; prInfo: PRAutoMergeInfo; polledLabel?: PolledAutoMergeLabel;
+}): Promise<boolean> {
+    const { owner, repoName, prNumber, headSha, prInfo, polledLabel } = ctx;
+    if (!polledLabel) return true;
+    if (!polledLabel.mayProceed()) return false;
+    const current = await getPRAutoMergeInfo(owner, repoName, prNumber);
+    return !current.unavailable && current.state === 'open' && !current.isDraft
+        && current.headSha === headSha && current.baseBranch === prInfo.baseBranch
+        && current.mergeable === true && current.mergeableState === prInfo.mergeableState
+        && !current.hasActiveUltrafixLoop && !current.ultrafixStateUnavailable
+        && current.ultrafixCompletionStatus === prInfo.ultrafixCompletionStatus
+        && acceptsPolledCandidate(current, prNumber, polledLabel);
+}
 
 export interface AutoMergeEligibilityContext {
     owner: string;
