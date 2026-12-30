@@ -233,6 +233,8 @@ interface RepositorySettingsBarProps {
   isReadOnly: boolean;
 }
 
+const branchOverrideValue = (value: boolean | null | undefined) => String(value ?? 'inherit');
+
 export const RepositorySettingsBar: React.FC<RepositorySettingsBarProps> = ({
   repo, indexingStatus, onToggle, onRemove, onStopIndexing, onReindex,
   onToggleStar, onToggleHidden, onToggleAutoCiFollowup, onToggleCancelCiDuringFollowup, onUpdateCancelCiWorkflows, onUpdateNonBlockingChecks,
@@ -313,7 +315,7 @@ export const RepositorySettingsBar: React.FC<RepositorySettingsBarProps> = ({
                 <>
                   <label className="flex items-center justify-between gap-4 py-2 text-xs">
                     Update cleanly behind PR branches
-                    <select disabled={isReadOnly} value={String(repo.autoUpdateCleanBranches ?? 'inherit')}
+                    <select disabled={isReadOnly} value={branchOverrideValue(repo.autoUpdateCleanBranches)}
                       onChange={event => onUpdateBranchOverride(repo.id,
                         event.target.value === 'inherit' ? null : event.target.value === 'true', 'autoUpdateCleanBranches')}>
                       <option value="inherit">Use instance default</option>
