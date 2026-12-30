@@ -8,6 +8,7 @@ const BLOCKED_BY = 'GET /repos/{owner}/{repo}/issues/{issue_number}/dependencies
 const PAGE_SIZE = 100;
 const MAX_PAGES = 10;
 const READ_TIMEOUT_MS = 8_000;
+const WINNER_RECHECK_RESERVE_MS = 2_000;
 const BLOCKER_READ_BATCH = 4;
 export const ORDINARY_QUEUE_RECHECK_MS = 30_000;
 export const ORDINARY_QUEUE_ORDER_RECHECK_MS = 500;
@@ -120,6 +121,31 @@ async function evaluate(candidate: OrdinaryWaitingIssue, snapshot: OrdinaryIssue
 
 export type OrdinaryQueueDecision = { outcome: 'claim'; withdrawalOnly?: true } | { outcome: 'defer'; until: number; persist: boolean };
 
+function deferOrdering(now: () => number): OrdinaryQueueDecision {
+    return { outcome: 'defer', until: now() + ORDINARY_QUEUE_ORDER_RECHECK_MS, persist: false };
+}
+
+async function readPeerVerdicts(others: OrdinaryWaitingIssue[], verdicts: Map<string, Verdict>, snapshot: OrdinaryIssueQueueSnapshot,
+    context: { read: OrdinaryIssueRead; now: () => number }): Promise<void> {
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(2, others.length) }, async () => {
+        while (next < others.length) {
+            const candidate = others[next++];
+            verdicts.set(candidate.dispatchId, await evaluate(candidate, snapshot, context.read, context.now));
+        }
+    }));
+}
+
+async function confirmWinner(current: OrdinaryWaitingIssue, snapshot: OrdinaryIssueQueueSnapshot, originalRank: number,
+    context: { read: OrdinaryIssueRead; now: () => number }): Promise<OrdinaryQueueDecision> {
+    // The target was observed before its peers, possibly seconds ago. Reuse
+    // the same absolute deadline for its final complete proof; never extend
+    // the worker's read budget after a slow cohort or claim with stale proof.
+    const fresh = await evaluate(current, snapshot, context.read, context.now);
+    if (fresh.state === 'held') return { outcome: 'defer', until: fresh.retryAt, persist: true };
+    return fresh.state === 'ready' && fresh.rank === originalRank ? { outcome: 'claim' } : deferOrdering(context.now);
+}
+
 /** Rank current waiting receipts by live labels, then SQLite receipt order.
  * Evaluate a bounded number concurrently, under a single deadline. Unreadable
  * candidates remain held, and do not prevent an independently verified one
@@ -136,9 +162,11 @@ export async function decideOrdinaryIssueAdmission(snapshot: OrdinaryIssueQueueS
             read = (route, params) => client.request(route, params);
         } catch { return { outcome: 'defer', until: now() + ORDINARY_QUEUE_RECHECK_MS, persist: true }; }
     }
-    const boundedRead = timeoutRead(read, AbortSignal.timeout(READ_TIMEOUT_MS));
+    const started = performance.now();
+    const deadline = AbortSignal.timeout(READ_TIMEOUT_MS);
+    const boundedRead = timeoutRead(read, deadline);
     const current = snapshot.candidates.find(item => item.jobId === jobId);
-    if (!current) return { outcome: 'defer', until: now() + ORDINARY_QUEUE_ORDER_RECHECK_MS, persist: false };
+    if (!current) return deferOrdering(now);
     // Read the arriving delivery first, so a large or unhealthy cohort cannot
     // prevent its own withdrawal or independently ready dependency decision.
     const currentVerdict = await evaluate(current, snapshot, boundedRead, now);
@@ -147,26 +175,15 @@ export async function decideOrdinaryIssueAdmission(snapshot: OrdinaryIssueQueueS
     if (currentVerdict.state !== 'ready' || !snapshot.settings.priorityLabels.length) return { outcome: 'claim' };
     const others = [...new Map(snapshot.candidates.filter(item => item.dispatchId !== current.dispatchId).map(item => [item.dispatchId, item])).values()];
     const verdicts = new Map<string, Verdict>([[current.dispatchId, currentVerdict]]);
-    let next = 0;
-    await Promise.all(Array.from({ length: Math.min(2, others.length) }, async () => {
-        while (next < others.length) {
-            const candidate = others[next++];
-            verdicts.set(candidate.dispatchId, await evaluate(candidate, snapshot, boundedRead, now));
-        }
-    }));
+    // Bound the peer scan within the original deadline, reserving time for
+    // the winning target's final observation. Unreadable peers remain held.
+    const peerBudget = Math.max(1, Math.floor(READ_TIMEOUT_MS - (performance.now() - started) - WINNER_RECHECK_RESERVE_MS));
+    const peerRead = timeoutRead(read, AbortSignal.any([deadline, AbortSignal.timeout(peerBudget)]));
+    await readPeerVerdicts(others, verdicts, snapshot, { read: peerRead, now });
     const eligible = snapshot.candidates.filter(item => verdicts.get(item.dispatchId)?.state === 'ready');
     eligible.sort((left, right) => (verdicts.get(left.dispatchId) as { rank: number }).rank - (verdicts.get(right.dispatchId) as { rank: number }).rank
         || left.fifo - right.fifo || left.jobOrder - right.jobOrder);
-    if (eligible[0]?.jobId !== jobId) return { outcome: 'defer', until: now() + ORDINARY_QUEUE_ORDER_RECHECK_MS, persist: false };
+    if (eligible[0]?.jobId !== jobId) return deferOrdering(now);
     if (!others.length) return { outcome: 'claim' };
-    // The arriving target was read before the cohort, possibly seconds ago.
-    // Recheck its current labels and complete dependency proof immediately
-    // before claim. A separate bounded read budget prevents a slow peer
-    // from consuming the winner's verification time or allowing stale work.
-    const fresh = await evaluate(current, snapshot, timeoutRead(read, AbortSignal.timeout(READ_TIMEOUT_MS)), now);
-    if (fresh.state === 'held') return { outcome: 'defer', until: fresh.retryAt, persist: true };
-    if (fresh.state !== 'ready' || fresh.rank !== currentVerdict.rank) {
-        return { outcome: 'defer', until: now() + ORDINARY_QUEUE_ORDER_RECHECK_MS, persist: false };
-    }
-    return { outcome: 'claim' };
+    return confirmWinner(current, snapshot, currentVerdict.rank, { read: boundedRead, now });
 }
