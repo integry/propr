@@ -200,6 +200,8 @@ for (const [label, options] of [
     ['different base branch', { trial: { baseRefName: 'other' } }],
     ['unavailable trial', { trial: { potentialMergeCommit: null } }],
     ['wrong trial parents', { trial: { potentialMergeCommit: { tree: { oid: 'trial-tree' }, parents: { nodes: [{ oid: 'head-7' }, { oid: 'base-sha' }] } } } }],
+    ['malformed trial tree', { trial: { potentialMergeCommit: { tree: { oid: 123 }, parents: { nodes: [{ oid: 'base-sha' }, { oid: 'head-7' }] } } } }],
+    ['ambiguous extra trial parent', { trial: { potentialMergeCommit: { tree: { oid: 'trial-tree' }, parents: { nodes: [{ oid: 'base-sha' }, { oid: 'head-7' }, { oid: 'extra' }] } } } }],
 ] as const) test(`a bound update refuses ${label} before dispatch`, async () => {
     const f = boundFixture(options);
     assert.equal(await mergeWhenUpToDate(boundTarget(), settings, async () => assert.fail('must not merge'), f.dependencies), 'waiting');

@@ -19,7 +19,8 @@ export async function discardUnsentCleanProof(redis: Pick<UpToDateRedis, 'eval'>
 }
 
 export function observedCleanTrial(pr: { headRefOid: string; baseRefOid: string; potentialMergeCommit?: { tree: { oid: string }; parents: { nodes: { oid: string }[] } } | null }) {
-    const trial = pr.potentialMergeCommit;
-    return trial?.parents.nodes[0]?.oid === pr.baseRefOid && trial.parents.nodes[1]?.oid === pr.headRefOid && trial.tree.oid
-        ? { base: pr.baseRefOid, tree: trial.tree.oid } : null;
+    const parents = pr.potentialMergeCommit?.parents?.nodes;
+    const tree = pr.potentialMergeCommit?.tree?.oid;
+    return Array.isArray(parents) && parents.length === 2 && parents[0]?.oid === pr.baseRefOid && parents[1]?.oid === pr.headRefOid
+        && typeof tree === 'string' && tree ? { base: pr.baseRefOid, tree } : null;
 }
