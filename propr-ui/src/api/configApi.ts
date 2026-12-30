@@ -45,6 +45,7 @@ export class StaleRepositoryConfigError extends Error {
 
 export interface GithubReposResponse {
   repos: string[];
+  suggestionScope?: 'installation' | 'unverified';
 }
 
 export interface FollowupKeywordsResponse {
@@ -97,7 +98,7 @@ export const updateRepoConfig = async (
   const data = await response.json() as RepoConfigResponse & { success: boolean };
   return { ...data, revision: repositoryRevision(response) };
 };
-export const getAvailableGithubRepos = (): Promise<GithubReposResponse> => getJson('/api/github/repos');
+export const getAvailableGithubRepos = (): Promise<GithubReposResponse> => getJson('/api/github/repos?scope=installation');
 export const getRepoBranches = (owner: string, repo: string): Promise<RepoBranchesResponse> =>
   getJson(`/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`);
 export const getRepoWorkflows = (owner: string, repo: string): Promise<RepoWorkflowsResponse> =>
