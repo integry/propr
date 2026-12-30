@@ -9,7 +9,7 @@ import path from 'node:path';
 import { PUBLICATION_LEASE_MS, PUBLICATION_TAKEOVER_GRACE_MS, publicationLeaseLapsed, publicationOwner, publicationOwnerStopped } from '../mcp/planPublication.js';
 import { fileURLToPath } from 'node:url';
 import knex, { type Knex } from 'knex';
-import { closeConnection } from '@propr/core';
+import { closeConnection, closeEventPublisher } from '@propr/core';
 import { createToolCatalog, type ToolDeps } from '../mcp/tools.js';
 import { McpError } from '../mcp/config.js';
 import { McpOperations } from '../mcp/operations.js';
@@ -19,7 +19,11 @@ const repository = 'acme/repo';
 const userId = '123';
 const tasks = ['First', 'Second', 'Third'].map(title => ({ title, body: `${title} body`, implementation: `${title} implementation` }));
 
-after(async () => closeConnection());
+after(async () => {
+  await closeConnection();
+  // Graph queue creation journals a repository event; close its best-effort Redis publisher.
+  await closeEventPublisher();
+});
 
 async function setup(t: { after: (fn: () => Promise<void>) => void }, id: string, plan: unknown = tasks, filename = ':memory:'): Promise<Knex> {
   // A file-backed fixture otherwise fsyncs every migration transaction, which
