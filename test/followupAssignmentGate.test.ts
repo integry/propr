@@ -216,6 +216,7 @@ await mock.module('@propr/core', {
         isAutomaticCiRequest, isCiFailureFollowupComment, hasAutoCiPrLabel, stripCiFailureFollowupMarker,
         isCodingAgentCapabilityBlocker, skipAgentIntake,
         pollPublishedIssueUpdates: async () => undefined,
+        reevaluatePRAutoMerge: async () => 'inconclusive',
         processCommentEvent,
         parentScopeFromCommentJob,
         parentScopeFromIssueBody,
