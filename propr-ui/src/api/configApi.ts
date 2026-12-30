@@ -98,7 +98,9 @@ export const updateRepoConfig = async (
   const data = await response.json() as RepoConfigResponse & { success: boolean };
   return { ...data, revision: repositoryRevision(response) };
 };
-export const getAvailableGithubRepos = (): Promise<GithubReposResponse> => getJson('/api/github/repos?scope=installation');
+/** The Add Repository picker opts in to installation suggestions; other consumers retain account visibility. */
+export const getAvailableGithubRepos = (scope?: 'installation'): Promise<GithubReposResponse> =>
+  getJson(scope === 'installation' ? '/api/github/repos?scope=installation' : '/api/github/repos');
 export const getRepoBranches = (owner: string, repo: string): Promise<RepoBranchesResponse> =>
   getJson(`/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`);
 export const getRepoWorkflows = (owner: string, repo: string): Promise<RepoWorkflowsResponse> =>

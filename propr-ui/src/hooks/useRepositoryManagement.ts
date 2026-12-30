@@ -283,7 +283,7 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
     setSuggestions(null);
     setSuggestionsFailed(false);
     if (canManageRepositories) {
-      void getAvailableGithubRepos().then(data => {
+      void getAvailableGithubRepos('installation').then(data => {
         if (current && scope === getAuthenticatedApiReadScopeGeneration()) setSuggestions({ ...data, accountId, scope });
       }).catch(() => {
         if (current && scope === getAuthenticatedApiReadScopeGeneration()) setSuggestionsFailed(true);
