@@ -9,6 +9,7 @@ import { useContextRefresh } from '../../hooks/useContextRefresh';
 import { useIsMobile } from '../../hooks/useIsMobile';
 import { useToast } from '../ui/useToast';
 import { useDemoMode } from '../../contexts/DemoModeContext';
+import { SetupWizardPeerReview } from './SetupWizardPeerReview';
 import { SetupWizardLeftPane } from './SetupWizardLeftPane';
 import { SetupWizardRightPane } from './SetupWizardRightPane';
 import { SetupComposerFooter, MobileGenerateDock } from './SetupComposerFooter';
@@ -16,8 +17,7 @@ import { ContextLevelSlider } from './ContextLevelSlider';
 import { ContextRepositoriesSection } from './ContextRepositoriesSection';
 import { CostPreview } from './CostPreview';
 import { SmartFileSelection } from './SmartFileSelection';
-import { GenerateButtonContent, ModelSelector } from './SetupWizardComponents';
-import { getEstimatedIssueText } from './setupWizardUtils';
+import { SetupGenerateLabel, ModelSelector } from './SetupWizardComponents';
 import { useSelectedModelMaxTokens } from './useSelectedModelMaxTokens';
 import type { RepoSelection } from '../RepositorySelector';
 import {
@@ -100,14 +100,6 @@ function getContentControls(props: SetupWizardContentProps, promptTrimmed: strin
   };
 }
 
-function getGenerateLabel({ isDemoMode, importing, isCreating, isGenerating, isNewMode, granularity }: {
-  isDemoMode: boolean; importing: boolean; isCreating: boolean; isGenerating: boolean; isNewMode: boolean; granularity: PlannerConfig['granularity'];
-}) {
-  if (isDemoMode) return 'Read-only demo';
-  if (importing) return isCreating || isGenerating ? 'Importing plan…' : 'Import plan';
-  return <GenerateButtonContent isNewMode={isNewMode} isCreating={isCreating} isGenerating={isGenerating} issueCountText={getEstimatedIssueText(granularity)} />;
-}
-
 const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
   const { isNewMode, draft, config, setConfig, repoLoader, fileHandling, generationPolling, contextExport, contextRefresh, generationHandlers, autoResize, textareaRef, error, branchError, isCreating, handleExportContext, handleGenerate, handleManualRefresh, agents, availableRepos, previewTrace } = props;
   const { isDemoMode } = useDemoMode();
@@ -150,7 +142,7 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
   const generateAction = {
     onGenerate: isDemoMode ? undefined : handleGenerate,
     generateDisabled,
-    generateLabel: getGenerateLabel({ isDemoMode, importing, isCreating, isGenerating, isNewMode, granularity: config.granularity }),
+    generateLabel: <SetupGenerateLabel isDemoMode={isDemoMode} importing={importing} isCreating={isCreating} isGenerating={isGenerating} isNewMode={isNewMode} granularity={config.granularity} />,
     generateTitle: isDemoMode ? 'Demo mode is read-only' : undefined,
   };
   const composerFooter = (
@@ -161,20 +153,7 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
       granularity={config.granularity}
       onGranularityChange={updateConfigField(setConfig, 'granularity')}
       modelSelector={<><ModelSelector agents={agents} generationModel={config.generationModel} onModelChange={updateConfigField(setConfig, 'generationModel')} disabled={composerBusy} fullWidth={isMobile} hideLabel={isMobile} wrapLabel />
-        <label>Peer review
-          <select disabled={composerBusy} value={String(config.peerReview?.enabled ?? '')} onChange={event => {
-            const enabled = event.target.value;
-            setConfig(previous => ({ ...previous, peerReview: { ...previous.peerReview, enabled: enabled === '' ? undefined : enabled === 'true' } }));
-          }}>
-            <option value="">Instance default</option><option value="true">Enabled</option><option value="false">Disabled</option>
-          </select>
-        </label>
-        {(['panelSize', 'maxCycles'] as const).map(key => <label key={key}>{key === 'panelSize' ? 'Reviewers' : 'Review cycles'}
-          <select disabled={composerBusy} value={config.peerReview?.[key] ?? ''} onChange={event => {
-            const value = Number(event.target.value) || undefined;
-            setConfig(previous => ({ ...previous, peerReview: { ...previous.peerReview, [key]: value } }));
-          }}><option value="">Instance default</option>{(key === 'panelSize' ? [1,2,3,4,5] : [1,2,3]).map(n => <option key={n}>{n}</option>)}</select>
-        </label>)}</>}
+        <SetupWizardPeerReview config={config} setConfig={setConfig} disabled={composerBusy} /></>}
       onExport={handleExportContext}
       isExporting={contextExport.isExporting}
       exportDisabled={exportDisabled}

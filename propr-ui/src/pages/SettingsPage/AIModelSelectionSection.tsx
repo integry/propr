@@ -1,6 +1,3 @@
-import { getModelDisplayName } from '../../utils/modelDisplay';
-import { reservedAccountAlias } from '@propr/shared';
-import { savedSelectionLabel } from '../../utils/accountGroupLabel';
 import UnavailableSelectionOption from '../../components/ui/UnavailableSelectionOption';
 import React, { useContext } from 'react';
 // CI trigger
@@ -11,12 +8,14 @@ import type { InstanceCatalogAgent } from '@propr/shared';
 import {
   buildAllModelOptions,
   buildSummarizationOptions,
+  buildFallbackSummarizationOptions,
   buildContextAnalysisOptions,
   buildPlanGenerationOptions,
   buildPrReviewOptions,
   buildImplementationAgentOptions
 } from './modelSelectionHelpers';
 import { buildReasoningLevelSelectOptions, formatReasoningLevelOption } from './reasoningLevelOptions';
+import { PlanReviewSettings } from './PlanReviewSettings';
 import ReviewContextSettings from './ReviewContextSettings';
 import { pathWithActiveHostedTunnelFlow } from '../../config/runtimeConfig';
 import { SettingsCheckboxField, SettingsField, SettingsSection } from './SettingsLayout';
@@ -225,30 +224,7 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
           )}
         </SettingsField>
 
-        <SettingsCheckboxField id="planner_peer_review_enabled" name="planner_peer_review_enabled"
-          label="Enable plan peer review" checked={settings.planner_peer_review_enabled} onChange={onSettingChange}
-          helperText="Review generated plans before they enter manual review or start deferred execution." />
-        <SettingsField label="Plan reviewer models" htmlFor="planner_peer_review_models"
-          helperText="Leave empty to use the Ultrafix reviewer pool or configured review model.">
-          <select multiple id="planner_peer_review_models" name="planner_peer_review_models" className={SETTINGS_CONTROL}
-            value={settings.planner_peer_review_models} onChange={onSettingChange}>
-            {planGenerationOptions.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-            {settings.planner_peer_review_models.filter(value => !planGenerationOptions.some(opt => opt.value === value))
-              .map(value => <option key={value} value={value}>{getModelDisplayName(value.split(':').slice(1).join(':') || value)}</option>)}
-          </select>
-        </SettingsField>
-        <SettingsField label="Reviewers per plan" htmlFor="planner_peer_review_panel_size">
-          <select id="planner_peer_review_panel_size" name="planner_peer_review_panel_size" className={SETTINGS_CONTROL}
-            value={settings.planner_peer_review_panel_size} onChange={onSettingChange}>
-            {[1, 2, 3, 4, 5].map(size => <option key={size}>{size}</option>)}
-          </select>
-        </SettingsField>
-        <SettingsField label="Maximum plan review cycles" htmlFor="planner_peer_review_max_cycles">
-          <select id="planner_peer_review_max_cycles" name="planner_peer_review_max_cycles" className={SETTINGS_CONTROL}
-            value={settings.planner_peer_review_max_cycles} onChange={onSettingChange}>
-            {[1, 2, 3].map(size => <option key={size}>{size}</option>)}
-          </select>
-        </SettingsField>
+        <PlanReviewSettings settings={settings} planGenerationOptions={planGenerationOptions} onSettingChange={onSettingChange} />
 
         <SettingsField
           label="Summarization model"
@@ -404,22 +380,6 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
     </div>
   );
 };
-
-function buildFallbackSummarizationOptions(
-  options: ReturnType<typeof buildSummarizationOptions>,
-  allOptions: ReturnType<typeof buildSummarizationOptions>,
-  fallbackValue: string,
-  catalogOptions: ReturnType<typeof buildAllModelOptions>
-): ReturnType<typeof buildSummarizationOptions> {
-  if (!fallbackValue || options.some(opt => opt.value === fallbackValue)) return options;
-  const unavailableGroup = reservedAccountAlias(fallbackValue.split(':')[0]);
-  const selectedOption = allOptions.find(opt => opt.value === fallbackValue) || {
-    value: fallbackValue,
-    label: (catalogOptions.find(opt => opt.value === fallbackValue)?.label ?? savedSelectionLabel(fallbackValue)) + (unavailableGroup ? " (unavailable)" : ""),
-    enabled: !unavailableGroup
-  };
-  return [selectedOption, ...options];
-}
 
 function ReviewPanelToggle({ usePanel, panelSize, onSettingChange }: {
   usePanel: boolean;

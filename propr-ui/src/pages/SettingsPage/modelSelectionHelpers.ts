@@ -1,4 +1,5 @@
-import { accountGroupLabel } from '../../utils/accountGroupLabel';
+import { reservedAccountAlias } from '@propr/shared';
+import { accountGroupLabel, savedSelectionLabel } from '../../utils/accountGroupLabel';
 import { formatModelName } from '../../utils/modelDisplay';
 import { describePiModel } from './piAgentFieldsUtils';
 import { AgentConfig } from '../../api/proprApi';
@@ -225,4 +226,20 @@ export function buildImplementationAgentOptions(enabledAgents: ModelSelectionAge
     if (!a.isRecommended && b.isRecommended) return 1;
     return 0;
   });
+}
+
+export function buildFallbackSummarizationOptions(
+  options: ReturnType<typeof buildSummarizationOptions>,
+  allOptions: ReturnType<typeof buildSummarizationOptions>,
+  fallbackValue: string,
+  catalogOptions: ReturnType<typeof buildAllModelOptions>
+): ReturnType<typeof buildSummarizationOptions> {
+  if (!fallbackValue || options.some(opt => opt.value === fallbackValue)) return options;
+  const unavailableGroup = reservedAccountAlias(fallbackValue.split(':')[0]);
+  const selectedOption = allOptions.find(opt => opt.value === fallbackValue) || {
+    value: fallbackValue,
+    label: (catalogOptions.find(opt => opt.value === fallbackValue)?.label ?? savedSelectionLabel(fallbackValue)) + (unavailableGroup ? " (unavailable)" : ""),
+    enabled: !unavailableGroup
+  };
+  return [selectedOption, ...options];
 }
