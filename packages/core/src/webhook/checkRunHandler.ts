@@ -35,7 +35,7 @@ import { recordCheckMergeDecision, recordCheckMergeRefusal, recordPolicyRefusal,
 import type { AutoMergeDecision, AutoMergePolicyMethod } from '../workflow/autoMergePolicy.js';
 import { mergeWhenUpToDate, noteCiWaitAfterBranchUpdate, type MergeOwnershipCheck } from './autoMergeUpToDate.js';
 import {
-    acceptsPolledCandidate, confirmPolledCandidate, evaluateAutoMergeEligibility, evaluateAutoMergeEligibilityWithReason, policyRefusalOutcome,
+    acceptsPolledCandidate, acceptsPolledPolicySnapshot, confirmPolledCandidate, evaluateAutoMergeEligibility, evaluateAutoMergeEligibilityWithReason, policyRefusalOutcome,
     type AutoMergeEvaluationOutcome, type PolledAutoMergeLabel,
 } from './autoMergeEvaluation.js';
 
@@ -135,7 +135,7 @@ async function performMergeAndPostActions(ctx: PRMergeContext, mergeMethod: Auto
         commitMessage = fields.commit_message;
     }
 
-    if (ctx.polledLabel && !await confirmPolledCandidate(ctx)) return false;
+    if (ctx.polledLabel && !await confirmPolledCandidate(ctx, 'merge')) return false;
     if (stillOwned && !await stillOwned()) {
         log.info({ owner, repoName, prNumber }, 'Auto-merge ownership was lost before the merge request, not merging');
         return false;
@@ -216,7 +216,7 @@ async function mergeEvaluatedHead(
         const isForeignBranchUpdate = async () => prInfo.originRepository !== undefined
             && (await readPrOriginRegistry())?.(prInfo.originRepository, prNumber) === 'foreign';
         await mergeWhenUpToDate({ owner, repo: repoName, prNumber, headSha, baseRef, log, isForeignBranchUpdate,
-            ...(ctx.polledLabel ? { retryViaPolling: true, mayUpdateBranch: () => confirmPolledCandidate(ctx) } : {}) }, decision.upToDate, merge);
+            ...(ctx.polledLabel ? { retryViaPolling: true, confirmPollAdmission: action => confirmPolledCandidate(ctx, action) } : {}) }, decision.upToDate, merge);
     } else await merge();
     if (merged) await recordCheckMergeDecision(ctx, { arm: true, reason: decision.reason, ...(decision.method ? { method: decision.method } : {}) }, 'merged', baseRef);
     return merged ? 'resolved' : 'inconclusive';
@@ -308,8 +308,7 @@ async function processPRAutoMerge(ctx: PRContext, headSha: string, options: Omit
         return 'inconclusive';
     }
 
-    // A native request may have appeared since polling's first PR read; leave it alone.
-    if (options.polledLabel && pullRequest.autoMergeArmed) return 'inconclusive';
+    if (options.polledLabel && !acceptsPolledPolicySnapshot(prInfo, pullRequest)) return 'inconclusive';
 
     // `require_up_to_date` keeps GitHub's own auto-merge off: it would merge a
     // behind head without the comparison below. Withdraw ProPR's own request if

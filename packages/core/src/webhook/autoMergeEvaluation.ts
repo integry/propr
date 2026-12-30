@@ -47,18 +47,24 @@ export function acceptsPolledCandidate(pr: PRAutoMergeInfo, number: number, poll
     return !poll || (poll.mayProceed() && pr.hasLabel && !pr.hasUltrafixLabel && !pr.autoMergeArmed && poll.origin?.(pr.originRepository, number) !== 'foreign');
 }
 
+/** A polling evaluation cannot take over a native request or use policy from a different base. */
+export function acceptsPolledPolicySnapshot(prInfo: PRAutoMergeInfo, snapshot: { baseRef: string; autoMergeArmed: boolean }): boolean {
+    return !snapshot.autoMergeArmed && !!snapshot.baseRef && snapshot.baseRef === prInfo.baseBranch;
+}
+
 /** The shared policy gate reads files from GitHub and may return an earlier PR snapshot.
  * Check poll-specific admission again immediately before sending a mutation. */
 export async function confirmPolledCandidate(ctx: {
     owner: string; repoName: string; prNumber: number; headSha: string; prInfo: PRAutoMergeInfo; polledLabel?: PolledAutoMergeLabel;
-}): Promise<boolean> {
+}, action: 'merge' | 'update-branch' | 'handle-conflict'): Promise<boolean> {
     const { owner, repoName, prNumber, headSha, prInfo, polledLabel } = ctx;
     if (!polledLabel) return true;
     if (!polledLabel.mayProceed()) return false;
     const current = await getPRAutoMergeInfo(owner, repoName, prNumber);
     return !current.unavailable && current.state === 'open' && !current.isDraft
         && current.headSha === headSha && current.baseBranch === prInfo.baseBranch
-        && current.mergeable === true && current.mergeableState === prInfo.mergeableState
+        // A 422 conflict is a reason to run the resolver's own mergeability check, never to merge or update.
+        && (action === 'handle-conflict' || (current.mergeable === true && current.mergeableState === prInfo.mergeableState))
         && !current.hasActiveUltrafixLoop && !current.ultrafixStateUnavailable
         && current.ultrafixCompletionStatus === prInfo.ultrafixCompletionStatus
         && acceptsPolledCandidate(current, prNumber, polledLabel);

@@ -133,6 +133,12 @@ await mock.module('../packages/core/src/config/planIssueManager.js', {
     }
 });
 
+// The branch-update fallback delegates conflict classification and reservation to this resolver.
+const mockPolledConflictResolver = mock.fn(async () => ({ outcome: 'skipped', reason: 'auto_resolve_disabled' }));
+await mock.module('../packages/core/src/webhook/mergeConflictAutoResolve.js', {
+    namedExports: { maybeQueueConflictResolution: mockPolledConflictResolver },
+});
+
 // Mock planIssueTracking
 const mockTriggerNextPendingIssue = mock.fn(async () => {});
 
@@ -3593,17 +3599,20 @@ describe('auto-merge decision journal on the direct merge path (issue #4105)', (
 
 describe('polling an ordinary auto-merge PR without a check webhook or native arm', () => {
     const originRepository = { id: 377, html_url: 'https://github.com/test-owner/test-repo' };
-    function arrange() {
+    function arrange(onBranchUpdate?: () => void) {
         resetMocks();
         const live = { state: 'open', draft: false, number: 42, labels: [{ name: 'auto-merge' }], auto_merge: null as object | null,
-            mergeable: true, mergeable_state: 'clean', base: { ref: 'main', repo: originRepository },
+            mergeable: true as boolean | null, mergeable_state: 'clean', base: { ref: 'main', repo: originRepository },
             head: { ref: 'feature', sha: 'current-head', repo: { owner: { login: 'test-owner' } } }, body: '' };
+        mockEvaluatePullRequestAutoMerge.mock.mockImplementation(async input => ({
+            decision: armedDecision, pullRequest: { headSha: await getCurrentPRHead(input.owner, input.repo, input.prNumber), baseRef: live.base.ref },
+        }));
         let ci = 'in_progress';
         let behindBy = 0;
         mockOctokit.request.mock.mockImplementation(async (route: string, args: Record<string, unknown>) => {
             if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}') return { data: { ...live } };
             if (route.includes('/compare/')) return { data: { behind_by: behindBy, base_commit: { sha: 'base-tip' } } };
-            if (route.includes('/update-branch')) return { data: {} };
+            if (route.includes('/update-branch')) { onBranchUpdate?.(); return { data: {} }; }
             if (route.includes('check-runs')) return { data: { check_runs: [{ name: 'CI', status: ci, conclusion: ci === 'completed' ? 'success' : null }] } };
             if (route === 'PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge') {
                 assert.equal(args.sha, live.head.sha);
@@ -3615,14 +3624,14 @@ describe('polling an ordinary auto-merge PR without a check webhook or native ar
         });
         return { live, green: () => { ci = 'completed'; }, behind: (count: number) => { behindBy = count; } };
     }
-    async function poll(foreign = false, inCooldown = () => false) {
+    async function poll(foreign: boolean | (() => boolean) = false, inCooldown = () => false) {
         await loadSweep(); // Install the daemon-to-core module wiring.
         const { pollLabelledPullRequests } = await import('../src/polling/polledAutoMerge.js');
         await pollLabelledPullRequests({ paginate: async <T>() => [{ number: 42, pull_request: {} }] as T[] }, {
             owner: 'test-owner', repo: 'test-repo', correlationId: 'poll', inCooldown,
             readPrOrigins: async () => (repo, number) => {
                 assert.deepEqual(repo, originRepository); assert.equal(number, 42);
-                return foreign ? 'foreign' : 'unknown';
+                return (typeof foreign === 'function' ? foreign() : foreign) ? 'foreign' : 'unknown';
             },
         });
     }
@@ -3637,6 +3646,62 @@ describe('polling an ordinary auto-merge PR without a check webhook or native ar
         const merged = mockRecordAutoMergeDecisionEvent.mock.calls.filter(c => c.arguments[0].action === 'merged');
         assert.equal(merged.length, 1);
         assert.equal(mockFindPlanIssueByRepoAndPR.mock.callCount(), 1, 'post-merge work is only done for the accepted exact-head merge');
+    });
+    for (const mode of ['queued', 'disabled', 'recomputing', 'removed label', 'native arm', 'retarget', 'head moved', 'Ultrafix', 'foreign', 'cooldown'] as const) {
+        test(`polling handles a rejected branch update against the live candidate: ${mode}`, async () => {
+            let cooldown = false, foreign = false, updates = 0;
+            const { live, green, behind } = arrange(() => {
+                updates++;
+                live.mergeable = mode === 'recomputing' ? null : false;
+                live.mergeable_state = mode === 'recomputing' ? 'unknown' : 'dirty';
+                if (mode === 'removed label') live.labels = [];
+                if (mode === 'native arm') live.auto_merge = {};
+                if (mode === 'retarget') live.base.ref = 'release';
+                if (mode === 'head moved') live.head.sha = 'new-head';
+                if (mode === 'Ultrafix') live.labels.push({ name: 'ultrafix' });
+                if (mode === 'cooldown') cooldown = true;
+                if (mode === 'foreign') foreign = true;
+                throw Object.assign(new Error('Merge conflict'), { status: 422 });
+            });
+            green(); behind(1); useUpToDatePolicy();
+            mockPolledConflictResolver.mock.resetCalls();
+            mockPolledConflictResolver.mock.mockImplementation(async () => mode === 'disabled'
+                ? { outcome: 'skipped', reason: 'auto_resolve_disabled' } : { outcome: 'queued', reason: 'queued' });
+            await poll(() => foreign, () => cooldown);
+            // GitHub may report clean again before the same update is rejected a second time.
+            if (mode === 'disabled') { live.mergeable = true; live.mergeable_state = 'clean'; await poll(); }
+            const eligible = ['queued', 'disabled', 'recomputing'].includes(mode);
+            assert.equal(updates, mode === 'disabled' ? 2 : 1);
+            assert.equal(mockPolledConflictResolver.mock.callCount(), eligible ? updates : 0);
+            assert.deepEqual(mockRecordAutoMergeDecisionEvent.mock.calls.map(c => c.arguments[0].decision.reason),
+                eligible ? ['waiting_branch_update_conflict'] : []);
+            assert.equal(mockOctokit.request.mock.calls.filter(c => String(c.arguments[0]).startsWith('POST') && String(c.arguments[0]).endsWith('/comments')).length,
+                Number(mode === 'disabled'));
+            assert.equal(mergeCalls().length, 0);
+        });
+    }
+    test('polling does not use policy from another base branch for the same head', async () => {
+        const { live, green } = arrange(); green();
+        const policyRefs: unknown[] = [];
+        mockEvaluatePullRequestAutoMerge.mock.mockImplementation(async input => {
+            live.base.ref = 'release';
+            const request = async (route: string, args: Record<string, unknown>) => {
+                if (route.includes('/contents/')) {
+                    policyRefs.push(args.ref);
+                    return { data: { type: 'file', encoding: 'base64', content: Buffer.from('auto_merge: { enabled: true }').toString('base64') } };
+                }
+                if (route.endsWith('/files')) return { data: [{ filename: 'src/app.ts' }] };
+                assert.equal(route, 'GET /repos/{owner}/{repo}/pulls/{pull_number}');
+                return { data: { ...live, changed_files: 1, node_id: 'node' } };
+            };
+            const evaluated = await realPolicyGate.evaluatePullRequestAutoMerge({ ...input, opportunity: 'check_merge' }, { octokit: { request } as never });
+            assert.equal(evaluated.decision.arm, true);
+            live.base.ref = 'main'; // The final read again matches discovery, not the evaluated policy.
+            return evaluated as never;
+        });
+        await poll();
+        assert.deepEqual(policyRefs, ['release']);
+        assert.equal(mergeCalls().length, 0);
     });
     test('a native arm that arrives during policy evaluation is left untouched', async () => {
         const { green } = arrange(); green();

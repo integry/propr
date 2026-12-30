@@ -59,8 +59,8 @@ export interface UpToDateTarget {
     isForeignBranchUpdate?: () => Promise<boolean>;
     /** Polling owns its retry lifecycle; do not enroll this attempt in the independent sweep. */
     retryViaPolling?: boolean;
-    /** Polling-specific admission recheck immediately before a branch update. */
-    mayUpdateBranch?: () => Promise<boolean>;
+    /** Recheck polling admission for the particular follow-up about to run. */
+    confirmPollAdmission?: (action: 'update-branch' | 'handle-conflict') => Promise<boolean>;
     log?: Log;
 }
 
@@ -302,7 +302,7 @@ async function handleUpdateFailure(
         return 'waiting';
     }
     if (err.status === 422 && /conflict/i.test(message)) {
-        if (target.mayUpdateBranch && !await target.mayUpdateBranch()) return 'waiting';
+        if (target.confirmPollAdmission && !await target.confirmPollAdmission('handle-conflict')) return 'waiting';
         let resolution: { queued: boolean; reason?: string } = { queued: false };
         try {
             resolution = await (deps.queueConflictResolution ?? defaultQueueConflictResolution)(target);
@@ -389,7 +389,7 @@ export async function ensureUpToDateBeforeMerge(
         return 'waiting';
     }
 
-    if (target.mayUpdateBranch && !await target.mayUpdateBranch()) {
+    if (target.confirmPollAdmission && !await target.confirmPollAdmission('update-branch')) {
         await leaveTurn(redis, target);
         return 'waiting';
     }
