@@ -145,7 +145,7 @@ export async function finishUltrafixLoop(input: {
         if (!stateCleared) return false;
         await clearDeferredContinuationIfCurrent(redisClient, identity, workEpoch);
         await removeUltrafixLabel(owner, repo, pullRequestNumber, correlatedLogger);
-        if (params.reviewTaskId && params.reviewedHead && !blocked) {
+        if (outcome === 'goal_reached' && params.reviewTaskId && params.reviewedHead && !blocked) {
             try {
                 const { getAuthenticatedOctokit, readCiMergeReadiness, resolveRepositoryAutoAssignment } = await import('@propr/core');
                 const policy = await resolveRepositoryAutoAssignment(owner, repo);

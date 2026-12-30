@@ -108,7 +108,7 @@ export interface AutoAssignPullRequestOptions {
 }
 
 interface PullRequestState {
-    open: boolean;
+    ready: boolean;
     headSha: string;
     body: string | null;
     author: string | null;
@@ -156,14 +156,14 @@ function sourceIssue(options: AutoAssignPullRequestOptions, pullRequest: PullReq
 }
 
 async function readPullRequest(options: AutoAssignPullRequestOptions): Promise<PullRequestState> {
-    const response = await options.octokit.request<{ data: { state?: string; head?: { sha?: unknown }; body?: unknown; user?: unknown; assignees?: unknown[] } }>('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
+    const response = await options.octokit.request<{ data: { state?: string; draft?: boolean; head?: { sha?: unknown }; body?: unknown; user?: unknown; assignees?: unknown[] } }>('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
         owner: options.owner, repo: options.repo, pull_number: options.prNumber,
     });
     const headSha = typeof response.data?.head?.sha === 'string' ? response.data.head.sha : '';
     if (!headSha) throw new Error(`Pull request #${options.prNumber} has no head SHA`);
     return {
         headSha,
-        open: response.data.state === 'open',
+        ready: response.data.state === 'open' && response.data.draft === false,
         body: typeof response.data?.body === 'string' ? response.data.body : null,
         author: loginOf(response.data?.user),
         assignees: (response.data?.assignees ?? []).map(loginOf).filter((login): login is string => !!login),
@@ -319,8 +319,8 @@ export async function autoAssignImplementationPullRequest(options: AutoAssignPul
         }
 
         const pullRequest = await readPullRequest(options);
-        if (opportunity === 'ultrafix_passed' && (!pullRequest.open || options.headSha !== pullRequest.headSha)) {
-            return { status: 'skipped', reason: 'reviewed head changed', opportunity };
+        if (opportunity === 'ultrafix_passed' && (!pullRequest.ready || options.headSha !== pullRequest.headSha)) {
+            return { status: 'skipped', reason: 'PR not ready or reviewed head changed', opportunity };
         }
         const target = await resolveTarget(options, policy, pullRequest);
         if ('skipped' in target) {
@@ -355,9 +355,9 @@ export async function autoAssignImplementationPullRequest(options: AutoAssignPul
 
         if (opportunity === 'ultrafix_passed') {
             const current = await readPullRequest(options);
-            if (!current.open || current.headSha !== headSha) {
+            if (!current.ready || current.headSha !== headSha) {
                 if (leaseKey) await release(options, leaseKey);
-                return { status: 'skipped', reason: 'pull request closed or reviewed head changed', opportunity };
+                return { status: 'skipped', reason: 'PR not ready or reviewed head changed', opportunity };
             }
         }
         const outcome: AutoAssignmentOutcome = { opportunity, ...await assignAndRequestReview({ ...options, opportunity }, policy, target.assignee, pullRequest) };

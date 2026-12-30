@@ -22,7 +22,7 @@ export async function updateUltrafixHandoffLabel(redis: Store, getClient: () => 
     const params = { owner, repo, issue_number: prNumber };
     const read = async () => (await client.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
         owner, repo, pull_number: prNumber,
-    }) as { data: { state: string; head: { sha: string }; labels?: { name: string }[] } }).data;
+    }) as { data: { state: string; draft?: boolean; head: { sha: string }; labels?: { name: string }[] } }).data;
     let pr = await read();
     const owned = stored ? JSON.parse(stored) as HandoffLabel : null;
     if (owned && owned.head !== pr.head.sha) {
@@ -34,7 +34,7 @@ export async function updateUltrafixHandoffLabel(redis: Store, getClient: () => 
         await redis.del(owned.completedKey);
         await redis.del(key);
     }
-    if (!passed || pr.head.sha !== passed.head || pr.state !== 'open') return false;
+    if (!passed || pr.head.sha !== passed.head || pr.state !== 'open' || pr.draft !== false) return false;
     try {
         await client.request('GET /repos/{owner}/{repo}/labels/{name}', { owner, repo, name: passed.label });
     } catch (error) {
@@ -42,11 +42,12 @@ export async function updateUltrafixHandoffLabel(redis: Store, getClient: () => 
         throw error;
     }
     pr = await read();
-    if (pr.state !== 'open' || pr.head.sha !== passed.head) return false;
+    if (pr.state !== 'open' || pr.draft !== false || pr.head.sha !== passed.head) return false;
     if (pr.labels?.some(label => label.name.toLowerCase() === passed.label.toLowerCase())) return true;
     await client.request('POST /repos/{owner}/{repo}/issues/{issue_number}/labels', { ...params, labels: [passed.label] });
     await redis.set(key, JSON.stringify(passed));
-    if ((await read()).head.sha !== passed.head) {
+    const confirmed = await read();
+    if (confirmed.head.sha !== passed.head || confirmed.state !== 'open' || confirmed.draft !== false) {
         await client.request('DELETE /repos/{owner}/{repo}/issues/{issue_number}/labels/{name}', { ...params, name: passed.label });
         await redis.del(key);
         return false;

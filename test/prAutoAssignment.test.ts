@@ -61,6 +61,7 @@ const github = {
     issueAuthor: 'alice' as string | null,
     labels: [] as string[],
     prAuthor: BOT,
+    draft: false,
     headSha: 'abc123',
     assignees: [] as string[],
     requestedReviewers: [] as string[],
@@ -76,7 +77,7 @@ async function request(route: string, parameters: Record<string, unknown>): Prom
         case 'GET /repos/{owner}/{repo}/issues/{issue_number}':
             return { data: { user: github.issueAuthor ? { login: github.issueAuthor } : null } };
         case 'GET /repos/{owner}/{repo}/pulls/{pull_number}':
-            return { data: { labels: github.labels.map(name => ({ name })), state: 'open', head: { sha: github.headSha }, user: { login: github.prAuthor }, assignees: github.assignees.map(login => ({ login })) } };
+            return { data: { labels: github.labels.map(name => ({ name })), state: 'open', draft: github.draft, head: { sha: github.headSha }, user: { login: github.prAuthor }, assignees: github.assignees.map(login => ({ login })) } };
         case 'POST /repos/{owner}/{repo}/issues/{issue_number}/assignees': {
             if (github.failAssign) throw Object.assign(new Error('GitHub is down'), { status: 502 });
             for (const login of parameters.assignees as string[]) {
@@ -453,6 +454,17 @@ describe('recordAutoAssignmentEvent', () => {
         });
         assert.equal(warnings.length, 1);
     });
+});
+
+test('a draft cannot receive the delayed assignment or handoff label', async () => {
+    Object.assign(policy, { afterUltrafix: true, label: 'ready' });
+    github.draft = true;
+    try {
+        assert.equal((await run({ opportunity: 'ultrafix_passed', headSha: github.headSha })).status, 'skipped');
+        assert.deepEqual(writes(), []);
+    } finally {
+        github.draft = false;
+    }
 });
 
 test('delayed timing skips ordinary publications and stale heads, then assigns once', async () => {
