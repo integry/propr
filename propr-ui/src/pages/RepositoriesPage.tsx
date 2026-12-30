@@ -34,10 +34,10 @@ const RepositoriesPage: React.FC = () => {
     filteredRepos, hiddenCount, handleStopIndexing, handleReindexRepo, handleAddRepo,
     handleRemoveRepo, handleToggleRepo, handleToggleStar, handleToggleHidden,
     handleToggleAutoCiFollowup, handleToggleCancelCiDuringFollowup, handleUpdateCancelCiWorkflows, handleUpdateNonBlockingChecks,
-    handleToggleNotifications, handleUpdateBranchOverride, handleToggleAutoAssign, handleUpdateAutoAssignTarget, handleToggleAutoAssignTiming, handleToggleAutoAssignReview, handleTogglePrTitleStatus, handleUpdateVisualPreview,
+    handleToggleNotifications, handleUpdateBranchOverride, handleToggleAutoAssign, handleUpdateAutoAssignLabel, handleUpdateAutoAssignTarget, handleToggleAutoAssignTiming, handleToggleAutoAssignReview, handleTogglePrTitleStatus, handleUpdateVisualPreview,
     handleToggleShowHidden, handleRetry
   } = useRepositoryManagement();
-  const autoAssignHandlers = { onToggle: handleToggleAutoAssign, onUpdateTarget: handleUpdateAutoAssignTarget, onToggleTiming: handleToggleAutoAssignTiming, onToggleReview: handleToggleAutoAssignReview };
+  const autoAssignHandlers = { onToggle: handleToggleAutoAssign, onUpdateLabel: handleUpdateAutoAssignLabel, onUpdateTarget: handleUpdateAutoAssignTarget, onToggleTiming: handleToggleAutoAssignTiming, onToggleReview: handleToggleAutoAssignReview };
 
   const [newRepo, setNewRepo] = useState<string>('');
   const [newAlias, setNewAlias] = useState<string>('');

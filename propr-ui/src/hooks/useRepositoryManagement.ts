@@ -89,6 +89,7 @@ export interface UseRepositoryManagementResult {
   handleToggleNotifications: (repoId: string) => void;
   handleUpdateBranchOverride: (repoId: string, value: boolean | null, field?: RepositoryBranchOverride) => void;
   handleToggleAutoAssign: (repoId: string) => void;
+  handleUpdateAutoAssignLabel: (id: string, label: string) => void;
   handleUpdateAutoAssignTarget: (repoId: string, login: string | null) => void;
   handleToggleAutoAssignTiming: (repoId: string) => void;
   handleToggleAutoAssignReview: (repoId: string) => void;
@@ -196,7 +197,7 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
             const baseBranch = repoObj.baseBranch as string | undefined;
             const userPref = name ? (prefs[name] || {}) : {};
             if (name) {
-              return { id, name, enabled, autoUpdateCleanBranches: typeof repoObj.autoUpdateCleanBranches === 'boolean' ? repoObj.autoUpdateCleanBranches : null, autoFollowupOnFailedCi, cancelCiDuringFollowup, cancelCiDuringFollowupWorkflows, nonBlockingChecks, notificationsEnabled, autoResolveMergeConflicts, autoAssignPullRequests, autoAssignDefaultAssignee, autoAssignAfterUltrafix: repoObj.autoAssignAfterUltrafix === true, autoAssignRequestReview, prTitleStatus, visualPreview, alias, baseBranch, starred: userPref.starred, hidden: userPref.hidden };
+              return { id, name, enabled, autoUpdateCleanBranches: typeof repoObj.autoUpdateCleanBranches === 'boolean' ? repoObj.autoUpdateCleanBranches : null, autoFollowupOnFailedCi, cancelCiDuringFollowup, cancelCiDuringFollowupWorkflows, nonBlockingChecks, notificationsEnabled, autoResolveMergeConflicts, autoAssignPullRequests, autoAssignDefaultAssignee, autoAssignLabel: typeof repoObj.autoAssignLabel === 'string' ? repoObj.autoAssignLabel : '', autoAssignAfterUltrafix: repoObj.autoAssignAfterUltrafix === true, autoAssignRequestReview, prTitleStatus, visualPreview, alias, baseBranch, starred: userPref.starred, hidden: userPref.hidden };
             }
           }
           return null;
@@ -488,6 +489,7 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
       // Not in the Add Repository modal: new repositories default off; new branches inherit.
       autoAssignPullRequests: autoAssign.enabled,
       autoAssignDefaultAssignee: autoAssign.defaultAssignee,
+      autoAssignLabel: repos.find(entry => getRepositoryConfigKey(entry.name) === repositoryKey && entry.autoAssignLabel)?.autoAssignLabel,
       autoAssignAfterUltrafix: repos.some(entry => getRepositoryConfigKey(entry.name) === repositoryKey && entry.autoAssignAfterUltrafix),
       autoAssignRequestReview: autoAssign.requestReview,
       prTitleStatus: resolveRepositoryPrTitleStatus(currentRepos, repositoryKey),
@@ -537,6 +539,16 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
     performAutoSave(newRepos);
   };
 
+  const handleUpdateAutoAssignLabel = (id: string, label: string) => {
+    if (!canManageRepositories) return;
+    const target = repos.find(repo => repo.id === id);
+    if (!target) return;
+    const repository = getRepositoryConfigKey(target.name);
+    const autoAssignLabel = label.trim();
+    const updated = repos.map(repo => getRepositoryConfigKey(repo.name) === repository ? { ...repo, autoAssignLabel } : repo);
+    setRepos(updated);
+    performAutoSave(updated);
+  };
   const handleToggleCancelCiDuringFollowup = (repoId: string) => {
     const currentRepos = reposRef.current;
     if (!canManageRepositories) return;
@@ -665,7 +677,7 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
   return {
     repos, loading, error, availableRepos, indexingStatuses, saveStatus, showHiddenRepos,
     filteredRepos, hiddenCount, loadRepos, handleStopIndexing, handleReindexRepo, handleAddRepo,
-    handleRemoveRepo, handleToggleRepo, handleToggleAutoCiFollowup, handleToggleCancelCiDuringFollowup, handleUpdateCancelCiWorkflows, handleUpdateNonBlockingChecks, handleToggleNotifications, handleUpdateBranchOverride, handleToggleAutoAssign, handleUpdateAutoAssignTarget, handleToggleAutoAssignTiming, handleToggleAutoAssignReview, handleTogglePrTitleStatus, handleUpdateVisualPreview, handleToggleStar, handleToggleHidden, handleToggleShowHidden,
+    handleRemoveRepo, handleToggleRepo, handleToggleAutoCiFollowup, handleToggleCancelCiDuringFollowup, handleUpdateCancelCiWorkflows, handleUpdateNonBlockingChecks, handleToggleNotifications, handleUpdateBranchOverride, handleToggleAutoAssign, handleUpdateAutoAssignLabel, handleUpdateAutoAssignTarget, handleToggleAutoAssignTiming, handleToggleAutoAssignReview, handleTogglePrTitleStatus, handleUpdateVisualPreview, handleToggleStar, handleToggleHidden, handleToggleShowHidden,
     handleRetry, setError
   };
 }

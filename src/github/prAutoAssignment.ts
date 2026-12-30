@@ -21,6 +21,7 @@
 import type { Logger } from 'pino';
 import { parseLinkedIssueNumbers } from './linkedIssueReferences.js';
 import {
+    updateUltrafixHandoffLabel,
     refreshTaskAssignees,
     resolveRepositoryAutoAssignment,
     setTaskAssignees,
@@ -64,6 +65,7 @@ type GitHubClient = {
 /** The slice of ioredis the idempotency lease and completion marker use. */
 export interface AutoAssignmentClaimStore {
     get(key: string): Promise<string | null>;
+    set(key: string, value: string): Promise<unknown>;
     set(key: string, value: string, mode: 'EX', seconds: number, condition?: 'NX'): Promise<unknown>;
     del(key: string): Promise<unknown>;
 }
@@ -329,8 +331,17 @@ export async function autoAssignImplementationPullRequest(options: AutoAssignPul
         const headSha = options.headSha || pullRequest.headSha;
         const head = headSha.slice(0, 12);
         const completedKey = autoAssignmentClaimKey(owner, repo, prNumber, headSha);
+        const applyHandoffLabel = async () => {
+            if (opportunity !== 'ultrafix_passed' || !policy.label) return;
+            const labelKey = completedKey + ':label';
+            if (await options.redis.get(labelKey)) return;
+            const handled = await updateUltrafixHandoffLabel(options.redis, async () => options.octokit, `${owner}/${repo}`, prNumber,
+                { head: headSha, label: policy.label, completedKey: labelKey });
+            if (handled) await markCompleted(options, labelKey);
+        };
         const claimed = await claim(options, completedKey, autoAssignmentLeaseKey(owner, repo, prNumber, headSha));
         if (claimed.state === 'completed') {
+            await applyHandoffLabel();
             const reason = `already handled for head ${head}`;
             logger.info({ ...context, assignee: target.assignee, reason }, 'Pull request auto-assignment skipped: already assigned');
             return { status: 'already_assigned', reason, assignee: target.assignee, opportunity };
@@ -352,7 +363,10 @@ export async function autoAssignImplementationPullRequest(options: AutoAssignPul
         const outcome: AutoAssignmentOutcome = { opportunity, ...await assignAndRequestReview({ ...options, opportunity }, policy, target.assignee, pullRequest) };
         // Only a finished attempt suppresses retries; after a rejection or a
         // failed review request a retry of the same head tries again.
-        if (isComplete(outcome)) await markCompleted(options, completedKey);
+        if (isComplete(outcome)) {
+            await applyHandoffLabel();
+            await markCompleted(options, completedKey);
+        }
         if (leaseKey) await release(options, leaseKey);
         return outcome;
     } catch (error) {

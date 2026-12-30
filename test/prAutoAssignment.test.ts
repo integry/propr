@@ -37,6 +37,7 @@ const refreshTaskAssignees = mock.fn(async (_taskId: string, subject: Subject, o
 
 await mock.module('@propr/core', {
     namedExports: {
+        updateUltrafixHandoffLabel: (await import('../packages/core/src/services/ultrafixHandoffLabel.ts')).updateUltrafixHandoffLabel,
         refreshTaskAssignees,
         resolveRepositoryAutoAssignment,
         setTaskAssignees,
@@ -58,6 +59,7 @@ const BOT = 'propr-dev[bot]';
 
 const github = {
     issueAuthor: 'alice' as string | null,
+    labels: [] as string[],
     prAuthor: BOT,
     headSha: 'abc123',
     assignees: [] as string[],
@@ -74,7 +76,7 @@ async function request(route: string, parameters: Record<string, unknown>): Prom
         case 'GET /repos/{owner}/{repo}/issues/{issue_number}':
             return { data: { user: github.issueAuthor ? { login: github.issueAuthor } : null } };
         case 'GET /repos/{owner}/{repo}/pulls/{pull_number}':
-            return { data: { state: 'open', head: { sha: github.headSha }, user: { login: github.prAuthor }, assignees: github.assignees.map(login => ({ login })) } };
+            return { data: { labels: github.labels.map(name => ({ name })), state: 'open', head: { sha: github.headSha }, user: { login: github.prAuthor }, assignees: github.assignees.map(login => ({ login })) } };
         case 'POST /repos/{owner}/{repo}/issues/{issue_number}/assignees': {
             if (github.failAssign) throw Object.assign(new Error('GitHub is down'), { status: 502 });
             for (const login of parameters.assignees as string[]) {
@@ -87,6 +89,15 @@ async function request(route: string, parameters: Record<string, unknown>): Prom
         case 'POST /repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers':
             if (github.failReview) throw Object.assign(new Error('Review request refused'), { status: 422 });
             github.requestedReviewers.push(...(parameters.reviewers as string[]));
+            return { data: {} };
+        case 'GET /repos/{owner}/{repo}/labels/{name}':
+            if (parameters.name === 'missing') throw Object.assign(new Error('missing'), { status: 404 });
+            return { data: {} };
+        case 'POST /repos/{owner}/{repo}/issues/{issue_number}/labels':
+            github.labels.push(...parameters.labels as string[]);
+            return { data: {} };
+        case 'DELETE /repos/{owner}/{repo}/issues/{issue_number}/labels/{name}':
+            github.labels = github.labels.filter(name => name !== parameters.name);
             return { data: {} };
         default:
             throw new Error(`Unexpected GitHub route ${route}`);
@@ -104,11 +115,11 @@ const redis = {
         if (this.failing || this.failingReads) throw new Error('Redis unavailable');
         return redisKeys.get(key) ?? null;
     },
-    async set(key: string, value: string, _mode: 'EX', seconds: number, condition?: 'NX') {
+    async set(key: string, value: string, _mode?: 'EX', seconds?: number, condition?: 'NX') {
         if (this.failing) throw new Error('Redis unavailable');
         if (condition === 'NX' && redisKeys.has(key)) return null;
         redisKeys.set(key, value);
-        redisTtls.set(key, seconds);
+        if (seconds !== undefined) redisTtls.set(key, seconds);
         return 'OK';
     },
     async del(key: string) {
@@ -138,7 +149,7 @@ function run(overrides: Record<string, unknown> = {}) {
 beforeEach(() => {
     policy = { enabled: true, defaultAssignee: null, requestReview: false };
     Object.assign(github, {
-        issueAuthor: 'alice', prAuthor: BOT, headSha: 'abc123', assignees: [], requestedReviewers: [],
+        labels: [], issueAuthor: 'alice', prAuthor: BOT, headSha: 'abc123', assignees: [], requestedReviewers: [],
         noAccess: new Set<string>(), failAssign: false, failReview: false, calls: [],
     });
     redis.failing = false;
@@ -472,4 +483,69 @@ test('a push while claiming the reviewed head skips assignment', async () => {
     assert.equal(outcome.status, 'skipped');
     assert.deepEqual(writes(), []);
     assert.equal(redisKeys.size, 0);
+});
+
+test('a pass labels an assigned PR once and a push clears only the automatic label', async () => {
+    Object.assign(policy, { afterUltrafix: true, label: 'ready' });
+    github.assignees = ['alice'];
+    github.labels = ['manual'];
+    const pass = () => run({ opportunity: 'ultrafix_passed', headSha: github.headSha });
+    await pass();
+    await pass();
+    assert.deepEqual(github.labels, ['manual', 'ready']);
+    github.headSha = 'second';
+    const { updateUltrafixHandoffLabel } = await import('../packages/core/src/services/ultrafixHandoffLabel.ts');
+    await updateUltrafixHandoffLabel(redis, async () => octokit, 'integry/propr', 34);
+    assert.deepEqual(github.labels, ['manual']);
+    await pass();
+    assert.deepEqual(github.labels, ['manual', 'ready']);
+    // A redelivered push observes the current head and preserves its new label.
+    await updateUltrafixHandoffLabel(redis, async () => octokit, 'integry/propr', 34);
+    assert.deepEqual(github.labels, ['manual', 'ready']);
+    // Returning to a previously handled SHA still needs a fresh pass.
+    github.headSha = 'abc123';
+    await updateUltrafixHandoffLabel(redis, async () => octokit, 'integry/propr', 34);
+    assert.deepEqual(github.labels, ['manual']);
+    await pass();
+    assert.deepEqual(github.labels, ['manual', 'ready']);
+    assert.equal(setTaskAssignees.mock.callCount(), 0);
+});
+
+for (const label of ['', 'missing']) {
+    test(`assignment succeeds without applying label "${label}"`, async () => {
+        Object.assign(policy, { afterUltrafix: true, label });
+        assert.equal((await run({ opportunity: 'ultrafix_passed', headSha: github.headSha })).status, 'assigned');
+        assert.deepEqual(github.labels, []);
+    });
+}
+
+test('a configured label already on the PR stays manual after a push', async () => {
+    Object.assign(policy, { afterUltrafix: true, label: 'Ready' });
+    github.labels = ['ready'];
+    await run({ opportunity: 'ultrafix_passed', headSha: github.headSha });
+    github.headSha = 'second';
+    const { updateUltrafixHandoffLabel } = await import('../packages/core/src/services/ultrafixHandoffLabel.ts');
+    await updateUltrafixHandoffLabel(redis, async () => octokit, 'integry/propr', 34);
+    assert.deepEqual(github.labels, ['ready']);
+    assert.ok(writes().every(route => !route.includes('/labels')));
+});
+
+test('a push during label lookup prevents a stale label write', async () => {
+    Object.assign(policy, { afterUltrafix: true, label: 'ready' });
+    await run({
+        opportunity: 'ultrafix_passed', headSha: github.headSha,
+        octokit: { request: async (route: string, params: Record<string, unknown>) => {
+            if (route.endsWith('/labels/{name}')) github.headSha = 'second';
+            return request(route, params);
+        } },
+    });
+    assert.deepEqual(github.labels, []);
+});
+
+test('a prior assignment completion on this SHA still allows the delayed label', async () => {
+    await run();
+    Object.assign(policy, { afterUltrafix: true, label: 'ready' });
+    await run({ opportunity: 'ultrafix_passed', headSha: github.headSha });
+    assert.deepEqual(github.labels, ['ready']);
+    assert.equal(setTaskAssignees.mock.callCount(), 1);
 });

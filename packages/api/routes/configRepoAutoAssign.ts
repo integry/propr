@@ -3,10 +3,10 @@ import type { RepoToMonitor } from '@propr/core';
 
 type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
-type AutoAssignField = 'autoAssignPullRequests' | 'autoAssignDefaultAssignee' | 'autoAssignAfterUltrafix' | 'autoAssignRequestReview';
+type AutoAssignField = 'autoAssignPullRequests' | 'autoAssignDefaultAssignee' | 'autoAssignLabel' | 'autoAssignAfterUltrafix' | 'autoAssignRequestReview';
 type AutoAssignValue = boolean | string | null;
 
-const AUTO_ASSIGN_FIELDS: readonly AutoAssignField[] = ['autoAssignPullRequests', 'autoAssignDefaultAssignee', 'autoAssignAfterUltrafix', 'autoAssignRequestReview'];
+const AUTO_ASSIGN_FIELDS: readonly AutoAssignField[] = ['autoAssignPullRequests', 'autoAssignDefaultAssignee', 'autoAssignLabel', 'autoAssignAfterUltrafix', 'autoAssignRequestReview'];
 
 function repositoryKeyOf(name: string): string {
   return name.trim().toLowerCase();
@@ -46,6 +46,7 @@ type AutoAssignSettings = Required<Pick<RepoToMonitor, AutoAssignField>>;
  * off and the issue author, and preservation then keeps the stored values.
  */
 export function normalizeRepoAutoAssign(candidate: Partial<RepoToMonitor>, repoName: string): ValidationResult<AutoAssignSettings> {
+  if (candidate.autoAssignLabel !== undefined && typeof candidate.autoAssignLabel !== 'string') return { ok: false, error: `Invalid autoAssignLabel for ${repoName}` };
   const defaultAssignee = normalizeAutoAssignDefaultAssignee(candidate.autoAssignDefaultAssignee, repoName);
   if (!defaultAssignee.ok) return defaultAssignee;
   return {
@@ -53,6 +54,7 @@ export function normalizeRepoAutoAssign(candidate: Partial<RepoToMonitor>, repoN
     value: {
       autoAssignPullRequests: candidate.autoAssignPullRequests === true,
       autoAssignDefaultAssignee: defaultAssignee.value ?? null,
+      autoAssignLabel: candidate.autoAssignLabel?.trim() ?? '',
       autoAssignAfterUltrafix: candidate.autoAssignAfterUltrafix === true,
       autoAssignRequestReview: candidate.autoAssignRequestReview === true
     }
@@ -60,6 +62,7 @@ export function normalizeRepoAutoAssign(candidate: Partial<RepoToMonitor>, repoN
 }
 
 function normalizeStoredAutoAssignValue(field: AutoAssignField, value: unknown): AutoAssignValue {
+  if (field === 'autoAssignLabel') return typeof value === 'string' ? value.trim() : '';
   return field === 'autoAssignDefaultAssignee' ? normalizeStoredAutoAssignDefaultAssignee(value) : value === true;
 }
 
@@ -69,6 +72,7 @@ export function withDefaultRepoAutoAssign(repo: RepoToMonitor): RepoToMonitor {
     ...repo,
     autoAssignPullRequests: repo.autoAssignPullRequests === true,
     autoAssignDefaultAssignee: normalizeStoredAutoAssignDefaultAssignee(repo.autoAssignDefaultAssignee),
+    autoAssignLabel: repo.autoAssignLabel?.trim() ?? '',
     autoAssignAfterUltrafix: repo.autoAssignAfterUltrafix === true,
     autoAssignRequestReview: repo.autoAssignRequestReview === true
   };
@@ -79,6 +83,7 @@ export function withDefaultRepoAutoAssign(repo: RepoToMonitor): RepoToMonitor {
  * when any entry opts in, and the default assignee is the first configured one.
  */
 function resolveStoredRepoAutoAssignValue(field: AutoAssignField, entries: readonly RepoToMonitor[]): AutoAssignValue {
+  if (field === 'autoAssignLabel') return entries.find(entry => entry.autoAssignLabel?.trim())?.autoAssignLabel?.trim() ?? '';
   if (field !== 'autoAssignDefaultAssignee') return entries.some(entry => entry[field] === true);
   for (const entry of entries) {
     const login = normalizeStoredAutoAssignDefaultAssignee(entry.autoAssignDefaultAssignee);

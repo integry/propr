@@ -1036,3 +1036,5 @@ export { getDotWakeSettings, saveDotWakeSettings, startDotWakeDispatcher, type D
 
 export { dotWorkerRepositoryPattern, monitoredDotWorkerRepositories } from './agents/dot/dotWorkerRepositories.js';
 export { assertCompatibleQueueLayout, checkApiQueueLayouts, checkRuntimeQueueLayout } from './queue/queueCompatibility.js';
+
+export { updateUltrafixHandoffLabel } from './services/ultrafixHandoffLabel.js';

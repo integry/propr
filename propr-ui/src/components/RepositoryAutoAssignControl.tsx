@@ -6,6 +6,7 @@ const toggleClassName = "relative shrink-0 w-7 h-4 bg-slate-200 rounded-full pee
 
 export interface RepositoryAutoAssignHandlers {
   onToggle: (repoId: string) => void;
+  onUpdateLabel: (id: string, label: string) => void;
   onUpdateTarget: (repoId: string, login: string | null) => void;
   onToggleTiming: (repoId: string) => void;
   onToggleReview: (repoId: string) => void;
@@ -14,7 +15,7 @@ export interface RepositoryAutoAssignHandlers {
 export const RepositoryAutoAssignControl: React.FC<RepositoryAutoAssignHandlers & {
   repo: MonitoredRepo;
   isReadOnly: boolean;
-}> = ({ repo, onToggle, onUpdateTarget, onToggleReview, onToggleTiming, isReadOnly }) => {
+}> = ({ repo, onUpdateLabel, onToggle, onUpdateTarget, onToggleReview, onToggleTiming, isReadOnly }) => {
   const stored = repo.autoAssignDefaultAssignee ?? null;
   // Compared by value so a poll that re-renders the bar keeps unsaved typing.
   const [login, setLogin] = useState(stored ?? '');
@@ -56,6 +57,23 @@ export const RepositoryAutoAssignControl: React.FC<RepositoryAutoAssignHandlers 
               <option value="passed">After UltraFix passes</option>
             </select>
           </label>
+          {repo.autoAssignAfterUltrafix && (
+            <label className="block w-full min-w-0">
+              <span className="mb-1 block">Label to apply after UltraFix passes</span>
+              <input
+                key={JSON.stringify([repo.id, repo.autoAssignLabel])}
+                defaultValue={repo.autoAssignLabel ?? ''}
+                disabled={isReadOnly}
+                placeholder="Existing label name (optional)"
+                className="w-full rounded border border-slate-200 px-2 py-1.5"
+                onBlur={event => {
+                  const label = event.target.value.trim();
+                  if (!isReadOnly && label !== (repo.autoAssignLabel ?? '')) onUpdateLabel(repo.id, label);
+                }}
+                onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); }}
+              />
+            </label>
+          )}
           <label className="block w-full min-w-0">
             <span className="mb-1 block">Assignee</span>
             <input

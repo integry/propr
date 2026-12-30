@@ -125,7 +125,7 @@ There is no instance default: each repository opts in for itself. The options ar
 
 ### When it runs
 
-With **After UltraFix passes**, assignment waits until UltraFix reaches its goal on the current head, every required reviewer passes with zero blockers, and required CI is green. This timing applies to eligible human and ProPR pull requests.
+With **After UltraFix passes**, assignment waits until UltraFix reaches its goal on the current head, every required reviewer passes with zero blockers, and required CI is green. This timing applies to eligible human and ProPR pull requests. Enter an existing repository label in **Label to apply after UltraFix passes** to apply it at the same handoff, including when the assignee is already present. Leave the field empty to skip labeling. Missing labels are skipped. A push clears the label added by the previous pass so the next passing revision can receive it.
 
 With **On open or update** (the default), assignment happens when work completes:
 
