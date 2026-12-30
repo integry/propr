@@ -2,6 +2,8 @@ import { GitHubRateLimitError } from '../auth/githubRateLimit.js';
 import { parentScopeFromIssueBody } from '../agents/agentRunNesting.js';
 import logger from '../utils/logger.js';
 import type { OrdinaryIssueQueueSnapshot, OrdinaryWaitingIssue } from './ordinaryIssueQueueLedger.js';
+import { distinctOrdinaryCandidates, MAX_ORDINARY_PRIORITY_COHORT, ORDINARY_OBSERVATION_BACKOFF_MS, ordinaryIssueQueueObservationCache,
+    type OrdinaryIssueQueueObservationCache, type OrdinaryObservationWave, type OrdinaryPeerObservation, type OrdinaryPeerVerdict } from './ordinaryIssueQueueObservations.js';
 
 const ISSUE = 'GET /repos/{owner}/{repo}/issues/{issue_number}';
 const BLOCKED_BY = 'GET /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by';
@@ -10,14 +12,16 @@ const MAX_PAGES = 10;
 const READ_TIMEOUT_MS = 8_000;
 const WINNER_RECHECK_RESERVE_MS = 2_000;
 const BLOCKER_READ_BATCH = 4;
+const PEER_READ_TIMEOUT_MS = 2_000;
+const PEER_READ_CONCURRENCY = 4;
 export const ORDINARY_QUEUE_RECHECK_MS = 30_000;
-export const ORDINARY_QUEUE_ORDER_RECHECK_MS = 500;
+export const ORDINARY_QUEUE_ORDER_RECHECK_MS = 1_000;
 
 type IssueParams = { owner: string; repo: string; issue_number: number; per_page?: number; page?: number; request?: { signal: AbortSignal } };
 export type OrdinaryIssueRead = (route: typeof ISSUE | typeof BLOCKED_BY, params: IssueParams) => Promise<{ data: unknown; headers?: Record<string, unknown> }>;
 type IssueState = 'open' | 'closed';
 type ReadIssue = { id: number; number: number; state: IssueState; labels: string[]; body?: unknown };
-type Verdict = { state: 'ready'; rank: number } | { state: 'withdrawal' | 'exempt' } | { state: 'held'; retryAt: number };
+class CohortReadBudgetExhausted extends Error {}
 
 function exactIssue(value: unknown): ReadIssue {
     const issue = value as { id?: unknown; number?: unknown; state?: unknown; labels?: unknown; body?: unknown; pull_request?: unknown } | null;
@@ -81,13 +85,20 @@ async function blockersClosed(read: OrdinaryIssueRead, target: IssueParams): Pro
     throw new Error('Blocked-by list exceeds the supported page limit');
 }
 
-function timeoutRead(read: OrdinaryIssueRead, signal: AbortSignal): OrdinaryIssueRead {
+function timeoutRead(read: OrdinaryIssueRead, signal: AbortSignal, cohortBudget?: AbortSignal): OrdinaryIssueRead {
     return async (route, params) => {
-        if (signal.aborted) throw signal.reason;
+        const abortReason = () => cohortBudget?.aborted ? new CohortReadBudgetExhausted() : signal.reason;
+        if (signal.aborted) throw abortReason();
         let stop: () => void = () => {};
         try {
-            return await Promise.race([read(route, { ...params, request: { signal } }), new Promise<never>((_, reject) => {
-                stop = () => reject(signal.reason);
+            return await Promise.race([read(route, { ...params, request: { signal } }).catch(error => {
+                // The client may reject its aborted request before our race
+                // handler runs; still distinguish the cohort budget from a
+                // genuine target-specific failure.
+                if (signal.aborted) throw abortReason();
+                throw error;
+            }), new Promise<never>((_, reject) => {
+                stop = () => reject(abortReason());
                 signal.addEventListener('abort', stop, { once: true });
                 // The client may synchronously take time to create its request.
                 if (signal.aborted) stop();
@@ -96,7 +107,7 @@ function timeoutRead(read: OrdinaryIssueRead, signal: AbortSignal): OrdinaryIssu
     };
 }
 
-async function evaluate(candidate: OrdinaryWaitingIssue, snapshot: OrdinaryIssueQueueSnapshot, read: OrdinaryIssueRead, now: () => number): Promise<Verdict> {
+async function evaluate(candidate: OrdinaryWaitingIssue, snapshot: OrdinaryIssueQueueSnapshot, read: OrdinaryIssueRead, now: () => number): Promise<OrdinaryPeerObservation> {
     const { data } = candidate;
     try {
         const issue = exactIssue((await read(ISSUE, { owner: data.repoOwner, repo: data.repoName, issue_number: data.number })).data);
@@ -113,43 +124,103 @@ async function evaluate(candidate: OrdinaryWaitingIssue, snapshot: OrdinaryIssue
         const rank = snapshot.settings.priorityLabels.findIndex(label => labels.has(label.toLowerCase()));
         return { state: 'ready', rank: rank < 0 ? snapshot.settings.priorityLabels.length : rank };
     } catch (error) {
+        if (error instanceof CohortReadBudgetExhausted) return { state: 'unevaluated' };
         const retryAt = error instanceof GitHubRateLimitError ? Math.max(now() + ORDINARY_QUEUE_RECHECK_MS, error.retryAt) : now() + ORDINARY_QUEUE_RECHECK_MS;
         logger.debug({ repository: snapshot.repository, issue: data.number, retryAt }, 'Ordinary issue readiness could not be verified; retaining its dispatch');
         return { state: 'held', retryAt };
     }
 }
 
-export type OrdinaryQueueDecision = { outcome: 'claim'; withdrawalOnly?: true; deadlineAt?: number } | { outcome: 'defer'; until: number; persist: boolean };
+export type OrdinaryQueueDecision = { outcome: 'claim'; withdrawalOnly?: true; deadlineAt?: number; observationCurrent?: () => boolean; observationConsumed?: () => void } | { outcome: 'defer'; until: number; persist: boolean };
 
 function deferOrdering(now: () => number): OrdinaryQueueDecision {
     return { outcome: 'defer', until: now() + ORDINARY_QUEUE_ORDER_RECHECK_MS, persist: false };
 }
 
-async function readPeerVerdicts(others: OrdinaryWaitingIssue[], verdicts: Map<string, Verdict>, snapshot: OrdinaryIssueQueueSnapshot,
-    context: { read: OrdinaryIssueRead; now: () => number }): Promise<void> {
+type PeerScanContext = { cache: OrdinaryIssueQueueObservationCache; wave: OrdinaryObservationWave; read: OrdinaryIssueRead; now: () => number; budget: AbortSignal };
+
+async function scanMissingPeers(candidates: OrdinaryWaitingIssue[], snapshot: OrdinaryIssueQueueSnapshot, context: PeerScanContext): Promise<void> {
+    const { cache, wave, read, budget, now } = context;
+    const generation = wave.generation;
+    const missing = candidates.filter(item => !wave.entries.has(item.dispatchId));
     let next = 0;
-    await Promise.all(Array.from({ length: Math.min(2, others.length) }, async () => {
-        while (next < others.length) {
-            const candidate = others[next++];
-            verdicts.set(candidate.dispatchId, await evaluate(candidate, snapshot, context.read, context.now));
+    await Promise.all(Array.from({ length: Math.min(PEER_READ_CONCURRENCY, missing.length) }, async () => {
+        while (next < missing.length && !budget.aborted && cache.isCurrent(wave, generation)) {
+            const item = missing[next++];
+            if (wave.entries.has(item.dispatchId)) continue;
+            // A real attempted target timeout is unavailable evidence. The
+            // shorter shared cohort deadline can instead leave a target
+            // unevaluated; never store that as a held peer.
+            const target = AbortSignal.any([budget, AbortSignal.timeout(PEER_READ_TIMEOUT_MS)]);
+            const observed = await evaluate(item, snapshot, timeoutRead(read, target, budget), now);
+            if (observed.state !== 'unevaluated') cache.recordPeer(wave, generation, item.dispatchId, observed);
         }
     }));
 }
 
-async function confirmWinner(current: OrdinaryWaitingIssue, snapshot: OrdinaryIssueQueueSnapshot, originalRank: number,
-    context: { read: OrdinaryIssueRead; now: () => number; deadlineAt: number }): Promise<OrdinaryQueueDecision> {
-    // The target was observed before its peers, possibly seconds ago. Reuse
-    // the same absolute deadline for its final complete proof; never extend
-    // the worker's read budget after a slow cohort or claim with stale proof.
-    const fresh = await evaluate(current, snapshot, context.read, context.now);
-    if (fresh.state === 'held') return { outcome: 'defer', until: fresh.retryAt, persist: true };
-    return fresh.state === 'ready' && fresh.rank === originalRank ? liveClaim(context.deadlineAt, context.now) : deferOrdering(context.now);
+async function waitForSharedScan(scan: Promise<void>, budget: AbortSignal): Promise<void> {
+    if (budget.aborted) return;
+    let finish: () => void = () => {};
+    try {
+        await Promise.race([scan, new Promise<void>(resolve => {
+            finish = resolve;
+            budget.addEventListener('abort', finish, { once: true });
+            if (budget.aborted) finish();
+        })]);
+    } finally { budget.removeEventListener('abort', finish); }
 }
 
-function liveClaim(deadlineAt: number, now: () => number, withdrawalOnly?: true): OrdinaryQueueDecision {
+async function fillObservationWave(candidates: OrdinaryWaitingIssue[], snapshot: OrdinaryIssueQueueSnapshot, context: PeerScanContext): Promise<boolean> {
+    const { cache, wave, budget } = context;
+    if (cache.markComplete(wave, candidates)) return true;
+    if (!wave.scanning) {
+        // At most one bounded peer scan per exact cohort in this process.
+        const scan = scanMissingPeers(candidates, snapshot, context);
+        wave.scanning = scan;
+        void scan.finally(() => { if (wave.scanning === scan) wave.scanning = null; }).catch(() => undefined);
+    }
+    await waitForSharedScan(wave.scanning, budget);
+    return cache.markComplete(wave, candidates);
+}
+
+function winnerFor(snapshot: OrdinaryIssueQueueSnapshot, entries: Map<string, OrdinaryPeerVerdict>): string | undefined {
+    const eligible = snapshot.candidates.filter(item => entries.get(item.dispatchId)?.state === 'ready');
+    eligible.sort((left, right) => (entries.get(left.dispatchId) as { rank: number }).rank - (entries.get(right.dispatchId) as { rank: number }).rank
+        || left.fifo - right.fifo || left.jobOrder - right.jobOrder);
+    return eligible[0]?.jobId;
+}
+
+async function confirmWinner(current: OrdinaryWaitingIssue, snapshot: OrdinaryIssueQueueSnapshot, originalRank: number,
+    context: { read: OrdinaryIssueRead; now: () => number; deadlineAt: number; cache: OrdinaryIssueQueueObservationCache; wave: OrdinaryObservationWave }): Promise<OrdinaryQueueDecision> {
+    const { cache, wave, now, deadlineAt } = context;
+    const generation = wave.generation;
+    // The target may have been observed before its peers. Reuse this delivery's
+    // same absolute deadline for the final full live proof, never a cached launch.
+    const fresh = await evaluate(current, snapshot, context.read, now);
+    if (fresh.state === 'unevaluated') return deferOrdering(now);
+    if (cache.isCurrent(wave, generation)) cache.recordDirect(wave, current.dispatchId, fresh);
+    if (fresh.state === 'held') return { outcome: 'defer', until: fresh.retryAt, persist: true };
+    if (fresh.state !== 'ready' || fresh.rank !== originalRank || !cache.proofCurrent(wave, generation, now())) return deferOrdering(now);
+    return liveClaim(deadlineAt, now, undefined, observationProof(cache, wave, generation, now));
+}
+
+function observationProof(cache: OrdinaryIssueQueueObservationCache, wave: OrdinaryObservationWave, generation: number, now: () => number) {
+    return { observationCurrent: () => cache.proofCurrent(wave, generation, now()), observationConsumed: () => cache.consume(wave) };
+}
+
+function liveClaim(deadlineAt: number, now: () => number, withdrawalOnly?: true, proof?: ReturnType<typeof observationProof>): OrdinaryQueueDecision {
     // Timer delivery can be delayed by a busy event loop. Carry the absolute
     // monotonic deadline into SQLite as well as bounding the HTTP reads.
-    return performance.now() >= deadlineAt ? deferOrdering(now) : { outcome: 'claim', withdrawalOnly, deadlineAt };
+    return performance.now() >= deadlineAt ? deferOrdering(now) : { outcome: 'claim', withdrawalOnly, deadlineAt, ...proof };
+}
+
+function deferredObservation(snapshot: OrdinaryIssueQueueSnapshot, cache: OrdinaryIssueQueueObservationCache, candidates: OrdinaryWaitingIssue[], now: () => number) {
+    if (candidates.length > MAX_ORDINARY_PRIORITY_COHORT) {
+        if (cache.warnOverfull(snapshot.repository)) logger.warn({ repository: snapshot.repository, waiting: candidates.length, limit: MAX_ORDINARY_PRIORITY_COHORT },
+            'Ordinary priority cohort exceeds the safe observation limit; reduce waiting processing-label receipts or disable priority ordering. No lower-priority receipt will bypass it.');
+        return { outcome: 'defer' as const, until: now() + ORDINARY_OBSERVATION_BACKOFF_MS, persist: false };
+    }
+    return null;
 }
 
 /** Rank current waiting receipts by live labels, then SQLite receipt order.
@@ -157,7 +228,7 @@ function liveClaim(deadlineAt: number, now: () => number, withdrawalOnly?: true)
  * candidates remain held, and do not prevent an independently verified one
  * from taking a worker slot. No GitHub writes, agents or task effects here. */
 export async function decideOrdinaryIssueAdmission(snapshot: OrdinaryIssueQueueSnapshot, jobId: string,
-    options: { read?: OrdinaryIssueRead; now?: () => number } = {}): Promise<OrdinaryQueueDecision> {
+    options: { read?: OrdinaryIssueRead; now?: () => number; observationCache?: OrdinaryIssueQueueObservationCache } = {}): Promise<OrdinaryQueueDecision> {
     const now = options.now ?? Date.now;
     if (!snapshot.settings.respectBlockedBy && snapshot.settings.priorityLabels.length === 0) return { outcome: 'claim' };
     let read = options.read;
@@ -176,20 +247,27 @@ export async function decideOrdinaryIssueAdmission(snapshot: OrdinaryIssueQueueS
     // Read the arriving delivery first, so a large or unhealthy cohort cannot
     // prevent its own withdrawal or independently ready dependency decision.
     const currentVerdict = await evaluate(current, snapshot, boundedRead, now);
+    if (currentVerdict.state === 'unevaluated') return deferOrdering(now);
     if (currentVerdict.state === 'held') return { outcome: 'defer', until: currentVerdict.retryAt, persist: true };
     if (currentVerdict.state === 'withdrawal') return liveClaim(deadlineAt, now, true);
     if (currentVerdict.state !== 'ready' || !snapshot.settings.priorityLabels.length) return liveClaim(deadlineAt, now);
-    const others = [...new Map(snapshot.candidates.filter(item => item.dispatchId !== current.dispatchId).map(item => [item.dispatchId, item])).values()];
-    const verdicts = new Map<string, Verdict>([[current.dispatchId, currentVerdict]]);
-    // Bound the peer scan within the original deadline, reserving time for
-    // the winning target's final observation. Unreadable peers remain held.
+    const candidates = distinctOrdinaryCandidates(snapshot);
+    const cache = options.observationCache ?? ordinaryIssueQueueObservationCache;
+    const overfull = deferredObservation(snapshot, cache, candidates, now);
+    if (overfull) return overfull;
+    // A matrix sibling may have the same dispatch but still has its own FIFO
+    // job order. Keep the exact full cohort in the writer-lock comparison.
+    const { wave, waitingMs, expiredIncomplete } = cache.get(snapshot, now());
+    if (waitingMs > 0) {
+        if (expiredIncomplete) logger.warn({ repository: snapshot.repository, waiting: candidates.length },
+            'Ordinary priority observations did not complete within the bounded wave; waiting rather than bypassing unread peers. Reduce the backlog if this persists.');
+        return { outcome: 'defer', until: now() + Math.ceil(waitingMs), persist: false };
+    }
+    cache.recordDirect(wave, current.dispatchId, currentVerdict);
     const peerBudget = Math.max(1, Math.floor(deadlineAt - performance.now() - WINNER_RECHECK_RESERVE_MS));
-    const peerRead = timeoutRead(read, AbortSignal.any([deadline, AbortSignal.timeout(peerBudget)]));
-    await readPeerVerdicts(others, verdicts, snapshot, { read: peerRead, now });
-    const eligible = snapshot.candidates.filter(item => verdicts.get(item.dispatchId)?.state === 'ready');
-    eligible.sort((left, right) => (verdicts.get(left.dispatchId) as { rank: number }).rank - (verdicts.get(right.dispatchId) as { rank: number }).rank
-        || left.fifo - right.fifo || left.jobOrder - right.jobOrder);
-    if (eligible[0]?.jobId !== jobId) return deferOrdering(now);
-    if (!others.length) return liveClaim(deadlineAt, now);
-    return confirmWinner(current, snapshot, currentVerdict.rank, { read: boundedRead, now, deadlineAt });
+    const budget = AbortSignal.any([deadline, AbortSignal.timeout(peerBudget)]);
+    if (!await fillObservationWave(candidates, snapshot, { cache, wave, read, now, budget })) return deferOrdering(now);
+    if (winnerFor(snapshot, wave.entries) !== jobId) return deferOrdering(now);
+    if (candidates.length === 1) return liveClaim(deadlineAt, now, undefined, observationProof(cache, wave, wave.generation, now));
+    return confirmWinner(current, snapshot, currentVerdict.rank, { read: boundedRead, now, deadlineAt, cache, wave });
 }

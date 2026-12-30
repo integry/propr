@@ -76,7 +76,7 @@ export function deliverIssueDispatches(
 }
 
 type ConsumeJob = Pick<Job<IssueDispatchEnvelope>, 'name' | 'id' | 'data' | 'token' | 'moveToDelayed'>;
-type ConsumeOptions = { read?: OrdinaryIssueRead; now?: () => number };
+type ConsumeOptions = { read?: OrdinaryIssueRead; now?: () => number; observationCache?: import('./ordinaryIssueQueueObservations.js').OrdinaryIssueQueueObservationCache };
 async function deferDelivery(job: ConsumeJob, until: number): Promise<never> {
     if (!job.token) throw new Error('Cannot defer an issue dispatch without its queue lock');
     await job.moveToDelayed(until, job.token);
@@ -90,18 +90,21 @@ async function claimWithOrdinaryOrdering(ledger: Ledger, job: ConsumeJob, delive
     // Null can also mean a transient hold or an ineligible receipt at the
     // observed instant. It is not permission to bypass the writer-lock check.
     const decision: OrdinaryQueueDecision = snapshot ? await decideOrdinaryIssueAdmission(snapshot, jobId, options) : { outcome: 'claim' };
-    const preservePending = async () => {
+    const preservePending = async (retryAt?: number) => {
         const pending = await ledger.pendingDeliveryState(identity, jobId, kind);
         if (!pending) return null;
         const now = (options.now ?? Date.now)();
-        return deferDelivery(job, pending.releaseAt > now ? pending.releaseAt : now + ORDINARY_QUEUE_ORDER_RECHECK_MS);
+        return deferDelivery(job, pending.releaseAt > now ? pending.releaseAt : Math.max(now + ORDINARY_QUEUE_ORDER_RECHECK_MS, retryAt ?? 0));
     };
     if (decision.outcome === 'defer') {
-        if (!decision.persist || !await ledger.holdOrdinaryDelivery(identity, jobId, kind, decision.until)) return preservePending();
+        if (!decision.persist) return preservePending(decision.until);
+        if (!await ledger.holdOrdinaryDelivery(identity, jobId, kind, decision.until)) return preservePending();
         return deferDelivery(job, decision.until);
     }
-    const ordered = await ledger.claimOrdinaryDelivery(delivery, jobId, snapshot, decision.deadlineAt);
-    return ordered.outcome === 'claimed' ? { ...ordered.claimed, withdrawalOnly: decision.withdrawalOnly === true } : preservePending();
+    const ordered = await ledger.claimOrdinaryDelivery(delivery, jobId, snapshot, { deadlineAt: decision.deadlineAt, stillCurrent: decision.observationCurrent });
+    if (ordered.outcome !== 'claimed') return preservePending();
+    decision.observationConsumed?.();
+    return { ...ordered.claimed, withdrawalOnly: decision.withdrawalOnly === true };
 }
 
 /** A consumer launches only the SQLite-owned request, even if a queue delivery

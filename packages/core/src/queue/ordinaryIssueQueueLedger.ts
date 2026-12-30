@@ -1,4 +1,6 @@
 import type { Knex } from 'knex';
+import { createHash, randomUUID } from 'node:crypto';
+import path from 'node:path';
 import { ordinaryIssueQueueEnabled, resolveOrdinaryIssueQueueSettings, type OrdinaryIssueQueueSettings } from '@propr/shared';
 import type { RepoToMonitor } from '../config/configManager.js';
 import type { IssueJobData } from './taskQueue.types.js';
@@ -23,8 +25,21 @@ export interface OrdinaryWaitingIssue {
 }
 export interface OrdinaryIssueQueueSnapshot {
     repository: string;
+    /** Process cache scope; separate connections to the same SQLite file share it. */
+    observationScope?: string;
     settings: OrdinaryIssueQueueSettings;
     candidates: OrdinaryWaitingIssue[];
+}
+
+const memoryScopes = new WeakMap<Knex, string>();
+function observationScope(database: Knex): string {
+    const connection = database.client.config.connection as { filename?: unknown } | undefined;
+    if (typeof connection?.filename === 'string' && connection.filename !== ':memory:') {
+        return createHash('sha256').update(path.resolve(connection.filename)).digest('hex');
+    }
+    let scope = memoryScopes.get(database);
+    if (!scope) { scope = randomUUID(); memoryScopes.set(database, scope); }
+    return scope;
 }
 
 /** Read immutable, projected label receipts only. All other sources and an issue
@@ -71,14 +86,14 @@ export async function readOrdinaryIssueQueueSnapshot(database: Knex, { identity,
     // Otherwise an off→on config change between this read and claimDelivery
     // could bypass newly enabled dependency admission. No GitHub reads or
     // cohort ranking are required while disabled.
-    if (!ordinaryIssueQueueEnabled(settings)) return { repository, settings, candidates: [decode(current)] };
+    if (!ordinaryIssueQueueEnabled(settings)) return { repository, observationScope: observationScope(database), settings, candidates: [decode(current)] };
     // With dependencies only, no ranking scan is needed. The current issue is
     // still fenced by the same exact receipt when the decision is committed.
     const query = ordinaryWaiting(database, now).whereRaw("lower(json_extract(attempt.intent, '$.occurrence.repository')) = ?", [repository]);
     if (!settings.priorityLabels.length) void query.where('job.id', jobId);
     const rows = await query.select<WaitingRow[]>(...columns, database.raw('attempt.rowid as fifo'), database.raw('job.rowid as jobOrder'))
         .orderBy('fifo').orderBy('jobOrder');
-    return { repository, settings, candidates: rows.map(decode) };
+    return { repository, observationScope: observationScope(database), settings, candidates: rows.map(decode) };
 }
 
 /** Compare the observed cohort beneath SQLite's writer lock. No GitHub IO or
