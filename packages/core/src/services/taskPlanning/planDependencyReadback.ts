@@ -3,7 +3,6 @@ import { parseDependsOnIssues, parseUnresolvedDependsOn, parseStoredExternalIssu
 import { db } from '../../db/connection.js';
 import logger from '../../utils/logger.js';
 import { getAuthenticatedOctokit } from '../../auth/githubAuth.js';
-import { loadMonitoredReposRaw } from '../../config/configManager.js';
 import { loadPlanDependencyLinksReadback } from '../../config/configManagerPlanDependencyLinks.js';
 import { listBlockedByIssues, type GitHubRequest, type PlanDependencyLinksResult } from '../planDependencyLinks.js';
 import { epicQueueSchedule, getEpicExecutionQueue, hasExternalBlockersColumn, isSettled, ownedIssue, type EpicExecutionQueue } from './epicQueueState.js';
@@ -480,6 +479,7 @@ async function collectClosedBlockers(queue: EpicExecutionQueue, blockers: readon
     if (!callerRequest && blocker.declared && !sameRepository(blocker.repository, queue.repository)) {
       if (blocker.id === null) continue;
       try {
+        const { loadMonitoredReposRaw } = await import('../../config/configManager.js');
         configured ??= new Set((await loadMonitoredReposRaw()).filter(repo => repo.enabled).map(repo => repo.name.toLowerCase()));
         if (!configured.has(blocker.repository.toLowerCase())) continue;
       } catch { continue; }
