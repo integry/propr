@@ -35,8 +35,8 @@ import { recordCheckMergeDecision, recordCheckMergeRefusal, recordPolicyRefusal,
 import type { AutoMergeDecision, AutoMergePolicyMethod } from '../workflow/autoMergePolicy.js';
 import { mergeWhenUpToDate, noteCiWaitAfterBranchUpdate, type MergeOwnershipCheck } from './autoMergeUpToDate.js';
 import {
-    evaluateAutoMergeEligibility, evaluateAutoMergeEligibilityWithReason, policyRefusalOutcome,
-    type AutoMergeEvaluationOutcome,
+    acceptsPolledCandidate, acceptsPolledPolicySnapshot, confirmPolledCandidate, evaluateAutoMergeEligibility, evaluateAutoMergeEligibilityWithReason, policyRefusalOutcome,
+    type AutoMergeEvaluationOutcome, type PolledAutoMergeLabel,
 } from './autoMergeEvaluation.js';
 
 export interface StatusEventPayload {
@@ -100,6 +100,7 @@ interface PRContext {
 interface PRMergeContext extends PRContext {
     headSha: string;
     prInfo: PRAutoMergeInfo;
+    polledLabel?: PolledAutoMergeLabel;
 }
 
 /** Determines if a PR should be auto-merged based on labels, the Ultrafix result and the review of its head. */
@@ -113,8 +114,7 @@ export async function shouldAutoMergePR(ctx: PRMergeContext): Promise<boolean> {
  */
 async function performMergeAndPostActions(ctx: PRMergeContext, mergeMethod: AutoMergePolicyMethod = 'squash', expectedHeadSha?: string, stillOwned?: MergeOwnershipCheck): Promise<boolean> {
     const { owner, repoName, prNumber, prInfo, log } = ctx;
-    let commitTitle: string | undefined;
-    let commitMessage: string | undefined;
+    let commitTitle: string | undefined, commitMessage: string | undefined;
 
     if (isEpicBranch(prInfo.baseBranch) && mergeMethod === 'squash') {
         // The squash subject comes from the sub-PR title; the first commit's message (the run summary) is the body.
@@ -135,6 +135,7 @@ async function performMergeAndPostActions(ctx: PRMergeContext, mergeMethod: Auto
         commitMessage = fields.commit_message;
     }
 
+    if (ctx.polledLabel && !await confirmPolledCandidate(ctx, 'merge')) return false;
     if (stillOwned && !await stillOwned()) {
         log.info({ owner, repoName, prNumber }, 'Auto-merge ownership was lost before the merge request, not merging');
         return false;
@@ -198,7 +199,6 @@ async function mergeEvaluatedHead(
     ctx: PRMergeContext, decision: AutoMergeDecision, baseRef: string, ci: { reason: string; proprReviewNotPassing?: boolean },
 ): Promise<AutoMergeEvaluationOutcome> {
     const { owner, repoName, prNumber, headSha, prInfo, log } = ctx;
-    const ciReason = ci.reason;
     let merged = false;
     const merge = async (stillOwned?: MergeOwnershipCheck): Promise<void> => {
         if (prInfo.mergeableState !== 'clean' && !isMergeableDespiteOwnReviewStatus(prInfo.mergeableState, ci.proprReviewNotPassing === true)) {
@@ -208,14 +208,15 @@ async function mergeEvaluatedHead(
         // A policy without a method merges like the arming gate would arm: squash,
         // unless the repository disallows it.
         const mergeMethod = await resolveDirectMergeMethod({ owner, repo: repoName, method: decision.method });
-        log.info({ owner, repoName, prNumber, headSha, ci: ciReason, mergeMethod }, 'CI allows merging the auto-merge PR, attempting to merge');
+        log.info({ owner, repoName, prNumber, headSha, ci: ci.reason, mergeMethod }, 'CI allows merging the auto-merge PR, attempting to merge');
         // GitHub refuses the merge if the head moved after the evaluation.
         merged = await performMergeAndPostActions(ctx, mergeMethod, headSha, stillOwned);
     };
     if (decision.upToDate) {
         const isForeignBranchUpdate = async () => prInfo.originRepository !== undefined
             && (await readPrOriginRegistry())?.(prInfo.originRepository, prNumber) === 'foreign';
-        await mergeWhenUpToDate({ owner, repo: repoName, prNumber, headSha, baseRef, log, isForeignBranchUpdate }, decision.upToDate, merge);
+        await mergeWhenUpToDate({ owner, repo: repoName, prNumber, headSha, baseRef, log, isForeignBranchUpdate,
+            ...(ctx.polledLabel ? { retryViaPolling: true, confirmPollAdmission: action => confirmPolledCandidate(ctx, action) } : {}) }, decision.upToDate, merge);
     } else await merge();
     if (merged) await recordCheckMergeDecision(ctx, { arm: true, reason: decision.reason, ...(decision.method ? { method: decision.method } : {}) }, 'merged', baseRef);
     return merged ? 'resolved' : 'inconclusive';
@@ -244,11 +245,12 @@ async function unmergeablePROutcome(ctx: PRContext, prInfo: PRAutoMergeInfo & { 
  * Processes a single PR for potential auto-merge. The outcome tells the sweep
  * whether a `require_up_to_date` retry is resolved ({@link AutoMergeEvaluationOutcome}).
  */
-async function processPRAutoMerge(ctx: PRContext, headSha: string, options: { ignoreWorkIds?: readonly string[] } = {}): Promise<AutoMergeEvaluationOutcome> {
+async function processPRAutoMerge(ctx: PRContext, headSha: string, options: Omit<AutoMergeReevaluationOptions, 'correlationId'> = {}): Promise<AutoMergeEvaluationOutcome> {
     const { owner, repoName, prNumber, log } = ctx;
     const prInfo = withEvaluatedHead(await getPRAutoMergeInfo(owner, repoName, prNumber), headSha);
     const unmergeable = await unmergeablePROutcome(ctx, prInfo);
     if (unmergeable) return unmergeable;
+    if (!acceptsPolledCandidate(prInfo, prNumber, options.polledLabel)) return 'resolved';
 
     // `require_up_to_date`: GitHub's own auto-merge would merge a behind head once
     // CI passes, so ProPR's native request is withdrawn before any gate below can
@@ -257,7 +259,7 @@ async function processPRAutoMerge(ctx: PRContext, headSha: string, options: { ig
         await withdrawNativeAutoMergeIfUpToDateRequired({ owner, repo: repoName, prNumber, opportunity: 'check_merge', log });
     }
 
-    const mergeCtx: PRMergeContext = { ...ctx, headSha, prInfo };
+    const mergeCtx: PRMergeContext = { ...ctx, headSha, prInfo, polledLabel: options.polledLabel };
 
     const eligibility = await evaluateAutoMergeEligibilityWithReason(mergeCtx);
     if (eligibility.eligibility !== 'eligible') return refuseForEligibility(ctx, prInfo, { ...eligibility, eligibility: eligibility.eligibility });
@@ -306,6 +308,8 @@ async function processPRAutoMerge(ctx: PRContext, headSha: string, options: { ig
         return 'inconclusive';
     }
 
+    if (options.polledLabel && !acceptsPolledPolicySnapshot(prInfo, pullRequest)) return 'inconclusive';
+
     // `require_up_to_date` keeps GitHub's own auto-merge off: it would merge a
     // behind head without the comparison below. Withdraw ProPR's own request if
     // it was armed after the early withdrawal above read the PR.
@@ -320,6 +324,8 @@ export interface AutoMergeReevaluationOptions {
     correlationId: string;
     /** Task/job IDs of the caller's own still-running work, which must not block its merge. */
     ignoreWorkIds?: readonly string[];
+    /** Polling discovers explicit, unarmed PR labels only. Unknown origin grants no exemption from any gate. */
+    polledLabel?: PolledAutoMergeLabel;
 }
 
 /** Re-evaluate the PR's current head; the outcome tells the sweep whether a retry is resolved. */

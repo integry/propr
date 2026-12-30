@@ -26,21 +26,11 @@ import logger from '../utils/logger.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { getCheckRunsStatusForRepo, getUltrafixStateRedis } from './checkRunHelpers.js';
 import { recordAutoMergeDecisionEvent } from '../services/autoMergeGate.js';
-import { deferForRetry } from './autoMergeUpToDateRetry.js';
+import { deferForRetry, type UpToDateRedis } from './autoMergeUpToDateRetry.js';
+export type { UpToDateRedis } from './autoMergeUpToDateRetry.js';
 import { describeAutoMergeDecision, type AutoMergeDecision, type AutoMergeUpToDateReason } from '../workflow/autoMergePolicy.js';
 
 type Log = Pick<typeof logger, 'info' | 'warn' | 'debug'>;
-
-export interface UpToDateRedis {
-    get(key: string): Promise<string | null>;
-    set(key: string, value: string, secondsToken: 'EX', seconds: number, nx?: 'NX'): Promise<unknown>;
-    del(key: string): Promise<unknown>;
-    expire(key: string, seconds: number): Promise<unknown>;
-    zadd(key: string, score: number, member: string): Promise<unknown>;
-    zrange(key: string, start: number, stop: number, withScores?: 'WITHSCORES'): Promise<string[]>;
-    zrem(key: string, member: string): Promise<unknown>;
-    eval(script: string, numberOfKeys: number, ...args: Array<string | number>): Promise<unknown>;
-}
 
 export interface UpToDateOctokit {
     request(route: string, params?: Record<string, unknown>): Promise<{ data: unknown }>;
@@ -67,6 +57,10 @@ export interface UpToDateTarget {
     baseRef: string;
     /** True only when the authenticated PR is assigned to another instance by the opt-in origin registry. */
     isForeignBranchUpdate?: () => Promise<boolean>;
+    /** Polling owns its retry lifecycle; do not enroll this attempt in the independent sweep. */
+    retryViaPolling?: boolean;
+    /** Recheck polling admission for the particular follow-up about to run. */
+    confirmPollAdmission?: (action: 'update-branch' | 'handle-conflict') => Promise<boolean>;
     log?: Log;
 }
 
@@ -308,6 +302,7 @@ async function handleUpdateFailure(
         return 'waiting';
     }
     if (err.status === 422 && /conflict/i.test(message)) {
+        if (target.confirmPollAdmission && !await target.confirmPollAdmission('handle-conflict')) return 'waiting';
         let resolution: { queued: boolean; reason?: string } = { queued: false };
         try {
             resolution = await (deps.queueConflictResolution ?? defaultQueueConflictResolution)(target);
@@ -394,6 +389,10 @@ export async function ensureUpToDateBeforeMerge(
         return 'waiting';
     }
 
+    if (target.confirmPollAdmission && !await target.confirmPollAdmission('update-branch')) {
+        await leaveTurn(redis, target);
+        return 'waiting';
+    }
     try {
         await octokit.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch', {
             owner, repo, pull_number: prNumber, expected_head_sha: headSha,

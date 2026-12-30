@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { getRepoConfig, StaleRepositoryConfigError, updateRepoConfig } from './configApi';
+import { getAvailableGithubRepos, getRepoConfig, StaleRepositoryConfigError, updateRepoConfig } from './configApi';
 import { apiFetch, CommittedConfigWriteError } from './apiClient';
 
 vi.mock('./apiClient', async importOriginal => ({
@@ -49,5 +49,18 @@ describe('repository revision transport', () => {
     expect(busy.message).toBe('lock busy');
     fetch.mockResolvedValueOnce(reply(409, { code: 'STALE_REVISION', committed: true, warning: 'saved' }));
     await expect(updateRepoConfig(repos, 'raw-1')).rejects.toBeInstanceOf(CommittedConfigWriteError);
+  });
+});
+
+describe('repository suggestions scope transport', () => {
+  beforeEach(() => fetch.mockReset());
+
+  it('keeps the existing account listing by default and scopes only an explicit installation request', async () => {
+    fetch.mockResolvedValueOnce(reply(200, { repos: ['acme/covered', 'other/visible'] }));
+    fetch.mockResolvedValueOnce(reply(200, { repos: ['acme/covered'], suggestionScope: 'installation' }));
+    expect(await getAvailableGithubRepos()).toEqual({ repos: ['acme/covered', 'other/visible'] });
+    expect(await getAvailableGithubRepos('installation')).toEqual({ repos: ['acme/covered'], suggestionScope: 'installation' });
+    expect(fetch).toHaveBeenNthCalledWith(1, '/api/github/repos', { credentials: 'include' });
+    expect(fetch).toHaveBeenNthCalledWith(2, '/api/github/repos?scope=installation', { credentials: 'include' });
   });
 });
