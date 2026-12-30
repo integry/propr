@@ -86,12 +86,10 @@ async function deferDelivery(job: ConsumeJob, until: number): Promise<never> {
 async function claimWithOrdinaryOrdering(ledger: Ledger, job: ConsumeJob, delivery: OrdinaryQueueDelivery, options: ConsumeOptions) {
     const { identity, jobId, kind } = delivery;
     const snapshot = await ledger.ordinaryQueueSnapshot(identity, jobId, kind);
-    if (!snapshot) {
-        const claimed = await ledger.claimDelivery(identity, jobId, kind, jobId);
-        return claimed ? { ...claimed, withdrawalOnly: false } : null;
-    }
     const { decideOrdinaryIssueAdmission, ORDINARY_QUEUE_ORDER_RECHECK_MS } = await import('./ordinaryIssueQueueAdmission.js');
-    const decision = await decideOrdinaryIssueAdmission(snapshot, jobId, options);
+    // Null can also mean a transient hold or an ineligible receipt at the
+    // observed instant. It is not permission to bypass the writer-lock check.
+    const decision = snapshot ? await decideOrdinaryIssueAdmission(snapshot, jobId, options) : { outcome: 'claim' as const, withdrawalOnly: false };
     if (decision.outcome === 'defer') {
         if (decision.persist && !await ledger.holdOrdinaryDelivery(identity, jobId, kind, decision.until)) return null;
         return deferDelivery(job, decision.until);

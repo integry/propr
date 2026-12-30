@@ -84,7 +84,8 @@ export async function readOrdinaryIssueQueueSnapshot(database: Knex, { identity,
 /** Compare the observed cohort beneath SQLite's writer lock. No GitHub IO or
  * queue calls happen while locked. A new ready receipt or competing claim
  * invalidates the ranking; a worker must re-observe before proceeding. */
-export function sameOrdinaryIssueQueueSnapshot(expected: OrdinaryIssueQueueSnapshot, actual: OrdinaryIssueQueueSnapshot | null): boolean {
-    return actual !== null && expected.repository === actual.repository && JSON.stringify(expected.settings) === JSON.stringify(actual.settings)
+export function sameOrdinaryIssueQueueSnapshot(expected: OrdinaryIssueQueueSnapshot | null, actual: OrdinaryIssueQueueSnapshot | null): boolean {
+    if (!expected || !actual) return expected === actual;
+    return expected.repository === actual.repository && JSON.stringify(expected.settings) === JSON.stringify(actual.settings)
         && JSON.stringify(expected.candidates.map(item => item.jobId)) === JSON.stringify(actual.candidates.map(item => item.jobId));
 }

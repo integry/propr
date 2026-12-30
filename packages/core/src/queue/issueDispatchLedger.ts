@@ -140,7 +140,7 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
     const ordinaryQueueSnapshot = async (identity: DispatchIdentity, jobId: string, kind: Job['kind']) =>
         (await import('./ordinaryIssueQueueLedger.js')).readOrdinaryIssueQueueSnapshot(database, { identity, jobId, kind }, now());
 
-    async function claimOrdinaryDelivery(delivery: OrdinaryQueueDelivery, runKey: string, snapshot: OrdinaryIssueQueueSnapshot) {
+    async function claimOrdinaryDelivery(delivery: OrdinaryQueueDelivery, runKey: string, snapshot: OrdinaryIssueQueueSnapshot | null) {
         const { identity, jobId, kind } = delivery;
         const { readOrdinaryIssueQueueSnapshot, sameOrdinaryIssueQueueSnapshot } = await import('./ordinaryIssueQueueLedger.js');
         return database.transaction(async trx => {

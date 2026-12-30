@@ -145,6 +145,24 @@ test('enabling while a disabled ordinary delivery awaits claim cannot bypass the
     assert.equal((await f.database('issue_dispatch_jobs').where('id', candidate.jobId).first()).state, 'pending');
 });
 
+test('a temporary hold expiring between null observation and claim cannot bypass active ordinary policy', async t => {
+    const f = await setup(t);
+    const candidate = await f.create(1);
+    f.links.set(1, () => [blocker(90, 'open')]);
+    const racing = { ...f.ledger, ordinaryQueueSnapshot: async (...args: Parameters<typeof f.ledger.ordinaryQueueSnapshot>) => {
+        await f.database('issue_dispatch_jobs').where('id', candidate.jobId).update({ hold_until: f.now() + 1 });
+        const snapshot = await f.ledger.ordinaryQueueSnapshot(...args);
+        assert.equal(snapshot, null);
+        f.advance(2);
+        return snapshot;
+    } };
+    assert.equal((await f.consume(candidate, racing)).outcome, 'defer');
+    assert.equal(f.calls.length, 0);
+    assert.equal((await f.consume(candidate, f.restart)).outcome, 'defer');
+    assert.deepEqual(f.launches, []);
+    assert.equal((await f.database('issue_dispatch_jobs').where('id', candidate.jobId).first()).state, 'pending');
+});
+
 test('winner must re-prove a blocker that reopens while its waiting peers are read', async t => {
     const f = await setup(t);
     const a = await f.create(1), b = await f.create(2);
