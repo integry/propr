@@ -125,8 +125,8 @@ export function withoutKeys(context: Record<string, unknown>, ...keys: string[])
 }
 
 /** Stores the tracking issue number, which also settles a pending creation and the creation claim. */
-export async function storeTrackingIssue(database: Knex, draftId: string, trackingIssue: number, token: string,
-    fence?: TrackingIssueFence, bodyIssues?: readonly number[]): Promise<boolean> {
+export async function storeTrackingIssue(database: Knex, draftId: string, trackingIssue: number,
+    { token, fence, bodyIssues }: { token: string; fence?: TrackingIssueFence; bodyIssues?: readonly number[] }): Promise<boolean> {
     return updateContext(database, draftId, stored => {
         const claim = stored[CLAIM_KEY] as { token?: unknown } | undefined;
         if (claim?.token !== token || storedEpicTrackingIssue(stored) !== null) return null;

@@ -375,7 +375,7 @@ export function createFinalizeHandler(db: Knex) {
     // Run execution in background
     (async () => {
       try {
-        const result = await executeDraft(draftId, userId, correlationId, claim, { externalIssueRequest: externalPlanIssueRequest(req) });
+        const result = await executeDraft(draftId, userId, correlationId, { ...claim, externalIssueRequest: externalPlanIssueRequest(req) });
         if (result.alreadyExecuted) {
           console.log(`[finalize] Draft ${draftId} was already executed`);
         } else {
