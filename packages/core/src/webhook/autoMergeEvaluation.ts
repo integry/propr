@@ -171,7 +171,7 @@ async function boundCompletionRefusal(prInfo: PRAutoMergeInfo, readHeadReview: (
     const review = await readHeadReview();
     if (review === 'unavailable') return { eligibility: 'transient', reason: 'review_unavailable' };
     const moved = prInfo.headSha !== completed;
-    if (moved && (!review || (review.cleanChainAnchor !== completed && !reachedByManualReviewAfter(review, prInfo.ultrafixCompletedAt)))) {
+    if (moved && (!review || ((!review.inheritedFrom || review.cleanChainAnchor !== completed) && !reachedByManualReviewAfter(review, prInfo.ultrafixCompletedAt)))) {
         return { eligibility: 'ineligible', reason: 'ultrafix_not_succeeded' };
     }
     if (!review) return { eligibility: 'transient', reason: 'review_unavailable' };
