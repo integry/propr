@@ -56,6 +56,39 @@ test('Add Repository lists only the configured installation as seen by this user
   assert.deepEqual(calls, [installationRoute, installationRoute]);
 });
 
+test('malformed, duplicate, or oversized installation pages never certify coverage', async () => {
+  const page = (repositories: unknown[], total_count = repositories.length, link?: string) => ({
+    data: { repositories, total_count }, headers: link ? { link } : {},
+  });
+  const first = Array.from({ length: 100 }, (_, i) => 'Acme/repo-' + i);
+  const oversized = Array.from({ length: 101 }, (_, i) => 'acme/repo-' + i);
+  for (const response of [
+    () => page([{ full_name: 123 }]),
+    () => page([{ full_name: { owner: 'acme', repo: 'covered' } }]),
+    () => page([null]),
+    () => page(names(['acme'])),
+    () => page(names(['acme/covered/extra'])),
+    () => page(names(['acme/covered '])),
+    () => page(names(['acme/..'])),
+    () => page(names(['acme/' + 'x'.repeat(101)])),
+    () => page(names(['Acme/Covered', 'acme/covered'])),
+    () => page(names(oversized)),
+    (n: number) => n === 1 ? page(names(first), 101, '<next>; rel="next"') : page(names(['acme/REPO-0']), 101),
+  ]) {
+    const { calls, body } = await list({ installationId: '42', page: response });
+    assert.deepEqual(body, { repos: ['acme/covered', 'other/not-installed'], suggestionScope: 'unverified' });
+    assert.equal(calls.at(-1), accountRoute);
+  }
+});
+
+test('verified suggestions preserve GitHub spelling and supported name characters', async () => {
+  const { calls, body } = await list({
+    installationId: '42', page: () => ({ data: { repositories: names(['Acme/.github', 'Managed_User/My-Repo.v2']), total_count: 2 }, headers: {} }),
+  });
+  assert.deepEqual(body, { repos: ['Acme/.github', 'Managed_User/My-Repo.v2'], suggestionScope: 'installation' });
+  assert.deepEqual(calls, [installationRoute]);
+});
+
 test('confirmed empty intersection is not a request for account-wide suggestions', async () => {
   const { calls, body } = await list({ installationId: '42', page: () => ({ data: { repositories: [], total_count: 0 }, headers: {} }) });
   assert.deepEqual(body, { repos: [], suggestionScope: 'installation' });
