@@ -22,10 +22,12 @@ const starts: number[] = [];
 const startIssue = async ({ issueNumber }: { issueNumber: number }) => { starts.push(issueNumber); };
 let clock = 1_000_000;
 let readbackSetting = true;
+let backgroundRequest: ((route: string, parameters: Record<string, unknown>) => Promise<{ data: unknown }>) | undefined;
 await mock.module('../src/db/connection.js', { namedExports: { db: database } });
 await mock.module('../src/utils/logger.js', { defaultExport: log });
 await mock.module('../src/services/taskPlanning/epicIssueLabelHandoff.js', { namedExports: { releaseEpicIssueLabels: async () => {} } });
 await mock.module('../src/auth/githubAuth.js', { namedExports: { getAuthenticatedOctokit: async () => {
+  if (backgroundRequest) return { request: backgroundRequest };
   throw new Error('Unexpected GitHub call');
 } } });
 await mock.module('../src/config/configManagerPlanDependencyLinks.js', { namedExports: {
@@ -84,7 +86,7 @@ beforeEach(async () => {
   for (const table of ['epic_execution_queue_issues', 'epic_execution_queues', 'plan_issues', 'task_drafts']) await database(table).delete();
   await seedPlan({ dependencyLinks: SYNCED });
   starts.length = 0; calls.length = 0; clock = 1_000_000; readbackSetting = true;
-  links = new Map(); failOn = null; githubStates = new Map();
+  links = new Map(); failOn = null; githubStates = new Map(); backgroundRequest = undefined;
 });
 
 /** Plan issues 1-4; #4 is stored as depending on #1. */
@@ -396,4 +398,32 @@ test('an unready execution that never dispatched can be withdrawn, and one with 
   const started = await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1, 2], mode: 'graph', ready: false,
     headStartedAt: clock, dependsOn: new Map() }, deps);
   assert.equal(await withdrawUnstartedEpicExecutionQueue('draft', started.executionId), false);
+});
+
+
+test('held background native read cannot reintroduce a declared foreign blocker cleared by authorized refresh', async () => {
+  const ref = { repository: 'other/repo', number: 12 };
+  await database('plan_issues').where({ draft_id: 'draft', issue_number: 1 }).update({ depends_on_issues: JSON.stringify([{ external: ref }]) });
+  await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1], mode: 'graph',
+    externalBlockers: new Map([[1, [{ ...ref, id: null, declared: true }]]]) }, deps);
+  let entered!: () => void, release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const atRead = new Promise<void>(resolve => { entered = resolve; });
+  backgroundRequest = async (route, args) => {
+    assert.match(route, /blocked_by$/);
+    assert.equal(args.issue_number, 1);
+    entered();
+    await held;
+    return { data: [] };
+  };
+  const stale = refreshGraphDependencyLinks('draft');
+  await Promise.race([atRead, stale.then(() => { throw Error('did not enter background native read'); })]);
+  try {
+    const result = await refreshGraphDependencyLinks('draft', { enabled: false, request: async () => ({ data: { id: 1200, state: 'closed' } }) });
+    assert.deepEqual(result?.changed, [1]);
+    assert.deepEqual((await getEpicExecutionQueue('draft'))!.items[0].externalBlockers, []);
+  } finally { release(); }
+  await stale;
+  assert.deepEqual((await getEpicExecutionQueue('draft'))!.items[0].externalBlockers, [], 'stale background observation did not win');
+  assert.deepEqual(JSON.parse((await database('plan_issues').where({ draft_id: 'draft', issue_number: 1 }).first()).depends_on_issues), [{ external: ref }]);
 });

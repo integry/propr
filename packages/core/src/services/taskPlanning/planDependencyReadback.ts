@@ -351,6 +351,13 @@ async function storeReadBack(database: Knex, input: { draftId: string; rows: rea
       external: locked ? await hasExternalBlockersColumn(trx) : false };
     for (const [issue, prerequisites] of input.dependsOn) {
       if (locked && !locked.eligible.has(issue)) continue;
+      // A caller-authorized closure or denial may have changed an observation while native
+      // reads were in flight. A background refresh must not restore its stale snapshot.
+      if (locked && queue) {
+        const previous = queue.items.find(item => item.issueNumber === issue);
+        const now = locked.current.items.find(item => item.issueNumber === issue);
+        if (!previous || !now || !sameBlockers(previous.externalBlockers, now.externalBlockers)) continue;
+      }
       if (await storeIssue(scope, issue, prerequisites, input.externalBlockers.get(issue) ?? [])) changed.add(issue);
     }
     await recordReadBack(trx, draftId);

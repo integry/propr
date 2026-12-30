@@ -718,3 +718,12 @@ test('publication rechecks Epic mode before retrying an untyped tracking issue',
     assert.equal(number, null);
     assert.equal(routes('POST /repos/{owner}/{repo}/issues').length, 1);
 });
+
+
+test('generation completion preserves the latest server-owned retired Epic identities', async () => {
+    const { withCurrentDeferredConfig } = await import('../src/services/taskPlanning/planDeferredGenerationSetting.js');
+    const prior = { useEpic: true, epicTrackingIssueRetired: [{ since: 123, marker: 'retired' }] };
+    const latest = JSON.stringify({ useEpic: true, epicTrackingIssueRetired: [{ number: 90 }] });
+    assert.deepEqual(withCurrentDeferredConfig(prior, latest).epicTrackingIssueRetired, [{ number: 90 }]);
+    assert.equal(withCurrentDeferredConfig(prior, '{}').epicTrackingIssueRetired, undefined);
+});

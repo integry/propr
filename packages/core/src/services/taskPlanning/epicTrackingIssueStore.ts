@@ -81,7 +81,8 @@ export async function settleRetiredTrackingIssue(database: Knex, draftId: string
         const next = retired.filter(entry => !match(entry));
         if (number !== null && !next.some(entry => 'number' in entry && entry.number === number)) next.push({ number });
         return next.length ? { ...context, [RETIRED_TRACKING_KEY]: next } : withoutKeys(context, RETIRED_TRACKING_KEY);
-    });
+    // Do not change another active publisher's exact context CAS; intake still suppresses the marker.
+    }, row => row.status !== 'executing');
 }
 
 /** The hidden line that ties a tracking issue to its plan, so an unrecorded creation can be found again. */
