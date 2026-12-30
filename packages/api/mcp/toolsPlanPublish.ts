@@ -33,7 +33,7 @@ function failureStage(step: PublicationStep, stage: McpErrorStage | null): McpEr
 export function addPublishPlanTool(tools: McpTool[], deps: ToolDeps, target: McpTool['target']): void {
   const { db, policy } = deps;
   const planTask = createPlanTaskSchema();
-  tools.push({ name: 'publish_plan', description: 'Publish your approved plan as GitHub issues without starting implementation. Requires the exact revision.', scope: 'publish', target,
+  tools.push({ name: 'publish_plan', description: 'Publish your approved plan as GitHub issues without starting implementation. Requires the exact revision. If Epic tracking setup remains pending after publication, call publish_plan with resume: true at the new revision to finish the hierarchy without creating duplicate issues.', scope: 'publish', target,
     // eslint-disable-next-line complexity -- publication recovery deliberately keeps claim, adoption and failure transitions in one auditable operation.
     schema: z.object({ ...mutationShape, ...planShape, expectedRevision: z.number().int().min(0), resume: z.boolean().default(false) }).strict(), run: async ({ principal, args, operationId }) => {
       const draft = await db('task_drafts').where({ draft_id: args.planId, mcp_revision: args.expectedRevision }).first();
