@@ -1,3 +1,4 @@
+import { isFlyConnectOrigin } from './flyConnectOrigin.js';
 import type { GitHubUser } from './authTypes.js';
 import { parseConnectExpiry } from './connectGrantRenewal.js';
 import {
@@ -39,6 +40,7 @@ export function resolveBrowserAuthMode(
         return 'github';
     }
     if (usesHostedConnect && isSupportedLoopbackCallback(env.GH_OAUTH_CALLBACK_URL)) return 'connect';
+    if (flyLoginRegistration(env)) return 'connect';
     // The default client ID belongs to the hosted relay's App. An operator
     // relay signs in with device flow only once its own App's ID is set.
     // Device sign-in checks users against GH_INSTALLATION_ID, which is the
@@ -46,6 +48,40 @@ export function resolveBrowserAuthMode(
     if (hasRelay && !ownAppHoldsInstallation(env)
         && (isHostedRelay(env) || isConfiguredValue(env.PROPR_GH_DEVICE_CLIENT_ID))) return 'device';
     return 'disabled';
+}
+
+function isRelayCredential(value: string | undefined): boolean {
+    return value?.length === 47 && /^prt_[A-Za-z0-9_-]{43}$/.test(value);
+}
+
+function isInstallationId(value: string | undefined): boolean {
+    const id = Number(value);
+    return Number.isSafeInteger(id) && id > 0 && String(id) === value;
+}
+
+/**
+ * A registration ID selects a relay; it is not proof or consent. Connect
+ * checks both again before issuing a one-use Fly grant. Never infer Fly
+ * support merely from a callback suffix or an operator-controlled relay.
+ */
+export function flyLoginRegistration(env: NodeJS.ProcessEnv): string | undefined {
+    const origin = env.API_PUBLIC_URL;
+    const id = env.PROPR_FLY_CONNECT_REGISTRATION;
+    if (env.PROPR_FLY_CONNECT_ORIGIN_PROOF !== 'enabled' || env.PROPR_FLY_CONNECT_SIGN_IN !== 'enabled'
+        || env.GH_AUTH_MODE !== 'relay' || env.COOKIE_DOMAIN || !isFlyConnectOrigin(origin)
+        || env.FRONTEND_URL !== origin || env.GH_OAUTH_CALLBACK_URL !== origin + '/api/auth/github/callback'
+        || env.PROPR_GH_RELAY_URL !== DEFAULT_PROPR_GH_RELAY_URL
+        || (env.PROPR_CONNECT_URL !== undefined && env.PROPR_CONNECT_URL !== DEFAULT_PROPR_CONNECT_ORIGIN)
+        || !isRelayCredential(env.PROPR_GH_RELAY_TOKEN) || !isInstallationId(env.GH_INSTALLATION_ID)
+        || !id || id.length !== 36 || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)) return undefined;
+    return id;
+}
+
+/** Never interchange a Fly grant and an existing tunnel/loopback grant. */
+export function acceptsConnectGrant(code: string, startRegistration: string | undefined, env: NodeJS.ProcessEnv): boolean {
+    if (!startRegistration) return !code.startsWith('pia_origin_');
+    return startRegistration === flyLoginRegistration(env) && /^pia_origin_[A-Za-z0-9_-]{43}$/.test(code)
+        && code.length === 'pia_origin_'.length + 43;
 }
 
 const BROWSER_AUTH_MODES: readonly BrowserAuthMode[] = ['connect', 'github', 'device', 'disabled'];
@@ -79,6 +115,7 @@ export function buildConnectAuthorizationUrl(options: {
     callbackUrl: string;
     state: string;
     installationId?: string;
+    originRegistration?: string;
 }): string {
     const origin = validatedConnectOrigin(options.connectOrigin);
     const url = new URL('/instance-login', origin);
@@ -87,6 +124,7 @@ export function buildConnectAuthorizationUrl(options: {
     if (options.installationId?.trim()) {
         url.searchParams.set('installation_id', options.installationId.trim());
     }
+    if (options.originRegistration) url.searchParams.set('origin_registration', options.originRegistration);
     return url.toString();
 }
 
@@ -108,6 +146,7 @@ export async function redeemConnectAuthorizationCode(options: {
 
     const response = await fetchImpl(endpoint, {
         method: 'POST',
+        ...(options.code.startsWith('pia_origin_') ? { redirect: 'error' as const } : {}),
         headers: {
             accept: 'application/json',
             authorization: `Bearer ${options.relayToken}`,
@@ -126,6 +165,7 @@ export async function redeemConnectAuthorizationCode(options: {
     }
 
     const githubResponse = await fetchImpl(GITHUB_USER_URL, {
+        ...(options.code.startsWith('pia_origin_') ? { redirect: 'error' as const } : {}),
         headers: {
             accept: 'application/vnd.github+json',
             authorization: `Bearer ${body.access_token}`,
