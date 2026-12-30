@@ -367,10 +367,16 @@ export async function assertDraftPublicationEditable(
 export function preserveRetiredEpicTracking(existing: unknown, submitted: unknown): unknown {
   const retired = retiredTrackingIdentities(parseEpicContext(existing));
   if (!retired.length) return submitted;
-  if (!submitted || typeof submitted !== 'object' || Array.isArray(submitted)) {
+  // Only a plan with actual tombstones needs an object merge. A caller may submit that
+  // object as JSON text; parse it once, never change the legacy no-tombstone representation.
+  let value = submitted;
+  if (typeof value === 'string') {
+    try { value = JSON.parse(value) as unknown; } catch { value = null; }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new DraftPublicationError(400, 'Context must be an object to preserve retired Epic tracking identities.', 'PUBLICATION_FIELDS_READ_ONLY');
   }
-  return { ...submitted, [RETIRED_TRACKING_KEY]: retired };
+  return { ...value, [RETIRED_TRACKING_KEY]: retired };
 }
 
 function verifiedStoppedDeferred(context: Record<string, unknown>): boolean {

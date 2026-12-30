@@ -287,7 +287,9 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
         if (plan_json !== undefined || context_config !== undefined || status !== undefined) await assertDraftPublicationEditable(trx, req.params.id, req.user!.id, { planJson: plan_json, contextConfig: context_config });
         if (context_config !== undefined) {
           const existing = await trx('task_drafts').where({ draft_id: req.params.id }).first('context_config');
-          updateData.context_config = JSON.stringify(preserveRetiredEpicTracking(existing?.context_config, context_config));
+          const preserved = preserveRetiredEpicTracking(existing?.context_config, context_config);
+          // Leave the original generic serialization untouched unless there are tombstones to merge.
+          if (preserved !== context_config) updateData.context_config = JSON.stringify(preserved);
         }
         await trx('task_drafts').where({ draft_id: req.params.id }).update(updateData);
         // A caller may add only plans it can read: its own.

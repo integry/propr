@@ -527,6 +527,71 @@ test('idle draft changes retain enum compatibility but cannot inject publication
   assert.equal(attemptedTitles.length, before);
 });
 
+test('generic context updates preserve the legacy no-tombstone representation', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000034';
+  await insertDraft(draftId, [task('Fresh', { id: 'fresh' })], 'review');
+  const stored = () => database('task_drafts').where({ draft_id: draftId }).first();
+  // Idle malformed legacy context may be repaired, but a metadata-only update does not rewrite it.
+  const malformedLegacy = '{"legacy":';
+  await database('task_drafts').where({ draft_id: draftId }).update({ context_config: malformedLegacy });
+  const renamed = await invoke(planner.updateDraft, draftId, 'user-1', { name: 'Updated legacy draft' });
+  assert.equal(renamed.status, 200);
+  assert.equal((await stored()).context_config, malformedLegacy);
+  // Match the pre-existing PUT contract exactly: it serialized the submitted value, even strings.
+  for (const context_config of [' { "mode": "import" } ', '{not-json', null, ['legacy'], { mode: 'import' }]) {
+    const result = await invoke(planner.updateDraft, draftId, 'user-1', { context_config });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal((await stored()).context_config, JSON.stringify(context_config));
+    assert.equal(result.body.context_config, JSON.stringify(context_config));
+  }
+  const before = (await stored()).context_config;
+  const forged = await invoke(planner.updateDraft, draftId, 'user-1', { context_config: JSON.stringify({ epicTrackingIssueRetired: [{ number: 90 }] }) });
+  assert.equal(forged.status, 400);
+  assert.equal(forged.body.code, 'PUBLICATION_FIELDS_READ_ONLY');
+  assert.equal((await stored()).context_config, before);
+});
+
+test('generic context updates preserve retired Epic identities in serialized object submissions', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000035';
+  const retired = [{ number: 90 }, { since: 12345, marker: 'retired-fixture' }];
+  await insertDraft(draftId, [task('Fresh', { id: 'fresh' })], 'review');
+  const original = JSON.stringify({ mode: 'import', epicTrackingIssueRetired: retired });
+  await database('task_drafts').where({ draft_id: draftId }).update({ context_config: original });
+  const stored = () => database('task_drafts').where({ draft_id: draftId }).first();
+  assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { name: 'Revised draft' })).status, 200);
+  assert.equal((await stored()).context_config, original);
+  for (const input of [{ useEpic: false }, { mode: 'import', epicTrackingIssueRetired: retired }]) {
+    const submitted = JSON.stringify(input);
+    const result = await invoke(planner.updateDraft, draftId, 'user-1', { context_config: submitted });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    const expected = { ...input, epicTrackingIssueRetired: retired };
+    assert.deepEqual(JSON.parse((await stored()).context_config), expected, 'one JSON parse yields the merged object');
+    assert.deepEqual(JSON.parse(String(result.body.context_config)), expected);
+  }
+  const object = await invoke(planner.updateDraft, draftId, 'user-1', { context_config: { mode: 'new' } });
+  assert.equal(object.status, 200);
+  assert.deepEqual(JSON.parse((await stored()).context_config), { mode: 'new', epicTrackingIssueRetired: retired });
+});
+
+test('generic context updates cannot forge or erase retired Epic identities through strings or objects', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000036';
+  const retired = [{ number: 90 }, { since: 12345, marker: 'retired-fixture' }];
+  await insertDraft(draftId, [task('Fresh', { id: 'fresh' })], 'review');
+  const original = JSON.stringify({ mode: 'import', epicTrackingIssueRetired: retired });
+  await database('task_drafts').where({ draft_id: draftId }).update({ context_config: original });
+  for (const context_config of ['{not-json', 'null', '[]', JSON.stringify('not an object'), null, [],
+    JSON.stringify({ epicTrackingIssueRetired: [] }), { epicTrackingIssueRetired: [{ number: 91 }] },
+    JSON.stringify({ epicTrackingIssueRetired: null }), JSON.stringify({ pendingPublicationEpic: 'forged' })]) {
+    const result = await invoke(planner.updateDraft, draftId, 'user-1', { context_config });
+    assert.equal(result.status, 400, JSON.stringify(result.body));
+    assert.equal(result.body.code, 'PUBLICATION_FIELDS_READ_ONLY');
+    assert.equal((await database('task_drafts').where({ draft_id: draftId }).first()).context_config, original);
+  }
+  const unauthorized = await invoke(planner.updateDraft, draftId, 'other-user', { context_config: JSON.stringify({ mode: 'new' }) });
+  assert.equal(unauthorized.status, 403);
+  assert.equal((await database('task_drafts').where({ draft_id: draftId }).first()).context_config, original);
+});
+
 test('legacy issue rows or plan issue references fence ordinary edits even without a context receipt', async () => {
   const draftId = '20000000-0000-4000-8000-000000000016';
   await insertDraft(draftId, [task('Legacy', { id: 'legacy' })], 'review');
