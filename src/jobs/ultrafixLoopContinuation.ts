@@ -342,7 +342,7 @@ export async function continueUltrafixLoop(
 
     const recorded = await recordCompletedAction(params, state, workEpoch);
     if ('result' in recorded) return recorded.result;
-    let updatedState = recorded.state;
+    let updatedState: UltrafixLoopState | null = recorded.state;
 
     // 4. Get the latest review score. Re-check after every async evidence
     // read, and before using it for the continuation.
