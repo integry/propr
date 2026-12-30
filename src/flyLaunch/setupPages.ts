@@ -9,6 +9,7 @@
  *
  * Pages never contain stored secrets; token fields are always rendered empty.
  */
+import type { HostedConsent } from './hostedEnrollment.js';
 import type { RelayInstallation } from './connectSetup.js';
 import { GITHUB_TOKEN_SETTINGS_URL, PROPR_APP_INSTALL_URL } from './connectSetup.js';
 import { escapeHtml, externalLink, renderPage, secretField, why, type GithubPath, type InstanceInfo } from './setupLayout.js';
@@ -139,6 +140,26 @@ export function githubPage(instance: InstanceInfo, publicUrl: string, options: G
         body: `${connectSection(options)}
 <details class="path"${ownAppError ? ' open' : ''}><summary>Advanced: Create your own GitHub App</summary>
 ${ownAppError ? `<p class="error" role="alert">${escapeHtml(ownAppError)}</p>` : ''}${manifestForm(publicUrl)}</details>`,
+    });
+}
+
+/** Keep the trusted, claimed instance page open while the owner compares codes at Connect. */
+export function hostedPairingPage(instance: InstanceInfo, consent: HostedConsent): string {
+    return renderPage(instance, {
+        title: 'Compare the pairing code',
+        step: 'github',
+        // No JavaScript or cross-origin polling is needed. A consumed, cancelled or
+        // expired attempt redirects back to setup; a refresh never replaces a code.
+        refreshSeconds: Math.min(10, consent.expiresInSeconds),
+        refreshUrl: '/setup/connect/hosted',
+        body: `<p>You started enrollment from <strong>${escapeHtml(instance.host)}</strong>. Keep this page open while you confirm in ProPR Connect.</p>
+<code id="hosted-pairing-code" class="pairing-code" aria-label="Pairing code">${escapeHtml(consent.pairingCode)}</code>
+<p><strong>Only approve if both pages show the same six-digit code and exact Fly address, and you started setup here yourself.</strong> If you received the enrollment link from someone else, or the codes differ, do not approve.</p>
+<p class="hint">Enrollment grants the instance full relay access to your installation. This comparison code expires in five minutes; each new attempt replaces the previous one.</p>
+${externalLink(consent.url, 'Open ProPR Connect', 'button')}
+<p class="hint" role="status">This page checks for completion automatically. After approval, continue setup in the Connect tab or here.</p>
+<form method="post" action="/setup/connect/hosted/cancel"><button type="submit" class="link" data-busy="Cancelling…">Cancel and go back</button></form>
+<form method="post" action="/setup/connect/hosted"><button type="submit" class="link" data-busy="Starting…">Start again with a new code</button></form>`,
     });
 }
 

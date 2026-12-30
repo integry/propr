@@ -161,7 +161,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         labelHost: options.labelHost, deviceClientId: options.deviceClientId, fetcher: options.fetcher, now: options.now,
     });
     const hosted = createHostedWizardRoutes({
-        store, access, publicUrl, relayUrl, keyExists, commitConfig, redirect, log, cancelDeviceEnrollment: connectRoutes.cancelEnrollment,
+        store, access, publicUrl, instance, relayUrl, keyExists, commitConfig, redirect, log, cancelDeviceEnrollment: connectRoutes.cancelEnrollment,
         hostedGates: options.hostedGates, fetcher: options.fetcher, now: options.now,
     });
     const showFinish = (config: LaunchConfig, error?: string, selected?: ReadonlySet<string>, idle?: boolean): string =>
@@ -425,7 +425,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         if (sendOutsideSetup(request, response, url, { done, instance, redirect })) return;
         const requestOrigin = request.headers.origin;
         if (request.method === 'POST' && requestOrigin !== origin
-            && (requestOrigin || url.pathname === '/setup/connect/hosted' || url.pathname === '/setup/admin/hosted')) {
+            && (requestOrigin || url.pathname === '/setup/connect/hosted' || url.pathname === '/setup/connect/hosted/cancel' || url.pathname === '/setup/admin/hosted')) {
             return send(response, 403, claimPage(instance, 'This form must be sent from the instance itself.'));
         }
         if (access.isClaimant(readCookie(request, SETUP_CLAIM_COOKIE))) return claimantRoute(request, response, url);

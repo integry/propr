@@ -64,6 +64,18 @@ export interface VerifiedEnrollment {
 
 type EnrollmentAttempt = { state: string; verifier: string; expires: number };
 
+/** A display-only proof of the originating attempt, shared with hosted consent.
+ * Hash the S256 challenge's literal UTF-8 bytes (not its decoded bytes or the
+ * secret verifier). This short value is not a credential and never goes in the URL.
+ */
+export function hostedPairingCode(challenge: string): string {
+    return (createHash('sha256').update(challenge, 'utf8').digest().readUInt32BE(0) % 1_000_000).toString().padStart(6, '0');
+}
+
+export interface HostedConsent {
+    url: string; pairingCode: string; expiresInSeconds: number;
+}
+
 /** The callback must match the one unconsumed local state and exactly one opaque code. */
 function readEnrollmentCode(query: URLSearchParams, attempt: EnrollmentAttempt, now: number): string {
     const code = query.get('code');
@@ -94,18 +106,33 @@ export function createHostedEnrollment(origin: string, fetcher: typeof fetch = f
     let pending: EnrollmentAttempt | undefined;
     let activating: { token: string; expires: number } | undefined;
     let busy = false;
+    function authorizationUrl(attempt: EnrollmentAttempt): URL {
+        const url = new URL('/instance-enroll', DEFAULT_PROPR_CONNECT_ORIGIN);
+        url.searchParams.set('origin', origin);
+        if (installation) url.searchParams.set('installation_id', installation);
+        url.searchParams.set('state', attempt.state);
+        url.searchParams.set('code_challenge', createHash('sha256').update(attempt.verifier).digest('base64url'));
+        url.searchParams.set('code_challenge_method', 'S256');
+        return url;
+    }
     return {
         start(): string {
             if (!isFlyConnectOrigin(origin) || busy) throw restart();
             const verifier = random();
             pending = { state: random(), verifier, expires: now() + 300_000 };
-            const url = new URL('/instance-enroll', DEFAULT_PROPR_CONNECT_ORIGIN);
-            url.searchParams.set('origin', origin);
-            if (installation) url.searchParams.set('installation_id', installation);
-            url.searchParams.set('state', pending.state);
-            url.searchParams.set('code_challenge', createHash('sha256').update(verifier).digest('base64url'));
-            url.searchParams.set('code_challenge_method', 'S256');
-            return url.toString();
+            return authorizationUrl(pending).toString();
+        },
+        /** Refreshes read the same challenge, never starting/replacing an attempt. */
+        consent(): HostedConsent | undefined {
+            if (!pending) return undefined;
+            const remaining = pending.expires - now();
+            if (remaining <= 0) { pending = undefined; return undefined; }
+            const url = authorizationUrl(pending);
+            return {
+                url: url.toString(),
+                pairingCode: hostedPairingCode(url.searchParams.get('code_challenge')!),
+                expiresInSeconds: Math.ceil(remaining / 1000),
+            };
         },
         cancel: () => { pending = undefined; },
         provisionalToken: () => activating && activating.expires > now() ? activating.token : undefined,

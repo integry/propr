@@ -9,8 +9,8 @@ import { createHostedEnrollment, hostedSetupAvailable, type HostedSetupGates } f
 import { readLaunchConfig, type LaunchConfig } from './launchConfig.js';
 import type { LaunchStore } from './launchStore.js';
 import { SETUP_CLAIM_COOKIE, type SetupAccess } from './setupAccess.js';
-import { readCookie } from './setupHttp.js';
-import type { SetupStep } from './setupPages.js';
+import { readCookie, sendSetupPage } from './setupHttp.js';
+import { hostedPairingPage, type InstanceInfo, type SetupStep } from './setupPages.js';
 import { currentSetupStep } from './setupSteps.js';
 
 interface RouteContext {
@@ -23,7 +23,7 @@ interface RouteContext {
 export type Route = (context: RouteContext) => Promise<void> | void;
 
 interface HostedWizardOptions {
-    store: LaunchStore; access: SetupAccess; publicUrl: string; relayUrl: string; hostedGates?: HostedSetupGates;
+    store: LaunchStore; access: SetupAccess; publicUrl: string; instance: InstanceInfo; relayUrl: string; hostedGates?: HostedSetupGates;
     fetcher?: typeof fetch; now?: () => number;
     keyExists: () => boolean;
     commitConfig: (update: (latest: LaunchConfig) => LaunchConfig) => Promise<LaunchConfig>;
@@ -43,7 +43,17 @@ export function createHostedWizardRoutes(options: HostedWizardOptions) {
     const hostedRoutes: Record<string, Route> = hosted ? {
         'POST /setup/connect/hosted': ({ response, step }) => {
             if (step !== 'github') throw new GithubSetupError('The setup step changed.');
-            redirect(response, hosted.start());
+            hosted.start();
+            redirect(response, '/setup/connect/hosted');
+        },
+        'GET /setup/connect/hosted': ({ response, step }) => {
+            const consent = step === 'github' ? hosted.consent() : undefined;
+            if (!consent) return redirect(response, '/setup');
+            sendSetupPage(response, 200, hostedPairingPage(options.instance, consent), { hostedConnect: true });
+        },
+        'POST /setup/connect/hosted/cancel': ({ response, step }) => {
+            if (step === 'github') hosted.cancel();
+            redirect(response, '/setup');
         },
         'GET /setup/enroll/callback': async ({ request, response, url, step }) => {
             if (step !== 'github') throw new GithubSetupError('The setup step changed.');
@@ -147,8 +157,11 @@ export function createHostedWizardRoutes(options: HostedWizardOptions) {
             return false;
         },
         onClaimantRoute(path: string) {
-            if (!hosted || path === '/setup') return;
-            if (path !== '/setup/enroll/callback' && path !== '/setup/connect/hosted') hosted.cancel();
+            // The original pairing page can still refresh after the owner
+            // returns in a second tab. Reads and stale buttons must not cancel
+            // their administrator sign-in; the hosted routes own their state.
+            if (!hosted || path === '/setup' || path === '/setup/connect/hosted' || path === '/setup/connect/hosted/cancel') return;
+            if (path !== '/setup/enroll/callback') hosted.cancel();
             if (path !== '/setup/admin/hosted/callback' && path !== '/setup/admin/hosted') pendingAdmin = undefined;
         },
     };
