@@ -42,7 +42,7 @@ const core = await import('@propr/core');
 const { enqueueIssueImplementationJob } = await import('../packages/api/routes/planIssueHelpers.js');
 const publishNotice = mock.fn(async (_client: unknown, _target: RepeatedNoticeTarget, _notice: RepeatedNotice) => undefined);
 await mock.module('../src/jobs/repeatedNoticeComment.js', { namedExports: { publishRepeatedNotice: publishNotice } });
-const { handleDispatchWithDeps } = await import('../src/jobs/issueJobDispatcher.js');
+const { handleDispatchWithDeps, prepareIntakeDispatch } = await import('../src/jobs/issueJobDispatcher.js');
 const { scanIssueRepository } = await import('../src/daemon/skippedIssueRecovery.js');
 await createIssueDispatchLedger(core.db);
 await setPersistedConfig(core.db, 'primary_processing_labels', ['AI']);
@@ -67,6 +67,8 @@ const direct = mock.fn(noOp);
 const postProcess = mock.fn(async (_options: { finishIssueUpdates?: (pr: number) => Promise<void> }) => ({}));
 await mock.module('@propr/core', { namedExports: {
     ...core, pollIssueUpdates: poll,
+    planIssueIntake: async (detected: Parameters<typeof core.planIssueIntake>[0]) =>
+        ({ ...detected, approvedIntakeSpecification: 'Document the new behavior' }),
     isAuthorizedIssueUpdateComment: (...[ref, input, id]: Parameters<typeof core.isAuthorizedIssueUpdateComment>) =>
         core.isAuthorizedIssueUpdateComment(ref, input, id, { ignored: async () => [], authorAllowed: () => true, mayWrite: async () => true }),
     readIssueUpdates: read, retainIssueUpdateDrain: retain, releaseIssueUpdateDrain: noOp, directIssueUpdateToPullRequest: direct,
@@ -107,6 +109,8 @@ test('polling rejects an unavailable hashed model without dispatching that issue
     t.mock.method(registry, 'ensureInitialized', async () => {});
     t.mock.method(registry, 'getAllConfigs', async () => [unavailable, ready]);
     t.mock.method(registry, 'getAllAgents', () => [unavailable, ready].map(config => ({ config }) as Agent));
+    await setPersistedConfig(core.db, 'repos_to_monitor', [{ name: 'example/widgets', enabled: true, autoPlanOnIntake: true }]);
+    t.after(async () => { await core.db('system_configs').where({ key: 'repos_to_monitor' }).delete(); });
     await setPersistedConfig(core.db, 'agents', [unavailable, ready]);
     t.after(async () => { await core.db('system_configs').where({ key: 'agents' }).delete(); });
     publishNotice.mock.resetCalls();
@@ -119,8 +123,12 @@ test('polling rejects an unavailable hashed model without dispatching that issue
         request: async () => ({ data: timeline, headers: {} }),
     } as never, 'example/widgets', 'scan', { redis, readBlocker: async () => null });
     await scan([blockedIssue, readyIssue]);
+    assert.deepEqual(queued.map(job => job.intakePlanning?.issue.number), [420, 421]);
     assert.deepEqual(queued.map(parent => parent.number), [420, 421]);
     const [blocked, sibling] = queued.splice(0, 2);
+    const workerJob = { data: sibling, updateData: async (next: IssueJobData) => { Object.assign(sibling, next); } };
+    assert.equal(await prepareIntakeDispatch(workerJob as never), true);
+    assert.equal(sibling.intakePlanning, undefined);
     const dispatch = (parent: IssueJobData, liveIssue: typeof issue) => handleDispatchWithDeps({
         id: 'dispatch-' + parent.number, name: 'processGitHubIssue', data: parent, timestamp: trigger + 5000,
         updateData: noOp, attemptsMade: 0, opts: { attempts: 3 },
@@ -139,6 +147,7 @@ test('polling rejects an unavailable hashed model without dispatching that issue
     assert.equal(target.issueNumber, blockedIssue.number);
     assert.match(notice.body, /model label.*enabled agent.*model selected/i);
     assert.equal((await dispatch(sibling, readyIssue)).status, 'dispatched');
+    assert.equal(queued[0].approvedIntakeSpecification, 'Document the new behavior');
     assert.deepEqual(queued.splice(0).map(job => [job.number, job.agentAlias, job.modelName]), [[421, ready.alias, model.id]]);
 
     // Advance the debounce only; the original event receipt is still present.

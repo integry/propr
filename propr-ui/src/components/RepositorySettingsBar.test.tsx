@@ -24,6 +24,8 @@ const repo: MonitoredRepo = {
 };
 
 function renderBar(overrides: Partial<MonitoredRepo> = {}, isReadOnly = false) {
+  const onToggleAutoPlanOnIntake = vi.fn();
+  const onUpdateNeedsInputLabel = vi.fn();
   const onToggleCancelCiDuringFollowup = vi.fn();
   const onUpdateCancelCiWorkflows = vi.fn();
   const onUpdateNonBlockingChecks = vi.fn();
@@ -38,6 +40,8 @@ function renderBar(overrides: Partial<MonitoredRepo> = {}, isReadOnly = false) {
         onReindex={vi.fn()}
         onToggleStar={vi.fn()}
         onToggleHidden={vi.fn()}
+        onToggleAutoPlanOnIntake={onToggleAutoPlanOnIntake}
+        onUpdateNeedsInputLabel={onUpdateNeedsInputLabel}
         onToggleAutoCiFollowup={vi.fn()}
         onToggleCancelCiDuringFollowup={onToggleCancelCiDuringFollowup}
         onUpdateCancelCiWorkflows={onUpdateCancelCiWorkflows}
@@ -48,7 +52,7 @@ function renderBar(overrides: Partial<MonitoredRepo> = {}, isReadOnly = false) {
       />
     </MemoryRouter>
   );
-  return { onToggleCancelCiDuringFollowup, onUpdateCancelCiWorkflows, onUpdateNonBlockingChecks, unmount };
+  return { onToggleAutoPlanOnIntake, onUpdateNeedsInputLabel, onToggleCancelCiDuringFollowup, onUpdateCancelCiWorkflows, onUpdateNonBlockingChecks, unmount };
 }
 
 const controlName = 'Cancel CI during follow-up implementation for integry/propr';
@@ -353,4 +357,21 @@ describe('RepositorySettingsBar non-blocking checks', () => {
     renderBar({ nonBlockingChecks: ['Packaged Connect*'] }, true);
     expect(screen.queryByRole('textbox', { name: checksName })).not.toBeInTheDocument();
   });
+});
+
+
+it('shows the intake toggle and saves the clarification label for the selected repository', () => {
+  const off = renderBar();
+  const toggle = screen.getByRole('checkbox', { name: 'Plan labeled issues before coding' });
+  expect(toggle).not.toBeChecked();
+  fireEvent.click(toggle);
+  expect(off.onToggleAutoPlanOnIntake).toHaveBeenCalledWith(repo.id);
+  off.unmount();
+
+  const enabled = renderBar({ autoPlanOnIntake: true });
+  const field = screen.getByRole('textbox', { name: 'Needs-input label' });
+  expect(field).toHaveValue('human-intervention-needed');
+  fireEvent.change(field, { target: { value: ' clarify ' } });
+  fireEvent.blur(field);
+  expect(enabled.onUpdateNeedsInputLabel).toHaveBeenCalledWith(repo.id, 'clarify');
 });

@@ -399,8 +399,10 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         if (errors.length) throw new AggregateError(errors, 'Could not publish one or more issue dispatch jobs');
     }
 
+    const ownsJob = async (owner: DispatchOwnership) => Boolean(await ownedJob(database, owner).first('id'));
+
     const finishWithLocalStopObservation = (owner: DispatchOwnership, stop: StagedLocalWorktreeStop, detail: string) =>
         finishDurableIssueWithLocalStopObservation(database, owner, stop, { detail, now: now() });
 
-    return { finishWithLocalStopObservation, readGeneration, reserve, admit, claimDelivery, enrollWorktreeOwner, deferredUntil, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
+    return { ownsJob, finishWithLocalStopObservation, readGeneration, reserve, admit, claimDelivery, enrollWorktreeOwner, deferredUntil, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
 }

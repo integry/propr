@@ -16,6 +16,9 @@ type Scope = {
 const candidates = (database: Knex, repository: string, issueNumber: number) => database<Candidate>('plan_issues')
     .whereRaw('lower(repository) = ?', [repository]).where('issue_number', issueNumber)
     .whereIn('status', ['pending', 'processing', 'under_review', 'in_refinement', 'refinement_processing'])
+    // Intake links carry review scope. Only Planner Studio occurrences can be bound here.
+    .whereNotExists(database('task_drafts').select(database.raw('1')).whereRaw('task_drafts.draft_id = plan_issues.draft_id')
+        .whereRaw("json_extract(CASE WHEN json_valid(context_config) THEN context_config END, '$.intakeRevision') IS NOT NULL"))
     .orderBy('id').limit(2);
 
 function activeQueueItem(database: Knex, plan: Candidate, issueNumber: number) {

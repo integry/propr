@@ -81,6 +81,8 @@ export interface UseRepositoryManagementResult {
   handleAddRepo: (newRepo: string, newAlias: string, newBaseBranch: string, autoFollowupOnFailedCi: boolean, newVisualPreview?: VisualPreviewSettings) => boolean;
   handleRemoveRepo: (repoId: string) => void;
   handleToggleRepo: (repoId: string) => void;
+  handleUpdateNeedsInputLabel: (id: string, label: string) => void;
+  handleToggleAutoPlanOnIntake: (id: string) => void;
   handleToggleAutoCiFollowup: (repoId: string) => void;
   handleToggleCancelCiDuringFollowup: (repoId: string) => void;
   handleUpdateCancelCiWorkflows: (repoId: string, workflows: string[]) => void;
@@ -519,20 +521,33 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
     performAutoSave(newRepos);
   };
 
-  const handleToggleAutoCiFollowup = (repoId: string) => {
+  const toggleAutomation = (repoId: string, field: 'autoPlanOnIntake' | 'autoFollowupOnFailedCi') => {
     const currentRepos = reposRef.current;
     if (!canManageRepositories) return;
     const targetRepo = currentRepos.find(repo => repo.id === repoId);
     if (!targetRepo) return;
     const repositoryKey = getRepositoryConfigKey(targetRepo.name);
-    const autoFollowupOnFailedCi = !currentRepos.some(repo =>
-      getRepositoryConfigKey(repo.name) === repositoryKey && repo.autoFollowupOnFailedCi
+    const enabled = !currentRepos.some(repo =>
+      getRepositoryConfigKey(repo.name) === repositoryKey && repo[field]
     );
     const newRepos = currentRepos.map(repo => getRepositoryConfigKey(repo.name) === repositoryKey
-      ? { ...repo, autoFollowupOnFailedCi }
+      ? { ...repo, [field]: enabled }
       : repo);
     performAutoSave(newRepos);
   };
+
+  const handleToggleAutoCiFollowup = (id: string) => toggleAutomation(id, 'autoFollowupOnFailedCi');
+  const handleUpdateNeedsInputLabel = (id: string, label: string) => {
+    if (!canManageRepositories) return;
+    const target = reposRef.current.find(repo => repo.id === id);
+    if (!target) return;
+    const repository = getRepositoryConfigKey(target.name);
+    const needsInputLabel = label.trim() || 'human-intervention-needed';
+    const updated = reposRef.current.map(repo => getRepositoryConfigKey(repo.name) === repository ? { ...repo, needsInputLabel } : repo);
+    setRepos(updated);
+    performAutoSave(updated);
+  };
+  const handleToggleAutoPlanOnIntake = (id: string) => toggleAutomation(id, 'autoPlanOnIntake');
 
   const handleToggleCancelCiDuringFollowup = (repoId: string) => {
     const currentRepos = reposRef.current;
@@ -654,7 +669,7 @@ export function useRepositoryManagement(): UseRepositoryManagementResult {
   return {
     repos, loading, error, availableRepos, indexingStatuses, saveStatus, showHiddenRepos,
     filteredRepos, hiddenCount, loadRepos, handleStopIndexing, handleReindexRepo, handleAddRepo,
-    handleRemoveRepo, handleToggleRepo, handleToggleAutoCiFollowup, handleToggleCancelCiDuringFollowup, handleUpdateCancelCiWorkflows, handleUpdateNonBlockingChecks, handleToggleNotifications, handleUpdateBranchOverride, handleToggleAutoAssign, handleUpdateAutoAssignTarget, handleToggleAutoAssignReview, handleTogglePrTitleStatus, handleUpdateVisualPreview, handleToggleStar, handleToggleHidden, handleToggleShowHidden,
+    handleRemoveRepo, handleToggleRepo, handleUpdateNeedsInputLabel, handleToggleAutoPlanOnIntake, handleToggleAutoCiFollowup, handleToggleCancelCiDuringFollowup, handleUpdateCancelCiWorkflows, handleUpdateNonBlockingChecks, handleToggleNotifications, handleUpdateBranchOverride, handleToggleAutoAssign, handleUpdateAutoAssignTarget, handleToggleAutoAssignReview, handleTogglePrTitleStatus, handleUpdateVisualPreview, handleToggleStar, handleToggleHidden, handleToggleShowHidden,
     handleRetry, setError
   };
 }

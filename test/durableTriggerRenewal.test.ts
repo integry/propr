@@ -124,6 +124,10 @@ test('a verified direct observation admits exactly one durable dispatch bound to
 });
 
 test('a human re-trigger after done, cancellation or processing gets one owned dispatch, never a producer-side restore', async () => {
+    await setPersistedConfig(db, 'repos_to_monitor', [{ name: 'acme/widgets', enabled: true, autoPlanOnIntake: true }]);
+    const prior = { draft_id: 'intake-revision', repository: 'acme/widgets' };
+    await db('task_drafts').insert({ ...prior, user_id: '21', context_config: JSON.stringify({ intakeRevision: 'prior' }) });
+    await db('plan_issues').insert({ ...prior, issue_number: number, status: 'under_review' });
     const markers = ['AI-done', 'build-processing', 'AI-cancelled'];
     labels = ['AI', ...markers, 'llm-codex', 'third-party-done', 'base-main'];
     events = [...markers.map((label, i) => event(i + 1, label)), event(4, 'AI', alice)];
@@ -142,6 +146,9 @@ test('a human re-trigger after done, cancellation or processing gets one owned d
     assert.ok(claimed);
     const data = claimed.payload as IssueJobData;
     assert.equal(data.durableTriggerEventId, '4');
+    assert.deepEqual(await db('plan_issues').where(prior).first('status', 'issue_dispatch_id'), { status: 'under_review', issue_dispatch_id: null });
+    assert.equal(data.intakePlanning?.issue.id, issue().id);
+    assert.equal(data.intakePlanning?.issue.triggeredById, String(alice.id));
     // Polling saw the same label after the webhook. The first reservation owns the boundary.
     assert.deepEqual(data.issueBodySnapshot, { body: issue().body });
     assert.equal(data.issueUpdatesSince, Date.parse(issue().updated_at));

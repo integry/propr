@@ -104,3 +104,13 @@ export function planStorageUpdates(db: Knex, prepared: Extract<PreparedPlan, { v
       ['plan_json', prepared.submitted, prepared.serialized, 'plan_cause', cause]),
   };
 }
+
+export function validPeerReviewOverride(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const peer = value as Record<string, unknown>;
+  const within = (n: unknown, max: number) => n === undefined ||
+    (typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= max);
+  return Object.keys(peer).every(key => ['enabled', 'panelSize', 'maxCycles'].includes(key)) &&
+    (peer.enabled === undefined || typeof peer.enabled === 'boolean') && within(peer.panelSize, 5) && within(peer.maxCycles, 3);
+}

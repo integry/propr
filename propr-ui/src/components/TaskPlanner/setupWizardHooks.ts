@@ -25,7 +25,7 @@ export { useDraftCreation } from './useDraftCreation';
 export { getDraftSetupSnapshot } from './setupWizardPayloads';
 
 export interface Repo { name: string; enabled: boolean; baseBranch?: string; starred?: boolean; iconPath?: string | null; }
-export interface PlannerConfig { mode?: 'generate' | 'import'; prompt: string; baseBranch: string; granularity: Granularity; contextLevel: number; compress: boolean; files: PlannerAttachment[]; contextRepositories: { repository: string; branch?: string }[]; generationModel: string | null; manualFiles: string[]; excludedFiles: string[]; }
+export interface PlannerConfig { peerReview?: { enabled?: boolean; panelSize?: number; maxCycles?: number }; mode?: 'generate' | 'import'; prompt: string; baseBranch: string; granularity: Granularity; contextLevel: number; compress: boolean; files: PlannerAttachment[]; contextRepositories: { repository: string; branch?: string }[]; generationModel: string | null; manualFiles: string[]; excludedFiles: string[]; }
 
 export interface PromptPersistedUpdate { draftId: string; initial_prompt: string; name: string; }
 interface RepoInfoState { isLoading: boolean; error: string | null; }
@@ -389,7 +389,7 @@ export function usePromptPersistence(
   return { flushPrompt };
 }
 export function useDraftSettingsPersistence(draftId: string | undefined, config: PlannerConfig, draft: PlannerDraft | undefined) {
-  const { mode, baseBranch, granularity, contextLevel, compress, contextRepositories, generationModel, manualFiles, excludedFiles } = config;
+  const { mode, baseBranch, granularity, contextLevel, compress, contextRepositories, peerReview, generationModel, manualFiles, excludedFiles } = config;
   const serverSettings = draft ? getPersistedDraftSettings({ ...config, ...(getDraftConfigSnapshot(draft) ?? {}) }) : null;
   const serializedSettings = serializePersistedDraftSettings(getPersistedDraftSettings(config));
   const { debounceTimerRef, isMountedRef, lastSavedValueRef, previousDraftIdRef } = useDebouncedDraftPersistence(serverSettings ? serializePersistedDraftSettings(serverSettings) : '', draftId);
@@ -400,8 +400,8 @@ export function useDraftSettingsPersistence(draftId: string | undefined, config:
     if (draftChanged || serializedSettings === lastSavedValueRef.current) return;
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     const settings = mode === 'import'
-      ? { mode, baseBranch, generationModel }
-      : { baseBranch, granularity, contextLevel, compress, contextRepositories, generationModel, manualFiles, excludedFiles };
+      ? { mode, baseBranch, peerReview, generationModel }
+      : { baseBranch, granularity, contextLevel, compress, contextRepositories, peerReview, generationModel, manualFiles, excludedFiles };
     const timeoutId = setTimeout(async () => {
       if (!isMountedRef.current) return;
       try {
@@ -416,5 +416,5 @@ export function useDraftSettingsPersistence(draftId: string | undefined, config:
       clearTimeout(timeoutId);
       if (debounceTimerRef.current === timeoutId) debounceTimerRef.current = null;
     };
-  }, [mode, baseBranch, granularity, contextLevel, compress, contextRepositories, generationModel, manualFiles, excludedFiles, draftId, serializedSettings, debounceTimerRef, isMountedRef, lastSavedValueRef, previousDraftIdRef]);
+  }, [mode, baseBranch, granularity, contextLevel, compress, contextRepositories, peerReview, generationModel, manualFiles, excludedFiles, draftId, serializedSettings, debounceTimerRef, isMountedRef, lastSavedValueRef, previousDraftIdRef]);
 }

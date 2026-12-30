@@ -154,6 +154,10 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
   ultrafix_escalation_patience: number;
   ultrafix_escalation_max_reasoning_levels: number;
   ultrafix_review_panel_size?: number;
+  planner_peer_review_enabled?: boolean;
+  planner_peer_review_models?: string[];
+  planner_peer_review_panel_size?: number;
+  planner_peer_review_max_cycles?: number;
   ultrafix_review_models?: string[];
   ultrafix_review_exclude_author?: boolean;
   ultrafix_rating_goal: number;
@@ -362,6 +366,10 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
   ultrafix_escalation_patience?: number;
   ultrafix_escalation_max_reasoning_levels?: number;
   ultrafix_review_panel_size?: number;
+  planner_peer_review_enabled?: boolean;
+  planner_peer_review_models?: string[];
+  planner_peer_review_panel_size?: number;
+  planner_peer_review_max_cycles?: number;
   ultrafix_review_models?: string[];
   ultrafix_review_exclude_author?: boolean;
   pr_review_use_panel?: boolean;
@@ -485,6 +493,10 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "ultrafix_escalation_patience",
   "ultrafix_escalation_max_reasoning_levels",
   "ultrafix_review_panel_size",
+  "planner_peer_review_enabled",
+  "planner_peer_review_models",
+  "planner_peer_review_panel_size",
+  "planner_peer_review_max_cycles",
   "ultrafix_review_models",
   "ultrafix_review_exclude_author",
   "ultrafix_rating_goal",
@@ -694,6 +706,10 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
       }
       return normalized;
     }
+    case "planner_peer_review_max_cycles":
+      if (!/^[1-3]$/.test(value.trim())) throw new Error("Maximum plan review cycles must be 1–3");
+      return Number(value);
+    case "planner_peer_review_panel_size":
     case "ultrafix_review_panel_size": {
       const parsed = parseUltrafixReviewPanelSize(value);
       if (parsed === null) {
@@ -701,10 +717,12 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
       }
       return parsed;
     }
+    case "planner_peer_review_models":
     case "ultrafix_review_models":
     case "ultrafix_escalation_models":
       return parseStringList(value);
     case "pr_review_use_panel":
+    case "planner_peer_review_enabled":
     case "ultrafix_review_exclude_author":
     case "ultrafix_escalation_enabled":
     case "usage_tips_enabled":

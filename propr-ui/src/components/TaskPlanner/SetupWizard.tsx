@@ -160,7 +160,21 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
       extraSettingsRows={mobileSettingsRows}
       granularity={config.granularity}
       onGranularityChange={updateConfigField(setConfig, 'granularity')}
-      modelSelector={<ModelSelector agents={agents} generationModel={config.generationModel} onModelChange={updateConfigField(setConfig, 'generationModel')} disabled={composerBusy} fullWidth={isMobile} hideLabel={isMobile} wrapLabel />}
+      modelSelector={<><ModelSelector agents={agents} generationModel={config.generationModel} onModelChange={updateConfigField(setConfig, 'generationModel')} disabled={composerBusy} fullWidth={isMobile} hideLabel={isMobile} wrapLabel />
+        <label>Peer review
+          <select disabled={composerBusy} value={String(config.peerReview?.enabled ?? '')} onChange={event => {
+            const enabled = event.target.value;
+            setConfig(previous => ({ ...previous, peerReview: { ...previous.peerReview, enabled: enabled === '' ? undefined : enabled === 'true' } }));
+          }}>
+            <option value="">Instance default</option><option value="true">Enabled</option><option value="false">Disabled</option>
+          </select>
+        </label>
+        {(['panelSize', 'maxCycles'] as const).map(key => <label key={key}>{key === 'panelSize' ? 'Reviewers' : 'Review cycles'}
+          <select disabled={composerBusy} value={config.peerReview?.[key] ?? ''} onChange={event => {
+            const value = Number(event.target.value) || undefined;
+            setConfig(previous => ({ ...previous, peerReview: { ...previous.peerReview, [key]: value } }));
+          }}><option value="">Instance default</option>{(key === 'panelSize' ? [1,2,3,4,5] : [1,2,3]).map(n => <option key={n}>{n}</option>)}</select>
+        </label>)}</>}
       onExport={handleExportContext}
       isExporting={contextExport.isExporting}
       exportDisabled={exportDisabled}
@@ -301,6 +315,7 @@ function useSetupWizardConfig(draft: PlannerDraft | undefined, locationState: Lo
     compress: draftContextConfig?.compress ?? false,
     files: ensureArray(draft?.attachments),
     contextRepositories: ensureArray(draftContextConfig?.contextRepositories),
+    peerReview: draftContextConfig?.peerReview,
     generationModel: draftContextConfig?.generationModel ?? null,
     manualFiles: ensureArray(draftContextConfig?.manualFiles),
     excludedFiles: ensureArray(draftContextConfig?.excludedFiles)

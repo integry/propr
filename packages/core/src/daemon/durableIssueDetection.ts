@@ -45,8 +45,9 @@ export function authorizeTrigger(issue: DetectedIssue, repository: string, log: 
 }
 
 /** The trigger-time body and the boundary after which issue updates go through authorized intake. */
-export function issueUpdateJobFields(issue: DetectedIssue, timestamp: number): Pick<IssueJobData, 'pollingOnly' | 'issueBodySnapshot' | 'issueUpdatesSince'> {
+export function issueUpdateJobFields(issue: DetectedIssue, timestamp: number): Pick<IssueJobData, 'approvedIntakeSpecification' | 'pollingOnly' | 'issueBodySnapshot' | 'issueUpdatesSince'> {
     return {
+        ...(issue.approvedIntakeSpecification && { approvedIntakeSpecification: issue.approvedIntakeSpecification }),
         ...(issue.source === 'polling' ? { pollingOnly: true } : {}),
         ...(issue.issueBodySnapshot ? { issueBodySnapshot: issue.issueBodySnapshot } : {}),
         issueUpdatesSince: Date.parse(issue.updatedAt) || timestamp,
@@ -183,6 +184,7 @@ export async function admitDurableDetectedIssue(
             connectLabelReceipt: binding && connectIssueLabelReceiptRow(binding, seatConsumed),
             data: {
                 ...data, ...issueUpdateJobFields(issue, Date.now()), userId: actor.userId, durableTriggerEventId: timelineEvent,
+                ...(!submission && !plan?.occurrence && { intakePlanning: { issue: { ...issue, triggeredBy: actor.login, triggeredById: actor.userId, renewedTrigger: trigger }, triggers } }),
                 durableTriggerExclusions: exclusions,
                 durableRouteLabels: current.labels.filter(label => !markers.includes(label)),
                 ...(markers.length ? { durableLabels: { add: [], remove: markers } } : {}),

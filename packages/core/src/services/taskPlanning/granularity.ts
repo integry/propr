@@ -11,7 +11,7 @@ import type { EnforceGranularityResult } from './types.js';
  * - For 'single': If multiple tasks are returned, merge them into one comprehensive task
  * - For 'balanced' and 'granular': No enforcement needed, LLM output is used as-is
  */
-export function enforceGranularity(plan: Plan, granularity: Granularity, correlatedLogger: MinimalLogger): EnforceGranularityResult {
+export function enforceGranularity(plan: Plan, granularity: Granularity, correlatedLogger: MinimalLogger, intake = false): EnforceGranularityResult {
   const originalTaskCount = plan.length;
 
   if (granularity !== 'single') {
@@ -55,7 +55,7 @@ export function enforceGranularity(plan: Plan, granularity: Granularity, correla
     ...(firstId ? { id: firstId } : {}),
     title: generateMergedTitle(plan),
     body: mergeBodies(plan),
-    implementation: mergeImplementations(plan)
+    implementation: intake ? mergeIntakeImplementations(plan) : mergeImplementations(plan)
   };
 
   correlatedLogger.info(
@@ -110,9 +110,19 @@ function mergeBodies(tasks: PlanItem[]): string {
   return sections.join('\n');
 }
 
-/**
- * Merge multiple task implementations into a single comprehensive implementation
- */
+/** Combine readiness decisions before adding section headers to the implementation. */
+function mergeIntakeImplementations(tasks: Plan): string {
+  const questions: string[] = [];
+  const steps = tasks.map(task => {
+    const decision = task.implementation.trim().match(/^(READY|NEEDS_INPUT)[^\S\n]*\n([\s\S]+)$/i);
+    if (!decision || !decision[2].trim()) throw new Error('Each intake task requires an explicit readiness decision.');
+    const implementation = decision[2].trim();
+    if (decision[1].toUpperCase() === 'NEEDS_INPUT') questions.push(implementation);
+    return { ...task, implementation };
+  });
+  return questions.length ? 'NEEDS_INPUT\n' + questions.join('\n') : 'READY\n' + mergeImplementations(steps);
+}
+
 function mergeImplementations(tasks: PlanItem[]): string {
   if (tasks.length === 0) return '';
   if (tasks.length === 1) return tasks[0].implementation;

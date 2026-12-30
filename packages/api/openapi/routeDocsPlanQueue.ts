@@ -13,6 +13,16 @@ const refusals = {
 };
 
 export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
+  'POST /api/planner/drafts/:id/peer-review': {
+    operationId: 'peerReviewPlan',
+    summary: 'Run a reviewer panel on a plan in review',
+    tags: ['Planner'],
+    pathParams: { id: PLAN_ID },
+    responses: {
+      200: { description: 'The resulting plan and reviewer findings for each cycle.' },
+      409: { description: 'The draft is outside review or changed during the review.' },
+    },
+  },
   'POST /api/planner/drafts': {
     operationId: 'createPlannerDraft',
     summary: 'Create a plan draft',

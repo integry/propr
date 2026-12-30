@@ -70,6 +70,7 @@ export interface ContextCache {
 }
 
 export interface TaskDraftConfig {
+  peerReview?: { enabled?: boolean; panelSize?: number; maxCycles?: number };
   mode?: 'generate' | 'import';
   baseBranch: string;
   granularity: Granularity;
