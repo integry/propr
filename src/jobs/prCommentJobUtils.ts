@@ -18,7 +18,7 @@ import { buildFollowupFailureCommentBody } from './prCommentFailureComment.js';
 import { getFixEnvironmentRepairInstructions } from './environmentRepairPrompt.js';
 import { extractModelLabelToken } from './prModelLabelUtils.js';
 import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
-import { formatGitHubActor, githubTaskNavigationBlock, REPOSITORY_RELATIVE_SUMMARY_PATHS, type ReasoningLevel } from '@propr/shared';
+import { formatGitHubActor, withGithubTaskBadge, REPOSITORY_RELATIVE_SUMMARY_PATHS, type ReasoningLevel } from '@propr/shared';
 import { releasePRProcessingLock } from './prProcessingLock.js';
 import { DISPOSABLE_CHECKOUT_CLEANUP } from './prGitOperations.js';
 import { releaseFollowupCiSuspensionsForTask } from './followupCiSuspension.js';
@@ -199,8 +199,8 @@ export function buildStartingWorkCommentBody(authorsText: string, unprocessedCom
         ? `\n\n---\n_Processing comment ID${realComments.length > 1 ? 's' : ''}: ${realComments.map(c => String(c.id) + '✓').join(', ')}_`
         : '';
     const evidenceMarker = buildWorkEvidenceMarker('started', realComments.map(comment => comment.id));
-    const navigation = githubTaskNavigationBlock(taskUrl, 'View Task Progress');
-    return `🔄 **Starting work on follow-up changes** requested by ${authorsText}\n\nI'll analyze the ${unprocessedComments.length} request${plural} and implement the necessary changes.${navigation ? `\n\n${navigation}` : ''}${commentIdsSuffix}${evidenceMarker ? `\n${evidenceMarker}` : ''}`;
+    const heading = withGithubTaskBadge(`🔄 **Starting work on follow-up changes** requested by ${authorsText}`, taskUrl);
+    return `${heading}\n\nI'll analyze the ${unprocessedComments.length} request${plural} and implement the necessary changes.${commentIdsSuffix}${evidenceMarker ? `\n${evidenceMarker}` : ''}`;
 }
 
 export interface JobErrorOptions {
@@ -290,7 +290,7 @@ async function handleGenericError(error: Error, job: Job<CommentJobData>, option
         try {
             await octokit.request('PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}', {
                 owner: repoOwner, repo: repoName, comment_id: startingWorkComment.data.id,
-                body: buildFollowupFailureCommentBody({ prefixes: [options.followupHandoff && normalFailureHandoffMarkers(options.followupHandoff), options.publicationStatus], authorsText,
+                body: buildFollowupFailureCommentBody({ handoffMarkers: normalFailureHandoffMarkers(options.followupHandoff), publicationStatus: options.publicationStatus, authorsText,
                     errorMessage: sanitizedMessage, pushFailureMarkdown: pushFailure ? formatPushFailureMarkdown(pushFailure) : undefined, comments: unprocessedComments, taskId }),
             });
         } catch (commentError) {

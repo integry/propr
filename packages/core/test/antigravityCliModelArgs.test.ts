@@ -18,7 +18,7 @@ after(async () => {
 });
 
 // `agy --help` of the pinned CLI, recorded offline.
-const PINNED_VERSION = '1.6.4';
+const PINNED_VERSION = '1.6.6';
 const fixture = (name: string) => fs.readFileSync(new URL(`../../../test/fixtures/antigravity/agy-${PINNED_VERSION}-${name}`, import.meta.url), 'utf8');
 const help = fixture('help.txt');
 // The model IDs built into the pinned agy binary, recorded offline with

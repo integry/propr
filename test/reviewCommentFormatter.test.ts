@@ -35,7 +35,7 @@ describe('buildReviewComment', () => {
     const copyAssignment = { agentAlias: 'claude', model: 'claude-sonnet', label: 'Claude Sonnet' };
     const copyResult = { response: copyReview, modelUsed: 'claude-sonnet', executionTimeMs: 1000, success: true };
 
-    test('renders the review badge immediately after the parser title, retaining fallback and review records', () => {
+    test('renders the review badge immediately on the parser title, without duplicating navigation or changing review records', () => {
         const taskUrl = 'https://propr.example/tasks?task=review.1';
         const cleanReview = [
             '## Overall Evaluation', 'Ready to merge.',
@@ -48,9 +48,9 @@ describe('buildReviewComment', () => {
             const options = { firstFindingNumber: 9, firstSuggestionNumber: 4 };
             const plain = buildReviewComment(copyAssignment, result, undefined, options);
             const badged = buildReviewComment(copyAssignment, result, taskUrl, options);
-            assert.match(badged, /^## 🔍 AI Code Review — Claude Sonnet\n\n<p align="right">/);
+            assert.match(badged, /^## 🔍 AI Code Review — Claude Sonnet <a href=/);
             assert.ok(badged.indexOf('<picture>') < badged.indexOf('## Overall Evaluation'));
-            assert.ok(badged.indexOf('[View Task]') > badged.indexOf('### 🤖 Review Details'));
+            assert.equal(badged.split(taskUrl).length - 1, 1);
             assert.equal((badged.match(/<picture>/g) ?? []).length, 1);
             assert.deepEqual(parseStructuredReview(badged), parseStructuredReview(plain));
             assert.equal(getNextActionableFindingNumber([badged]), getNextActionableFindingNumber([plain]));

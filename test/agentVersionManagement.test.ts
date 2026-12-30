@@ -66,6 +66,20 @@ function runBuildImagesGuard(
 }
 
 describe('agent version management', () => {
+    test('bundled CLI versions agree across the installer, image labels and runtime defaults', () => {
+        const dockerfile = fs.readFileSync(new URL('../Dockerfile.agent', import.meta.url), 'utf8');
+        const build = fs.readFileSync(new URL('../scripts/build-images.sh', import.meta.url), 'utf8');
+        for (const agent of ['antigravity', 'opencode', 'grok'] as const) {
+            const key = `${agent.toUpperCase()}_CLI_VERSION`;
+            const version = AGENT_DEFAULTS[agent].defaultCliVersion;
+            assert.strictEqual(AGENT_DEFAULT_VERSIONS[agent], version);
+            const pins = [...dockerfile.matchAll(new RegExp(`^ARG ${key}=(.+)$`, 'gm'))];
+            assert.deepStrictEqual(pins.map(match => match[1]), [version, version]);
+            assert.ok(build.includes(`${key}="\${${key}:-${version}}"`));
+        }
+        assert.ok(dockerfile.includes(`ARG GROK_CLI_PINNED_VERSION=${AGENT_DEFAULT_VERSIONS.grok}\n`));
+    });
+
     test('includes OpenCode in core agent configuration constants', () => {
         assert.ok(AGENT_TYPES.includes('opencode'));
         assert.strictEqual(CONTAINER_CONFIG_PATHS.opencode, '/home/node/.config/opencode');
@@ -73,8 +87,8 @@ describe('agent version management', () => {
         assert.strictEqual(AGENT_DEFAULTS.opencode.npmPackage, '@opencode/cli');
         assert.strictEqual(AGENT_CLI_PACKAGES.opencode, '@opencode/cli');
         assert.deepStrictEqual(AGENT_CLI_TAGS.opencode, ['latest', 'beta', 'dev']);
-        assert.strictEqual(AGENT_DEFAULTS.opencode.defaultCliVersion, '2.6.7');
-        assert.strictEqual(AGENT_DEFAULT_VERSIONS.opencode, '2.6.7');
+        assert.strictEqual(AGENT_DEFAULTS.opencode.defaultCliVersion, '2.7.0');
+        assert.strictEqual(AGENT_DEFAULT_VERSIONS.opencode, '2.7.0');
         assert.strictEqual(AGENT_IMAGE_NAME, 'propr/agent');
         assert.strictEqual(DEFAULT_AGENT_DOCKER_IMAGES.opencode, 'propr/agent:latest');
     });
@@ -346,13 +360,13 @@ describe('agent version management', () => {
     test('returns OpenCode package tags and default version metadata', async () => {
         globalThis.fetch = (async () => new Response(JSON.stringify({
             name: '@opencode/cli',
-            'dist-tags': { latest: '2.6.7', beta: '0.0.0-beta-19507', dev: '0.0.0-dev-1359' },
+            'dist-tags': { latest: '2.7.0', beta: '0.0.0-beta-19507', dev: '0.0.0-dev-1359' },
             versions: {
-                '2.6.7': { name: '@opencode/cli', version: '2.6.7' },
+                '2.7.0': { name: '@opencode/cli', version: '2.7.0' },
                 '2.5.1': { name: '@opencode/cli', version: '2.5.1' }
             },
             time: {
-                '2.6.7': '2026-12-20T07:25:43.390Z',
+                '2.7.0': '2026-12-29T08:43:09.858Z',
                 '2.5.1': '2026-06-25T00:00:00.000Z'
             }
         }), {
@@ -364,9 +378,9 @@ describe('agent version management', () => {
 
         assert.strictEqual(metadata.agentType, 'opencode');
         assert.strictEqual(metadata.packageName, '@opencode/cli');
-        assert.strictEqual(metadata.defaultVersion, '2.6.7');
+        assert.strictEqual(metadata.defaultVersion, '2.7.0');
         assert.deepStrictEqual(metadata.availableTags, [
-            { tag: 'latest', version: '2.6.7' },
+            { tag: 'latest', version: '2.7.0' },
             { tag: 'beta', version: '0.0.0-beta-19507' },
             { tag: 'dev', version: '0.0.0-dev-1359' }
         ]);

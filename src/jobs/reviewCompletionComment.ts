@@ -1,5 +1,5 @@
 import { getModelName } from '@propr/core';
-import { githubTaskNavigation } from '@propr/shared';
+import { withGithubTaskBadge } from '@propr/shared';
 import type { ReviewResult } from './prReviewRunner.js';
 import { isErrorReviewComment } from './reviewCommentFormatter.js';
 
@@ -32,6 +32,6 @@ export function buildReviewCompletionCommentBody(
     const reviewLinks = reviewResults.filter(result => result.commentUrl)
         .map(result => `- [${getModelName(result.assignment.model)}](${result.commentUrl})${isPostedReview(result) ? '' : ' (failed)'}`)
         .join('\n');
-    const navigation = githubTaskNavigation(options.taskUrl, 'View Task Details', 'review');
-    return `${statusEmoji} **AI Code Review Complete** requested by ${options.authorsText}${navigation ? `\n\n${navigation.badge}` : ''}\n\n${statusText}:\n${reviewLinks}${navigation ? `\n\n${navigation.text}` : ''}${options.evidence ? `\n${options.evidence}` : ''}`;
+    const header = withGithubTaskBadge(`${statusEmoji} **AI Code Review Complete** requested by ${options.authorsText}`, options.taskUrl, 'review');
+    return `${header}\n\n${statusText}:\n${reviewLinks}${options.evidence ? `\n${options.evidence}` : ''}`;
 }

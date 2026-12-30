@@ -72,7 +72,7 @@ describe('failed or invalid review comments (PR #3573, PR #3454)', () => {
             assert.ok(!comment.includes('/fix all'));
             assert.match(comment, ERROR_MARKER);
         }
-        assert.ok(unparsable.includes('[View Task](https://propr.example/tasks/t-1)'));
+        assert.equal(unparsable.split('https://propr.example/tasks/t-1').length - 1, 1);
         assert.match(unparsable, /<a href="https:\/\/propr\.example\/tasks\/t-1"><picture>/);
         assert.match(unparsable, /alt="View in ProPR"/);
         assert.ok(!empty.includes('<picture>'));
@@ -98,10 +98,10 @@ describe('failed or invalid review comments (PR #3573, PR #3454)', () => {
         assert.ok(body.includes('Posted 1 review, 1 failed:'));
         assert.ok(!body.includes('Posted 2 reviews'));
         assert.match(body, /issuecomment-2\) \(failed\)/);
-        assert.ok(body.includes('[View Task Details](https://propr.example/tasks/t-1)'));
+        assert.equal(body.split('https://propr.example/tasks/t-1').length - 1, 1);
         assert.match(body, /alt="View in ProPR"/);
         assert.ok(body.indexOf('<picture>') < body.indexOf('Posted 1 review'));
-        assert.ok(body.indexOf('[View Task Details]') > body.indexOf('Posted 1 review'));
+        assert.match(body.split('\n')[0], /href="https:\/\/propr\.example\/tasks\/t-1"/);
     });
 
     test('every review failing reads "Posted 0 reviews"', () => {
@@ -129,7 +129,8 @@ describe('failure comments (#3523, #3529, #3479)', () => {
         assert.ok(!body.includes('Comment ID'));
         assert.ok(!body.includes('0✓'));
         assert.ok(!body.includes('Please check the logs'));
-        assert.match(body, /\[View task\]\(https?:\/\/[^)]+\/tasks\?task=pr-comments-batch-1\)/);
+        assert.match(body.split('\n')[0], /href="https?:\/\/[^"]+\/tasks\?task=pr-comments-batch-1"/);
+        assert.equal(body.split('task=pr-comments-batch-1').length - 1, 1);
         assert.match(body, /alt="View task"/);
         assert.ok(!body.includes('propr:work-evidence'));
     });
@@ -141,6 +142,23 @@ describe('failure comments (#3523, #3529, #3479)', () => {
         });
         assert.ok(body.includes('Comment IDs: 6935101767✓, 6935101768✓\n<!-- propr:work-evidence phase=failed'));
         assert.ok(!body.includes('0✓,'));
+    });
+
+    test('a fork follow-up failure presents one action before the destination without changing handoff or failure receipts', async () => {
+        const { normalFailureHandoffMarkers } = await import('../src/jobs/followupHandoffMarker.js');
+        const handoffMarkers = normalFailureHandoffMarkers({ repository: 'acme/widgets', pull_request: 7, incarnation: 'failure-fixture' });
+        const publicationStatus = 'Implementation destination: [continuation PR #38](https://github.com/acme/widgets/pull/38). Original discussion: https://github.com/acme/widgets/pull/7.';
+        const body = buildFollowupFailureCommentBody({
+            handoffMarkers, publicationStatus, authorsText: '@octo', errorMessage: 'boom',
+            comments: [{ id: 11, author: 'octo' }], taskId: 'continued-failure',
+        });
+        assert.ok(body.startsWith(handoffMarkers + '\n\n'));
+        const paragraphs = body.slice(handoffMarkers.length + 2).split('\n\n');
+        assert.match(paragraphs[0], /Failed to apply follow-up changes.*alt="View task"/);
+        assert.equal(paragraphs[1], publicationStatus);
+        assert.equal(body.split('task=continued-failure').length - 1, 1);
+        assert.equal(body.split(publicationStatus).length - 1, 1);
+        assert.match(body, /Comment ID: 11✓\n<!-- propr:work-evidence phase=failed trigger-comment-ids=11 -->/);
     });
 
     test('a crashed agent process is named in plain words', () => {
@@ -190,7 +208,8 @@ describe('failure comments (#3523, #3529, #3479)', () => {
         assert.ok(!comment.includes('API cost: $0.00'));
         assert.ok(!comment.includes('/logs/executions'));
         assert.ok(!comment.includes('Log files stored at'));
-        assert.ok(comment.includes('[View task](https://propr.example/tasks/issue-3529)'));
+        assert.equal(comment.split('https://propr.example/tasks/issue-3529').length - 1, 1);
+        assert.match(comment.split('\n')[0], /<picture>/);
         assert.match(comment, /<a href="https:\/\/propr\.example\/tasks\/issue-3529"><picture>/);
         assert.match(comment, /alt="View task"/);
     });

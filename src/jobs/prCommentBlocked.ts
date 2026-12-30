@@ -10,7 +10,7 @@ import { detectBlockerReport, TaskStates, type BlockerReport, type ClaudeCodeRes
 import type { ReviewFeedbackSelection } from '@propr/shared';
 import { buildBlockedCompletionComment } from './prCompletionComment.js';
 import { blockedRunOutcome, blockedRunRecap, notifyBlockedRun, type BlockedRunOutcome } from './blockedRun.js';
-import { normalCompletionHandoffMarkers } from './followupHandoffMarker.js';
+import { formatFollowupPublicationComment, normalCompletionHandoffMarkers } from './followupHandoffMarker.js';
 import { markExecutionHandoffCommentPublished } from './prCommentHandoffIntegration.js';
 import { selectedReviewFeedbackIds } from './reviewFindingSelector.js';
 import { resolveUltrafixHistoryMeta } from './ultrafixJobHelpers.js';
@@ -39,7 +39,7 @@ export async function settleReportedFollowUpBlocker(params: PostExecutionParams,
         unprocessedComments: state.unprocessedComments, authorsText: state.authorsText, llm, taskUrl,
         requestedFeedback: selectedReviewFeedbackIds(unprocessedReviewComments),
         // The handoff marker lets restart recovery recognize this comment, as for a normal completion.
-        publishComment: body => updateComment(state, context, [normalCompletionHandoffMarkers(state.followupHandoff), context.publication.status, body].filter(Boolean).join('\n\n')),
+        publishComment: body => updateComment(state, context, formatFollowupPublicationComment(body, normalCompletionHandoffMarkers(state.followupHandoff), context.publication.status)),
         checkpointCommentPublished: url => markExecutionHandoffCommentPublished(state, url),
         handoffOwnershipLost: () => Boolean(state.followupHandoffOwnershipLost),
         taskId, stateManager, jobData: job.data, ref,
