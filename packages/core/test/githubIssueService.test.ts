@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
+import { closeConnection } from '../src/db/connection.js';
 import { createGitHubIssue } from '../src/services/githubIssueService.js';
+
+after(closeConnection);
 
 const noopLogger = {
   info() {},
