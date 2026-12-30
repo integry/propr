@@ -97,10 +97,13 @@ export async function claimTurn(
 /**
  * A failed CI observer is outside the comparison/update lease. Release only
  * the marker it actually read, never a newer request or a turn a concurrent
- * update is about to renew. The lease check and all cleanup are one operation.
+ * update is about to renew. A definitely rejected request can instead settle
+ * under its own exact lease. The lease check and all cleanup are one operation.
  */
 const SETTLE_FAILED_UPDATE_SCRIPT = `
-if redis.call('get', KEYS[1]) ~= ARGV[1] or redis.call('exists', KEYS[2]) ~= 0 then return 0 end
+if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end
+local lease = redis.call('get', KEYS[2])
+if (ARGV[3] == '' and lease) or (ARGV[3] ~= '' and lease ~= ARGV[3]) then return 0 end
 if redis.call('get', KEYS[3]) == ARGV[2] then redis.call('del', KEYS[3]) end
 redis.call('del', KEYS[1])
 redis.call('zrem', KEYS[4], ARGV[2])
@@ -108,8 +111,8 @@ redis.call('del', KEYS[5])
 return 1
 `;
 
-export async function settleFailedUpdateTurn(redis: UpToDateRedis, target: Omit<UpToDateTarget, 'baseRef'>, expectedMarker: string): Promise<boolean> {
+export async function settleFailedUpdateTurn(redis: UpToDateRedis, target: Omit<UpToDateTarget, 'baseRef'>, expectedMarker: string, ownershipToken = ''): Promise<boolean> {
     const k = keys(target.owner, target.repo, target.prNumber);
     return Number(await redis.eval(SETTLE_FAILED_UPDATE_SCRIPT, 5,
-        k.marker, k.merging, k.turn, k.eligible, k.seen(target.prNumber), expectedMarker, String(target.prNumber))) === 1;
+        k.marker, k.merging, k.turn, k.eligible, k.seen(target.prNumber), expectedMarker, String(target.prNumber), ownershipToken)) === 1;
 }

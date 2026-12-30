@@ -50,9 +50,26 @@ function fakeRedis(options: { expiring?: boolean } = {}) {
         async zrem(key: string, member: string) { return sets.get(key)?.delete(member) ? 1 : 0; },
         /** The token-checked renew/release and the deferred-settle scripts, by their commands. */
         async eval(script: string, _keys: number, key: string, ...args: Array<string | number>) {
+            if (_keys === 4 && script.includes('set')) {
+                const [turn, marker, updates, token, pr, expected, raw, markerTtl, attempts, updateTtl] = args.map(String);
+                if (!live(key) || values.get(key) !== token || !live(turn) || values.get(turn) !== pr || (live(marker) ? values.get(marker) : '') !== expected) return 0;
+                values.set(marker, raw); expiresAt.set(marker, clock + Number(markerTtl) * 1000);
+                values.set(updates, attempts); expiresAt.set(updates, clock + Number(updateTtl) * 1000);
+                return 1;
+            }
+            if (_keys === 3 && script.includes('expire')) {
+                const [turn, marker, token, pr, raw, ttl] = args.map(String);
+                if (!live(key) || values.get(key) !== token || !live(turn) || values.get(turn) !== pr || !live(marker) || values.get(marker) !== raw) return 0;
+                expiresAt.set(turn, clock + Number(ttl) * 1000); return 1;
+            }
+            if (_keys === 2 && script.includes('set')) {
+                const [marker, token, raw, prior, ttl] = args.map(String);
+                if (!live(key) || values.get(key) !== token || !live(marker) || values.get(marker) !== raw) return 0;
+                values.set(marker, prior); expiresAt.set(marker, clock + Number(ttl) * 1000); return 1;
+            }
             if (_keys === 5 && script.includes('zrem')) {
-                const [merging, turn, eligible, seen, raw, pr] = args.map(String);
-                if (!live(key) || values.get(key) !== raw || live(merging)) return 0;
+                const [merging, turn, eligible, seen, raw, pr, token] = args.map(String);
+                if (!live(key) || values.get(key) !== raw || (token ? !live(merging) || values.get(merging) !== token : live(merging))) return 0;
                 if (live(turn) && values.get(turn) === pr) { values.delete(turn); expiresAt.delete(turn); }
                 values.delete(key); expiresAt.delete(key); sets.get(eligible)?.delete(pr);
                 values.delete(seen); expiresAt.delete(seen);
@@ -577,4 +594,86 @@ test('failed updated-head CI cannot release the turn while a newer comparison/up
     assert.equal(await noteCiWaitAfterBranchUpdate(target(7, 'head-7-updated'), failed), true);
     assert.equal(await redis.get(marker), null);
     assert.equal(await redis.get(turn), null);
+});
+
+
+for (const mode of ['early', 'green'] as const) {
+    test(`accepted ${mode} update survives a lost acknowledgement and restart without updating the new pending head`, async () => {
+        const github = fakeGitHub({ 7: { behindBy: 1 }, 9: { behindBy: 2 } });
+        const pr = target(7), marker = 'auto-merge:up-to-date:marker:org/repo#7';
+        const turn = autoMergeUpdateTurnKey(pr.owner, pr.repo);
+        const original = github.octokit.request;
+        let accepted = 0;
+        github.octokit.request = async (route, args) => {
+            if (route.includes('/update-branch')) {
+                const raw = await redis.get(marker);
+                assert.ok(raw, 'intent persisted before the accepted PUT');
+                assert.equal(JSON.parse(raw).fromHead, pr.headSha);
+                assert.equal(JSON.parse(raw).baseSha, 'base-sha');
+                assert.match(JSON.parse(raw).requestId, /^7:/);
+                assert.equal(JSON.parse((await redis.get('auto-merge:up-to-date:updates:org/repo#7'))!).length, 1);
+                accepted++;
+                throw new Error('synthetic acknowledgement lost after acceptance');
+            }
+            return original(route, args);
+        };
+        const enabled = { ...settings, updateBeforeCi: true as const };
+        const result = mode === 'early' ? await updateBranchBeforeCi(pr, enabled, deps(github))
+            : await mergeWhenUpToDate(pr, enabled, async () => { assert.fail('behind head must not merge'); }, deps(github));
+        assert.equal(result, 'waiting');
+        const receipt = await redis.get(marker);
+        assert.ok(receipt); assert.equal(await redis.get(turn), '7');
+        // New evaluator starts with only persisted Redis state; GitHub now has
+        // H1, which remains behind a moved base while its own CI is pending.
+        assert.equal(await updateBranchBeforeCi(target(7, 'head-7-updated'), enabled, deps(github)), 'waiting');
+        assert.equal(await updateBranchBeforeCi(target(9), enabled, deps(github)), 'waiting');
+        assert.equal(accepted, 1); assert.equal(await redis.get(marker), receipt);
+    });
+}
+
+test('a crash after the accepted response but before journaling retains the pre-PUT marker and budget', async () => {
+    const github = fakeGitHub({ 7: { behindBy: 1 } });
+    const pr = target(7), marker = 'auto-merge:up-to-date:marker:org/repo#7';
+    await assert.rejects(updateBranchBeforeCi(pr, settings, deps(github, { recordDecision: async () => { throw new Error('synthetic crash after acceptance'); } })), /synthetic crash/);
+    assert.equal(github.updates.length, 1); assert.ok(await redis.get(marker));
+    assert.equal(await updateBranchBeforeCi(target(7, 'head-7-updated'), settings, deps(github)), 'waiting');
+    assert.equal(github.updates.length, 1);
+});
+
+test('definite rejection clears only its matching pending intent and keeps existing 422 handling', async () => {
+    const github = fakeGitHub({ 7: { behindBy: 1, updateError: { status: 422, message: 'expected head sha does not match' } } });
+    const marker = 'auto-merge:up-to-date:marker:org/repo#7';
+    const original = github.octokit.request;
+    github.octokit.request = async (route, args) => {
+        if (route.includes('/update-branch')) assert.ok(await redis.get(marker));
+        return original(route, args);
+    };
+    assert.equal(await updateBranchBeforeCi(target(7), settings, deps(github)), 'waiting');
+    assert.equal(await redis.get(marker), null);
+    assert.equal(await redis.get(autoMergeUpdateTurnKey('Org', 'Repo')), null);
+    assert.equal(JSON.parse((await redis.get('auto-merge:up-to-date:updates:org/repo#7'))!).length, 1);
+});
+
+test('a rejected retry cannot erase a previous possibly accepted update receipt', async () => {
+    const github = fakeGitHub({ 7: { behindBy: 1 } });
+    const pr = target(7), marker = 'auto-merge:up-to-date:marker:org/repo#7';
+    let submissions = 0;
+    const original = github.octokit.request;
+    github.octokit.request = async (route, args) => {
+        if (route.includes('/update-branch')) {
+            submissions++;
+            if (submissions === 1) throw new Error('connection lost');
+            throw Object.assign(new Error('expected head sha mismatch'), { status: 422 });
+        }
+        return original(route, args);
+    };
+    await updateBranchBeforeCi(pr, settings, deps(github));
+    const previous = await redis.get(marker); assert.ok(previous);
+    clock += BRANCH_UPDATE_PENDING_MS + 1;
+    await updateBranchBeforeCi(pr, settings, deps(github));
+    assert.equal(submissions, 2);
+    assert.equal(await redis.get(marker), previous, 'restore prior ambiguous acceptance, not the rejected retry');
+    assert.equal(await redis.get(autoMergeUpdateTurnKey('Org', 'Repo')), '7');
+    assert.equal(await updateBranchBeforeCi(target(7, 'head-7-updated'), settings, deps(github)), 'waiting');
+    assert.equal(submissions, 2);
 });

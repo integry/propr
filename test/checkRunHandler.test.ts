@@ -50,9 +50,23 @@ await mock.module('ioredis', {
                 zrem: mock.fn(async (key: string, member: string) => (redisSortedSets.get(key)?.delete(member) ? 1 : 0)),
                 // The up-to-date gate's token-checked renew/release scripts; TTLs are not simulated.
                 eval: mock.fn(async (script: string, _keys: number, key: string, ...args: Array<string | number>) => {
+                    if (_keys === 4 && script.includes('set')) {
+                        const [turn, marker, updates, token, pr, expected, raw, _markerTtl, attempts] = args.map(String);
+                        if (redisValues.get(key) !== token || redisValues.get(turn) !== pr || (redisValues.get(marker) ?? '') !== expected) return 0;
+                        redisValues.set(marker, raw); redisValues.set(updates, attempts); return 1;
+                    }
+                    if (_keys === 3 && script.includes('expire')) {
+                        const [turn, marker, token, pr, raw] = args.map(String);
+                        return redisValues.get(key) === token && redisValues.get(turn) === pr && redisValues.get(marker) === raw ? 1 : 0;
+                    }
+                    if (_keys === 2 && script.includes('set')) {
+                        const [marker, token, raw, prior] = args.map(String);
+                        if (redisValues.get(key) !== token || redisValues.get(marker) !== raw) return 0;
+                        redisValues.set(marker, prior); return 1;
+                    }
                     if (_keys === 5 && script.includes('zrem')) {
-                        const [merging, turn, eligible, seen, raw, pr] = args.map(String);
-                        if (redisValues.get(key) !== raw || redisValues.has(merging)) return 0;
+                        const [merging, turn, eligible, seen, raw, pr, token] = args.map(String);
+                        if (redisValues.get(key) !== raw || (token ? redisValues.get(merging) !== token : redisValues.has(merging))) return 0;
                         if (redisValues.get(turn) === pr) redisValues.delete(turn);
                         redisValues.delete(key); redisSortedSets.get(eligible)?.delete(pr); redisValues.delete(seen);
                         return 1;
