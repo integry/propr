@@ -24,7 +24,7 @@ export function captureReviewPanelEvidence(assignments: readonly ReviewAssignmen
     const ids = [...new Set(assigned.filter(result => hasCommentId(result) && isPostedReview(result)).map(result => result.commentId!))];
     const byId = new Map<number, number>();
     for (const result of assigned) if (hasCommentId(result)) byId.set(result.commentId, (byId.get(result.commentId) ?? 0) + 1);
-    const effectiveResults = [...roster.values()].map(assignment => {
+    const effectiveResults = [...roster.values()].map((assignment): ReviewResult => {
         const seat = assigned.filter(result => key(result.assignment) === key(assignment));
         if (seat.length !== 1) return missing(assignment, seat.length === 0 ? 'missing' : 'duplicate');
         const result = seat[0];
