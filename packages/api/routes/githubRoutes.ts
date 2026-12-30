@@ -7,8 +7,7 @@ import { Octokit } from '@octokit/core';
 import { paginateRest } from '@octokit/plugin-paginate-rest';
 import { RequestError } from '@octokit/request-error';
 import { refreshGitHubTokenWithResult } from '../authGithubTokens.js';
-import { githubInstallationAuthMode } from '@propr/core';
-import { listUserInstallationRepos } from './githubRepoPicker.js';
+import { configuredPickerInstallationId, listUserInstallationRepos } from './githubRepoPicker.js';
 import { isDemoMode } from '../demoMode.js';
 import { loadDemoConfiguredRepoNames, loadDemoRepositoryMetadata } from './demoRepositoryMetadata.js';
 import { listRepositoryWorkflows } from './githubWorkflows.js';
@@ -172,7 +171,7 @@ export function createGitHubRoutes(deps: GitHubRoutesDeps) {
       const octokit = createMetadataOctokit(accessToken);
 
       const getInstallationId = deps.getPickerInstallationId
-        ?? (() => githubInstallationAuthMode === 'app' ? process.env.GH_INSTALLATION_ID?.trim() : undefined);
+        ?? configuredPickerInstallationId;
       const installationId = req.query?.scope === 'installation' ? getInstallationId() : undefined;
       if (installationId) {
         try {

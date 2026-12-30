@@ -3,6 +3,7 @@ import { after, test } from 'node:test';
 import { closeConnection } from '@propr/core';
 import type { Request, Response } from 'express';
 import { createGitHubRoutes } from '../routes/githubRoutes.js';
+import { configuredPickerInstallationId } from '../routes/githubRepoPicker.js';
 
 after(async () => closeConnection());
 
@@ -78,4 +79,19 @@ test('legacy list and instances without a known installation use account paginat
     assert.deepEqual(body, { repos: ['acme/covered', 'other/not-installed'] });
     assert.deepEqual(calls, [accountRoute]);
   }
+});
+
+test('selects only the configured own-App installation using core auth-mode inference', () => {
+  const app = { GH_APP_ID: '99', GH_PRIVATE_KEY_PATH: '/unused/private-key', GH_INSTALLATION_ID: '42' };
+  const relay = { ...app, PROPR_GH_RELAY_TOKEN: 'synthetic-relay-token' };
+  assert.equal(configuredPickerInstallationId(app), '42');
+  assert.equal(configuredPickerInstallationId({ ...relay, GH_AUTH_MODE: ' App ' }), '42');
+  assert.equal(configuredPickerInstallationId({ ...app, GH_AUTH_MODE: 'relay' }), undefined);
+  assert.equal(configuredPickerInstallationId({ ...relay, PROPR_GH_RELAY_URL: 'https://relay.example.test/v1' }), undefined);
+  assert.equal(configuredPickerInstallationId(relay), undefined, 'token-only relay uses the hosted relay default');
+  assert.equal(configuredPickerInstallationId({ ...relay, PROPR_GH_RELAY_URL: ' ' }), undefined);
+  assert.equal(configuredPickerInstallationId({ ...app, GH_AUTH_MODE: 'demo' }), undefined);
+  assert.equal(configuredPickerInstallationId({ ...app, PROPR_DEMO_MODE: 'true' }), undefined);
+  assert.equal(configuredPickerInstallationId({ GH_INSTALLATION_ID: '42' }), undefined);
+  assert.equal(configuredPickerInstallationId({ GH_AUTH_MODE: 'app' }), undefined);
 });
