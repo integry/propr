@@ -185,6 +185,16 @@ function collectLoggedFollowupRequests(
     return requests;
 }
 
+function requiredReviewPanelSize(meta: CommentJobData['ultrafixMeta']): number {
+    return meta?.reviewPanelSize ?? (meta ? 1 : 0);
+}
+
+function requireReviewedHead(prData: PRData): string {
+    const reviewedHead = prData.data.head.sha;
+    if (!reviewedHead) throw new Error('Cannot review an unknown PR head');
+    return reviewedHead;
+}
+
 export async function executeReviewProcessing(params: ExecuteReviewParams): Promise<JobResult> {
     const { job, context, taskId, stateManager, state, redisClient, validatePRAndComments } = params;
     let { llm } = params;
@@ -209,7 +219,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         reason: 'Starting review processing', historyMetadata: { commandMode: 'review' },
     });
 
-    let requiredPanelSize = job.data.ultrafixMeta?.reviewPanelSize ?? (job.data.ultrafixMeta ? 1 : 0);
+    let requiredPanelSize = requiredReviewPanelSize(job.data.ultrafixMeta);
     const assignments = await resolveReviewAssignments(job.data.requestedModels, llm, correlatedLogger, buildReviewPanelOptions({
         octokit: state.octokit, repoOwner, repoName, pullRequestNumber, headSha: prData!.data.head.sha,
         onPanelSize: size => { requiredPanelSize = size; },
@@ -332,8 +342,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const declinedFindings = collectLoggedDeclinedFindings(allComments, proprLogin, pullRequestNumber, correlatedLogger);
     // Likewise read from ProPR's own comments: the findings fix runs addressed since the previous review.
     const addressedFindings = collectLoggedAddressedFindings(allComments, proprLogin, pullRequestNumber, correlatedLogger);
-    const reviewedHead = prData!.data.head.sha;
-    if (!reviewedHead) throw new Error('Cannot review an unknown PR head');
+    const reviewedHead = requireReviewedHead(prData!);
     const reviewResults = await runWithNetworkPolicy({ workflow: state.repositoryWorkflow, taskId, correlatedLogger }, async () => {
         let relatedContext = '';
         if (reviewContextEnabled) {

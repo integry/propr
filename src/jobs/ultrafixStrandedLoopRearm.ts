@@ -361,11 +361,10 @@ async function enqueueRearmReview(attempt: RearmAttempt): Promise<RearmAttemptRe
     if (!await ctx.claim.confirm()) return claimLost();
 
     const enqueued = await enqueueNextStep(
-        buildRearmParams(attempt, owned.workEpoch),
+        { ...buildRearmParams(attempt, owned.workEpoch), confirmClaim: ctx.claim.confirm },
         action,
         (owned.pauseSeconds || 60) * 1000,
         getNextStepNumber(owned, action),
-        ctx.claim.confirm,
     );
     if (!enqueued) return { continued: false, reason: 'rearm_duplicate' };
 

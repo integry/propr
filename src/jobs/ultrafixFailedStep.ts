@@ -110,7 +110,7 @@ export async function recordUltrafixDiskPressureRefusal(
     if (!action) return null;
     const recorded = await recordStepFailure(redis, data, {
         reason: DISK_PRESSURE_RETRY_REASON,
-        nextState: state => recordDiskPressureRefusalInState(state, action, now, details, data.ultrafixReviewedHead),
+        nextState: state => recordDiskPressureRefusalInState(state, action, now, { details, reviewedHead: data.ultrafixReviewedHead }),
         notBefore: state => {
             const wait = getDiskPressureWait(state);
             return wait && !wait.exhausted ? wait.retryAt : undefined;

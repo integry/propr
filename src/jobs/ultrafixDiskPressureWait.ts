@@ -112,8 +112,7 @@ export function recordDiskPressureRefusalInState(
     state: UltrafixLoopState,
     action: UltrafixAction,
     now = Date.now(),
-    details: string | null = null,
-    reviewedHead?: string,
+    { details = null, reviewedHead }: { details?: string | null; reviewedHead?: string } = {},
 ): UltrafixLoopState {
     const previous = getDiskPressureWait(state);
     const latestDetails = details ?? previous?.details;

@@ -26,6 +26,31 @@ function observedReviewJobResult(current: TaskStateData | null, pullRequestNumbe
     }
 }
 
+function buildReviewHistory(reviewResults: readonly ReviewResult[]) {
+    const failures: string[] = [];
+    const reviewHistory = reviewResults.map(result => {
+        const { assignment: { agentAlias, model, label }, commentId, commentUrl } = result;
+        const success = isPostedReview(result);
+        const error = success ? undefined : (result.panelFailure ? PANEL_FAILURE_DETAILS[result.panelFailure] : undefined)
+            ?? reviewFailureDetail(result.error)
+            ?? reviewFailureDetail(result.analysisResult.error)
+            ?? (result.analysisResult.success ? 'The review output could not be published.' : 'The provider call failed without an error message.');
+        if (error) failures.push(`${agentAlias}:${model} failed: ${error}`);
+        return { model, label, success, commentId, commentUrl, error };
+    });
+    return { failures, reviewHistory };
+}
+
+function summarizeReviewOutcome(total: number, failures: string[]) {
+    const reviewsFailed = failures.length;
+    const reviewsPosted = total - reviewsFailed;
+    const allFailed = reviewsPosted === 0 && reviewsFailed > 0;
+    const reason = reviewsFailed > 0
+        ? `${reviewsPosted} of ${total} reviews posted; ${failures.join('; ')}`
+        : reviewsPosted === 0 ? 'No review results were recorded' : 'Review processing completed successfully';
+    return { reviewsFailed, reviewsPosted, allFailed, reason };
+}
+
 /** Task state and notifications describe published work; provider evidence uses the original results. */
 export async function settleReviewTask(params: {
     taskId: string;
@@ -41,24 +66,9 @@ export async function settleReviewTask(params: {
     if (!current || TERMINAL_STATES.has(current.state)) {
         return { result: reviewProcessorReceipt(observedReviewJobResult(current, pullRequestNumber)) };
     }
-    const failures: string[] = [];
-    const reviewHistory = reviewResults.map(result => {
-        const { assignment: { agentAlias, model, label }, commentId, commentUrl } = result;
-        const success = isPostedReview(result);
-        const error = success ? undefined : (result.panelFailure ? PANEL_FAILURE_DETAILS[result.panelFailure] : undefined)
-            ?? reviewFailureDetail(result.error)
-            ?? reviewFailureDetail(result.analysisResult.error)
-            ?? (result.analysisResult.success ? 'The review output could not be published.' : 'The provider call failed without an error message.');
-        if (error) failures.push(`${agentAlias}:${model} failed: ${error}`);
-        return { model, label, success, commentId, commentUrl, error };
-    });
-    const reviewsFailed = failures.length;
-    const reviewsPosted = reviewResults.length - reviewsFailed;
-    const allFailed = reviewsPosted === 0 && reviewsFailed > 0;
+    const { failures, reviewHistory } = buildReviewHistory(reviewResults);
+    const { reviewsFailed, reviewsPosted, allFailed, reason } = summarizeReviewOutcome(reviewResults.length, failures);
     const settlement: ReviewTaskSettlement = { state: allFailed ? TaskStates.FAILED : TaskStates.COMPLETED, id: randomUUID() };
-    const reason = reviewsFailed > 0
-        ? `${reviewsPosted} of ${reviewResults.length} reviews posted; ${failures.join('; ')}`
-        : reviewsPosted === 0 ? 'No review results were recorded' : 'Review processing completed successfully';
     const notificationResults = reviewResults.map((result, index) => ({
         ...result, analysisResult: { ...result.analysisResult, success: reviewHistory[index].success },
     }));

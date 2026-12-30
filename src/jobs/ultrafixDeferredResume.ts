@@ -372,6 +372,26 @@ function buildDeferredUltrafixMeta(
     };
 }
 
+async function redeferClaimedStep(input: {
+    params: UltrafixContinuationParams; readiness: Awaited<ReturnType<typeof evaluateReadiness>>;
+    state: UltrafixLoopState; deferred: UltrafixDeferredContinuation;
+}, claim: ResumeClaim): Promise<ContinuationResult> {
+    const { params, readiness, state, deferred } = input;
+    const { redisClient } = params;
+    const { workEpoch } = deferred;
+    // Not ready yet — re-save so a future check_run can try again
+    if (!await claim.confirm()) return { continued: false, reason: RESUME_CLAIM_LOST_REASON };
+    const saved = await saveDeferredContinuation(redisClient, deferred);
+    if (!saved) return { continued: false, reason: 'deferred_cancelled' };
+    if (!await claim.confirm()) return { continued: false, reason: RESUME_CLAIM_LOST_REASON };
+    const ci = await applyUltrafixCiDeferral(params, readiness, state);
+    return ci.terminal ?? {
+        continued: false,
+        reason: `still_deferred: ${readiness.reasons.join(', ')}`,
+        deferred: true, workEpoch: workEpoch ?? 0, ...ci.extra,
+    };
+}
+
 async function resumeClaimedDeferredStep(
     prId: { owner: string; repo: string; pr: number },
     deferred: UltrafixDeferredContinuation,
@@ -415,7 +435,7 @@ async function resumeClaimedDeferredStep(
         if (!ctx.snapshotRaw) return { continued: false, reason: 'ultrafix_superseded' };
         const replacement = { ...deferred, reviewedHead: undefined, nextAction: 'review', reason: REVIEWED_HEAD_CHANGED };
         const saved = await restoreDeferredContinuationIfUnchanged(redisClient, prId,
-            { workEpoch: workEpoch ?? 0, rawState: ctx.snapshotRaw }, JSON.stringify(replacement), claim.binding);
+            { workEpoch: workEpoch ?? 0, rawState: ctx.snapshotRaw, claim: claim.binding }, JSON.stringify(replacement));
         if (saved) await indexUltrafixResumeCandidate(redisClient, prId);
         return saved ? { continued: false, deferred: true, reason: REVIEWED_HEAD_CHANGED, nextAction: 'review', workEpoch: workEpoch ?? 0 }
             : { continued: false, reason: 'deferred_cancelled' };
@@ -428,19 +448,7 @@ async function resumeClaimedDeferredStep(
         'Ultrafix deferred resume: readiness re-check',
     );
 
-    if (!readiness.ready) {
-        // Not ready yet — re-save so a future check_run can try again
-        if (!await claim.confirm()) return { continued: false, reason: RESUME_CLAIM_LOST_REASON };
-        const saved = await saveDeferredContinuation(redisClient, deferred);
-        if (!saved) return { continued: false, reason: 'deferred_cancelled' };
-        if (!await claim.confirm()) return { continued: false, reason: RESUME_CLAIM_LOST_REASON };
-        const ci = await applyUltrafixCiDeferral(params, readiness, state);
-        return ci.terminal ?? {
-            continued: false,
-            reason: `still_deferred: ${readiness.reasons.join(', ')}`,
-            deferred: true, workEpoch: workEpoch ?? 0, ...ci.extra,
-        };
-    }
+    if (!readiness.ready) return redeferClaimedStep({ params, readiness, state, deferred }, claim);
 
     if (!await isUltrafixAutomaticWorkCurrent(redisClient, { owner, repo, pr }, workEpoch)) {
         return { continued: false, reason: 'deferred_cancelled' };
@@ -452,7 +460,7 @@ async function resumeClaimedDeferredStep(
     const delayMs = (state.pauseSeconds || 60) * 1000;
     let enqueued: boolean;
     try {
-        enqueued = await enqueueNextStep(params, deferred.nextAction, delayMs, getNextStepNumber(state, deferred.nextAction), claim.confirm);
+        enqueued = await enqueueNextStep({ ...params, confirmClaim: claim.confirm }, deferred.nextAction, delayMs, getNextStepNumber(state, deferred.nextAction));
     } catch (error) {
         if (!(error instanceof ReviewedHeadChangedError)) throw error;
         return replaceStaleStep();

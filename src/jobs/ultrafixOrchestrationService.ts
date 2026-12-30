@@ -1,4 +1,4 @@
-import { afterFixDecision, terminalReviewStop, recordFinalFix, completionScore } from './ultrafixFinalReview.js';
+import { afterFixDecision, terminalReviewStop, recordFinalFix } from './ultrafixFinalReview.js';
 /**
  * Ultrafix Orchestration Service
  *
@@ -13,8 +13,7 @@ import { signalPullRequestStatus } from './pullRequestStatusSignal.js';
 import type { UltrafixEscalationState } from './ultrafixEscalationPolicy.js';
 import type { ReviewOutputStatus } from './reviewCommentGatherer.js';
 import { hasOnlyStyleFindings, type ReviewFindingCategory } from './reviewFindingCategory.js';
-import { isUltrafixAutomaticWorkCurrent, replaceUltrafixStateIfUnchanged, saveUltrafixStateIfCurrent } from './ultrafixAutomaticWorkEpoch.js';
-import { randomUUID } from 'node:crypto';
+import { saveUltrafixStateIfCurrent } from './ultrafixAutomaticWorkEpoch.js';
 import {
     disputedFindingsReason, ensureLifecycleEntry, linkReraisedFindings, settleSelectedFindings,
     type UltrafixDeclinedFinding, type UltrafixDisputedFinding, type UltrafixUnresolvedFinding, type UltrafixReviewFinding,
@@ -23,9 +22,9 @@ import { commitStartedLoopState } from './ultrafixDeferredContinuationStore.js';
 import { recordStallReview, reviewStallStop, type UltrafixStallFields } from './ultrafixStall.js';
 import { initialUltrafixAction, nextActionAfterValidation, recordValidationStep, type UltrafixInitialAction, type UltrafixValidationCandidateComment as PendingReviewComment,
     type UltrafixValidationFields, type UltrafixValidationResult } from './ultrafixValidationStep.js';
-import { ultrafixInstructionText, type StoredUltrafixRoles, getActionCounts, ultrafixStepCycle, type UltrafixOutcome, type UltrafixValidationMode } from '@propr/shared';
+import { ultrafixInstructionText, type StoredUltrafixRoles, getActionCounts, type UltrafixValidationMode } from '@propr/shared';
 export { getActionCounts } from '@propr/shared';
-import { ultrafixEndedEvent, ultrafixOutcomeFromCompletion, ultrafixStartedEvent, writeUltrafixJournalEvent as journal } from './ultrafixJournal.js';
+import { ultrafixEndedEvent, ultrafixStartedEvent, writeUltrafixJournalEvent as journal } from './ultrafixJournal.js';
 export {
     clearDeferredContinuationIfCurrent, clearUltrafixStateIfCurrent, getUltrafixAutomaticWorkEpoch,
     getUltrafixAutomaticWorkEpochKey, getUltrafixDeferredKey, hasUltrafixAutomaticWork,
@@ -543,99 +542,4 @@ export async function stopLoop(redis: Redis, owner: string, repo: string, pr: nu
     return state;
 }
 
-export interface StaleTerminalExpectation {
-    rawState: string;
-    workEpoch: number;
-    claim?: { key: string; token: string };
-}
-
-interface ReviewCompletionGuard {
-    headSha: string;
-    confirm(): Promise<boolean>;
-    onMoved(): void;
-}
-
-/** Claim and replace the exact active state; roll back only our own unchanged
- * claim/candidate if the head moved during an awaited Redis write. Never
- * journal or remove the label for a provisional completion. */
-async function commitGuardedReviewCompletion(redis: Redis, identity: { owner: string; repo: string; pr: number },
-    raw: string, completed: UltrafixLoopState, workEpoch: number, guard: ReviewCompletionGuard): Promise<boolean> {
-    const original = JSON.parse(raw) as UltrafixLoopState;
-    const claim = { nonce: randomUUID(), headSha: guard.headSha };
-    const claimRaw = JSON.stringify({ ...original, reviewCompletionClaim: claim });
-    // The provisional write remains active/non-success until verified. A
-    // crash at this point leaves recoverable work rather than a terminal verdict.
-    const provisionalRaw = JSON.stringify({ ...original, reviewCompletionClaim: claim, active: true,
-        completionStatus: null, completionReason: null, finalScore: null, completedAt: null });
-    const restoreIfMoved = async (claimed: string): Promise<boolean> => {
-        if (await guard.confirm()) return true;
-        if (await replaceUltrafixStateIfUnchanged(redis, identity, { workEpoch, rawState: claimed }, raw)) guard.onMoved();
-        return false;
-    };
-    if (!await guard.confirm()) { guard.onMoved(); return false; }
-    if (!await replaceUltrafixStateIfUnchanged(redis, identity, { workEpoch, rawState: raw }, claimRaw)) return false;
-    if (!await restoreIfMoved(claimRaw)) return false;
-    if (!await replaceUltrafixStateIfUnchanged(redis, identity, { workEpoch, rawState: claimRaw }, provisionalRaw)) return false;
-    if (!await restoreIfMoved(provisionalRaw)) return false;
-    // Publish only the already reverified terminal claim. The persistent head
-    // binding makes this safe even if another check-run reads it before the
-    // final post-write check, or the worker crashes immediately afterwards.
-    const completedRaw = JSON.stringify(completed);
-    if (!await replaceUltrafixStateIfUnchanged(redis, identity, { workEpoch, rawState: provisionalRaw }, completedRaw)) return false;
-    if (!await restoreIfMoved(completedRaw)) return false;
-    // A competing successor or newer epoch owns its state and journal.
-    if (!await isUltrafixAutomaticWorkCurrent(redis, identity, workEpoch)) return false;
-    if (await redis.get(getUltrafixStateKey(identity.owner, identity.repo, identity.pr)) !== completedRaw) return false;
-    signalPullRequestStatus(`${identity.owner}/${identity.repo}`, identity.pr);
-    return true;
-}
-
-export async function completeLoop(
-    redis: Redis,
-    params: {
-        owner: string;
-        repo: string;
-        pr: number;
-        completionStatus: 'succeeded' | 'failed';
-        completionReason: string;
-        finalScore: number | null; // the loop's last review score when null
-        workEpoch?: number;
-        /** Coded outcome; derived from the status and reason when omitted. */
-        outcome?: UltrafixOutcome;
-        /** Step the loop stopped on, for its cycle: the last completed one unless given (a blocked fix, a review held back by CI). */
-        endedOn?: { action: 'review' | 'fix'; completed: boolean };
-        reviewGuard?: ReviewCompletionGuard;
-        staleTerminalExpectation?: StaleTerminalExpectation;
-    },
-): Promise<UltrafixLoopState | null> {
-    const guarded = params.reviewGuard || params.staleTerminalExpectation;
-    const raw = guarded ? await redis.get(getUltrafixStateKey(params.owner, params.repo, params.pr)) : null;
-    if (params.staleTerminalExpectation && raw !== params.staleTerminalExpectation.rawState) return null;
-    const state = guarded ? (raw ? JSON.parse(raw) as UltrafixLoopState : null)
-        : await loadOwnedState(redis, params, params.workEpoch);
-    if (!state || (guarded && (!state.active || (state.workEpoch ?? 0) !== (params.workEpoch ?? 0)))) return null;
-    delete state.reviewCompletionClaim;
-
-    state.active = false;
-    state.completionStatus = params.completionStatus;
-    delete state.completedHeadSha;
-    if (params.completionStatus === 'succeeded' && params.reviewGuard) state.completedHeadSha = params.reviewGuard.headSha;
-    state.completionReason = params.completionReason;
-    state.finalScore = completionScore(state, params.finalScore);
-    state.finalCycle = ultrafixStepCycle({ ...getActionCounts(state), maxCycles: state.maxCycles },
-        // A validation belongs to the cycle of the review it followed.
-        params.endedOn ?? { action: state.lastAction === 'fix' ? 'fix' : 'review', completed: true });
-    state.completedAt = new Date().toISOString();
-
-    const saved = params.reviewGuard && raw
-        ? await commitGuardedReviewCompletion(redis, params, raw, state, params.workEpoch ?? 0, params.reviewGuard)
-        : params.staleTerminalExpectation
-            ? await replaceUltrafixStateIfUnchanged(redis, params, params.staleTerminalExpectation, JSON.stringify(state),
-                { requireNoDeferred: true, claim: params.staleTerminalExpectation.claim })
-            : await saveOwnedState(redis, state, params.workEpoch);
-    if (!saved) return null;
-    if (params.staleTerminalExpectation) signalPullRequestStatus(`${params.owner}/${params.repo}`, params.pr);
-    await journal(ultrafixEndedEvent(state, { finalScore: state.finalScore, reason: params.completionReason,
-        outcome: params.outcome ?? ultrafixOutcomeFromCompletion(params.completionStatus, params.completionReason) }));
-    return state;
-}
+export { completeLoop, type StaleTerminalExpectation } from './ultrafixReviewCompletion.js';

@@ -23,7 +23,7 @@ import {
     type CiFailureEvidence,
 } from './ciFailureFollowup.js';
 import type { CheckRunEvent, CheckSuiteEvent } from '@octokit/webhooks-types';
-import { isActedCheckRunAction, isActedCheckSuiteAction, isFailingCheckSuiteConclusion, isPassingCheckSuiteConclusion, STATUS_SUCCESS_STATE } from './webhookEventGates.js';
+import { isActedCheckRunAction, isActedCheckSuiteAction, isFailingCheckSuiteConclusion, isPassingCheckSuiteConclusion, STATUS_SUCCESS_STATE, type StatusEventPayload } from './webhookEventGates.js';
 import { getNonBlockingChecksForRepository } from '../daemon/configLoader.js';
 import { readCheckSuiteFailures } from './checkSuiteFailure.js';
 import { isNonBlockingCheck } from './nonBlockingChecks.js';
@@ -39,15 +39,7 @@ import {
     type AutoMergeEvaluationOutcome, type PolledAutoMergeLabel,
 } from './autoMergeEvaluation.js';
 
-export interface StatusEventPayload {
-    sha: string;
-    state: string;
-    repository: { full_name: string };
-    context?: string;
-    description?: string | null;
-    target_url?: string | null;
-    [key: string]: unknown;
-}
+export type { StatusEventPayload } from './webhookEventGates.js';
 
 export { mergePR, type MergePROptions, type MergePRResult };
 

@@ -254,6 +254,15 @@ async function inheritedReviewMatch({ pr, review, scores, ultrafixState, prInfo,
     }, loadCleanBranchDispatch);
 }
 
+function readinessUltrafixGate(ultrafixLabel: boolean, ultrafixState: Awaited<ReturnType<typeof getUltrafixLoopState>>, reason: AutoMergeEligibilityReason): ReadinessGate {
+    return ultrafixGate({
+        labelPresent: ultrafixLabel, state: ultrafixState,
+        ...(ultrafixState?.completedHeadSha && { boundCompletionEligible: reason !== 'ultrafix_not_succeeded' && reason !== 'review_unavailable' && reason !== 'review_failed' }),
+        // A failed loop the eligibility no longer refuses for was lifted by a manual review that reached the goal.
+        failureLiftedByReview: reason !== 'ultrafix_failed' && reason !== 'ultrafix_active',
+    });
+}
+
 const isUnsettled = (item: ReadinessGate) => item.status === 'waiting' || item.status === 'unknown';
 
 /**
@@ -317,12 +326,7 @@ export async function evaluatePullRequestReadiness(
         mergeableGate({ mergeable: pr.mergeable, mergeableState: pr.mergeableState, othersWaiting: [checks, human].some(isUnsettled) }),
         human,
         aiReviewGate({ review, scoresUnavailable: scoresUnavailable || match === 'unavailable', ultrafixLabel }),
-        ultrafixGate({
-            labelPresent: ultrafixLabel, state: ultrafixState,
-            ...(ultrafixState?.completedHeadSha && { boundCompletionEligible: eligibility.reason !== 'ultrafix_not_succeeded' && eligibility.reason !== 'review_unavailable' && eligibility.reason !== 'review_failed' }),
-            // A failed loop the eligibility no longer refuses for was lifted by a manual review that reached the goal.
-            failureLiftedByReview: eligibility.reason !== 'ultrafix_failed' && eligibility.reason !== 'ultrafix_active',
-        }),
+        readinessUltrafixGate(ultrafixLabel, ultrafixState, eligibility.reason),
         activeWorkGate(activeWork),
         // An auto-merge request that the Ultrafix result or the head's review refuses fails here, before any merge attempt.
         requested === true ? eligibilityPolicyGate(eligibility, policy.gate) : policy.gate,

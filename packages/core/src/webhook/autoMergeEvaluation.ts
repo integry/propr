@@ -168,6 +168,18 @@ function reachedByManualReviewAfter(review: HeadReview | null | 'unavailable', c
     return Number.isFinite(reviewed) && Number.isFinite(completed) && reviewed > completed;
 }
 
+async function boundCompletionRefusal(prInfo: PRAutoMergeInfo, readHeadReview: () => Promise<HeadReview | null | 'unavailable'>): Promise<AutoMergeEligibilityResult | null> {
+    if (prInfo.ultrafixCompletionStatus === 'succeeded' && prInfo.ultrafixCompletedHeadSha) {
+        const review = await readHeadReview();
+        if (review === 'unavailable' || review === null) return { eligibility: 'transient', reason: 'review_unavailable' };
+        if (prInfo.headSha !== prInfo.ultrafixCompletedHeadSha
+            && !reachedByManualReviewAfter(review, prInfo.ultrafixCompletedAt)) return { eligibility: 'ineligible', reason: 'ultrafix_not_succeeded' };
+        if (!review.goalReached) return { eligibility: 'ineligible', reason: 'review_failed' };
+    }
+
+    return null;
+}
+
 /** {@link evaluateAutoMergeEligibility} together with the reason code of its decision. */
 export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligibilityContext): Promise<AutoMergeEligibilityResult> {
     const { owner, repoName, prNumber, prInfo, log } = ctx;
@@ -203,13 +215,8 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
         return result('transient', 'ultrafix_active');
     }
 
-    if (prInfo.ultrafixCompletionStatus === 'succeeded' && prInfo.ultrafixCompletedHeadSha) {
-        const review = await readHeadReview();
-        if (review === 'unavailable' || review === null) return result('transient', 'review_unavailable');
-        if (prInfo.headSha !== prInfo.ultrafixCompletedHeadSha
-            && !reachedByManualReviewAfter(review, prInfo.ultrafixCompletedAt)) return result('ineligible', 'ultrafix_not_succeeded');
-        if (!review.goalReached) return result('ineligible', 'review_failed');
-    }
+    const boundRefusal = await boundCompletionRefusal(prInfo, readHeadReview);
+    if (boundRefusal) return boundRefusal;
 
     // A failed loop needs a human: only a later successful loop (which replaces the result) or a
     // complete manual review of the current head that reaches the goal lifts the block.

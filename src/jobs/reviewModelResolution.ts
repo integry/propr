@@ -222,6 +222,55 @@ async function resolveCandidatesFromModelList(
     return candidates;
 }
 
+async function resolvePanelCandidates(
+    { models, requestedModels, plainReview }: { models: readonly string[]; requestedModels: string[] | undefined; plainReview: boolean },
+    registry: AgentRegistry,
+    correlatedLogger: Logger,
+): Promise<ReviewPanelCandidate[]> {
+    let syntheticAgents: Awaited<ReturnType<typeof loadSyntheticAgents>> = [];
+    try {
+        syntheticAgents = await loadSyntheticAgents();
+    } catch (err) {
+        correlatedLogger.debug({ error: (err as Error).message }, 'Failed to load synthetic agents for review panel');
+    }
+
+    // Explicit plain /review requests win. Ultrafix also passes its default
+    // model as a request, so its configured reviewer list must take precedence.
+    let candidates: ReviewPanelCandidate[] = [];
+    if (models.length > 0 && !(plainReview && requestedModels?.length === 1)) {
+        candidates = await resolveCandidatesFromModelList(models, syntheticAgents, registry, correlatedLogger);
+    } else if (requestedModels && requestedModels.length === 1) {
+        candidates = expandSyntheticPoolCandidates(requestedModels[0], syntheticAgents, registry) ?? [];
+    } else {
+        let prReviewModel = '';
+        try {
+            prReviewModel = await loadPrReviewModel();
+        } catch (err) {
+            correlatedLogger.debug({ error: (err as Error).message }, 'Failed to load pr_review_model for review panel');
+        }
+        if (prReviewModel) {
+            candidates = expandSyntheticPoolCandidates(prReviewModel, syntheticAgents, registry) ?? [];
+        }
+    }
+
+    return candidates;
+}
+
+function captureEffectivePanelSize({ ctx, requestedModels, plainReview }: {
+    ctx: UltrafixReviewPanelContext; requestedModels: string[] | undefined; plainReview: boolean;
+}, effectivePanelSize: number): boolean {
+    // Explicit single-model plain review bypasses the configured panel unless
+    // it names a synthetic pool. Ultrafix always retains its effective count.
+    if (!plainReview || !requestedModels?.length) ctx.onPanelSize?.(effectivePanelSize);
+    if (!plainReview && requestedModels && requestedModels.length > 1) {
+        ctx.onPanelSize?.(Math.max(effectivePanelSize, requestedModels.length));
+        return false;
+    }
+    if (effectivePanelSize < 2) return false;
+
+    return true;
+}
+
 async function tryResolveUltrafixReviewPanel(
     input: {
         requestedModels: string[] | undefined;
@@ -244,41 +293,9 @@ async function tryResolveUltrafixReviewPanel(
     const panelSettings = await loadUltrafixReviewPanelSettings({ fresh: true });
 
     const effectivePanelSize = ctx.panelSizeOverride ?? panelSettings.panelSize;
-    // Explicit single-model plain review bypasses the configured panel unless
-    // it names a synthetic pool. Ultrafix always retains its effective count.
-    if (!plainReview || !requestedModels?.length) ctx.onPanelSize?.(effectivePanelSize);
-    if (!plainReview && requestedModels && requestedModels.length > 1) {
-        ctx.onPanelSize?.(Math.max(effectivePanelSize, requestedModels.length));
-        return null;
-    }
-    if (effectivePanelSize < 2) return null;
+    if (!captureEffectivePanelSize(input, effectivePanelSize)) return null;
 
-    let syntheticAgents: Awaited<ReturnType<typeof loadSyntheticAgents>> = [];
-    try {
-        syntheticAgents = await loadSyntheticAgents();
-    } catch (err) {
-        correlatedLogger.debug({ error: (err as Error).message }, 'Failed to load synthetic agents for review panel');
-    }
-
-    // Explicit plain /review requests win. Ultrafix also passes its default
-    // model as a request, so its configured reviewer list must take precedence.
-    let candidates: ReviewPanelCandidate[] = [];
-    if (panelSettings.models.length > 0 && !(plainReview && requestedModels?.length === 1)) {
-        candidates = await resolveCandidatesFromModelList(panelSettings.models, syntheticAgents, registry, correlatedLogger);
-    } else if (requestedModels && requestedModels.length === 1) {
-        candidates = expandSyntheticPoolCandidates(requestedModels[0], syntheticAgents, registry) ?? [];
-    } else {
-        let prReviewModel = '';
-        try {
-            prReviewModel = await loadPrReviewModel();
-        } catch (err) {
-            correlatedLogger.debug({ error: (err as Error).message }, 'Failed to load pr_review_model for review panel');
-        }
-        if (prReviewModel) {
-            candidates = expandSyntheticPoolCandidates(prReviewModel, syntheticAgents, registry) ?? [];
-        }
-    }
-
+    const candidates = await resolvePanelCandidates({ models: panelSettings.models, requestedModels, plainReview }, registry, correlatedLogger);
     if (candidates.length === 0) return null;
     if (plainReview && requestedModels?.length === 1) ctx.onPanelSize?.(effectivePanelSize);
 
@@ -329,6 +346,41 @@ export function resolveReviewAssignments(
     return resolveUnpinnedReviewAssignments(requestedModels, llm, log, options);
 }
 
+async function reviewModelLabels(requestedModels: string[] | undefined, llm: string | null | undefined, correlatedLogger: Logger) {
+    let modelsToReview: string[];
+    let inheritsPRModel = false;
+    if (requestedModels && requestedModels.length > 0) {
+        // Explicit model(s) specified in /review command
+        modelsToReview = requestedModels;
+    } else {
+        // No explicit models - use pr_review_model config, ignoring llm from PR labels
+        // (labels specify implementation model, not review model)
+        let prReviewModel = '';
+        try {
+            prReviewModel = await loadPrReviewModel();
+        } catch (err) {
+            correlatedLogger.debug({ error: (err as Error).message }, 'Failed to load pr_review_model setting');
+        }
+        if (prReviewModel) {
+            modelsToReview = [prReviewModel];
+            correlatedLogger.info({ prReviewModel }, 'Using configured pr_review_model as default review model');
+        } else if (llm) {
+            // Fall back to llm from labels only if no pr_review_model configured
+            modelsToReview = [llm];
+            inheritsPRModel = true;
+            correlatedLogger.info({ llm }, 'No pr_review_model configured, falling back to llm from labels');
+        } else {
+            modelsToReview = ['default'];
+        }
+    }
+
+    return { modelsToReview, inheritsPRModel };
+}
+
+function captureExplicitPanelSize(requestedModels: string[] | undefined, options?: ResolveReviewAssignmentsOptions): void {
+    if (requestedModels && requestedModels.length > 1) (options?.ultrafixPanel ?? options?.reviewPanel)?.onPanelSize?.(requestedModels.length);
+}
+
 async function resolveUnpinnedReviewAssignments(
     requestedModels: string[] | undefined, llm: string | null | undefined, correlatedLogger: Logger,
     options?: ResolveReviewAssignmentsOptions,
@@ -336,7 +388,7 @@ async function resolveUnpinnedReviewAssignments(
     const registry = AgentRegistry.getInstance();
     await registry.ensureInitialized();
 
-    if (requestedModels && requestedModels.length > 1) (options?.ultrafixPanel ?? options?.reviewPanel)?.onPanelSize?.(requestedModels.length);
+    captureExplicitPanelSize(requestedModels, options);
     const panelContext = await resolveEffectivePanelContext(options);
     if (panelContext) {
         const panelAssignments = await tryResolveUltrafixReviewPanel(
@@ -365,32 +417,7 @@ async function resolveUnpinnedReviewAssignments(
         assignments.push(assignment);
     };
 
-    let modelsToReview: string[];
-    let inheritsPRModel = false;
-    if (requestedModels && requestedModels.length > 0) {
-        // Explicit model(s) specified in /review command
-        modelsToReview = requestedModels;
-    } else {
-        // No explicit models - use pr_review_model config, ignoring llm from PR labels
-        // (labels specify implementation model, not review model)
-        let prReviewModel = '';
-        try {
-            prReviewModel = await loadPrReviewModel();
-        } catch (err) {
-            correlatedLogger.debug({ error: (err as Error).message }, 'Failed to load pr_review_model setting');
-        }
-        if (prReviewModel) {
-            modelsToReview = [prReviewModel];
-            correlatedLogger.info({ prReviewModel }, 'Using configured pr_review_model as default review model');
-        } else if (llm) {
-            // Fall back to llm from labels only if no pr_review_model configured
-            modelsToReview = [llm];
-            inheritsPRModel = true;
-            correlatedLogger.info({ llm }, 'No pr_review_model configured, falling back to llm from labels');
-        } else {
-            modelsToReview = ['default'];
-        }
-    }
+    const { modelsToReview, inheritsPRModel } = await reviewModelLabels(requestedModels, llm, correlatedLogger);
 
     for (const modelLabel of modelsToReview) {
         try {

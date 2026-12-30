@@ -333,10 +333,10 @@ export async function clearUltrafixStateIfCurrent(
 export async function replaceUltrafixStateIfUnchanged(
     redis: Redis,
     identity: { owner: string; repo: string; pr: number },
-    expected: { workEpoch: number; rawState: string },
+    expected: { workEpoch: number; rawState: string; terminalGuard?: { requireNoDeferred: true; claim?: { key: string; token: string } } },
     serializedState: string,
-    terminalGuard?: { requireNoDeferred: true; claim?: { key: string; token: string } },
 ): Promise<boolean> {
+    const { terminalGuard } = expected;
     const saved = await redis.eval(
         REPLACE_STATE_IF_UNCHANGED_SCRIPT,
         terminalGuard ? (terminalGuard.claim ? 4 : 3) : 2,
@@ -390,10 +390,10 @@ export async function reserveEpochAndReplaceStateIfUnchanged(
 export async function restoreDeferredContinuationIfUnchanged(
     redis: Redis,
     identity: { owner: string; repo: string; pr: number },
-    expected: { workEpoch: number; rawState: string },
+    expected: { workEpoch: number; rawState: string; claim?: { key: string; token: string } },
     serializedDeferred: string,
-    claim?: { key: string; token: string },
 ): Promise<boolean> {
+    const { claim } = expected;
     const restored = await redis.eval(
         RESTORE_DEFERRED_IF_UNCHANGED_SCRIPT,
         claim ? 4 : 3,
