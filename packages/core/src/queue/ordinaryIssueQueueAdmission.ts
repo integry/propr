@@ -263,11 +263,12 @@ export async function decideOrdinaryIssueAdmission(snapshot: OrdinaryIssueQueueS
         return { outcome: 'defer', until: now() + Math.ceil(waitingMs), persist: false };
     }
     cache.recordDirect(wave, current.dispatchId, currentVerdict);
-    const directIsFinalProof = cache.peersObservedBefore(wave, candidates, current.dispatchId, directStartedAt);
     const peerBudget = Math.max(1, Math.floor(deadlineAt - performance.now() - WINNER_RECHECK_RESERVE_MS));
     const budget = AbortSignal.any([deadline, AbortSignal.timeout(peerBudget)]);
     if (!await fillObservationWave(candidates, snapshot, { cache, wave, read, now, budget })) return deferOrdering(now);
     if (winnerFor(snapshot, wave.entries) !== jobId) return deferOrdering(now);
-    if (directIsFinalProof) return liveClaim(deadlineAt, now, undefined, observationProof(cache, wave, wave.generation, now));
+    if (cache.peersObservedBefore(wave, candidates, current.dispatchId, directStartedAt)) {
+        return liveClaim(deadlineAt, now, undefined, observationProof(cache, wave, wave.generation, now));
+    }
     return confirmWinner(current, snapshot, currentVerdict.rank, { read: boundedRead, now, deadlineAt, cache, wave });
 }

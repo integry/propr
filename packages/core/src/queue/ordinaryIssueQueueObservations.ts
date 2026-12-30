@@ -133,7 +133,9 @@ export class OrdinaryIssueQueueObservationCache {
         // it with a completed or partial scan made against older observations.
         if (previous && !sameVerdict(previous, verdict)) this.reset(wave, this.clock());
         wave.entries.set(dispatchId, verdict);
-        wave.observedAt.set(dispatchId, this.clock());
+        // Refreshing an unchanged verdict does not invalidate the earlier
+        // completed observation. A real rank/state change resets the wave.
+        if (!wave.observedAt.has(dispatchId)) wave.observedAt.set(dispatchId, this.clock());
     }
 
     recordPeer(wave: OrdinaryObservationWave, generation: number, dispatchId: string, verdict: OrdinaryPeerVerdict): void {
