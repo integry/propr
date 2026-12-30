@@ -20,6 +20,7 @@ import {
 } from '@propr/core';
 import {
     loadState,
+    loadDeferredContinuation,
     recordAction,
     clearUltrafixStateIfCurrent,
     determineNextAction,
@@ -47,7 +48,9 @@ import {
 import { applyUltrafixCiDeferral } from './ultrafixCiWait.js';
 import { getCheckRunDeps } from './ultrafixCheckRunDeps.js';
 import { NEXT_STEP_ALREADY_QUEUED_REASON } from './ultrafixDeferredResume.js';
-import { getNextStepNumber } from './ultrafixResumeClaim.js';
+import { getNextStepNumber, loadStateSnapshot } from './ultrafixResumeClaim.js';
+import { restoreDeferredContinuationIfUnchanged } from './ultrafixAutomaticWorkEpoch.js';
+import { indexUltrafixResumeCandidate } from './ultrafixResumeIndex.js';
 import { recordLatestReviewScore } from './ultrafixDiskPressureWait.js';
 import type { UltrafixStallFields } from './ultrafixStall.js';
 import {
@@ -517,17 +520,31 @@ export async function continueUltrafixLoop(
 }
 
 async function retryMovedReview(params: UltrafixContinuationParams, state: UltrafixLoopState): Promise<ContinuationResult> {
-    const cleared = await clearDeferredContinuationIfCurrent(params.redisClient, { owner: params.owner, repo: params.repo, pr: params.pullRequestNumber }, params.ultrafixMeta?.workEpoch ?? 0);
-    if (!cleared) return { continued: false, reason: 'ultrafix_superseded' };
-    const retryParams = { ...params, reviewedHead: undefined, currentReviewCommentIds: [], currentReviewResultCount: 0,
-        currentReviewPanelComplete: false, epicIncomplete: undefined };
-    const decision = determineNextAction({ ...state, lastAction: 'review' }, null, 'invalid');
+    const { owner, repo, pullRequestNumber: pr, redisClient } = params;
+    const workEpoch = params.ultrafixMeta?.workEpoch ?? 0;
+    const identity = { owner, repo, pr };
+    const snapshot = await loadStateSnapshot(redisClient, owner, repo, pr);
+    if (!snapshot?.state.active || (snapshot.state.workEpoch ?? 0) !== workEpoch
+        || snapshot.state.reviewCount !== state.reviewCount || snapshot.state.fixCount !== state.fixCount
+        || !await isUltrafixAutomaticWorkCurrent(redisClient, identity, workEpoch)) return { continued: false, reason: 'ultrafix_superseded' };
+    const retry = { continued: false, deferred: true, reason: REVIEWED_HEAD_CHANGED, nextAction: 'review' as const,
+        score: null, cycleCount: snapshot.state.cycleCount, workEpoch };
+    // Never clear a same-epoch successor. If our own already-deferred fix
+    // remains, its claim will turn the stale head binding into a review.
+    const existing = await loadDeferredContinuation(redisClient, owner, repo, pr);
+    if (existing) return existing.nextAction === 'review' || existing.reviewedHead === params.reviewedHead
+        ? retry : { continued: false, reason: 'ultrafix_superseded' };
+    const decision = determineNextAction({ ...snapshot.state, lastAction: 'review' }, null, 'invalid');
     if (decision.action === null) {
-        return finishUltrafixLoop({ params: retryParams, state, latestScore: null, reviewStatus: 'invalid', isPartial: false,
+        return finishUltrafixLoop({ params: { ...params, reviewedHead: undefined, epicIncomplete: undefined }, state: snapshot.state,
+            latestScore: null, reviewStatus: 'invalid', isPartial: false,
+            staleTerminalExpectation: { rawState: snapshot.raw, workEpoch },
             decisionReason: `${REVIEWED_HEAD_CHANGED}: ${decision.reason}` });
     }
-    const readiness = await evaluateReadiness(retryParams, 'review', getCheckRunDeps());
-    return readiness.ready
-        ? enqueueCurrentNextAction({ params: retryParams, nextAction: 'review', decisionReason: REVIEWED_HEAD_CHANGED, latestScore: null, state })
-        : deferNextAction({ params: retryParams, nextAction: 'review', readiness, latestScore: null, state });
+    const saved = await restoreDeferredContinuationIfUnchanged(redisClient, identity, { workEpoch, rawState: snapshot.raw },
+        JSON.stringify({ ...identity, workEpoch, nextAction: 'review', savedAt: new Date().toISOString(),
+            reason: REVIEWED_HEAD_CHANGED, userId: params.userId, ultrafixMeta: params.ultrafixMeta }));
+    if (!saved) return { continued: false, reason: 'ultrafix_superseded' };
+    await indexUltrafixResumeCandidate(redisClient, identity);
+    return retry;
 }

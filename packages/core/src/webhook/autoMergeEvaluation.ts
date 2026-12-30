@@ -218,10 +218,10 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
         return result('ineligible', 'ultrafix_failed');
     }
 
-    if (prInfo.hasUltrafixLabel && prInfo.ultrafixStateUnavailable) {
+    if (prInfo.ultrafixStateUnavailable) {
         log.warn(
             { owner, repoName, prNumber },
-            'Ultrafix state is unavailable while ultrafix label is present, keeping auto-merge blocked'
+            'Ultrafix state is unavailable; a retained completion may fence this head, keeping auto-merge blocked'
         );
         return result('transient', 'ultrafix_state_unavailable');
     }

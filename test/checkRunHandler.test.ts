@@ -2285,6 +2285,14 @@ describe('shouldAutoMergePR', () => {
         assert.strictEqual(result, false);
     });
 
+    test('unavailable retained Ultrafix state cannot be bypassed after label removal', async () => {
+        resetMocks();
+        const ctx = createMockPRMergeContext({
+            hasLabel: true, hasUltrafixLabel: false, ultrafixStateUnavailable: true, headBranch: 'feature-branch',
+        });
+        assert.strictEqual(await shouldAutoMergePR(ctx), false);
+    });
+
     test('fails closed when ultrafix state is unavailable while ultrafix is still labeled', async () => {
         resetMocks();
         const ctx = createMockPRMergeContext({
