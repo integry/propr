@@ -38,7 +38,9 @@ import {
     type AuthSession,
 } from './authSession.js';
 import {
+    acceptsConnectGrant,
     buildConnectAuthorizationUrl,
+    flyLoginRegistration,
     redeemConnectAuthorizationCode,
     resolveBrowserAuthMode,
     type BrowserAuthMode,
@@ -155,7 +157,10 @@ export function createConnectCallbackHandler(
         const authSession = req.session as AuthSession;
         const state = typeof req.query.state === 'string' ? req.query.state : '';
         const code = typeof req.query.code === 'string' ? req.query.code : '';
-        if (!authSession.connectOAuthState || state !== authSession.connectOAuthState || !code) {
+        const registration = authSession.flyOriginRegistration;
+        delete authSession.flyOriginRegistration;
+        if (!authSession.connectOAuthState || state !== authSession.connectOAuthState || !code
+            || !acceptsConnectGrant(code, registration, process.env)) {
             delete authSession.connectOAuthState;
             redirectAuthError(res, 'oauth_state_mismatch');
             return;
@@ -389,7 +394,10 @@ export function createOAuthStartHandler(browserAuthMode: BrowserAuthMode, demoMo
 
         if (browserAuthMode === 'connect') {
             const state = randomBytes(32).toString('base64url');
-            (req.session as AuthSession).connectOAuthState = state;
+            const authSession = req.session as AuthSession;
+            const registration = flyLoginRegistration(process.env);
+            authSession.connectOAuthState = state;
+            authSession.flyOriginRegistration = registration;
             req.session.save((error) => {
                 if (error) {
                     console.error('Could not save Connect OAuth state:', error);
@@ -402,6 +410,7 @@ export function createOAuthStartHandler(browserAuthMode: BrowserAuthMode, demoMo
                         callbackUrl: process.env.GH_OAUTH_CALLBACK_URL!,
                         state,
                         installationId: process.env.GH_INSTALLATION_ID,
+                        originRegistration: registration,
                     }));
                 } catch (buildError) {
                     console.error('Could not build Connect authorization URL:', buildError);
