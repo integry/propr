@@ -7,7 +7,8 @@ export function sameBlockers(left: readonly EpicExternalBlocker[], right: readon
   return left.length === right.length && left.map(blockerSignature).sort().every((signature, index) => signature === expected[index]);
 }
 
-export const blockerIdentity = (blocker: EpicExternalBlocker) => `${blockerKey(blocker)}@${blocker.id ?? 'unknown'}`;
+// Declared prerequisites need separate authorization and exact REST-id proof even when a native link names the same issue.
+export const blockerIdentity = blockerSignature;
 
 export function isClosedBlocker(blocker: EpicExternalBlocker, data: unknown): boolean {
   const issue = data as { state?: unknown; id?: unknown; pull_request?: unknown };

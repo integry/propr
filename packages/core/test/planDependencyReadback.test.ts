@@ -483,3 +483,28 @@ test('a held closure lookup cannot remove a newer external identity recorded by 
   assert.deepEqual(await stale, []);
   assert.equal((await getEpicExecutionQueue('draft'))!.items[0].externalBlockers[0].id, 1201);
 });
+
+
+test('native closure without a REST id does not release a declared blocker sharing its reference', async () => {
+  const { recheckExternalBlockers } = await import('../src/services/taskPlanning/planDependencyReadback.js');
+  const ref = { repository: 'other/repo', number: 12, id: 1200 };
+  const queue = await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1, 2], mode: 'graph',
+    externalBlockers: new Map([[1, [ref]], [2, [{ ...ref, declared: true }]]]) }, deps);
+  assert.deepEqual(await recheckExternalBlockers(queue, { database, request: async () => ({ data: { state: 'closed' } }) }), [1]);
+  const items = (await getEpicExecutionQueue('draft'))!.items;
+  assert.deepEqual(items[0].externalBlockers, []);
+  assert.equal(items[1].externalBlockers[0].declared, true);
+});
+
+test('native closure evidence cannot bypass the declared blocker background authorization gate', async () => {
+  const { recheckExternalBlockers } = await import('../src/services/taskPlanning/planDependencyReadback.js');
+  const ref = { repository: 'disabled/repo', number: 12, id: 1200 };
+  configuredRepos = [{ name: ref.repository, enabled: false }];
+  const queue = await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1, 2], mode: 'graph',
+    externalBlockers: new Map([[1, [ref]], [2, [{ ...ref, declared: true }]]]) }, deps);
+  const looked: string[] = [];
+  backgroundRequest = async (_route, args) => { looked.push(`${args.owner}/${args.repo}#${args.issue_number}`); return { data: { id: 1200, state: 'closed' } }; };
+  assert.deepEqual(await recheckExternalBlockers(queue, { database }), [1]);
+  assert.deepEqual(looked, ['disabled/repo#12'], 'native-only lookup is not reused as caller-authorized proof');
+  assert.equal((await getEpicExecutionQueue('draft'))!.items[1].externalBlockers[0].declared, true);
+});
