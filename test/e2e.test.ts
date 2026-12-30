@@ -161,25 +161,39 @@ describe("ProPR CLI E2E", {
       assert.ok(repo?.enabled, `${REPO} not found or disabled`);
     });
 
-    it("ensure indexed", { timeout: INDEXING_TEST_TIMEOUT_MS }, async (t) => {
-      const deadline = planDeadline(INDEXING_BUDGET_MS);
-      const s = await getIndexingStatus(REPO!, client, { signal: t.signal, timeout: 30_000, retry: false });
-      const status = s.repositories[0];
-      if (status?.indexing_status === "completed" && status.last_indexed_at && status.last_indexed_hash) {
-        console.log(`    Already indexed`);
-        return;
-      }
-      console.log(`    Triggering indexing...`);
-      await triggerAndWaitForIndexing(REPO!, true, client, { signal: t.signal, deadline, label: "Indexing" });
-    });
+    describe("Live repository indexing", () => {
+      // A previously completed index can survive disabling the feature. Check the
+      // current configuration before treating that record as a usable fixture.
+      before(async (t) => {
+        const { data } = await client.get<{ enabled: boolean; agent_alias: string }>(
+          "/api/config/summarization", { signal: t.signal, timeout: 30_000, retry: false },
+        );
+        assert.equal(data.enabled, true,
+          "Live indexing requires Settings → AI models & reasoning → Knowledge base → Enable semantic codebase indexing on the E2E instance.");
+        assert.ok(typeof data.agent_alias === "string" && data.agent_alias.trim(),
+          "Live indexing requires Settings → AI models & reasoning → Planning → Summarization model on the E2E instance.");
+      });
 
-    it("indexing status has commit info after completion", { timeout: INDEXING_TEST_TIMEOUT_MS }, async (t) => {
-      await waitForIndexedRepo(REPO!, client, { signal: t.signal, label: "Indexing metadata" });
-    });
+      it("ensure indexed", { timeout: INDEXING_TEST_TIMEOUT_MS }, async (t) => {
+        const deadline = planDeadline(INDEXING_BUDGET_MS);
+        const s = await getIndexingStatus(REPO!, client, { signal: t.signal, timeout: 30_000, retry: false });
+        const status = s.repositories[0];
+        if (status?.indexing_status === "completed" && status.last_indexed_at && status.last_indexed_hash) {
+          console.log(`    Already indexed`);
+          return;
+        }
+        console.log(`    Triggering indexing...`);
+        await triggerAndWaitForIndexing(REPO!, true, client, { signal: t.signal, deadline, label: "Indexing" });
+      });
 
-    it("incremental reindex completes without errors", { timeout: INDEXING_TEST_TIMEOUT_MS }, async (t) => {
-      console.log(`    Triggering incremental reindex...`);
-      await triggerAndWaitForIndexing(REPO!, false, client, { signal: t.signal, label: "Incremental reindex" });
+      it("indexing status has commit info after completion", { timeout: INDEXING_TEST_TIMEOUT_MS }, async (t) => {
+        await waitForIndexedRepo(REPO!, client, { signal: t.signal, label: "Indexing metadata" });
+      });
+
+      it("incremental reindex completes without errors", { timeout: INDEXING_TEST_TIMEOUT_MS }, async (t) => {
+        console.log(`    Triggering incremental reindex...`);
+        await triggerAndWaitForIndexing(REPO!, false, client, { signal: t.signal, label: "Incremental reindex" });
+      });
     });
   });
 
@@ -452,7 +466,9 @@ describe("ProPR CLI E2E", {
 
   // 11. Bounded model-matrix implementation
   describe("11. Model matrix", { timeout: modelMatrixSuiteTimeoutMs(MODEL_TASK_TIMEOUT_MS), skip: SKIP_SLOW ? "SKIP_SLOW" : false }, () => {
-    it("create plans with enough issues", { timeout: MODEL_MATRIX_PLAN_BUDGET_MS + PLAN_SUITE_CLEANUP_MS }, async (t) => {
+    // Every dispatch requires finalized plan issues. A failed setup must fail the
+    // suite without trying sibling plans or reporting untested models as broken.
+    before(async (t) => {
       const pairs = allPairs();
       const needed = pairs.length + 1;
       let collected: PlanIssue[] = [];
@@ -479,7 +495,7 @@ describe("ProPR CLI E2E", {
       }
 
       assert.ok(collected.length >= needed, `Expected at least ${needed} issues, got ${collected.length}`);
-    });
+    }, { timeout: MODEL_MATRIX_PLAN_BUDGET_MS + PLAN_SUITE_CLEANUP_MS });
 
     it("multi-model parallel: all models on one issue", { timeout: MODEL_PHASE_BUDGET_MS + PLAN_SUITE_CLEANUP_MS }, async (t) => withE2EWork(client, t.signal, async (client) => {
       const pairs = allPairs();
