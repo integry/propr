@@ -127,6 +127,15 @@ test('a new reservation/config edit invalidates an observed ordering beneath the
     assert.equal((await f.database('issue_dispatch_jobs').where('id', a.jobId).first()).state, 'pending');
 });
 
+test('a live proof that expires while awaiting the SQLite writer cannot claim', async t => {
+    const f = await setup(t);
+    const candidate = await f.create(1);
+    const snapshot = await f.ledger.ordinaryQueueSnapshot(candidate.identity, candidate.jobId, candidate.kind);
+    assert.ok(snapshot);
+    assert.deepEqual(await f.restart.claimOrdinaryDelivery(candidate, candidate.jobId, snapshot, performance.now() - 1), { outcome: 'changed' });
+    assert.equal((await f.database('issue_dispatch_jobs').where('id', candidate.jobId).first()).state, 'pending');
+});
+
 test('enabling while a disabled ordinary delivery awaits claim cannot bypass the newly active dependency policy', async t => {
     const f = await setup(t);
     const candidate = await f.create(1);

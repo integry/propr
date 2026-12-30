@@ -140,7 +140,7 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
     const ordinaryQueueSnapshot = async (identity: DispatchIdentity, jobId: string, kind: Job['kind']) =>
         (await import('./ordinaryIssueQueueLedger.js')).readOrdinaryIssueQueueSnapshot(database, { identity, jobId, kind }, now());
 
-    async function claimOrdinaryDelivery(delivery: OrdinaryQueueDelivery, runKey: string, snapshot: OrdinaryIssueQueueSnapshot | null) {
+    async function claimOrdinaryDelivery(delivery: OrdinaryQueueDelivery, runKey: string, snapshot: OrdinaryIssueQueueSnapshot | null, deadlineAt?: number) {
         const { identity, jobId, kind } = delivery;
         const { readOrdinaryIssueQueueSnapshot, sameOrdinaryIssueQueueSnapshot } = await import('./ordinaryIssueQueueLedger.js');
         return database.transaction(async trx => {
@@ -148,7 +148,9 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
             if (!await ready(trx, identity, jobId).where({ kind }).where(q => q.whereNull('run_key').orWhere({ run_key: runKey }))
                 .update({ state: 'pending' })) return { outcome: 'stale' as const };
             const current = await readOrdinaryIssueQueueSnapshot(trx, delivery, now());
-            if (!sameOrdinaryIssueQueueSnapshot(snapshot, current)) return { outcome: 'changed' as const };
+            if (!sameOrdinaryIssueQueueSnapshot(snapshot, current) || (deadlineAt !== undefined && performance.now() >= deadlineAt)) {
+                return { outcome: 'changed' as const };
+            }
             const claimed = await claimFrom(trx, delivery, runKey);
             return claimed ? { outcome: 'claimed' as const, claimed } : { outcome: 'stale' as const };
         });

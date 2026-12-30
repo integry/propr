@@ -2,7 +2,7 @@ import type { Job, JobsOptions, Queue } from 'bullmq';
 import * as bullmq from 'bullmq';
 import type { DispatchIdentity, DispatchOwnership, issueDispatchLedger } from './issueDispatchLedger.js';
 import type { OrdinaryQueueDelivery } from './ordinaryIssueQueueLedger.js';
-import type { OrdinaryIssueRead } from './ordinaryIssueQueueAdmission.js';
+import type { OrdinaryIssueRead, OrdinaryQueueDecision } from './ordinaryIssueQueueAdmission.js';
 
 export const DURABLE_ISSUE_JOB = 'dispatchIssueV3';
 const RETAIN_SECONDS = 7 * 24 * 60 * 60;
@@ -89,12 +89,12 @@ async function claimWithOrdinaryOrdering(ledger: Ledger, job: ConsumeJob, delive
     const { decideOrdinaryIssueAdmission, ORDINARY_QUEUE_ORDER_RECHECK_MS } = await import('./ordinaryIssueQueueAdmission.js');
     // Null can also mean a transient hold or an ineligible receipt at the
     // observed instant. It is not permission to bypass the writer-lock check.
-    const decision = snapshot ? await decideOrdinaryIssueAdmission(snapshot, jobId, options) : { outcome: 'claim' as const, withdrawalOnly: false };
+    const decision: OrdinaryQueueDecision = snapshot ? await decideOrdinaryIssueAdmission(snapshot, jobId, options) : { outcome: 'claim' };
     if (decision.outcome === 'defer') {
         if (decision.persist && !await ledger.holdOrdinaryDelivery(identity, jobId, kind, decision.until)) return null;
         return deferDelivery(job, decision.until);
     }
-    const ordered = await ledger.claimOrdinaryDelivery(delivery, jobId, snapshot);
+    const ordered = await ledger.claimOrdinaryDelivery(delivery, jobId, snapshot, decision.deadlineAt);
     if (ordered.outcome === 'changed') return deferDelivery(job, (options.now ?? Date.now)() + ORDINARY_QUEUE_ORDER_RECHECK_MS);
     return ordered.outcome === 'claimed' ? { ...ordered.claimed, withdrawalOnly: decision.withdrawalOnly === true } : null;
 }

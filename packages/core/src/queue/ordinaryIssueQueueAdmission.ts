@@ -119,7 +119,7 @@ async function evaluate(candidate: OrdinaryWaitingIssue, snapshot: OrdinaryIssue
     }
 }
 
-export type OrdinaryQueueDecision = { outcome: 'claim'; withdrawalOnly?: true } | { outcome: 'defer'; until: number; persist: boolean };
+export type OrdinaryQueueDecision = { outcome: 'claim'; withdrawalOnly?: true; deadlineAt?: number } | { outcome: 'defer'; until: number; persist: boolean };
 
 function deferOrdering(now: () => number): OrdinaryQueueDecision {
     return { outcome: 'defer', until: now() + ORDINARY_QUEUE_ORDER_RECHECK_MS, persist: false };
@@ -137,13 +137,19 @@ async function readPeerVerdicts(others: OrdinaryWaitingIssue[], verdicts: Map<st
 }
 
 async function confirmWinner(current: OrdinaryWaitingIssue, snapshot: OrdinaryIssueQueueSnapshot, originalRank: number,
-    context: { read: OrdinaryIssueRead; now: () => number }): Promise<OrdinaryQueueDecision> {
+    context: { read: OrdinaryIssueRead; now: () => number; deadlineAt: number }): Promise<OrdinaryQueueDecision> {
     // The target was observed before its peers, possibly seconds ago. Reuse
     // the same absolute deadline for its final complete proof; never extend
     // the worker's read budget after a slow cohort or claim with stale proof.
     const fresh = await evaluate(current, snapshot, context.read, context.now);
     if (fresh.state === 'held') return { outcome: 'defer', until: fresh.retryAt, persist: true };
-    return fresh.state === 'ready' && fresh.rank === originalRank ? { outcome: 'claim' } : deferOrdering(context.now);
+    return fresh.state === 'ready' && fresh.rank === originalRank ? liveClaim(context.deadlineAt, context.now) : deferOrdering(context.now);
+}
+
+function liveClaim(deadlineAt: number, now: () => number, withdrawalOnly?: true): OrdinaryQueueDecision {
+    // Timer delivery can be delayed by a busy event loop. Carry the absolute
+    // monotonic deadline into SQLite as well as bounding the HTTP reads.
+    return performance.now() >= deadlineAt ? deferOrdering(now) : { outcome: 'claim', withdrawalOnly, deadlineAt };
 }
 
 /** Rank current waiting receipts by live labels, then SQLite receipt order.
@@ -162,7 +168,7 @@ export async function decideOrdinaryIssueAdmission(snapshot: OrdinaryIssueQueueS
             read = (route, params) => client.request(route, params);
         } catch { return { outcome: 'defer', until: now() + ORDINARY_QUEUE_RECHECK_MS, persist: true }; }
     }
-    const started = performance.now();
+    const deadlineAt = performance.now() + READ_TIMEOUT_MS;
     const deadline = AbortSignal.timeout(READ_TIMEOUT_MS);
     const boundedRead = timeoutRead(read, deadline);
     const current = snapshot.candidates.find(item => item.jobId === jobId);
@@ -171,19 +177,19 @@ export async function decideOrdinaryIssueAdmission(snapshot: OrdinaryIssueQueueS
     // prevent its own withdrawal or independently ready dependency decision.
     const currentVerdict = await evaluate(current, snapshot, boundedRead, now);
     if (currentVerdict.state === 'held') return { outcome: 'defer', until: currentVerdict.retryAt, persist: true };
-    if (currentVerdict.state === 'withdrawal') return { outcome: 'claim', withdrawalOnly: true };
-    if (currentVerdict.state !== 'ready' || !snapshot.settings.priorityLabels.length) return { outcome: 'claim' };
+    if (currentVerdict.state === 'withdrawal') return liveClaim(deadlineAt, now, true);
+    if (currentVerdict.state !== 'ready' || !snapshot.settings.priorityLabels.length) return liveClaim(deadlineAt, now);
     const others = [...new Map(snapshot.candidates.filter(item => item.dispatchId !== current.dispatchId).map(item => [item.dispatchId, item])).values()];
     const verdicts = new Map<string, Verdict>([[current.dispatchId, currentVerdict]]);
     // Bound the peer scan within the original deadline, reserving time for
     // the winning target's final observation. Unreadable peers remain held.
-    const peerBudget = Math.max(1, Math.floor(READ_TIMEOUT_MS - (performance.now() - started) - WINNER_RECHECK_RESERVE_MS));
+    const peerBudget = Math.max(1, Math.floor(deadlineAt - performance.now() - WINNER_RECHECK_RESERVE_MS));
     const peerRead = timeoutRead(read, AbortSignal.any([deadline, AbortSignal.timeout(peerBudget)]));
     await readPeerVerdicts(others, verdicts, snapshot, { read: peerRead, now });
     const eligible = snapshot.candidates.filter(item => verdicts.get(item.dispatchId)?.state === 'ready');
     eligible.sort((left, right) => (verdicts.get(left.dispatchId) as { rank: number }).rank - (verdicts.get(right.dispatchId) as { rank: number }).rank
         || left.fifo - right.fifo || left.jobOrder - right.jobOrder);
     if (eligible[0]?.jobId !== jobId) return deferOrdering(now);
-    if (!others.length) return { outcome: 'claim' };
-    return confirmWinner(current, snapshot, currentVerdict.rank, { read: boundedRead, now });
+    if (!others.length) return liveClaim(deadlineAt, now);
+    return confirmWinner(current, snapshot, currentVerdict.rank, { read: boundedRead, now, deadlineAt });
 }
