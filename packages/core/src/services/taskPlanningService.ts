@@ -5,6 +5,7 @@
 
 import { assignPlanItemIds, duplicatePlanItemIdErrors, preparePlanItemsFromModel, validatePlanItemGraph } from '@propr/shared';
 import { parseLlmJson } from '../utils/jsonUtils.js';
+import { getSafePlannerFailureMessage } from './planning/plannerFailureMessage.js';
 import { loadPlannerTextSources } from './planning/plannerTextSources.js';
 import { db } from '../db/connection.js';
 import { loadSummaryContextRows, summaryFallbackNotice } from './relevance/contextBuilder.js';
@@ -18,6 +19,8 @@ import { getEventPublisher } from '../utils/eventPublisher.js';
 import { runLightweightLLMAnalysis } from '../claude/claudeService.js';
 import { expandSyntheticPoolCandidates, eligiblePanelCandidates } from './syntheticReviewerPool.js';
 import { refinePlan } from './taskPlanning/refinement.js';
+import { combinePlanAuthors, planDigest } from './taskPlanning/planAuthorship.js';
+export { combinePlanAuthors, planDigest, planAuthorModels } from './taskPlanning/planAuthorship.js';
 import { loadPrReviewModel, loadUltrafixReviewModels, loadSyntheticAgents, loadSettings } from '../config/configManager.js';
 import { resolveModelAlias } from '../config/modelAliases.js';
 import { resolveConfiguredModel } from '../config/configuredModel.js';
@@ -138,9 +141,9 @@ function parsePeerReview(raw: string) {
   return { findings, score: result.score, verdict: result.verdict };
 }
 
-function selectReviewerModels(candidates: string[], author: string, size: number) {
+function selectReviewerModels(candidates: string[], authors: readonly string[], size: number) {
   const identity = (model: string) => resolveModelAlias(parseRoutingModel(model).requestedModel ?? model).toLowerCase();
-  const seen = new Set([identity(author)]);
+  const seen = new Set(authors.map(identity));
   const selected: string[] = [];
   for (const candidate of candidates) {
     const id = identity(candidate);
@@ -154,19 +157,26 @@ function selectReviewerModels(candidates: string[], author: string, size: number
 
 export async function reviewPlanPanel(input: {
   draftId: string; repository: string; worktreePath: string; githubToken: string; correlationId?: string;
-  generationModel: string; brief: string; context: string; plan: Plan;
+  generationModel: string; authorModels: string[] | undefined; brief: string; context: string; plan: Plan;
+  assertCurrent?: () => Promise<void>;
   settings: Awaited<ReturnType<typeof loadSettings>>; overrides?: PeerReviewOverrides;
 }, dependencies = { loadCandidates: loadReviewerCandidates, analyze: runLightweightLLMAnalysis, refine: refinePlan }) {
   let plan = input.plan;
+  let authorModels = input.authorModels;
   const cycles: Record<string, unknown>[] = [];
   const { settings, overrides, generationModel, repository, draftId } = input;
   try {
-    const candidates = await dependencies.loadCandidates(settings);
-    const reviewers = selectReviewerModels(candidates, generationModel, Math.min(5, overrides?.panelSize ?? settings.planner_peer_review_panel_size ?? 2));
-    if (!reviewers.length) return { plan, cycles: [{ skipped: 'No distinct reviewer available' }] };
+    if (!authorModels?.length) return { plan, authorModels, cycles: [{ skipped: 'Plan authorship unavailable' }] };
     const [repoOwner, repoName] = repository.split('/');
     const maxCycles = Math.min(3, overrides?.maxCycles ?? settings.planner_peer_review_max_cycles ?? 1);
     for (let cycle = 0; cycle < maxCycles; cycle++) {
+      await input.assertCurrent?.();
+      if (!authorModels?.length) { cycles.push({ skipped: 'Refined plan authorship unavailable' }); break; }
+      // An earlier cycle or refinement may have consumed the members' headroom.
+      // Re-read eligible candidates before each cycle, not once for the whole panel.
+      const candidates = await dependencies.loadCandidates(settings);
+      const reviewers = selectReviewerModels(candidates, authorModels, Math.min(5, overrides?.panelSize ?? settings.planner_peer_review_panel_size ?? 2));
+      if (!reviewers.length) { cycles.push({ skipped: 'No distinct reviewer available' }); break; }
       const reviews = await Promise.all(reviewers.map(async model => {
         try {
           const instructions = 'Assess the supplied plan against the brief, constraints and repository context. ' +
@@ -176,18 +186,20 @@ export async function reviewPlanPanel(input: {
           const limit = getRawInputCharLimit(model) ?? getModelHardLimit(model) * 3;
           const context = input.context.slice(0, Math.max(0, limit - instructions.length - material.length - 32));
           const prompt = [instructions, material, 'Repository context:', context].join('\n');
+          await input.assertCurrent?.();
           const raw = await dependencies.analyze({ prompt, model, correlationId: input.correlationId ?? draftId,
-            taskId: draftId, worktreePath: '', githubToken: '', executionType: 'plan-generation',
+            taskId: draftId, worktreePath: '', githubToken: '', executionType: 'plan-generation', requireAgent: true,
             metadata: { peerReview: true, cycle }, issueRef: { number: 0, repoOwner, repoName } });
           return { model, ...parsePeerReview(raw) };
         } catch (err) {
-          return { model, error: String(err), findings: [] };
+          return { model, error: getSafePlannerFailureMessage(err), findings: [] };
         }
       }));
       const record: Record<string, unknown> = { reviews };
       cycles.push(record);
       const findings = reviews.flatMap(review => review.findings);
       if (!findings.some(f => f.severity !== 'minor')) break;
+      await input.assertCurrent?.();
       const refined = await dependencies.refine({ ...input, currentPlan: plan, originalContext: input.context,
         instruction: 'Revise the plan to address these review findings: ' + JSON.stringify(findings) });
       record.summary = refined.summary;
@@ -199,13 +211,16 @@ export async function reviewPlanPanel(input: {
       const revised = input.worktreePath ? await PathValidationService.validateAndRepair(input.worktreePath, refined.plan, { correlationId: input.correlationId }) : refined.plan;
       const validated = validateImportedPlan(revised);
       if (JSON.stringify(validated) === JSON.stringify(plan)) break;
+      const nextAuthors = combinePlanAuthors(authorModels, refined.authorModels);
+      if (!nextAuthors) { record.error = 'Refinement authorship unavailable; kept prior plan'; break; }
       plan = validated;
+      authorModels = nextAuthors;
     }
   } catch (err) {
-    if (cycles.length) cycles[cycles.length - 1].error = String(err);
-    else cycles.push({ error: String(err) });
+    if (cycles.length) cycles[cycles.length - 1].error = getSafePlannerFailureMessage(err);
+    else cycles.push({ error: getSafePlannerFailureMessage(err) });
   }
-  return { plan, cycles };
+  return { plan, cycles, authorModels };
 }
 
 export async function generatePlan(options: GeneratePlanOptions): Promise<Plan> {
@@ -237,12 +252,14 @@ export async function generatePlan(options: GeneratePlanOptions): Promise<Plan> 
 
   let fullContext: string | null = null;
   let validatedPlan: Plan;
+  let authorModels: string[] | undefined;
   let enforcementMetadata: GranularityEnforcementMetadata | undefined;
   if (importedSource) {
-    const { plan } = await callLLMForPlan({
+    const result = await callLLMForPlan({
       ...llmOptions, mode: 'import', fullContext: importedSource.text, tokenLimit: getModelHardLimit(generationModel),
     });
-    validatedPlan = validateImportedPlan(plan);
+    validatedPlan = validateImportedPlan(result.plan);
+    authorModels = result.authorModels;
   } else {
     if (!worktreePath) throw new Error('Repository workspace is required for plan generation');
     const config = parseContextConfig(parsedContextConfig && { ...parsedContextConfig, generationModel }, generationModel);
@@ -259,6 +276,7 @@ export async function generatePlan(options: GeneratePlanOptions): Promise<Plan> 
       ...llmOptions, mode: 'generate', fullContext, worktreePath, tokenLimit: config.tokenLimit,
       granularity: config.granularity, repairModel, repairRoutingSession: repairRoute,
     });
+    authorModels = result.authorModels;
     enforcementMetadata = result.enforcementMetadata;
     // Duplicate ids are ambiguous because either copy could own the dependents.
     const duplicateIds = duplicatePlanItemIdErrors(result.plan);
@@ -279,18 +297,23 @@ export async function generatePlan(options: GeneratePlanOptions): Promise<Plan> 
     correlatedLogger.info({ originalTaskCount: enforcementMetadata.originalTaskCount, finalTaskCount: enforcementMetadata.finalTaskCount }, 'Granularity enforcement applied - added trace step');
   }
 
-  let finalTrace = await updateGenerationTrace(draftId, importing ? 'import' : 'llm', 'completed', { runId, data: { generationModel } });
+  let finalTrace = await updateGenerationTrace(draftId, importing ? 'import' : 'llm', 'completed', { runId, data: { generationModel: authorModels?.[0], authorModels, planDigest: planDigest(validatedPlan) } });
   const originalPlan = validatedPlan;
   const overrides = parsedContextConfig?.peerReview;
   if (overrides?.enabled ?? settings.planner_peer_review_enabled) {
     await updateGenerationTrace(draftId, 'peer_review', 'in_progress', { runId });
     const reviewed = await reviewPlanPanel({
-      draftId, worktreePath: worktreePath ?? '', githubToken, correlationId, generationModel,
+      draftId, worktreePath: worktreePath ?? '', githubToken, correlationId, generationModel: requestedGenerationModel,
+      authorModels, assertCurrent: async () => {
+        const current = await db('task_drafts').where({ draft_id: draftId, status: 'generating' }).first('generation_trace');
+        if (!current || parseGenerationTrace(current.generation_trace).runId !== runId) throw new Error('Plan generation is no longer active');
+      },
       brief: draft.initial_prompt, repository: draft.repository, context: fullContext ?? '',
       plan: validatedPlan, settings, overrides,
     });
     validatedPlan = reviewed.plan;
-    finalTrace = await updateGenerationTrace(draftId, 'peer_review', 'completed', { runId, data: { generationModel, cycles: reviewed.cycles } });
+    authorModels = reviewed.authorModels;
+    finalTrace = await updateGenerationTrace(draftId, 'peer_review', 'completed', { runId, data: { authorModels, planDigest: planDigest(validatedPlan), cycles: reviewed.cycles } });
   }
 
 

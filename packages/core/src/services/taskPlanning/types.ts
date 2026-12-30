@@ -109,6 +109,8 @@ export interface RefinePlanOptions {
    * plan; falls back to the planner generation setting when omitted.
    */
   generationModel?: string;
+  /** A long-running peer review may be cancelled between refinement calls. */
+  assertCurrent?: () => Promise<void>;
 }
 
 export interface RefinePlanResult {
@@ -117,6 +119,8 @@ export interface RefinePlanResult {
   summary: string;
   /** The model actually used to refine, so callers/UI can display it. */
   model: string;
+  /** Accepted physical authors, including repairs; absent if authorship is unknown. */
+  authorModels?: string[];
   /** True when edit-style model output was applied to the existing plan. */
   merged?: boolean;
   /** Number of edit operations applied when merged is true. */
@@ -178,6 +182,7 @@ export type CallLLMOptions = BaseCallLLMOptions & ({
 
 export interface CallLLMForPlanResult {
   plan: Plan;
+  authorModels?: string[];
   enforcementMetadata?: GranularityEnforcementMetadata;
 }
 

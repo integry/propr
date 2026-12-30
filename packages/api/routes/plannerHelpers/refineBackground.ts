@@ -6,8 +6,9 @@ import { recordPlannerStop } from './executionStop.js';
 
 import { Knex } from 'knex';
 import { Redis } from 'ioredis';
-import { buildPlannerAbortSignalKey, refinePlan, RefinementOutputError, runWithPlannerAbortContext } from '@propr/core';
+import { buildPlannerAbortSignalKey, refinePlan, RefinementOutputError, runWithPlannerAbortContext, parseGenerationTrace, planAuthorModels, combinePlanAuthors, planDigest } from '@propr/core';
 import type { Plan } from '@propr/core';
+import { preparePlanItemsFromModel } from '@propr/shared';
 import { getRefineRepoContext } from './repoSetup.js';
 import { refinementPlanUpdates } from './planRevisions.js';
 import { resolveRefinementOutcome } from './refinementOutcome.js';
@@ -115,7 +116,7 @@ export async function runBackgroundRefinement(
     const repoContext = await loadRepoContext(db, draftId, accessToken);
 
     // Fetch original generated context from the draft for richer refinement
-    const draft = await db('task_drafts').where({ draft_id: draftId }).select('generated_context').first();
+    const draft = await db('task_drafts').where({ draft_id: draftId }).select('generated_context', 'plan_json', 'generation_trace').first();
     const originalContext = draft?.generated_context as string | undefined;
 
     const result = await runWithPlannerAbortContext(draftId, runId, () => executeRefinement({
@@ -155,8 +156,20 @@ export async function runBackgroundRefinement(
 
     console.log('[refine] Storing refinement result', { draftId, refinementMeta });
 
+    let authorshipUpdate: Record<string, unknown> = {};
+    let nextPlan = outcome.plan;
+    if (result.action === 'modified' && JSON.stringify(outcome.plan) !== JSON.stringify(currentPlan)) {
+      const trace = parseGenerationTrace(draft?.generation_trace);
+      const previous = draft?.plan_json === JSON.stringify(currentPlan) ? planAuthorModels(draft.generation_trace, currentPlan) : undefined;
+      nextPlan = preparePlanItemsFromModel(outcome.plan);
+      const authors = combinePlanAuthors(previous, result.authorModels);
+      authorshipUpdate = { generation_trace: JSON.stringify({ ...trace, steps: [...trace.steps, {
+        name: 'refinement_authorship', status: 'completed', data: { authorModels: authors, planDigest: planDigest(nextPlan) },
+      }] }) };
+    }
     const persisted = await persistActiveRefinement(db, draftId, runId, {
-      ...refinementPlanUpdates(db, result.action, outcome.plan),
+      ...refinementPlanUpdates(db, result.action, nextPlan),
+      ...authorshipUpdate,
       refinement_result: JSON.stringify(refinementMeta),
       status: 'review',
     });

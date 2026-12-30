@@ -33,7 +33,7 @@ export async function cancellationTarget(deps: ToolDeps, principal: McpPrincipal
 }
 
 export function assertPlannerCancellationIdentity(row: Operation, target: Record<string, unknown>, result: { runId?: string }): void {
-  if (!['generate_plan', 'refine_plan'].includes(row.tool)) return;
+  if (!['generate_plan', 'refine_plan', 'peer_review_plan'].includes(row.tool)) return;
   const metadata = JSON.parse(String(target[row.tool === 'generate_plan' ? 'generation_trace' : 'refinement_result'] || '{}'));
   if (!result.runId || metadata.runId !== result.runId) throw new McpError('NOT_CANCELLABLE', 'Planner execution identity changed or is unavailable. Inspect the plan directly.', 409);
 }
@@ -43,7 +43,7 @@ export function cancellationOutcome(target: Record<string, unknown>, tool?: stri
   if (terminalStates.includes(String(state))) return String(state);
   if (tool === 'generate_plan' && target.status === 'failed') return 'failed';
   if (tool === 'generate_plan' && target.status === 'review') return 'completed';
-  if (tool === 'refine_plan' && target.status === 'review') {
+  if (['refine_plan', 'peer_review_plan'].includes(tool ?? '') && target.status === 'review') {
     const metadata = JSON.parse(String(target.refinement_result || '{}'));
     if (metadata.status === 'failed') return 'failed';
     if (metadata.status === 'completed') return 'completed';

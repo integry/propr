@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 431
-    documented: 189
+    total: 432
+    documented: 190
     undocumented: 242
 servers:
   - url: "{origin}"
@@ -10802,7 +10802,7 @@ paths:
   /api/planner/drafts/{id}/peer-review:
     post:
       operationId: peerReviewPlan
-      summary: Run a reviewer panel on a plan in review
+      summary: Start a reviewer panel on the exact plan revision
       tags:
         - Planner
       security:
@@ -10815,13 +10815,29 @@ paths:
           description: The plan (draft) id.
           schema:
             type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PeerReviewPlanRequest"
       responses:
-        "200":
-          description: The resulting plan and reviewer findings for each cycle.
+        "202":
+          description: Peer review accepted; poll the plan for findings, run status, and revised plan.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PeerReviewPlanAccepted"
+        "400":
+          description: The expected plan revision is required.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
         "409":
-          description: The draft is outside review or changed during the review.
+          description: The plan changed, cannot prove its authorship, or a previous execution has not confirmed stop.
           content:
             application/json:
               schema:
@@ -19190,6 +19206,35 @@ components:
           minimum: 0
       required:
         - unreadCount
+      additionalProperties: false
+    PeerReviewPlanAccepted:
+      type: object
+      properties:
+        success:
+          type: boolean
+          const: true
+        status:
+          type: string
+          const: refining
+        runId:
+          type: string
+        message:
+          type: string
+      required:
+        - success
+        - status
+        - runId
+        - message
+      additionalProperties: false
+    PeerReviewPlanRequest:
+      type: object
+      properties:
+        expectedRevision:
+          type: integer
+          minimum: 0
+          description: The exact revision returned by the draft or get_plan.
+      required:
+        - expectedRevision
       additionalProperties: false
     PlanBaseBranchRefusal:
       type: object

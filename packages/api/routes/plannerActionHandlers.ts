@@ -4,6 +4,7 @@
 import type { Request, Response } from 'express';
 import type { FlatRequest } from '../requestTypes.js';
 import { Knex } from 'knex';
+import { preparePlanItemsFromModel } from '@propr/shared';
 import {
   executeDraft,
   claimDraftPublication,
@@ -13,6 +14,9 @@ import {
   DraftPublicationError,
   parseGenerationTrace,
   reviewPlanPanel,
+  planAuthorModels,
+  planDigest,
+  runWithPlannerAbortContext,
   generateCorrelationId,
   estimateLlmDuration,
   loadSettings,
@@ -47,6 +51,7 @@ import {
 import { claimPreparedGeneration } from './plannerHelpers/generationAdmission.js';
 import { refinementPlanUpdates } from './plannerHelpers/planRevisions.js';
 import { validPeerReviewOverride } from './plannerHelpers/validation.js';
+import { recordPlannerStop } from './plannerHelpers/executionStop.js';
 import { checkGenerationTextInputs, generationErrorStatus } from './plannerHelpers/generationTextInputs.js';
 import {
   handleGitHubRepositoryAccessError,
@@ -120,6 +125,8 @@ async function releaseFailedGenerationClaim(db: Knex, draftId: string, error: un
   }
 }
 
+/** On-demand review shares the refinement abort lifecycle, but claims the exact
+ * visible revision before preparing the workspace or running a model. */
 export function createPeerReviewHandler(db: Knex, deps: PlannerActionAuthorizationDeps & {
   review?: typeof reviewPlanPanel;
   readSettings?: typeof loadSettings;
@@ -128,41 +135,99 @@ export function createPeerReviewHandler(db: Knex, deps: PlannerActionAuthorizati
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
     const draftId = String(req.params.id);
-    const ownership = await verifyDraftOwnership(db, draftId, req.user!.id, [
+    const userId = req.user!.id;
+    const expectedRevision = req.body?.expectedRevision;
+    if (expectedRevision === undefined || !isValidExpectedRevision(expectedRevision)) {
+      res.status(400).json({ error: 'expectedRevision must be a nonnegative integer' }); return;
+    }
+    const ownership = await verifyDraftOwnership(db, draftId, userId, [
       'repository', 'plan_json', 'context_config', 'generated_context', 'initial_prompt', 'status', 'mcp_revision', 'generation_trace',
     ]);
     if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
     const row = ownership.draft!;
-    if (row.status !== 'review') { res.status(409).json({ error: 'Draft must be in review' }); return; }
+    if (row.status !== 'review' || row.mcp_revision !== expectedRevision) {
+      res.status(409).json({ error: 'Draft must be in review at the requested revision' }); return;
+    }
+
     const repository = String(row.repository);
+    const runId = generateCorrelationId();
+    const claimMeta = JSON.stringify({ runId, status: 'in_progress', operation: 'peer_review', startedAt: new Date().toISOString() });
+    const active = (database: Knex) => database('task_drafts').where({
+      draft_id: draftId, user_id: userId, status: 'refining', refinement_result: claimMeta,
+    });
     try {
+      const plan = JSON.parse(String(row.plan_json)) as Plan;
+      const authorModels = Array.isArray(plan) && plan.length ? planAuthorModels(row.generation_trace, plan) : undefined;
+      if (!authorModels?.length) {
+        res.status(409).json({ error: 'The current plan has no verified author models. Regenerate or refine from a known plan before independent peer review.' }); return;
+      }
       const token = await (deps.resolveMetadataToken ?? resolveGitHubMetadataToken)(req);
       await verifyPlannerRepositoryAccess({ repository, context_config: row.context_config }, undefined, token, deps.verifyRepositoryAccess ?? verifyGitHubRepositoryAccess);
-      const { worktreePath, authToken } = await (deps.setupRepository ?? setupRepoContext)({ repository }, token);
       const config = parseExistingContextConfig(row.context_config as string);
-      const settings = await (deps.readSettings ?? loadSettings)();
-      const plan = JSON.parse(String(row.plan_json)) as Plan;
-      const trace = parseGenerationTrace(row.generation_trace);
-      const author = trace.steps.find(step => step.name === 'llm' || step.name === 'import')?.data?.generationModel;
-      const generationModel = await resolveConfiguredModel(author || config?.generationModel || settings.planner_generation_model);
-      const result = await (deps.review ?? reviewPlanPanel)({ plan, repository, generationModel, draftId, githubToken: authToken, worktreePath,
-        settings, overrides: config?.peerReview, correlationId: generateCorrelationId(), brief: String(row.initial_prompt), context: String(row.generated_context ?? '') });
-      const steps = [...(trace.steps ?? []), { name: 'peer_review', status: 'completed', data: { cycles: result.cycles } }];
-      const changed = await db.transaction(async trx => {
-        const expected = { draft_id: draftId, status: 'review', mcp_revision: row.mcp_revision };
-        const traceUpdate = { generation_trace: JSON.stringify({ ...trace, steps }), updated_at: trx.fn.now() };
-        if (result.plan === plan) return trx('task_drafts').where(expected).update(traceUpdate);
-        // An operation boundary preserves the pre-review snapshot even immediately after a manual edit.
-        const claimed = await trx('task_drafts').where(expected).update({ status: 'refining' });
-        if (!claimed) return 0;
-        return trx('task_drafts').where({ draft_id: draftId }).update({
-          ...refinementPlanUpdates(trx, 'modified', result.plan), ...traceUpdate, status: 'review',
-        });
+      if (!validPeerReviewOverride(config?.peerReview)) { res.status(400).json({ error: 'Invalid peerReview configuration' }); return; }
+      // A cancellation or a lost API process is not proof that its execution
+      // stopped. A subsequent peer review may only claim a stopped predecessor.
+      const admission = await db.transaction(async trx => {
+        await assertDraftPublicationEditable(trx, draftId, userId, {});
+        const previous = await trx('mcp_records').where({ kind: 'peer_review_attempt', id: draftId }).first('value');
+        if (previous) {
+          const prior = JSON.parse(previous.value) as { runId?: string };
+          if (!prior.runId) return null;
+          const receipt = await trx('mcp_records').where({ kind: 'planner_stop', id: prior.runId }).first('value');
+          const stop = receipt && JSON.parse(receipt.value);
+          if (stop?.draftId !== draftId || stop?.runId !== prior.runId) return null;
+        }
+        const updated = await trx('task_drafts').where({
+          draft_id: draftId, user_id: userId, status: 'review', mcp_revision: expectedRevision,
+        }).update({ status: 'refining', refinement_result: claimMeta, updated_at: trx.fn.now() });
+        if (updated !== 1) return null;
+        await trx('mcp_records').insert({ kind: 'peer_review_attempt', id: draftId, value: JSON.stringify({ draftId, runId }) })
+          .onConflict(['kind', 'id']).merge(['value']);
+        return active(trx).first<{ mcp_revision: number }>('mcp_revision');
       });
-      if (!changed) { res.status(409).json({ error: 'Draft changed during peer review' }); return; }
-      res.json(result);
+      if (!admission) { res.status(409).json({ error: 'Draft changed or a previous peer-review execution has not confirmed stop' }); return; }
+      const exact = (database: Knex) => active(database).where({ mcp_revision: admission.mcp_revision });
+      const assertCurrent = async () => {
+        if (!await exact(db).first('draft_id')) throw new DraftPublicationError(409, 'Draft changed or peer review was cancelled');
+      };
+      res.status(202).json({ success: true, status: 'refining', runId, message: 'Plan peer review started' });
+      void (async () => {
+        try {
+          await assertCurrent();
+          const { worktreePath, authToken } = await (deps.setupRepository ?? setupRepoContext)({ repository, baseBranch: config?.baseBranch }, token);
+          const settings = await (deps.readSettings ?? loadSettings)();
+          const generationModel = await resolveConfiguredModel(config?.generationModel || settings.planner_generation_model);
+          await assertCurrent();
+          const result = await runWithPlannerAbortContext(draftId, runId, () => (deps.review ?? reviewPlanPanel)({
+            plan, repository, generationModel, authorModels, draftId, githubToken: authToken, worktreePath,
+            settings, overrides: config?.peerReview, correlationId: runId, assertCurrent,
+            brief: String(row.initial_prompt), context: String(row.generated_context ?? ''),
+          }));
+          await assertCurrent();
+          const modified = JSON.stringify(result.plan) !== JSON.stringify(plan);
+          const nextPlan = modified ? preparePlanItemsFromModel(result.plan) : plan;
+          const trace = parseGenerationTrace(row.generation_trace);
+          const steps = [...trace.steps, { name: 'peer_review', status: 'completed', data: {
+            cycles: result.cycles, authorModels: result.authorModels, planDigest: planDigest(nextPlan),
+          } }];
+          const changed = await exact(db).update({
+            ...(modified ? refinementPlanUpdates(db, 'modified', nextPlan) : {}),
+            generation_trace: JSON.stringify({ ...trace, steps }),
+            refinement_result: JSON.stringify({ runId, operation: 'peer_review', status: 'completed', action: modified ? 'modified' : 'answered',
+              summary: 'Plan peer review completed', timestamp: new Date().toISOString() }),
+            status: 'review', updated_at: db.fn.now(),
+          });
+          if (changed !== 1) throw new Error('Draft changed during peer review');
+        } catch {
+          // A cancelled or superseded run never writes its old plan/trace back.
+          await active(db).update({ status: 'review',
+            refinement_result: JSON.stringify({ runId, operation: 'peer_review', status: 'failed', error: 'Peer review did not complete', timestamp: new Date().toISOString() }),
+            updated_at: db.fn.now() });
+        } finally { await recordPlannerStop(db, draftId, runId); }
+      })().catch(error => console.error('[peer review] Could not persist terminal state', { draftId, runId, error }));
+
     } catch (error) {
-      if (await handleGitHubRepositoryAccessError(req, res, error)) return;
+      if (sendPublicationError(res, error) || await handleGitHubRepositoryAccessError(req, res, error)) return;
       res.status(500).json({ error: 'Could not complete plan peer review' });
     }
   };

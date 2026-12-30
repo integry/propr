@@ -7,7 +7,7 @@ after(closeConnection);
 
 const input = {
   draftId: 'peer-review-test', repository: 'acme/repo', worktreePath: '', githubToken: '',
-  generationModel: 'author:model', brief: 'Document the change', context: 'docs/',
+  generationModel: 'author:model', authorModels: ['author:model'], brief: 'Document the change', context: 'docs/',
   plan: [{ id: 'docs', title: 'Docs', body: 'Write docs', implementation: 'Edit docs' }],
   settings: { planner_peer_review_max_cycles: 2 },
 };
@@ -32,14 +32,14 @@ test('distinct reviewers start concurrently, attribute spend to the draft and bo
       refining++;
       assert.equal(options.draftId, input.draftId);
       assert.match(options.instruction, /Add setup steps/);
-      return { plan: [{ ...options.currentPlan[0], title: 'Revised ' + refining }], action: 'modified', summary: 'Added setup steps', model: input.generationModel };
+      return { plan: [{ ...options.currentPlan[0], title: 'Revised ' + refining }], action: 'modified', summary: 'Added setup steps', model: input.generationModel, authorModels: input.authorModels };
     },
   });
   assert.deepEqual(calls, ['one:first', 'two:second', 'one:first', 'two:second']);
   assert.equal(refining, 2);
   assert.equal(result.plan[0].title, 'Revised 2');
   assert.equal(result.cycles.length, 2);
-  assert.match(JSON.stringify(result.cycles), /unavailable/);
+  assert.match(JSON.stringify(result.cycles), /error/);
 });
 
 test('unavailable or author-only panels preserve the valid plan', async () => {
@@ -54,4 +54,54 @@ test('unavailable or author-only panels preserve the valid plan', async () => {
     assert.equal(result.plan, input.plan);
     assert.equal(result.cycles.length, 1);
   }
+});
+
+test('the actual fallback and repair authors are excluded, then the new refiner is excluded too', async () => {
+  const calls: string[] = [];
+  let round = 0;
+  const result = await reviewPlanPanel({
+    ...input, generationModel: 'virtual:preferred', authorModels: ['fallback:real-author', 'repair:repair-model'],
+    overrides: { panelSize: 1, maxCycles: 2 },
+  }, {
+    loadCandidates: async () => ['other:real-author', 'repair:repair-model', 'peer:first', 'peer:second'],
+    analyze: async options => {
+      calls.push(options.model);
+      return JSON.stringify({ score: 50, verdict: 'revise', findings: [
+        { severity: 'major', target: 'docs', flaw: 'Missing test', fix: 'Add test' },
+      ] });
+    },
+    refine: async options => ({
+      plan: [{ ...options.currentPlan[0], title: 'Revised ' + ++round }], action: 'modified',
+      summary: 'Test', model: 'peer:first', authorModels: ['peer:first'],
+    }),
+  });
+  assert.deepEqual(calls, ['peer:first', 'peer:second']);
+  assert.deepEqual(result.authorModels, ['fallback:real-author', 'repair:repair-model', 'peer:first']);
+});
+
+test('missing physical author evidence is not replaced by a configured route', async () => {
+  const result = await reviewPlanPanel({ ...input, authorModels: undefined }, {
+    loadCandidates: async () => assert.fail('unknown author must not start a panel'),
+    analyze: async () => assert.fail('unexpected spend'),
+    refine: async () => assert.fail('unexpected spend'),
+  });
+  assert.equal(result.plan, input.plan);
+  assert.match(JSON.stringify(result.cycles), /authorship unavailable/);
+});
+
+test('withdrawal between review and refinement prevents further model work', async () => {
+  let active = true;
+  const result = await reviewPlanPanel({ ...input, assertCurrent: async () => {
+    if (!active) throw new Error('cancelled');
+  } }, {
+    loadCandidates: async () => ['one:first'],
+    analyze: async () => {
+      active = false;
+      return JSON.stringify({ score: 20, verdict: 'revise', findings: [
+        { severity: 'major', target: 'docs', flaw: 'Missing details', fix: 'Add details' },
+      ] });
+    },
+    refine: async () => assert.fail('cancelled draft must not start a refiner'),
+  });
+  assert.equal(result.plan, input.plan);
 });

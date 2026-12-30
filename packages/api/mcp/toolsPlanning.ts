@@ -176,7 +176,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
     } });
   addDeletePlanTool(tools, deps, target);
   workflow(tools, { name: 'peer_review_plan', description: 'Review a generated draft with the configured panel and refine major findings.', scope: 'plan', target,
-    schema: z.object({ ...mutationShape, ...planShape }).strict() }, planner.peerReview, args => ({ params: { id: args.planId } }));
+    schema: z.object({ ...mutationShape, ...planShape, expectedRevision: z.number().int().min(0) }).strict() }, planner.peerReview, args => ({ params: { id: args.planId }, body: { expectedRevision: args.expectedRevision } }));
   workflow(tools, { name: 'generate_plan', description: 'Start generating a plan with a configured model. Poll the plan for progress.', scope: 'plan', target,
     schema: z.object({ ...mutationShape, ...planShape, generationModel: idSchema, peerReview: z.object({ enabled: z.boolean().optional(), panelSize: z.number().int().min(1).max(5).optional(), maxCycles: z.number().int().min(1).max(3).optional() }).strict().optional(), baseBranch: idSchema.optional(), granularity: z.enum(['single', 'balanced', 'granular']).default('balanced') }).strict() }, planner.generate, args => ({ body: { draftId: args.planId, generationModel: args.generationModel, baseBranch: args.baseBranch, peerReview: args.peerReview, granularity: args.granularity } }));
   tools.push({ name: 'refine_plan', description: 'Refine your current plan with an instruction and exact revision.', scope: 'plan', target,

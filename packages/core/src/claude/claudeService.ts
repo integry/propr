@@ -133,6 +133,8 @@ export interface RunLightweightLLMAnalysisOptions {
     useConfiguredReasoningLevel?: boolean;
     /** Preselected call-scoped route used by context-sensitive callers. */
     routingSession?: SyntheticRoutingSession;
+    /** Reviewers must not silently fall back to some other agent. */
+    requireAgent?: boolean;
 }
 
 /** @deprecated Use AgentRegistry.getDefaultAgent().executeTask() instead. */
@@ -450,6 +452,7 @@ export async function runLightweightLLMAnalysis(options: RunLightweightLLMAnalys
         }
     }
 
+    if (options.requireAgent) throw new Error('Configured reviewer agent is unavailable');
     const resolvedModel = resolveModelAlias(effectiveModel);
     correlatedLogger.info({ model, resolvedModel }, 'Running lightweight LLM analysis via Docker...');
 

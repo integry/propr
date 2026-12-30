@@ -214,7 +214,7 @@ Peer review is off by default. Enable it under Settings → AI models & reasonin
 
 For a single generation, pass `"peerReview": {"enabled": true, "panelSize": 3, "maxCycles": 2}` to `POST /api/planner/generate` or MCP `generate_plan`. Omitted fields inherit the instance settings. Each reviewer reports a readiness score from 0 to 100, a verdict, and task-specific findings.
 
-For an existing draft in review, use MCP `peer_review_plan` or `POST /api/planner/drafts/:id/peer-review`. Planning spend includes these calls.
+For an existing draft in review with verified model authorship, use MCP `peer_review_plan` (with the exact `expectedRevision` from `get_plan`) or `POST /api/planner/drafts/:id/peer-review` with `{"expectedRevision": 42}` using the draft’s current revision. The operation is asynchronous: poll the draft or MCP operation receipt for completion and review history. A prior peer-review run must confirm that it stopped before another can start. Stop an active panel with the refinement abort operation or MCP `cancel_operation`. Plans without verified authorship (including older drafts or manually edited revisions) need regeneration before independent review. An actual model that generated, repaired, or refined the plan is excluded from subsequent panels. Planning spend includes these calls.
 
 ### When The Epic Completes
 

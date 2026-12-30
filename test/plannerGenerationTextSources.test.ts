@@ -55,7 +55,7 @@ async function analyze(prompt: string, options: AnalyzeOptions) {
   return { success: true, modelUsed: options.model, response: JSON.stringify(result) };
 }
 mock.method(AgentRegistry, 'getInstance', () => ({
-  ensureInitialized: async () => {}, getAgentByAlias: () => ({ config: { enabled: true }, analyze }), getDefaultAgent: () => ({ config: { alias: 'codex', defaultModel: 'gpt-5.3-codex' } }), beginRoutingSession: () => ({ select: async () => ({ physicalAgentAlias: 'codex', physicalModel: 'gpt-5.3-codex' }), executeTask, analyze }),
+  ensureInitialized: async () => {}, getAgentByAlias: () => ({ config: { enabled: true }, analyze }), getDefaultAgent: () => ({ config: { alias: 'codex', defaultModel: 'gpt-5.3-codex' } }), beginRoutingSession: () => ({ successfulModels: ['codex:gpt-5.3-codex'], select: async () => ({ physicalAgentAlias: 'codex', physicalModel: 'gpt-5.3-codex' }), executeTask, analyze }),
 } as unknown as AgentRegistry));
 
 test('normal plan generation sends the uploaded Markdown to the file-writing agent and saves the same source in context', async () => {
