@@ -495,23 +495,28 @@ export async function processWebhookEvent(
 
     if (eventType === 'pull_request' && isPullRequestEvent(payload) &&
         (payload.action === 'synchronize' || (payload.action === 'unlabeled' && payload.sender?.type === 'User'))) {
-        const redis = webhookRedisClient ?? getUltrafixStateRedis();
-        const pr = payload.pull_request.number;
-        const fullName = payload.repository.full_name;
-        const key = ultrafixLabelOwnershipKey(fullName, pr);
-        if (await redis.get(key)) {
-            const [owner, repo] = fullName.split('/');
-            await withUltrafixLabelTransition(redis, { owner, repo, pr }, async () => {
-                if (payload.action === 'synchronize') {
-                    await updateUltrafixHandoffLabel(redis, getAuthenticatedOctokit, fullName, pr);
-                } else {
-                    const record = await redis.get(key);
-                    const owned = record && JSON.parse(record);
-                    if (owned && owned.head === payload.pull_request.head.sha && owned.label.toLowerCase() === payload.label?.name.toLowerCase()) {
-                        await redis.del(key);
+        try {
+            const redis = webhookRedisClient ?? getUltrafixStateRedis();
+            const pr = payload.pull_request.number;
+            const fullName = payload.repository.full_name;
+            const key = ultrafixLabelOwnershipKey(fullName, pr);
+            if (await redis.get(key)) {
+                const [owner, repo] = fullName.split('/');
+                await withUltrafixLabelTransition(redis, { owner, repo, pr }, async () => {
+                    if (payload.action === 'synchronize') {
+                        await updateUltrafixHandoffLabel(redis, getAuthenticatedOctokit, fullName, pr);
+                    } else {
+                        const record = await redis.get(key);
+                        const owned = record && JSON.parse(record);
+                        if (owned && owned.head === payload.pull_request.head.sha && owned.label.toLowerCase() === payload.label?.name.toLowerCase()) {
+                            await redis.del(key);
+                        }
                     }
-                }
-            });
+                });
+            }
+        } catch (error) {
+            correlatedLogger.warn({ err: error, repository, pr: payload.pull_request.number, action: payload.action },
+                'Failed to clean up UltraFix handoff label');
         }
     }
 
