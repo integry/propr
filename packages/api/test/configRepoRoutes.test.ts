@@ -49,6 +49,7 @@ test('GET repository config returns false for legacy entries with a missing opti
       enabled: true,
       autoFollowupOnFailedCi: false, cancelCiDuringFollowup: false, cancelCiDuringFollowupWorkflows: [], nonBlockingChecks: [],
       notificationsEnabled: true, githubPrTemplateFallback: true, autoAssignPullRequests: false, autoAssignDefaultAssignee: null, autoAssignRequestReview: false, prTitleStatus: true,
+      autoAssignAfterUltrafix: false, autoAssignLabel: '',
       visualPreview: { enabled: false, types: ['image'], githubAttachmentPlan: 'auto', githubAttachmentCapacity: resolveGitHubAttachmentCapacity() }
     }]
   });
@@ -74,6 +75,7 @@ test('POST repository config persists an enabled option without enabling other r
     enabled: true, cancelCiDuringFollowup: false, cancelCiDuringFollowupWorkflows: [], nonBlockingChecks: [],
     notificationsEnabled: true, githubPrTemplateFallback: true, autoAssignPullRequests: false,
     autoAssignDefaultAssignee: null, autoAssignRequestReview: false, prTitleStatus: true,
+    autoAssignAfterUltrafix: false, autoAssignLabel: '',
     visualPreview: { enabled: false, types: ['image'] },
     alias: undefined, baseBranch: undefined, defaultBranch: undefined, contextRepositories: undefined
   };
