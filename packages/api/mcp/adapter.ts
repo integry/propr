@@ -68,13 +68,14 @@ export async function callWorkflow(handler: WorkflowHandler, principal: McpPrinc
   body?: Record<string, unknown>; params?: Record<string, unknown>; query?: Record<string, unknown>; idempotencyKey?: string;
   file?: Express.Multer.File; files?: Express.Multer.File[];
   planStart?: import('../routes/durablePlanIssueStart.js').PlanStartContext;
+  planDependencyRequest?: import('@propr/core').GitHubRequest;
   projectResult?: (data: unknown) => unknown;
 }): Promise<OperationResult> {
   let status = 200;
   let data: unknown;
   const headers = new Map<string, string>();
   const req = {
-    user: principal.user, authorization: principal.authorization, planStart: input.planStart,
+    user: principal.user, authorization: principal.authorization, planStart: input.planStart, planDependencyRequest: input.planDependencyRequest,
     params: input.params || {}, query: input.query || {}, body: input.body || {}, file: input.file, files: input.files,
     get: (name: string) => name.toLowerCase() === 'idempotency-key' ? input.idempotencyKey : undefined,
   } as unknown as Request<never>;

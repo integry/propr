@@ -78,6 +78,17 @@ export async function recordPublishedDependencies(db: Knex, claim: PublicationCl
   return complete;
 }
 
+/** Caller-authorized graph refresh, also used for explicit resume/retry. */
+export function scopedPlanDependencyRead(principal: McpPrincipal, repository: string,
+  authorize: (repository: string, write: boolean) => Promise<void>): GitHubRequest {
+  return async (route, parameters) => {
+    const target = `${parameters.owner}/${parameters.repo}`;
+    if (!route.startsWith('GET ')) throw new Error('Dependency read cannot write GitHub state');
+    if (target.toLowerCase() !== repository.toLowerCase()) await authorize(target, false);
+    return principal.github.request(route, parameters);
+  };
+}
+
 /**
  * Second publication pass: links each published issue on GitHub as blocked by
  * its prerequisites, with the caller's credential. Each request stays inside

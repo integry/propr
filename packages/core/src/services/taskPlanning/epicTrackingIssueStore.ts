@@ -15,6 +15,9 @@ export const EPIC_TRACKING_ISSUE_KEY = 'epicTrackingIssue';
 export const SUB_ISSUES_KEY = 'epicTrackingIssueSubIssues';
 export const SUB_ISSUES_UNAVAILABLE_KEY = 'epicTrackingIssueSubIssuesUnavailable';
 export const BODY_ISSUES_KEY = 'epicTrackingIssueBodyIssues';
+/** Retired tracking parents remain non-work, never the active parent of a newer publication. */
+export const RETIRED_TRACKING_KEY = 'epicTrackingIssueRetired';
+export type RetiredTrackingIdentity = { number: number } | { since: number; marker?: string };
 export const CLAIM_KEY = 'epicTrackingIssueClaim';
 /**
  * A creation was attempted and its outcome is not recorded yet (`{ since: <ms> }`): GitHub may hold
@@ -55,6 +58,31 @@ export function pendingCreationMarker(context: Record<string, unknown>): string 
     return typeof marker === 'string' && marker ? marker : undefined;
 }
 export function epicCreationMarker(marker: string): string { return `<!-- propr:epic-tracking-attempt ${marker} -->`; }
+
+export function retiredTrackingIdentities(context: Record<string, unknown>): RetiredTrackingIdentity[] {
+    const value = context[RETIRED_TRACKING_KEY];
+    if (!Array.isArray(value)) return [];
+    return value.flatMap((entry): RetiredTrackingIdentity[] => {
+        if (!entry || typeof entry !== 'object') return [];
+        const number = positiveInteger(entry.number);
+        if (number !== null) return [{ number }];
+        if (typeof entry.since !== 'number' || !Number.isFinite(entry.since)) return [];
+        return [{ since: entry.since, ...(typeof entry.marker === 'string' ? { marker: entry.marker } : {}) }];
+    });
+}
+
+/** A late response may settle its retired identity, never populate an active tracking receipt. */
+export async function settleRetiredTrackingIssue(database: Knex, draftId: string, identity: { since?: number; marker?: string }, number: number | null): Promise<boolean> {
+    return updateContext(database, draftId, context => {
+        const retired = retiredTrackingIdentities(context);
+        const match = (entry: RetiredTrackingIdentity) => 'since' in entry &&
+            (identity.marker ? entry.marker === identity.marker : !entry.marker && entry.since === identity.since);
+        if (!retired.some(match)) return null;
+        const next = retired.filter(entry => !match(entry));
+        if (number !== null && !next.some(entry => 'number' in entry && entry.number === number)) next.push({ number });
+        return next.length ? { ...context, [RETIRED_TRACKING_KEY]: next } : withoutKeys(context, RETIRED_TRACKING_KEY);
+    });
+}
 
 /** The hidden line that ties a tracking issue to its plan, so an unrecorded creation can be found again. */
 export function epicTrackingIssueMarker(draftId: string): string {

@@ -25,6 +25,9 @@ export function externalPlanIssueRequest(req: Request, deps: {
 
 /** Same-repository lookups retain the existing authorized plan path; foreign reads use the caller. */
 export function planDependencyReadRequest(req: Request, repository: string): GitHubRequest {
+  // The trusted MCP adapter supplies its scoped credential directly; an HTTP body cannot supply a function.
+  const internal = (req as Request & { planDependencyRequest?: GitHubRequest }).planDependencyRequest;
+  if (typeof internal === 'function') return internal;
   const external = externalPlanIssueRequest(req);
   return async (route, parameters) => `${parameters.owner}/${parameters.repo}`.toLowerCase() === repository.toLowerCase()
     ? (await getAuthenticatedOctokit()).request(route, parameters) : external(route, parameters);

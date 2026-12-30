@@ -341,6 +341,7 @@ export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics 
       // landed nothing starts, and the request is stored and replayed through this route when the last one lands.
       admission = enqueueEpics ? await sendWaitingImplementStart(req, res, draftId, issueNumber) : NO_START_ADMISSION;
       if (admission.sent) return;
+      if (target.contextConfig?.pendingPublicationEpic || target.contextConfig?.pendingEpicSetup) throw new EpicQueueRequestError('Epic publication setup is unfinished. Resume or finalize the publication before implementing.');
       const { useEpic, autoMerge } = resolveImplementationSettings(target.implementationSettings, target.contextConfig);
       // A finalization policy belongs to an epic: refused before anything starts on a plan without one.
       if (epicOnCompleteRequiresEpic(target.implementationSettings.epicOnComplete, useEpic)) throw new ImplementationRequestError(400, EPIC_ON_COMPLETE_REQUIRES_EPIC);

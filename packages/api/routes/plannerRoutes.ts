@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express';
 import type { FlatRequest } from '../requestTypes.js';
+import { planDependencyReadRequest } from './planExternalIssueAccess.js';
 import { Knex } from 'knex';
 import { ALL_REPOSITORIES, repositoryScopeOrRespond, resolveRepositoryScope, type RepositoryScopeResolver } from '../repositoryScope.js';
 import { createListBlockedEventsHandler, createRetryQueueIssueHandler, createSkipQueueIssueHandler } from './planExecutionQueueActionHandlers.js';
@@ -53,7 +54,7 @@ import {
 } from './plannerExecutionSettings.js';
 export { buildUpdatedExecutionConfig, mergeExecutionContextConfig } from './plannerExecutionSettings.js';
 import { resolveEpicOnComplete } from '@propr/shared';
-import { linkTodosToDraft, pauseDraft, resumeDraft, reconcilePlanIssueRefinement, readPlanPreflight, storedEpicTrackingIssue, listPlanPrerequisites, readPlanWaitingState, setPlanPrerequisites, assertPlanDeletable, assertDraftPublicationEditable, DraftPublicationError } from '@propr/core';
+import { linkTodosToDraft, pauseDraft, resumeDraft, reconcilePlanIssueRefinement, readPlanPreflight, storedEpicTrackingIssue, listPlanPrerequisites, readPlanWaitingState, setPlanPrerequisites, assertPlanDeletable, assertDraftPublicationEditable, preserveRetiredEpicTracking, DraftPublicationError } from '@propr/core';
 import { restStartRequester } from './planWaitingStartGate.js';
 import { deferredGenerationFields, parseDeferredGenerationUpdate, sendPrerequisiteError } from './planDeferredGenerationUpdate.js';
 import { isDemoMode } from '../demoMode.js';
@@ -284,6 +285,10 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
 
       await db!.transaction(async trx => {
         if (plan_json !== undefined || context_config !== undefined || status !== undefined) await assertDraftPublicationEditable(trx, req.params.id, req.user!.id, { planJson: plan_json, contextConfig: context_config });
+        if (context_config !== undefined) {
+          const existing = await trx('task_drafts').where({ draft_id: req.params.id }).first('context_config');
+          updateData.context_config = JSON.stringify(preserveRetiredEpicTracking(existing?.context_config, context_config));
+        }
         await trx('task_drafts').where({ draft_id: req.params.id }).update(updateData);
         // A caller may add only plans it can read: its own.
         if (prerequisiteIds) await setPlanPrerequisites(req.params.id, prerequisiteIds, { database: trx, canRead: candidate => candidate.user_id === req.user!.id });
@@ -360,9 +365,11 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
     const check = checkDbAndAuth(db, req.user?.id);
     if (!check.valid) { sendCheckError(res, check); return; }
     try {
-      const ownership = await verifyDraftOwnership(db!, req.params.id, req.user!.id);
+      const ownership = await verifyDraftOwnership(db!, req.params.id, req.user!.id, ['repository']);
       if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
-      const result = action === 'pause' ? await pauseDraft(req.params.id) : await resumeDraft(req.params.id);
+      const result = action === 'pause' ? await pauseDraft(req.params.id) : await resumeDraft(req.params.id, {
+        dependencyRequest: planDependencyReadRequest(req, String(ownership.draft!.repository)),
+      });
       if (!result.success) {
         // A spend-ceiling pause stays while spend is at or above the ceiling: 409 names both amounts.
         if (result.code) { res.status(409).json({ error: result.error, code: result.code, pauseReason: result.pauseReason ?? null, pauseDetails: result.pauseDetails ?? null }); return; }

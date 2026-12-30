@@ -315,7 +315,7 @@ export type { Base64Image, ContextRepository } from './services/planning/plannin
 export { updateTrace, parseGenerationTrace, buildDraftUpdateTraceSnapshot, sanitizeDraftUpdateStepData } from './services/planning/traceService.js';
 export { executeDraft, ensureEpicPR, generateEpicBranchName, isEpicBranch, EPIC_BRANCH_PATTERN } from './services/taskExecutionService.js';
 export { isUnsupportedIssueTypeError } from './services/githubIssueService.js';
-export { claimDraftPublication, failDraftPublication, reviseDraftPublication, assertDraftPublicationEditable, DraftPublicationError } from './services/taskExecutionPublication.js';
+export { claimDraftPublication, failDraftPublication, reviseDraftPublication, assertDraftPublicationEditable, preserveRetiredEpicTracking, DraftPublicationError } from './services/taskExecutionPublication.js';
 export type { IssueLink, ExecutionResult, EpicPRResult, EnsureEpicPROptions } from './services/taskExecutionService.js';
 export { validateAttachmentBaseUrlConfig } from './services/taskExecutionHelpers.js';
 export { AttachmentService } from './services/attachmentService.js';

@@ -187,6 +187,7 @@ test('external references validate before storage and retain distinct repository
     const result = normalizePlanItems([{ id: 'a', blockedByIssues: [bad] }]);
     assert.equal(result.ok, false, bad);
   }
+  for (const bad of [42, {}, '', ' '.repeat(2), 'a'.repeat(256)]) assert.equal(normalizePlanItems([{ id: 'a', issueType: bad }]).ok, false);
   const [entry] = resolveStoredPlanIssueDependencies([{ id: 'a', blockedByIssues: ['other/repo#12', '#20', 'Other/Repo#12'] }], [11], 'acme/repo');
   const stored = serializeDependsOnIssues(entry.dependsOnIssues, entry.unresolvedDependsOn, entry.external);
   assert.deepEqual(parseDependsOnIssues(stored), []);

@@ -3,6 +3,7 @@ import {
   EpicQueueActionError, InvalidBlockedEventCursorError, listEpicQueueBlockedEvents, retryEpicQueueIssue, skipEpicQueueIssue,
 } from '@propr/core';
 import { McpError } from './config.js';
+import { scopedPlanDependencyRead } from './planItems.js';
 import { type McpTool, type ToolDeps, idSchema, mutationShape, ok, planShape } from './tools.js';
 
 /**
@@ -18,7 +19,7 @@ function queueError(error: unknown): never {
 }
 
 export function addPlanQueueTools(tools: McpTool[], deps: ToolDeps, target: McpTool['target']): void {
-  const { db } = deps;
+  const { db, policy } = deps;
   // Built here, not at module load: tools.js imports this module while it is still initializing.
   const actionShape = {
     ...mutationShape, ...planShape,
@@ -44,10 +45,10 @@ export function addPlanQueueTools(tools: McpTool[], deps: ToolDeps, target: McpT
     } });
   tools.push({ name: 'retry_plan_issue', description: 'Retry a blocked issue of your plan\'s epic execution: its blocker is cleared and the issue is dispatched again under the queue\'s normal guards (a paused plan holds it; a graph starts it once ready within maxParallel). An issue closed without merge is reopened first; one whose run reported a blocker goes back to pending. A wait for a human merge or a label handoff keeps its claim and is re-evaluated. Works for issues started by implement_plan despite their implementation receipt. Refused for an issue in flight, done, not blocked, or waiting for setup. Idempotent.', scope: 'execute', target,
     schema: z.object(actionShape).strict(),
-    run: async ({ args }) => {
+    run: async ({ args, principal }) => {
       try {
         return ok(await retryEpicQueueIssue({ draftId: args.planId, executionId: args.executionId, issueNumber: args.issue,
-          expectedState: args.expectedState }, { database: db }));
+          expectedState: args.expectedState }, { database: db, githubRequest: scopedPlanDependencyRead(principal, args.repository, (target, write) => policy.repository(principal, target, write)) }));
       } catch (error) { return queueError(error); }
     } });
 }

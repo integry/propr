@@ -12,7 +12,7 @@ import { classifyError, type McpErrorStage } from './errorEnvelope.js';
 import { planStorageUpdates } from '../routes/plannerHelpers/validation.js';
 import { readPlanSpendForResponse } from '../routes/planSpendRead.js';
 import { readPlanPauseAndCeiling } from '../routes/planSpendCeilingGate.js';
-import { linkPublishedDependencies, prepareMcpPlan, publicationPlanItems, recordPublishedDependencies, validatePublicationPlan } from './planItems.js';
+import { linkPublishedDependencies, prepareMcpPlan, publicationPlanItems, recordPublishedDependencies, scopedPlanDependencyRead, validatePublicationPlan } from './planItems.js';
 import { activePublication as parseActivePublication, findMarkedIssue, parseContextConfig, partialPublication, publicationLeaseLapsed, publicationLeaseLapsesAt, publicationSummary, publicationOwner, publicationOwnerStopped, withinPublicationLease, PUBLICATION_LEASE_EXPIRED, PUBLICATION_LEASE_MS, type ActivePublication, type PublishedIssue } from './planPublication.js';
 import { McpOperations } from './operations.js';
 import { addPlanQueueTools } from './toolsPlanQueue.js';
@@ -202,7 +202,8 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
     pause: 'Pause implementation scheduling for your plan: no new issue starts until resume_plan. Running tasks and open pull requests continue. Returns pauseReason (null for a manual pause).',
     resume: 'Resume implementation scheduling for your plan. A plan paused by its spend ceiling (pauseReason spend_ceiling) is refused with PLAN_SPEND_CEILING_REACHED while its spend is still at or above the ceiling; raise or clear maxPlanCostUsd (update the plan execution settings) first.',
   };
-  for (const action of ['pause', 'resume'] as const) workflow(tools, { name: `${action}_plan`, description: pauseDescriptions[action], scope: 'execute', target, schema: z.object({ ...mutationShape, ...planShape }).strict() }, action === 'pause' ? planner.pauseDraftExecution : planner.resumeDraftExecution, args => ({ params: { id: args.planId } }));
+  for (const action of ['pause', 'resume'] as const) workflow(tools, { name: `${action}_plan`, description: pauseDescriptions[action], scope: 'execute', target, schema: z.object({ ...mutationShape, ...planShape }).strict() }, action === 'pause' ? planner.pauseDraftExecution : planner.resumeDraftExecution, (args, principal) => ({ params: { id: args.planId },
+    ...(action === 'resume' ? { planDependencyRequest: scopedPlanDependencyRead(principal, args.repository, (target, write) => policy.repository(principal, target, write)) } : {}) }));
 
   tools.push({ name: 'publish_plan', description: 'Publish your approved plan as GitHub issues without starting implementation. Requires the exact revision.', scope: 'publish', target,
     // eslint-disable-next-line complexity -- publication recovery deliberately keeps claim, adoption and failure transitions in one auditable operation.

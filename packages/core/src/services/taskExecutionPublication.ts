@@ -4,7 +4,7 @@ import type { CreatedIssue, PlanTask } from './githubIssueService.js';
 import type { TaskDraftConfig } from './planning/planningTypes.js';
 import type { PublishFailure } from './taskExecutionPublishTask.js';
 import type { PlanDependencyLinksResult } from './planDependencyLinks.js';
-import { BODY_ISSUES_KEY, CLAIM_KEY, CLOSED_KEY, CREATION_PENDING_KEY, EPIC_TRACKING_ISSUE_KEY, SUB_ISSUES_KEY, SUB_ISSUES_UNAVAILABLE_KEY } from './taskPlanning/epicTrackingIssueStore.js';
+import { BODY_ISSUES_KEY, CLAIM_KEY, CLOSED_KEY, CREATION_PENDING_KEY, EPIC_TRACKING_ISSUE_KEY, RETIRED_TRACKING_KEY, SUB_ISSUES_KEY, SUB_ISSUES_UNAVAILABLE_KEY, pendingCreationMarker, pendingCreationSince, retiredTrackingIdentities, storedEpicTrackingIssue, parseContext as parseEpicContext } from './taskPlanning/epicTrackingIssueStore.js';
 import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
 import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
 import { markerOf, MARKER_KEY, PUBLICATION_RECEIPT_KEY, REQUESTER_KEY, SETTING_KEY, type DeferredMarker, type DeferredPublicationReceipt } from './taskPlanning/planDeferredGenerationSetting.js';
@@ -174,7 +174,17 @@ function withoutPublicationResults(context: TaskExecutionContextConfig): TaskExe
   delete next[PUBLICATION_RECEIPT_KEY];
   delete next.dependencyLinks;
   delete next[DEPENDENCY_LINKS_READBACK_KEY];
+  const record = contextRecord(context);
+  const retired = retiredTrackingIdentities(record);
+  const tracking = storedEpicTrackingIssue(record);
+  const pending = pendingCreationSince(record);
+  const marker = pendingCreationMarker(record);
+  if (tracking !== null && !retired.some(entry => 'number' in entry && entry.number === tracking)) retired.push({ number: tracking });
+  if (pending !== null && !retired.some(entry => 'since' in entry && entry.since === pending && entry.marker === marker)) {
+    retired.push({ since: pending, ...(marker ? { marker } : {}) });
+  }
   for (const key of EPIC_PUBLICATION_FIELDS) delete (next as Record<string, unknown>)[key];
+  if (retired.length) (next as Record<string, unknown>)[RETIRED_TRACKING_KEY] = retired;
   return next;
 }
 
@@ -344,9 +354,23 @@ export async function assertDraftPublicationEditable(
     'The plan has a publication or unresolved attempt. Inspect its issues and deliberately revise before changing its tasks, status, or stored context.', 'PUBLICATION_BUSY');
   let submittedContext: Record<string, unknown> = {};
   try { submittedContext = contextRecord(edits.contextConfig); } catch { /* The old generic input contract stores invalid context as-is. */ }
+  const storedRetired = parseEpicContext(draft.context_config)[RETIRED_TRACKING_KEY];
+  if (Object.hasOwn(submittedContext, RETIRED_TRACKING_KEY) && JSON.stringify(submittedContext[RETIRED_TRACKING_KEY]) !== JSON.stringify(storedRetired)) {
+    throw new DraftPublicationError(400, 'Retired Epic tracking identities are server-owned fields.', 'PUBLICATION_FIELDS_READ_ONLY');
+  }
   if (hasPublicationContextFields(submittedContext) || EPIC_PUBLICATION_FIELDS.some(key => Object.hasOwn(submittedContext, key)) || hasDeferredPublicationMarker(submittedContext) || hasIssueReferences(edits.planJson)) {
     throw new DraftPublicationError(400, 'Publication receipts and GitHub issue references are server-owned fields.', 'PUBLICATION_FIELDS_READ_ONLY');
   }
+}
+
+/** Generic editable context replacement cannot erase the server's non-work tombstones. */
+export function preserveRetiredEpicTracking(existing: unknown, submitted: unknown): unknown {
+  const retired = retiredTrackingIdentities(parseEpicContext(existing));
+  if (!retired.length) return submitted;
+  if (!submitted || typeof submitted !== 'object' || Array.isArray(submitted)) {
+    throw new DraftPublicationError(400, 'Context must be an object to preserve retired Epic tracking identities.', 'PUBLICATION_FIELDS_READ_ONLY');
+  }
+  return { ...submitted, [RETIRED_TRACKING_KEY]: retired };
 }
 
 function verifiedStoppedDeferred(context: Record<string, unknown>): boolean {

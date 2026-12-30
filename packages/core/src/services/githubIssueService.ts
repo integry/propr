@@ -90,7 +90,7 @@ export function isUnsupportedIssueTypeError(error: unknown): boolean {
   if (details?.status !== 404 && details?.status !== 422) return false;
   const data = details.response?.data;
   const typeMessage = (message: unknown) => typeof message === 'string' &&
-    /\bissue types?\b|\btype\b.*\b(?:unavailable|unsupported|invalid|not found|not enabled|not allowed)\b|\bvalidation failed:\s*type\b/i.test(message);
+    /\b(?:issue\s+)?types?\b.*\b(?:unavailable|unsupported|invalid|not found|not enabled|not allowed|does not exist|not supported|not available)\b|\b(?:unknown|invalid|unsupported)\s+(?:issue\s+)?type\b|\bvalidation failed:\s*type\b/i.test(message);
   return typeMessage(details.message) || typeMessage(data?.message) ||
     (Array.isArray(data?.errors) && data.errors.some(item => item?.field === 'type' || typeMessage(item?.message)));
 }

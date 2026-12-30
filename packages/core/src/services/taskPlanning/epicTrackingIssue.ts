@@ -23,8 +23,8 @@ import { db } from '../../db/connection.js';
 import logger from '../../utils/logger.js';
 import { loadEpicTrackingIssueEnabled } from '../../config/configManagerEpicTrackingIssue.js';
 import {
-    BODY_ISSUES_KEY, CLAIM_KEY, CLOCK_SLACK_MS, CREATION_PENDING_KEY, EPIC_TRACKING_ISSUE_KEY, SUB_ISSUES_KEY, SUB_ISSUES_UNAVAILABLE_KEY, defaultRequest, epicTrackingIssueMarker, epicCreationMarker, errorStatus,
-    findCreatedTrackingIssue, parseContext, pendingCreationSince, pendingCreationMarker, positiveInteger, readDraft, readPlanIssues, storeTrackingIssue,
+    BODY_ISSUES_KEY, CLAIM_KEY, CLOCK_SLACK_MS, CREATION_PENDING_KEY, EPIC_TRACKING_ISSUE_KEY, RETIRED_TRACKING_KEY, SUB_ISSUES_KEY, SUB_ISSUES_UNAVAILABLE_KEY, defaultRequest, epicTrackingIssueMarker, epicCreationMarker, errorStatus,
+    findCreatedTrackingIssue, parseContext, pendingCreationSince, pendingCreationMarker, positiveInteger, retiredTrackingIdentities, settleRetiredTrackingIssue, readDraft, readPlanIssues, storeTrackingIssue,
     storedEpicTrackingIssue, updateContext, withoutKeys,
     type TrackingDraftRow, type TrackingIssueFence, type TrackingIssueLog as Log, type TrackingIssueRequest,
 } from './epicTrackingIssueStore.js';
@@ -268,11 +268,16 @@ export async function ensureEpicTrackingIssue(
         };
         const created = await createTrackingIssue(request, { draft, owner, repo, issues, epicPrNumber, creationMarker: claim.marker }, log, mayCreate);
         if (!('number' in created)) {
-            await releaseClaim(database, draftId, claimToken, { settled: created.refused && claim.pendingSince === null, log });
+            const settled = created.refused && claim.pendingSince === null;
+            await releaseClaim(database, draftId, claimToken, { settled, log });
+            if (settled) await settleRetiredTrackingIssue(database, draftId, { marker: claim.marker, since: claim.creationSince }, null);
             return null;
         }
         const trackingIssue = created.number;
-        if (!await storeTrackingIssue(database, draftId, trackingIssue, claimToken, creationFence, issues.map(issue => issue.number))) return null;
+        if (!await storeTrackingIssue(database, draftId, trackingIssue, claimToken, creationFence, issues.map(issue => issue.number))) {
+            await settleRetiredTrackingIssue(database, draftId, { marker: claim.marker, since: claim.creationSince }, trackingIssue);
+            return null;
+        }
         claimToken = null;
         log.info({ draftId, owner, repo, trackingIssue }, 'Created the epic tracking issue');
 
@@ -320,7 +325,10 @@ async function recoverUnrecordedCreation(
     const { database, request, log } = deps;
     const recovered = await findCreatedTrackingIssue(request, { owner, repo, draftId, since, marker });
     if (recovered === null) return null;
-    if (!await storeTrackingIssue(database, draftId, recovered, token, deps.fence)) throw new Error('Epic publication no longer owns its tracking receipt');
+    if (!await storeTrackingIssue(database, draftId, recovered, token, deps.fence)) {
+        await settleRetiredTrackingIssue(database, draftId, { marker, since }, recovered);
+        throw new Error('Epic publication no longer owns its tracking receipt');
+    }
     log.info({ draftId, owner, repo, trackingIssue: recovered }, 'Recovered the epic tracking issue of an unrecorded creation');
     await syncEpicTrackingIssue(draftId, deps);
     const current = await readDraft(database, draftId);
@@ -336,22 +344,24 @@ async function recoverUnrecordedCreation(
  */
 async function claimCreation(
     database: Knex, draftId: string, now: () => number, publication: boolean, fence?: TrackingIssueFence,
-): Promise<{ existing: number } | { token: string | null; pendingSince: number | null; marker?: string }> {
+): Promise<{ existing: number } | { token: string | null; pendingSince: number | null; marker?: string; creationSince?: number }> {
     const token = randomUUID();
     let existing: number | null = null;
     let pendingSince: number | null = null;
     let marker: string | undefined;
+    let creationSince: number | undefined;
     const claimed = await updateContext(database, draftId, context => {
         existing = storedEpicTrackingIssue(context);
         if (existing !== null || (publication && context.useEpic !== true)) return null;
         const claim = context[CLAIM_KEY] as { at?: unknown } | undefined;
         if (claim && typeof claim.at === 'number' && now() - claim.at < CLAIM_LEASE_MS) return null;
         pendingSince = pendingCreationSince(context);
-        marker = pendingSince === null && publication ? token : pendingCreationMarker(context);
-        return { ...context, [CLAIM_KEY]: { token, at: now() }, [CREATION_PENDING_KEY]: { since: pendingSince ?? now(), ...(marker ? { marker } : {}) } };
+        marker = pendingSince === null && (publication || retiredTrackingIdentities(context).length > 0) ? token : pendingCreationMarker(context);
+        creationSince = pendingSince ?? now();
+        return { ...context, [CLAIM_KEY]: { token, at: now() }, [CREATION_PENDING_KEY]: { since: creationSince, ...(marker ? { marker } : {}) } };
     }, fence);
     if (existing !== null) return { existing };
-    return claimed ? { token, pendingSince, marker } : { token: null, pendingSince: null };
+    return claimed ? { token, pendingSince, marker, creationSince } : { token: null, pendingSince: null };
 }
 
 /**
@@ -530,22 +540,26 @@ export async function isEpicTrackingIssue(
     { database = db, log = logger, request }: { database?: Knex; log?: Log; request?: TrackingIssueRequest } = {},
 ): Promise<boolean> {
     if (!repository || !Number.isSafeInteger(issueNumber) || issueNumber <= 0) return false;
-    let pending: Array<{ draftId: string; since: number; marker?: string }>;
+    let pending: Array<{ draftId: string; since: number; marker?: string; retired?: boolean }>;
     try {
         const inRepository = () => database('task_drafts').whereRaw('lower(repository) = ?', [repository.toLowerCase()]);
         const row = await inRepository()
             .whereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${EPIC_TRACKING_ISSUE_KEY}') = ?`, [issueNumber])
             .first('draft_id');
         if (row) return true;
-        const rows = await inRepository()
+        const rows = await inRepository().where(builder => builder
             .whereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${CREATION_PENDING_KEY}') IS NOT NULL`)
-            .whereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${EPIC_TRACKING_ISSUE_KEY}') IS NULL`)
+            .orWhereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${RETIRED_TRACKING_KEY}') IS NOT NULL`))
             .select('draft_id', 'context_config') as Array<{ draft_id: string; context_config: unknown }>;
-        pending = rows.flatMap(draft => {
+        pending = [];
+        for (const draft of rows) {
             const context = parseContext(draft.context_config);
+            const retired = retiredTrackingIdentities(context);
+            if (retired.some(entry => 'number' in entry && entry.number === issueNumber)) return true;
             const since = pendingCreationSince(context);
-            return since === null ? [] : [{ draftId: draft.draft_id, since, marker: pendingCreationMarker(context) }];
-        });
+            if (since !== null && storedEpicTrackingIssue(context) === null) pending.push({ draftId: draft.draft_id, since, marker: pendingCreationMarker(context) });
+            for (const entry of retired) if ('since' in entry) pending.push({ draftId: draft.draft_id, ...entry, retired: true });
+        }
     } catch (error) {
         log.debug({ repository, issueNumber, error: (error as Error)?.message }, 'Could not check whether the issue is an epic tracking issue');
         return false;
@@ -570,7 +584,7 @@ export class EpicTrackingIssueLookupError extends Error {
  * {@link EpicTrackingIssueLookupError} when it cannot be read.
  */
 async function matchPendingCreation(
-    repository: string, issueNumber: number, pending: ReadonlyArray<{ draftId: string; since: number; marker?: string }>,
+    repository: string, issueNumber: number, pending: ReadonlyArray<{ draftId: string; since: number; marker?: string; retired?: boolean }>,
     { database, log, request }: { database: Knex; log: Log; request?: TrackingIssueRequest },
 ): Promise<boolean> {
     const [owner, repo] = repository.split('/');
@@ -589,6 +603,10 @@ async function matchPendingCreation(
         (issue.body as string).includes(epicTrackingIssueMarker(draftId)) && (!marker || (issue.body as string).includes(epicCreationMarker(marker))) && !(createdAt < since - CLOCK_SLACK_MS));
     if (!owning) return false;
     try {
+        if (owning.retired) {
+            await settleRetiredTrackingIssue(database, owning.draftId, owning, issueNumber);
+            return true;
+        }
         // Adopted only while the plan still has no tracking issue; storing it settles the pending creation.
         await updateContext(database, owning.draftId, context => storedEpicTrackingIssue(context) !== null ||
             pendingCreationSince(context) !== owning.since || pendingCreationMarker(context) !== owning.marker ? null

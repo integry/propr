@@ -1006,12 +1006,18 @@ test('retired Epic POST callback cannot write a receipt or children into the rev
     await reviseDraftPublication(db, id, userId);
     const revised = await db('task_drafts').where({ draft_id: id }).first();
     assert.equal(revised.status, 'review');
-    assert.deepEqual(JSON.parse(revised.context_config), { useEpic: true });
+    const revisedContext = JSON.parse(revised.context_config);
+    assert.equal(revisedContext.useEpic, true);
+    assert.equal(revisedContext.pendingPublicationEpic, undefined);
+    assert.equal(revisedContext.epicTrackingIssue, undefined);
+    assert.equal(revisedContext.epicTrackingIssueRetired.length, 1);
   } finally { release(); }
   await rejected;
   const after = await db('task_drafts').where({ draft_id: id }).first();
   assert.equal(after.status, 'review');
-  assert.deepEqual(JSON.parse(after.context_config), { useEpic: true });
+  assert.deepEqual(JSON.parse(after.context_config), { useEpic: true, epicTrackingIssueRetired: [{ number: 90 }] });
+  const { isEpicTrackingIssue } = await import('@propr/core');
+  assert.equal(await isEpicTrackingIssue(repository, 90, { database: db, request: async () => { throw Error('retired number needs no lookup'); } }), true);
   assert.equal((await db('plan_issues').where({ draft_id: id })).length, 0);
   assert.equal(attachments, 0);
 });
@@ -1091,5 +1097,37 @@ test('denied external prerequisite remains authoritative local graph requirement
   assert.deepEqual(await recheckExternalBlockers(queue, { database: db }), [], 'unknown foreign ref must not use installation credentials');
   const awaitingBlocker = (await getEpicExecutionQueue(id, { database: db }))!;
   assert.equal(awaitingBlocker.items[0].externalBlockers.length, 1);
-  assert.deepEqual(await recheckExternalBlockers(awaitingBlocker, { database: db, request: async () => ({ data: { id: 20012, state: 'closed' } }) }), [11]);
+  const { refreshGraphDependencyLinks } = await import('@propr/core');
+  // Actual explicit resume/retry recheck works even with native read-back disabled/not authoritative.
+  const open = async () => ({ data: { id: 20012, state: 'open' } });
+  assert.deepEqual((await refreshGraphDependencyLinks(id, { database: db, enabled: false, request: open }))?.changed, [11]);
+  const verified = (await getEpicExecutionQueue(id, { database: db }))!;
+  assert.equal(verified.items[0].externalBlockers[0].id, 20012);
+  await refreshGraphDependencyLinks(id, { database: db, enabled: false });
+  assert.equal((await getEpicExecutionQueue(id, { database: db }))!.items[0].externalBlockers[0].id, 20012, 'background refresh preserves verified identity');
+  assert.deepEqual((await refreshGraphDependencyLinks(id, { database: db, enabled: true, request: denied }))?.changed, [11]);
+  assert.equal((await getEpicExecutionQueue(id, { database: db }))!.items[0].externalBlockers[0].id, null, 'current caller denial is held');
+  const closed = async () => ({ data: { id: 20012, state: 'closed' } });
+  assert.deepEqual((await refreshGraphDependencyLinks(id, { database: db, enabled: true, request: closed }))?.changed, [11]);
+  assert.deepEqual((await getEpicExecutionQueue(id, { database: db }))!.items[0].externalBlockers, []);
+  await refreshGraphDependencyLinks(id, { database: db, enabled: false });
+  assert.deepEqual((await getEpicExecutionQueue(id, { database: db }))!.items[0].externalBlockers, [], 'background refresh preserves confirmed closure');
+});
+
+
+test('retired unresolved Epic identity is recognized at intake without adopting into the current plan', async t => {
+  const { isEpicTrackingIssue, preserveRetiredEpicTracking, assertDraftPublicationEditable } = await import('@propr/core');
+  const id = '10000000-0000-4000-8000-000000000001';
+  const db = await setup(t, id, tasks.slice(0, 1));
+  const retired = [{ since: Date.now(), marker: 'retired-generation' }];
+  await db('task_drafts').where({ draft_id: id }).update({ context_config: JSON.stringify({ useEpic: true, epicTrackingIssueRetired: retired }) });
+  assert.deepEqual(preserveRetiredEpicTracking({ epicTrackingIssueRetired: retired }, { useEpic: false }), { useEpic: false, epicTrackingIssueRetired: retired });
+  await assert.rejects(db.transaction(tx => assertDraftPublicationEditable(tx, id, userId, {
+    contextConfig: { epicTrackingIssueRetired: [{ number: 123 }] },
+  })), (error: unknown) => (error as { code?: string }).code === 'PUBLICATION_FIELDS_READ_ONLY');
+  assert.equal(await isEpicTrackingIssue(repository, 90, { database: db, request: async () => ({ data: {
+    body: `<!-- propr:epic-tracking-issue ${id} -->\n<!-- propr:epic-tracking-attempt retired-generation -->`, created_at: new Date().toISOString(),
+  } }) }), true);
+  const context = JSON.parse((await db('task_drafts').where({ draft_id: id }).first()).context_config);
+  assert.deepEqual(context, { useEpic: true, epicTrackingIssueRetired: [{ number: 90 }] });
 });

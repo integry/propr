@@ -1,5 +1,6 @@
 import type { Response } from 'express';
 import type { FlatRequest } from '../requestTypes.js';
+import { planDependencyReadRequest } from './planExternalIssueAccess.js';
 import {
   EpicQueueActionError, InvalidBlockedEventCursorError, listEpicQueueBlockedEvents, retryEpicQueueIssue, skipEpicQueueIssue,
   type EpicQueueIssueState,
@@ -61,14 +62,14 @@ export function createListBlockedEventsHandler(deps: PlanIssueDeps) {
 function createActionHandler(deps: PlanIssueDeps, action: 'skip' | 'retry') {
   return async function queueAction(req: FlatRequest, res: Response): Promise<void> {
     try {
-      const ownership = await deps.verifyOwnership(req.params.id, req.user!.id, ['user_id']);
+      const ownership = await deps.verifyOwnership(req.params.id, req.user!.id, ['user_id', 'repository']);
       if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
       const input = parseAction(req, { allowSatisfies: action === 'skip' });
       if (typeof input === 'string') { res.status(400).json({ error: input }); return; }
       const target = { draftId: req.params.id, executionId: input.executionId, issueNumber: input.issueNumber, expectedState: input.expectedState };
       res.json(action === 'skip'
         ? await skipEpicQueueIssue({ ...target, satisfiesDependents: input.satisfiesDependents })
-        : await retryEpicQueueIssue(target));
+        : await retryEpicQueueIssue(target, { githubRequest: planDependencyReadRequest(req, String(ownership.draft!.repository)) }));
     } catch (error) {
       sendQueueActionError(res, error, action === 'skip' ? 'Failed to skip the issue' : 'Failed to retry the issue');
     }

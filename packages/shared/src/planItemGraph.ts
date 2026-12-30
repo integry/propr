@@ -14,6 +14,7 @@ export type PlanItemGraphErrorCode =
   | 'duplicate_id'
   | 'invalid_depends_on'
   | 'invalid_external_dependency'
+  | 'invalid_issue_type'
   | 'unknown_dependency'
   | 'self_dependency'
   | 'dependency_cycle';
@@ -129,6 +130,9 @@ export function validatePlanItemGraph(items: readonly unknown[], options: { requ
 
   const edges = new Map<string, string[]>();
   records.forEach((item, index) => {
+    if (item?.issueType !== undefined && (typeof item.issueType !== 'string' || !item.issueType.trim() || item.issueType.length > PLAN_ITEM_ID_MAX_LENGTH)) {
+      errors.push(errorFor('invalid_issue_type', index, item, `${describe(index, item)} has an invalid issueType: supply a nonblank type name.`));
+    }
     if (item?.blockedByIssues !== undefined && (!Array.isArray(item.blockedByIssues) || item.blockedByIssues.length > 20 ||
       item.blockedByIssues.some(ref => typeof ref !== 'string' || ref.length > PLAN_ITEM_ID_MAX_LENGTH || !parseExternalIssueRef(ref, 'owner', 'repo')))) {
       errors.push(errorFor('invalid_external_dependency', index, item,
@@ -390,11 +394,10 @@ export function resolveStoredPlanIssueDependencies(items: readonly unknown[], is
       const target = `${ref.owner}/${ref.repo}`;
       if (target.toLowerCase() === repository.toLowerCase() && ref.number !== entry.issueNumber && planNumbers.has(ref.number)) {
         if (!numbers.includes(ref.number)) numbers.push(ref.number);
-      } else {
-        // A declared reference matching the just-created issue itself was never an existing prerequisite;
-        // keep it visibly blocked instead of silently turning it into independence.
-        external.push({ repository: target, number: ref.number });
       }
+      // Preserve the explicit declaration even if its exact identity is another known plan issue.
+      // A reference matching the just-created issue itself remains visibly blocked.
+      external.push({ repository: target, number: ref.number });
     }
     return { ...entry, dependsOnIssues: numbers, external };
   });

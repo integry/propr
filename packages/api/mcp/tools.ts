@@ -30,6 +30,7 @@ import { createAgentRuntimeRoutes } from '../routes/agentRuntimeRoutes.js';
 import { McpError, requireExactlyOne, type McpScope } from './config.js';
 import type { McpErrorEnvelope } from './errorEnvelope.js';
 import { McpPolicy, type McpPrincipal } from './policy.js';
+import { scopedPlanDependencyRead } from './planItems.js';
 import { McpOperations, type OperationResult, type Operation } from './operations.js';
 import { syncLifecycle } from './operationLifecycle.js';
 import { callWorkflow, type WorkflowHandler } from './adapter.js';
@@ -610,9 +611,9 @@ function updateReceiptState(row: Operation, receipt: Record<string, unknown>): M
   return undefined;
 }
 
-export function workflow(tools: McpTool[], definition: Omit<McpTool, 'run'>, handler: WorkflowHandler, input: (args: Args) => Parameters<typeof callWorkflow>[2]): void {
+export function workflow(tools: McpTool[], definition: Omit<McpTool, 'run'>, handler: WorkflowHandler, input: (args: Args, principal: McpPrincipal) => Parameters<typeof callWorkflow>[2]): void {
   tools.push({ ...definition, run: async ({ principal, args }) => {
-    const response = await callWorkflow(handler, principal, input(args));
+    const response = await callWorkflow(handler, principal, input(args, principal));
     if (definition.readOnly) return response;
     const data = response.data as Record<string, unknown>;
     if (definition.name === 'index_repository') return { status: 202, data: { ...data, state: 'queued', continuation: { jobId: data.jobId, repository: args.repository, branch: data.baseBranch } } };
@@ -672,6 +673,9 @@ async function validatePlanImplementation(principal: McpPrincipal, args: Args,
 
 /** Each plan issue's recorded prerequisites and the merged issues that satisfy prerequisites outside a selection. */
 export async function planGraphInput(db: ToolDeps['db'], args: Args) {
+  const draft = await db('task_drafts').where({ draft_id: args.planId }).first('context_config');
+  const config = parseExistingExecutionConfig(draft?.context_config) as Record<string, unknown>;
+  if (config.pendingPublicationEpic || config.pendingEpicSetup) throw new McpError('PRECONDITION_FAILED', 'Epic publication setup is unfinished. Resume publish_plan or finish the publication before implementing.', 409);
   const rows = await db('plan_issues').where({ draft_id: args.planId }).select('issue_number', 'status', 'depends_on_issues');
   if (args.epicExecution !== 'graph') {
     if (rows.some(row => args.issues.includes(row.issue_number) && parseStoredExternalIssueRefs(row.depends_on_issues).length)) {
@@ -697,11 +701,7 @@ function graphQueueOptions(dispatch: EpicDispatch) {
 async function readBackGraphStartLinks(principal: McpPrincipal, args: Args, policy: ToolDeps['policy']): Promise<{ externalBlockers?: Map<number, EpicExternalBlocker[]>; cycle?: number[] }> {
   if (!args.useEpic || args.epicExecution !== 'graph') return {};
   return readBackPlanDependencyLinks(args.planId, { issues: args.issues,
-    request: async (route, parameters) => {
-      const target = `${parameters.owner}/${parameters.repo}`;
-      if (target.toLowerCase() !== String(args.repository).toLowerCase()) await policy.repository(principal, target, false);
-      return principal.github.request(route, parameters) as Promise<{ data: unknown }>;
-    } });
+    request: scopedPlanDependencyRead(principal, args.repository, (target, write) => policy.repository(principal, target, write)) });
 }
 
 /**
