@@ -258,6 +258,10 @@ async function claimDeferredGeneration(draft: DraftRow, setting: OnPrerequisites
     }
 }
 
+function configuredDeferredBase(config: Record<string, unknown>): string | null {
+    return typeof config.baseBranch === 'string' && config.baseBranch.trim() ? config.baseBranch.trim() : null;
+}
+
 /** Claims and runs the generation: `draft` → `generating` → `review`, or `failed` with one notification. */
 async function generateDeferredPlan(draft: DraftRow, setting: OnPrerequisitesLanded, options: DeferredGenerationOptions & { database: Knex; log: Log }): Promise<DeferredGenerationOutcome> {
     const { database, log } = options;
@@ -273,7 +277,7 @@ async function generateDeferredPlan(draft: DraftRow, setting: OnPrerequisitesLan
     log.info({ draftId, runId, setting }, 'Generating a deferred plan: its prerequisites have landed');
     const generate = options.generate ?? generatorOverride ?? defaultGenerator;
     try {
-        await generate({ draftId, runId, repository: String(draft.repository), baseBranch: typeof config.baseBranch === 'string' && config.baseBranch.trim() ? config.baseBranch.trim() : null, importing });
+        await generate({ draftId, runId, repository: String(draft.repository), baseBranch: configuredDeferredBase(config), importing });
     } catch (error) {
         log.warn({ draftId, runId, error: (error as Error)?.message ?? String(error) }, 'The deferred generation of a plan failed');
         await recordGenerationFailure({ draftId, runId, setting, error }, { database, log });

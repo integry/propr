@@ -1,6 +1,6 @@
 import { repositoryImageSourceRouteEntries } from './repositoryImageSourceRouteRegistry.js';
 import type { createAgentExecutionCapabilityRoutes } from './routes/agentExecutionCapabilityRoutes.js';
-import type { Express, RequestHandler } from 'express';
+import type { RequestHandler } from 'express';
 import type * as routes from './routes/index.js';
 import type { createPreviewMediaRoutes } from './routes/previewMediaRoutes.js';
 import type { createRepositoryMediaRoutes } from './routes/repositoryMediaRoutes.js';
@@ -17,7 +17,6 @@ import {
   requireManageRuntime, requireManageSettings,
 } from './permissionGuards.js';
 import { withDemoViewerBoundary } from './demoViewerRoutes.js';
-import { timeApiRouteHandler } from './apiPerformanceTiming.js';
 
 export type RouteMethod = 'get' | 'post' | 'put' | 'patch' | 'delete';
 // A route matrix contains handlers with different inferred parameter shapes.
@@ -424,23 +423,4 @@ export function createMemberCatalogRouteEntries({ instanceCatalogRoutes }: Membe
   ];
 }
 
-export function assertNoDuplicateRoutes(routes: RouteEntry[]): void {
-  const seen = new Set<string>();
-  routes.forEach(([method, path]) => {
-    const key = `${method} ${path}`;
-    if (seen.has(key)) throw new Error(`Duplicate route registration detected for ${key}`);
-    seen.add(key);
-  });
-}
-
-export function registerRouteEntries(app: Express, routes: RouteEntry[]): void {
-  routes.forEach(([method, path, ...handlers]) => {
-    const finalHandler = handlers.at(-1);
-    if (!finalHandler) return;
-    app[method](
-      path,
-      ...handlers.slice(0, -1),
-      timeApiRouteHandler(method, path, finalHandler as RequestHandler) as RequestHandler<never>,
-    );
-  });
-}
+export { assertNoDuplicateRoutes, registerRouteEntries } from './routeRegistration.js';

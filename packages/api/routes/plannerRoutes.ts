@@ -78,6 +78,19 @@ function parsePrerequisiteIds(value: unknown): string[] | undefined | Error {
   return value as string[];
 }
 
+function validateUpdateMetadataAndPeerReview(input: { status?: unknown; name?: unknown; initial_prompt?: unknown; context_config?: { peerReview?: unknown } }) {
+  return validateDraftUpdateMetadata(input.status, input.name, input.initial_prompt)
+    || (!validPeerReviewOverride(input.context_config?.peerReview) ? 'Invalid peerReview configuration' : undefined);
+}
+function assignDraftMetadata(updateData: Record<string, unknown>, input: { context_config?: unknown; status?: unknown; name?: unknown; chat_history?: unknown; initial_prompt?: unknown }) {
+  const { context_config, status, name, chat_history, initial_prompt } = input;
+  if (context_config !== undefined) updateData.context_config = JSON.stringify(context_config);
+  if (status !== undefined) updateData.status = status;
+  if (name !== undefined) updateData.name = name;
+  if (chat_history !== undefined) updateData.chat_history = JSON.stringify(chat_history);
+  if (initial_prompt !== undefined) updateData.initial_prompt = initial_prompt;
+}
+
 interface PlannerRoutesDeps {
   db: Knex; enqueueEpics?: boolean;
   /** Resolves the `repository` filter to a configured, visible repository. */
@@ -262,11 +275,8 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
 
       const { plan_json, context_config, status, name, chat_history, initial_prompt, dependsOnPlans } = req.body;
-      const metadataError = validateDraftUpdateMetadata(status, name, initial_prompt);
+      const metadataError = validateUpdateMetadataAndPeerReview({ status, name, initial_prompt, context_config });
       if (metadataError) { res.status(400).json({ error: metadataError }); return; }
-      if (!validPeerReviewOverride(context_config?.peerReview)) {
-        res.status(400).json({ error: 'Invalid peerReview configuration' }); return;
-      }
       const prerequisiteIds = parsePrerequisiteIds(dependsOnPlans);
       if (prerequisiteIds instanceof Error) { res.status(400).json({ error: prerequisiteIds.message }); return; }
       const applyDeferredGeneration = parseDeferredGenerationUpdate(req.body, { source: 'rest', ...restStartRequester(req) });
@@ -280,11 +290,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       } else if (plan_json !== undefined) {
         res.status(400).json({ error: 'plan_json must be an array of plan items' }); return;
       }
-      if (context_config !== undefined) updateData.context_config = JSON.stringify(context_config);
-      if (status !== undefined) updateData.status = status;
-      if (name !== undefined) updateData.name = name;
-      if (chat_history !== undefined) updateData.chat_history = JSON.stringify(chat_history);
-      if (initial_prompt !== undefined) updateData.initial_prompt = initial_prompt;
+      assignDraftMetadata(updateData, { context_config, status, name, chat_history, initial_prompt });
 
       await db!.transaction(async trx => {
         if (plan_json !== undefined || context_config !== undefined || status !== undefined) await assertDraftPublicationEditable(trx, req.params.id, req.user!.id, { planJson: plan_json, contextConfig: context_config });

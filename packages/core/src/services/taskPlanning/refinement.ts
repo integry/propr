@@ -359,6 +359,12 @@ async function requestCompletePlan(
   return undefined;
 }
 
+function normalizeResponsePlan(currentPlan: PlanItem[], response: RefinementResponse) {
+  return response.action === 'modified'
+    ? normalizeRefinedPlan(currentPlan, response.plan)
+    : { ok: true as const, plan: currentPlan, merged: false, operations: undefined };
+}
+
 export async function refinePlan(options: RefinePlanOptions): Promise<RefinePlanResult & { estimation?: RefinePlanEstimation }> {
   const { currentPlan, instruction, worktreePath, repository, githubToken, correlationId, originalContext, draftId } = options;
   const correlatedLogger = correlationId ? logger.withCorrelation(correlationId) : logger;
@@ -444,9 +450,7 @@ export async function refinePlan(options: RefinePlanOptions): Promise<RefinePlan
     refinementResponse.plan = currentPlan;
   }
 
-  let normalized = refinementResponse.action === 'modified'
-    ? normalizeRefinedPlan(currentPlan, refinementResponse.plan)
-    : { ok: true as const, plan: currentPlan, merged: false, operations: undefined };
+  let normalized = normalizeResponsePlan(currentPlan, refinementResponse);
   if (!normalized.ok) {
     const repaired = await requestCompletePlan(normalized.details, {
       currentPlan, instruction, response, charLimit, correlatedLogger,
@@ -471,9 +475,7 @@ export async function refinePlan(options: RefinePlanOptions): Promise<RefinePlan
     });
     if (repaired) {
       refinementResponse = repaired;
-      normalized = refinementResponse.action === 'modified'
-        ? normalizeRefinedPlan(currentPlan, refinementResponse.plan)
-        : { ok: true as const, plan: currentPlan, merged: false, operations: undefined };
+      normalized = normalizeResponsePlan(currentPlan, refinementResponse);
     }
   }
   if (!normalized.ok) {

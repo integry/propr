@@ -1,5 +1,6 @@
+import { coreSettingsDefaults } from './configSettingsDefaults.js';
 import { getIntegerSettingOrDefault, storedUltrafixValidation } from './configSettings.js';
-import { DEFAULT_GOAL_QUESTION_MAX_WAIT_MS, DEFAULT_MAX_PROVIDER_REPLACEMENTS, GOAL_QUESTION_MAX_WAIT_SETTING, MIN_GOAL_QUESTION_MAX_WAIT_MS, parseMaxProviderReplacements, parseUsageTipsSettings, DEFAULT_ULTRAFIX_VALIDATION_MODE } from '@propr/shared';
+import { DEFAULT_GOAL_QUESTION_MAX_WAIT_MS, GOAL_QUESTION_MAX_WAIT_SETTING, MIN_GOAL_QUESTION_MAX_WAIT_MS, parseUsageTipsSettings, DEFAULT_ULTRAFIX_VALIDATION_MODE } from '@propr/shared';
 import { assertConfigRevision } from './configRevision.js';
 import { Request, Response } from 'express';
 import { RedisClientType } from 'redis';
@@ -250,7 +251,6 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
         configStore.loadDefaultMaxPlanCostUsd()
       ]);
       const settings = loadedSettings as Record<string, unknown>;
-      const defaults = { worker_concurrency: parseInt(process.env.WORKER_CONCURRENCY || '5', 10), github_user_whitelist: [], analysis_model_fast: '', planner_context_model: '', planner_generation_model: '' };
       const invalidIntegerSettings: Record<string, unknown> = {};
       const autoFollowup = getIntegerSettingOrDefault({ name: 'auto_followup_score_threshold', value: autoFollowupThreshold, defaultValue: DEFAULT_AUTO_FOLLOWUP_SCORE_THRESHOLD, minimum: 0, maximum: 9 });
       const ultrafixGoal = getIntegerSettingOrDefault({ name: 'ultrafix_rating_goal', value: ultrafixRatingGoal, defaultValue: DEFAULT_ULTRAFIX_RATING_GOAL, minimum: 1, maximum: 10 });
@@ -263,24 +263,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
         if (entry.invalid) invalidIntegerSettings[entry.invalid.name] = entry.invalid.value;
       }
       res.json({
-        default_agent_alias: settings.default_agent_alias as string | undefined,
-        planner_peer_review_enabled: settings.planner_peer_review_enabled ?? false,
-        planner_peer_review_models: settings.planner_peer_review_models ?? [],
-        planner_peer_review_panel_size: settings.planner_peer_review_panel_size ?? 2,
-        planner_peer_review_max_cycles: settings.planner_peer_review_max_cycles ?? 1,
-        worker_concurrency: settings.worker_concurrency ?? defaults.worker_concurrency,
-        github_user_whitelist: settings.github_user_whitelist ?? defaults.github_user_whitelist,
-        analysis_model_fast: settings.analysis_model_fast ?? defaults.analysis_model_fast,
-        planner_context_model: settings.planner_context_model ?? defaults.planner_context_model,
-        planner_generation_model: settings.planner_generation_model ?? defaults.planner_generation_model,
-        max_provider_replacements: parseMaxProviderReplacements(settings.max_provider_replacements)
-          ?? DEFAULT_MAX_PROVIDER_REPLACEMENTS,
-        pr_review_prompt: typeof settings.pr_review_prompt === 'string' ? settings.pr_review_prompt : '',
-        pr_review_context_enabled: typeof settings.pr_review_context_enabled === 'boolean' ? settings.pr_review_context_enabled : true,
-        pr_review_context_model: typeof settings.pr_review_context_model === 'string' ? settings.pr_review_context_model : '',
-        // Preserve the absence of an override; clients and admission use the same schema defaults.
-        ...(Object.hasOwn(settings, 'plugin_outbound_endpoint_limit') && { plugin_outbound_endpoint_limit: settings.plugin_outbound_endpoint_limit }),
-        ...(Object.hasOwn(settings, 'plugin_chat_destination_limit') && { plugin_chat_destination_limit: settings.plugin_chat_destination_limit }),
+        ...coreSettingsDefaults(settings),
         ...reviewContextBudgetSettingsResponse(settings),
         auto_followup_score_threshold: autoFollowup.value,
         deprecated_settings: {

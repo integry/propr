@@ -8,7 +8,8 @@ import { callWorkflow } from './adapter.js';
 import { type McpTool, type ToolDeps, addPlanImplementationTool, TERMINAL_PLAN_STATUSES, planScopeShape, planShape, mutationShape, pageShape, repositorySchema, textSchema, idSchema, ok, workflow, markMergedPullRequests } from './tools.js';
 import { planRelationLimit, summarizePlan } from './listSummaries.js';
 import { getCurrentPlanCause, getPlanRevision, listPlanRevisions, restorePlanRevision } from '../routes/plannerHelpers/planRevisions.js';
-import { classifyError, type McpErrorStage } from './errorEnvelope.js';
+import { classifyError } from './errorEnvelope.js';
+import { failureStage, type PublicationStep } from './planPublicationFailureStage.js';
 import { planStorageUpdates } from '../routes/plannerHelpers/validation.js';
 import { readPlanSpendForResponse } from '../routes/planSpendRead.js';
 import { readPlanPauseAndCeiling } from '../routes/planSpendCeilingGate.js';
@@ -25,16 +26,6 @@ export { planEpicDispatch } from './epicDispatchPolicy.js';
 
 const target = { table: 'task_drafts', column: 'draft_id', arg: 'planId', owner: 'user_id' };
 const columns = ['draft_id', 'repository', 'name', 'initial_prompt', 'plan_json', 'plan_cause', 'generation_trace', 'attachments', 'context_config', 'status', 'mcp_revision', 'paused', 'paused_at', 'pause_reason', 'pause_details', 'landed_at', 'created_at', 'updated_at'];
-
-type PublicationStep = 'authorize' | 'create_issue' | 'load_issues' | 'record_issue' | 'verify_claim' | 'complete';
-
-function failureStage(step: PublicationStep, stage: McpErrorStage | null): McpErrorStage {
-  if (step === 'authorize') return 'authorization';
-  if (['load_issues', 'record_issue', 'verify_claim', 'complete'].includes(step)) return 'database';
-  if (step === 'create_issue') return 'github';
-  if (stage) return stage;
-  return 'github';
-}
 
 export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: ReturnType<typeof createPlannerRoutes>): void {
   const planTask = z.object({ id: idSchema.optional(), title: z.string().min(1).max(256), body: textSchema, implementation: textSchema, notes: textSchema.optional(),

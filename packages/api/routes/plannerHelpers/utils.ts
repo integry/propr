@@ -79,6 +79,11 @@ async function persistGenerationFailure(
   return null;
 }
 
+function hasContextUpdates(body: GenerateRequestBody): boolean {
+  const { baseBranch, granularity, contextLevel, compress, contextRepositories, generationModel, peerReview, excludedFiles } = body;
+  return Boolean(baseBranch || granularity || contextLevel !== undefined || compress !== undefined || contextRepositories !== undefined || peerReview !== undefined || generationModel !== undefined || excludedFiles !== undefined);
+}
+
 export async function updateDraftContextConfig(
   db: Knex,
   draftId: string,
@@ -86,8 +91,7 @@ export async function updateDraftContextConfig(
   body: GenerateRequestBody
 ): Promise<void> {
   const { baseBranch, granularity, contextLevel, compress, contextRepositories, generationModel, peerReview, excludedFiles } = body;
-  const hasUpdates = baseBranch || granularity || contextLevel !== undefined ||
-                     compress !== undefined || contextRepositories !== undefined || peerReview !== undefined || generationModel !== undefined || excludedFiles !== undefined;
+  const hasUpdates = hasContextUpdates(body);
   if (!hasUpdates) return;
 
   // Parse context_config if it's a JSON string (stored as text in SQLite)

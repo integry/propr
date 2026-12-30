@@ -151,6 +151,21 @@ function scopeRepositories(query: Knex.QueryBuilder, column: string, repository:
   else query.whereIn(column, granted ?? []);
 }
 
+async function refreshPlanOperationTarget({ db, row, receipt, principal, result, continuation }: {
+  db: ToolDeps['db']; row: Operation; receipt: ReturnType<McpOperations['project']>; principal: McpPrincipal;
+  result: Record<string, unknown>; continuation: Record<string, unknown>;
+}): Promise<void> {
+  const columns = ['status', 'paused', 'mcp_revision'];
+  if (['refine_plan', 'peer_review_plan'].includes(row.tool)) columns.push('refinement_result');
+  receipt.targetState = await db('task_drafts')
+    .where({ draft_id: continuation.planId, user_id: principal.user.id }).first(...columns);
+  if (row.tool === 'peer_review_plan' && receipt.targetState && typeof result.runId === 'string') {
+    const stopped = await db('mcp_records').where({ kind: 'planner_stop', id: result.runId }).first('value');
+    const proof = stopped ? JSON.parse(stopped.value) : undefined;
+    receipt.targetState = { ...receipt.targetState as Record<string, unknown>, peerReviewStopped: proof?.draftId === continuation.planId && proof?.runId === result.runId };
+  }
+}
+
 export function createToolCatalog(deps: ToolDeps): McpTool[] {
   const { db, taskQueue, redisClient, policy } = deps;
   const tools: McpTool[] = [];
@@ -391,17 +406,7 @@ export function createToolCatalog(deps: ToolDeps): McpTool[] {
     const result = operationResult(row);
     const continuation = result.continuation && typeof result.continuation === 'object' && !Array.isArray(result.continuation)
       ? result.continuation as Record<string, unknown> : result;
-    if (continuation.planId) {
-      const columns = ['status', 'paused', 'mcp_revision'];
-      if (['refine_plan', 'peer_review_plan'].includes(row.tool)) columns.push('refinement_result');
-      receipt.targetState = await db('task_drafts')
-        .where({ draft_id: continuation.planId, user_id: principal.user.id }).first(...columns);
-      if (row.tool === 'peer_review_plan' && receipt.targetState && typeof result.runId === 'string') {
-        const stopped = await db('mcp_records').where({ kind: 'planner_stop', id: result.runId }).first('value');
-        const proof = stopped ? JSON.parse(stopped.value) : undefined;
-        receipt.targetState = { ...receipt.targetState as Record<string, unknown>, peerReviewStopped: proof?.draftId === continuation.planId && proof?.runId === result.runId };
-      }
-    }
+    if (continuation.planId) await refreshPlanOperationTarget({ db, row, receipt, principal, result, continuation });
     if (continuation.goalId) {
       const goal = await db('goals').where({ goal_id: continuation.goalId, owner_id: principal.user.id })
         .first('desired_state', 'result_state', 'current_task_id', 'final_pr_number', 'failure_reason');
