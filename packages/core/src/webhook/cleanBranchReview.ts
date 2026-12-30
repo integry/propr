@@ -56,6 +56,7 @@ function verifyMerge(commit: GitHubCommit, base: string, expected: ExpectedMerge
 
 async function readCleanMergeChain({ head, reviewed, github, project, marker, wasDispatched }: ReviewProvenance) {
     const mergedBases = new Set<string>();
+    const heads = new Set([head]);
     let next = head;
     let completeProof = true;
     let sawDispatch = false;
@@ -73,8 +74,9 @@ async function readCleanMergeChain({ head, reviewed, github, project, marker, wa
         if (expected || await wasDispatched(parent)) sawDispatch = true;
         completeProof &&= verifyMerge(commit, base, expected);
         mergedBases.add(base);
+        heads.add(parent);
         if (parent === reviewed) {
-            if (completeProof) return mergedBases;
+            if (completeProof) return { mergedBases, heads };
             // A signature is needed to inherit, not to classify a chain with
             // no dispatch evidence as ordinary stale review history.
             return sawDispatch ? null : false;
@@ -84,15 +86,21 @@ async function readCleanMergeChain({ head, reviewed, github, project, marker, wa
     return null;
 }
 
+interface CleanBranchProof {
+    match: CleanBranchReviewMatch;
+    /** Only returned for a fully verified chain from the requested anchor. */
+    heads?: ReadonlySet<string>;
+}
+
 /** A known clean update can inherit only a fully verified, current-base merge chain. */
-export async function matchCleanBranchReview(
+async function readCleanBranchProof(
     client: GitHubReader | (() => Promise<GitHubReader>), redis: MarkerReader | null | undefined,
     target: { repository: string; prNumber: number; reviewed: string | null | undefined; head: string; base?: string },
     lookupDispatch: CleanBranchDispatchLookup = wasCleanBranchUpdateDispatched,
-): Promise<CleanBranchReviewMatch> {
+): Promise<CleanBranchProof> {
     const { repository, prNumber, reviewed, head, base } = target;
-    if (!reviewed || !base || reviewed === head) return 'unrelated';
-    if (!redis) return 'unavailable';
+    if (!reviewed || !base || reviewed === head) return { match: 'unrelated' };
+    if (!redis) return { match: 'unavailable' };
     const [owner, repo] = repository.split('/');
     const marker = (parent: string) => redis.get(cleanMergeTreeKey(repository, prNumber, parent));
     try {
@@ -101,14 +109,24 @@ export async function matchCleanBranchReview(
         const merged = await readCleanMergeChain({
             head, reviewed, github, project, marker, wasDispatched: parent => lookupDispatch(repository, prNumber, parent),
         });
-        if (merged === false) return 'unrelated';
-        return merged && await useCurrentBase(github, project, base, merged) ? 'inherited' : 'unavailable';
+        if (merged === false) return { match: 'unrelated' };
+        return merged && await useCurrentBase(github, project, base, merged.mergedBases)
+            ? { match: 'inherited', heads: merged.heads } : { match: 'unavailable' };
     } catch {
-        return 'unavailable';
+        return { match: 'unavailable' };
     }
 }
 
-export interface ReviewEvidenceHead { head: string; match: CleanBranchReviewMatch }
+/** Keep the existing status-only public matcher for its other callers. */
+export async function matchCleanBranchReview(
+    client: GitHubReader | (() => Promise<GitHubReader>), redis: MarkerReader | null | undefined,
+    target: { repository: string; prNumber: number; reviewed: string | null | undefined; head: string; base?: string },
+    lookupDispatch: CleanBranchDispatchLookup = wasCleanBranchUpdateDispatched,
+): Promise<CleanBranchReviewMatch> {
+    return (await readCleanBranchProof(client, redis, target, lookupDispatch)).match;
+}
+
+export interface ReviewEvidenceHead { head: string; match: CleanBranchReviewMatch; anchor?: string }
 
 /** A direct current-head review takes precedence. For a retained successful
  * UltraFix completion, only its exact completed head may be inherited; the
@@ -125,8 +143,15 @@ export async function resolveReviewEvidenceHead(
         return { head, match: 'unrelated' };
     }
     try {
-        const match = await matchCleanBranchReview(sources.github, sources.redis(), { ...target, reviewed }, sources.lookupDispatch);
-        return { head: match === 'inherited' ? reviewed : head, match };
+        const proof = await readCleanBranchProof(sources.github, sources.redis(), { ...target, reviewed }, sources.lookupDispatch);
+        if (proof.match !== 'inherited' || !proof.heads) return { head, match: proof.match };
+        // The chain is inserted from newest to oldest. A reviewed intermediate
+        // descendant is more specific evidence than the completed ancestor;
+        // even a late score of that older ancestor cannot hide a descendant
+        // failure. Ignore scores of unrelated branches entirely.
+        const scoredHeads = new Set(scores.map(row => row.head_sha));
+        const selected = [...proof.heads].find(candidate => scoredHeads.has(candidate)) ?? reviewed;
+        return { head: selected, match: 'inherited', anchor: reviewed };
     } catch {
         return { head, match: 'unavailable' };
     }

@@ -360,6 +360,36 @@ test('bound readiness distinguishes unreviewed user pushes from unavailable clea
     assert.equal(currentFailure.verdict, 'blocked');
 });
 
+test('bound readiness uses an intermediate reviewed head of a fully verified chain, never an unrelated score', async () => {
+    const base1 = 'c'.repeat(40), base2 = 'd'.repeat(40), intermediate = 'e'.repeat(40), tree1 = 'f'.repeat(40), tree2 = '1'.repeat(40), unrelated = '2'.repeat(40);
+    const state = fixture({ pr: { labels: [{ name: 'auto-merge' }], base: { sha: base2, ref: 'main', repo: { name: 'app', owner: { login: 'acme' } } } },
+        workflow: 'auto_merge:\n  require_up_to_date: true\n', commits: {
+            [HEAD]: { sha: HEAD, committer: { login: 'web-flow' }, parents: [{ sha: intermediate }, { sha: base2 }], commit: { verification: { verified: true }, tree: { sha: tree2 } } },
+            [intermediate]: { sha: intermediate, committer: { login: 'web-flow' }, parents: [{ sha: OLD_HEAD }, { sha: base1 }], commit: { verification: { verified: true }, tree: { sha: tree1 } } },
+        } });
+    const { octokit } = fakeGitHub(state);
+    const client = { ...octokit, async request(route: string, params: Record<string, unknown> = {}) {
+        if (route === 'GET /repos/{owner}/{repo}/compare/{basehead}') {
+            assert.equal(params.basehead, `${base1}...${base2}`); return { data: { behind_by: 0 } };
+        }
+        return octokit.request(route, params);
+    } };
+    const marker = observationStore({ [`clean-branch-update:tree:acme/app#7:${OLD_HEAD}`]: JSON.stringify({ base: base1, tree: tree1 }),
+        [`clean-branch-update:tree:acme/app#7:${intermediate}`]: JSON.stringify({ base: base2, tree: tree2 }) });
+    const scores = [score({ head_sha: OLD_HEAD, source: 'ultrafix', goal: 8, goal_reached: 1 }),
+        score({ head_sha: intermediate, task_id: 'intermediate-review', score: 6, blocker_count: 1 }), score({ head_sha: unrelated, task_id: 'other-review', score: 9 }),
+        score({ head_sha: OLD_HEAD, task_id: 'late-old-anchor', score: 9 })];
+    const { result } = await evaluate(state, { octokit: client, observations: marker.store, loadReviewScores: async () => scores,
+        loadUltrafixState: async () => ({ active: false, completionStatus: 'succeeded', completedHeadSha: OLD_HEAD }) });
+    assert.equal(result.autoMerge.eligible, 'ineligible');
+    assert.equal(result.autoMerge.reason, 'review_failed');
+    assert.equal(result.review?.reviewedHead, intermediate);
+    assert.equal(result.review?.matchesCurrentHead, true);
+    assert.equal(gateOf(result, 'ai_review').status, 'fail');
+    assert.equal(gateOf(result, 'ultrafix').status, 'fail');
+    assert.equal(result.verdict, 'blocked');
+});
+
 test('ai_review gate: no review, stale head, below goal and goal reached', async () => {
     const none = (await evaluate(fixture(), { loadReviewScores: async () => [] })).result;
     assert.deepEqual(gateOf(none, 'ai_review'), { gate: 'ai_review', status: 'not_applicable', reason: 'no_review' });

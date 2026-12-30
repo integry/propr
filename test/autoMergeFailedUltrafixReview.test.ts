@@ -246,6 +246,15 @@ test('a bound review inherits repeated verified updates only along its own compl
     github.head = third; github.base = newerBase;
     github.compares.set(`${BASE}...${newerBase}`, 0);
     assert.deepEqual(await evaluate(), { eligibility: 'eligible', reason: 'pr_label' });
+    await reviewed({ head: NEW_HEAD, score: 6, blockers: 1 });
+    await reviewed({ head: 'irrelevant-newer-head', score: 9 });
+    await reviewed({ head: HEAD, score: 9 }); // A late review of the older anchor cannot overrule the more specific intermediate head.
+    assert.deepEqual(await evaluate(), { eligibility: 'ineligible', reason: 'review_failed' }, 'the newest review of an intermediate verified head cannot be hidden by the older completion');
+    await reviewed({ head: NEW_HEAD, score: 9 });
+    assert.deepEqual(await evaluate(), { eligibility: 'eligible', reason: 'pr_label' }, 'a newer passing round on the verified intermediate head lifts that review failure');
+    await reviewed({ head: third, score: 6, blockers: 1 });
+    assert.equal((await evaluate()).eligibility, 'ineligible', 'a direct current-head review takes precedence');
+    await database('review_scores').where({ head_sha: third }).delete();
     await redis.del(cleanMergeTreeKey(`${OWNER}/${REPO}`, PR, HEAD));
     assert.deepEqual(await evaluate(), { eligibility: 'transient', reason: 'review_unavailable' }, 'a missing earlier witness cannot be hidden by a later clean hop');
 });

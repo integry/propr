@@ -144,8 +144,10 @@ export function summarizeReview(scores: readonly ReviewScoreFact[], head: string
  * a review of an older head never counts.
  */
 export interface HeadReview {
-    /** Only an independently verified clean-branch chain can inherit this exact scored head. */
+    /** The exact scored head inherited through a completely verified clean chain. */
     inheritedFrom?: string;
+    /** The independently verified chain starts at this requested anchor, possibly older than the selected scored head. */
+    cleanChainAnchor?: string;
     coverage?: 'sub_pr_reviews';
     goalReached: boolean;
     ultrafix: boolean;
@@ -166,7 +168,8 @@ export function headReviewVerdict(scores: readonly ReviewScoreFact[], head: stri
 
 export function reviewVerdictForEvidence(scores: readonly ReviewScoreFact[], evidence: import('./cleanBranchReview.js').ReviewEvidenceHead, goal: number): HeadReview | null {
     const verdict = headReviewVerdict(scores, evidence.head, goal);
-    return verdict && evidence.match === 'inherited' ? { ...verdict, inheritedFrom: evidence.head } : verdict;
+    return verdict && evidence.match === 'inherited' && evidence.anchor
+        ? { ...verdict, inheritedFrom: evidence.head, cleanChainAnchor: evidence.anchor } : verdict;
 }
 
 /** Never blocks a PR ProPR is not reviewing: no score and no `ultrafix` label is not applicable. */
