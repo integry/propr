@@ -72,7 +72,7 @@ export function buildReviewPanelOptions(params: {
 }): ResolveReviewAssignmentsOptions {
     const { octokit, repoOwner, repoName, pullRequestNumber, headSha, ultrafixMeta, correlationId, onInheritedModelError } = params;
     const panel: UltrafixReviewPanelContext = {
-        repoOwner, repoName, pullRequestNumber,
+        onPanelSize: params.onPanelSize, repoOwner, repoName, pullRequestNumber,
         loadHeadCommitMessage: async () => {
             if (!headSha) return null;
             const commit = await withRetry(
@@ -233,19 +233,24 @@ async function tryResolveUltrafixReviewPanel(
     correlatedLogger: Logger,
 ): Promise<ReviewAssignment[] | null> {
     const { requestedModels, llm, ctx, plainReview } = input;
-    // Explicit multi-model commands (e.g. `/review modelA modelB`) keep their exact list.
-    if (requestedModels && requestedModels.length > 1) return null;
-
-    let panelSettings;
-    try {
-        panelSettings = await loadUltrafixReviewPanelSettings();
-    } catch (err) {
-        correlatedLogger.debug({ error: (err as Error).message }, 'Failed to load ultrafix review panel settings');
+    // Explicit multi-model commands keep their exact list. The captured
+    // requested cardinality is not reduced by unavailable/deduplicated models.
+    if (requestedModels && requestedModels.length > 1 && plainReview) {
+        ctx.onPanelSize?.(requestedModels.length);
         return null;
     }
 
+    // A failed persisted read must not be interpreted as a one-reviewer policy.
+    const panelSettings = await loadUltrafixReviewPanelSettings({ fresh: true });
+
     const effectivePanelSize = ctx.panelSizeOverride ?? panelSettings.panelSize;
-    ctx.onPanelSize?.(effectivePanelSize);
+    // Explicit single-model plain review bypasses the configured panel unless
+    // it names a synthetic pool. Ultrafix always retains its effective count.
+    if (!plainReview || !requestedModels?.length) ctx.onPanelSize?.(effectivePanelSize);
+    if (!plainReview && requestedModels && requestedModels.length > 1) {
+        ctx.onPanelSize?.(Math.max(effectivePanelSize, requestedModels.length));
+        return null;
+    }
     if (effectivePanelSize < 2) return null;
 
     let syntheticAgents: Awaited<ReturnType<typeof loadSyntheticAgents>> = [];
@@ -275,6 +280,7 @@ async function tryResolveUltrafixReviewPanel(
     }
 
     if (candidates.length === 0) return null;
+    if (plainReview && requestedModels?.length === 1) ctx.onPanelSize?.(effectivePanelSize);
 
     const author = panelSettings.excludeAuthor
         ? await resolvePrAuthorIdentity(ctx, llm, registry, correlatedLogger)
@@ -299,16 +305,10 @@ async function tryResolveUltrafixReviewPanel(
 
 async function resolveEffectivePanelContext(
     options: ResolveReviewAssignmentsOptions | undefined,
-    correlatedLogger: Logger,
 ): Promise<UltrafixReviewPanelContext | undefined> {
     if (options?.ultrafixPanel) return options.ultrafixPanel;
     if (!options?.reviewPanel) return undefined;
-    try {
-        return (await loadPrReviewUsePanel()) ? options.reviewPanel : undefined;
-    } catch (err) {
-        correlatedLogger.debug({ error: (err as Error).message }, 'Failed to load pr_review_use_panel setting');
-        return undefined;
-    }
+    return (await loadPrReviewUsePanel({ fresh: true })) ? options.reviewPanel : undefined;
 }
 
 export function resolveReviewAssignments(
@@ -318,8 +318,15 @@ export function resolveReviewAssignments(
     options?: ResolveReviewAssignmentsOptions,
 ): Promise<ReviewAssignment[]> {
     const pin = options?.pins?.reviewer;
-    return pin ? Promise.resolve([{ agentAlias: pin.agentAlias, model: pin.model, label: pin.model, pin }])
-        : resolveUnpinnedReviewAssignments(requestedModels, llm, log, options);
+    if (pin) {
+        const override = options?.ultrafixPanel?.panelSizeOverride;
+        if (override !== undefined && override !== 1) {
+            return Promise.reject(new Error('A pinned reviewer requires reviewers=1'));
+        }
+        options?.ultrafixPanel?.onPanelSize?.(1);
+        return Promise.resolve([{ agentAlias: pin.agentAlias, model: pin.model, label: pin.model, pin }]);
+    }
+    return resolveUnpinnedReviewAssignments(requestedModels, llm, log, options);
 }
 
 async function resolveUnpinnedReviewAssignments(
@@ -329,7 +336,8 @@ async function resolveUnpinnedReviewAssignments(
     const registry = AgentRegistry.getInstance();
     await registry.ensureInitialized();
 
-    const panelContext = await resolveEffectivePanelContext(options, correlatedLogger);
+    if (requestedModels && requestedModels.length > 1) (options?.ultrafixPanel ?? options?.reviewPanel)?.onPanelSize?.(requestedModels.length);
+    const panelContext = await resolveEffectivePanelContext(options);
     if (panelContext) {
         const panelAssignments = await tryResolveUltrafixReviewPanel(
             {
@@ -351,7 +359,7 @@ async function resolveUnpinnedReviewAssignments(
     const hasExplicitRequestedModels = Boolean(requestedModels?.length);
 
     const addAssignment = (assignment: ReviewAssignment): void => {
-        const key = `${assignment.agentAlias}\u0000${assignment.model}`;
+        const key = `${assignment.agentAlias.toLowerCase()}\u0000${assignment.model.toLowerCase()}`;
         if (resolvedAssignments.has(key)) return;
         resolvedAssignments.add(key);
         assignments.push(assignment);

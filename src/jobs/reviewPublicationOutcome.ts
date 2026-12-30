@@ -12,17 +12,18 @@ import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvide
 
 async function updateReviewCompletionComment(
     state: ExecuteReviewParams['state'], reviewResults: ReviewResult[],
-    options: { repoOwner: string; repoName: string; taskUrl: string; correlatedLogger: Logger }
+    options: { repoOwner: string; repoName: string; taskUrl: string; correlatedLogger: Logger; providerAttempts?: ReviewResult[] }
 ): Promise<void> {
     const { repoOwner, repoName, taskUrl, correlatedLogger } = options;
     if (!state.startingWorkComment) return;
 
     // Evidence keeps its provider-outcome meaning; only the visible count excludes error reviews.
-    const providerFailures = reviewResults.filter(result => !result.analysisResult.success).length;
+    const attempts = options.providerAttempts ?? reviewResults;
+    const providerFailures = attempts.filter(result => !result.analysisResult.success).length;
 
     try {
         const completedEvidence = buildWorkEvidenceMarker(
-            reviewResults.length > 0 && providerFailures === reviewResults.length ? 'failed' : 'completed',
+            attempts.length > 0 && providerFailures === attempts.length ? 'failed' : 'completed',
             filterRealComments(state.unprocessedComments).map(comment => comment.id),
         );
 
@@ -36,14 +37,14 @@ async function updateReviewCompletionComment(
 }
 
 export async function publishOwnedReviewReceipt(input: {
-    params: ExecuteReviewParams; dotReviewRun?: DotReviewRun; taskUrl: string; reviewResults: ReviewResult[]; scoreContext: ReviewScoreContext;
+    params: ExecuteReviewParams; dotReviewRun?: DotReviewRun; taskUrl: string; reviewResults: ReviewResult[]; actualAttempts?: ReviewResult[]; scoreContext: ReviewScoreContext;
 }): ReturnType<typeof settleReviewTask> {
     const { params: { job, state, stateManager, redisClient, context, taskId }, dotReviewRun, taskUrl, reviewResults, scoreContext } = input;
     const { repoOwner, repoName, pullRequestNumber, correlationId, correlatedLogger } = context;
     const unconfirmed = () => ({ result: reviewProcessorReceipt({ status: 'review_settlement_unconfirmed', reason: 'Could not confirm PR review ownership', pullRequestNumber }) });
     const acknowledged = await publishWhileDotReviewOwned(dotReviewRun, [
-        () => recordReviewMetrics(reviewResults, { pullRequestNumber, repoOwner, repoName, correlationId, taskId }),
-        () => updateReviewCompletionComment(state, reviewResults, { repoOwner, repoName, taskUrl, correlatedLogger }),
+        () => recordReviewMetrics(input.actualAttempts ?? reviewResults, { pullRequestNumber, repoOwner, repoName, correlationId, taskId }),
+        () => updateReviewCompletionComment(state, reviewResults, { repoOwner, repoName, taskUrl, correlatedLogger, providerAttempts: input.actualAttempts }),
     ]);
     if (!acknowledged) return unconfirmed();
 
@@ -55,7 +56,7 @@ export async function publishOwnedReviewReceipt(input: {
     ]);
     if (!scored) return unconfirmed();
 
-    const { result, settlement } = await settleReviewTask({ taskId, stateManager, pullRequestNumber, reviewResults, ultrafixHistoryMeta,
+    const { result, settlement } = await settleReviewTask({ taskId, stateManager, pullRequestNumber, reviewResults, ultrafixHistoryMeta, reviewedHead: scoreContext.headSha,
         canSettle: () => dotReviewCanPublish(dotReviewRun),
     });
     return settlement && await dotReviewCanPublish(dotReviewRun) ? { result, settlement } : { result };

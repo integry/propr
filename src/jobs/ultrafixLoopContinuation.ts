@@ -1,3 +1,4 @@
+import { reviewedHeadStillCurrent, REVIEWED_HEAD_CHANGED, ReviewedHeadChangedError } from './ultrafixReviewedHead.js';
 import { withTerminalReviewer } from './ultrafixFinalReview.js';
 /**
  * Ultrafix Loop Continuation
@@ -70,6 +71,7 @@ export interface UltrafixContinuationParams {
     reviewedHead?: string;
     /** Number of required reviewers, including assignments without a usable result. */
     currentReviewResultCount?: number;
+    currentReviewPanelComplete?: boolean;
     /** The completed step stopped on a reported blocker: the loop ends instead of recording the step. */
     blockedStep?: boolean;
     /** Commit actually published by this fix (also supplied by publication recovery). */
@@ -148,8 +150,10 @@ async function deferNextAction(
         ...(params.userId ? { userId: params.userId } : {}),
         ultrafixMeta: params.ultrafixMeta,
         workEpoch: params.ultrafixMeta?.workEpoch,
+        ...(nextAction !== 'review' && params.reviewedHead && { reviewedHead: params.reviewedHead }),
     });
     if (!saved) return { continued: false, reason: 'ultrafix_superseded' };
+    if (!await reviewedHeadStillCurrent(params)) return retryMovedReview(params, state);
     correlatedLogger.info(
         { pullRequestNumber, nextAction, blockingReasons: reasons },
         'Ultrafix loop: deferred continuation — waiting for readiness',
@@ -179,7 +183,14 @@ async function enqueueCurrentNextAction(
         params.ultrafixMeta?.workEpoch ?? 0,
     );
     if (!cleared) return { continued: false, reason: 'ultrafix_superseded' };
-    const enqueued = await enqueueNextStep(params, nextAction, (pauseSeconds || 60) * 1000, getNextStepNumber(state, nextAction));
+    if (!await reviewedHeadStillCurrent(params)) return retryMovedReview(params, state);
+    let enqueued: boolean;
+    try {
+        enqueued = await enqueueNextStep(params, nextAction, (pauseSeconds || 60) * 1000, getNextStepNumber(state, nextAction));
+    } catch (error) {
+        if (!(error instanceof ReviewedHeadChangedError)) throw error;
+        return retryMovedReview(params, state);
+    }
     if (!enqueued) {
         return { continued: false, reason: NEXT_STEP_ALREADY_QUEUED_REASON, nextAction, score: latestScore, cycleCount };
     }
@@ -204,6 +215,10 @@ interface CollectedReviewOutput {
     validationCandidates?: UltrafixValidationCandidates;
 }
 
+function invalidReview(): CollectedReviewOutput {
+    return { latestScore: null, reviewStatus: 'invalid', isPartial: false, findingCategories: [] };
+}
+
 async function collectReviewOutput(
     params: UltrafixContinuationParams,
     goal: number,
@@ -218,18 +233,16 @@ async function collectReviewOutput(
             { ...retryConfigs.githubApi, correlationId },
             'get_authenticated_octokit_ultrafix_score',
         );
-        if (params.reviewedHead) {
-            const pr = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: pullRequestNumber });
-            if (pr.data.head.sha !== params.reviewedHead) {
-                return { latestScore: null, reviewStatus: 'invalid', isPartial: false, findingCategories: [] };
-            }
-        }
+        if (!await reviewedHeadStillCurrent(params, octokit)) return invalidReview();
         const allComments = await fetchAllComments(octokit, owner, repo, pullRequestNumber);
+        if (!await reviewedHeadStillCurrent(params, octokit)) return invalidReview();
         const pendingState = await getPendingReviewState(allComments, {
             repoOwner: owner, repoName: repo, pullRequestNumber, redisClient, correlatedLogger,
             currentReviewCommentIds: params.currentReviewCommentIds ?? [],
             currentReviewResultCount: params.currentReviewResultCount ?? 0,
+            currentReviewPanelComplete: params.currentReviewPanelComplete,
         });
+        if (!await reviewedHeadStillCurrent(params, octokit)) return invalidReview();
         let disputedFindings: UltrafixDisputedFinding[] = [];
         let stall: UltrafixStallFields | undefined;
         let validationCandidates: UltrafixValidationCandidates | undefined;
@@ -249,6 +262,7 @@ async function collectReviewOutput(
                     position: [finding.title, finding.violatedRequirement].filter(Boolean).join(': '),
                 })),
             );
+            if (!await reviewedHeadStillCurrent(params, octokit)) return invalidReview();
             const recorded = await recordReviewFindings(redisClient, {
                 owner,
                 repo,
@@ -257,6 +271,7 @@ async function collectReviewOutput(
                 score: pendingState.latestScore,
                 findings,
                 review: { blockers: findingCategories.length, isPartial: pendingState.isPartial },
+                canRecord: () => reviewedHeadStillCurrent(params, octokit),
             });
             if (recorded) {
                 stall = { scoreHistory: recorded.scoreHistory, stalledReviews: recorded.stalledReviews, stallBestScore: recorded.stallBestScore };
@@ -266,6 +281,7 @@ async function collectReviewOutput(
                 validationCandidates = countValidationCandidates(pendingState.unprocessedComments, mustImplementFindings(recorded?.findingLifecycle));
             }
         }
+        if (!await reviewedHeadStillCurrent(params, octokit)) return invalidReview();
         correlatedLogger.info(
             {
                 pullRequestNumber,
@@ -430,8 +446,10 @@ export async function continueUltrafixLoop(
             outcome: 'stopped', goal: updatedState.goal, maxCycles: updatedState.maxCycles };
     }
 
-    // 4. Get the latest review score
+    // 4. Get the latest review score. Re-check after every async evidence
+    // read, and before using it for the continuation.
     const review = await collectReviewOutput(params, updatedState.goal);
+    if (!await reviewedHeadStillCurrent(params)) return retryMovedReview(params, updatedState);
     const { latestScore, reviewStatus, isPartial } = review;
     if (completedAction === 'review') {
         await recordLatestReviewScore(redisClient, { owner, repo, pr: pullRequestNumber }, workEpoch, latestScore);
@@ -440,8 +458,10 @@ export async function continueUltrafixLoop(
     // 5. Determine next action
     const decided = await decideNextAction(updatedState, review, completedAction);
     const { decision } = decided;
+    if (!await reviewedHeadStillCurrent(params)) return retryMovedReview(params, updatedState);
     updatedState = await applyReviewEscalation(params, decided.state, review, decision);
     if (!updatedState) return { continued: false, reason: 'ultrafix_superseded' };
+    if (!await reviewedHeadStillCurrent(params)) return retryMovedReview(params, updatedState);
     correlatedLogger.info(
         { pullRequestNumber, nextAction: decision.action, reason: decision.reason, latestScore, isPartial },
         'Ultrafix loop: next action decision',
@@ -449,7 +469,7 @@ export async function continueUltrafixLoop(
 
     // 6. If loop should stop, clean up
     if (decision.action === null) {
-        return finishUltrafixLoop({
+        const finished = await finishUltrafixLoop({
             params,
             state: updatedState,
             latestScore,
@@ -461,12 +481,14 @@ export async function continueUltrafixLoop(
             disputedFindings: decision.disputedFindings,
             stalled: decision.stalled,
         });
+        return finished.reason === REVIEWED_HEAD_CHANGED ? retryMovedReview(params, updatedState) : finished;
     }
 
     params = withTerminalReviewer(params, updatedState);
 
     // 7. Readiness gating — verify all conditions before enqueueing
     const readiness = await evaluateReadiness(params, decision.action, getCheckRunDeps());
+    if (!await reviewedHeadStillCurrent(params)) return retryMovedReview(params, updatedState);
     correlatedLogger.info(
         { pullRequestNumber, ready: readiness.ready, reasons: readiness.reasons },
         'Ultrafix loop: readiness check',
@@ -486,4 +508,20 @@ export async function continueUltrafixLoop(
         latestScore,
         state: updatedState,
     });
+}
+
+async function retryMovedReview(params: UltrafixContinuationParams, state: UltrafixLoopState): Promise<ContinuationResult> {
+    const cleared = await clearDeferredContinuationIfCurrent(params.redisClient, { owner: params.owner, repo: params.repo, pr: params.pullRequestNumber }, params.ultrafixMeta?.workEpoch ?? 0);
+    if (!cleared) return { continued: false, reason: 'ultrafix_superseded' };
+    const retryParams = { ...params, reviewedHead: undefined, currentReviewCommentIds: [], currentReviewResultCount: 0,
+        currentReviewPanelComplete: false, epicIncomplete: undefined };
+    const decision = determineNextAction(state, null, 'invalid');
+    if (decision.action === null) {
+        return finishUltrafixLoop({ params: retryParams, state, latestScore: null, reviewStatus: 'invalid', isPartial: false,
+            decisionReason: `${REVIEWED_HEAD_CHANGED}: ${decision.reason}` });
+    }
+    const readiness = await evaluateReadiness(retryParams, 'review', getCheckRunDeps());
+    return readiness.ready
+        ? enqueueCurrentNextAction({ params: retryParams, nextAction: 'review', decisionReason: REVIEWED_HEAD_CHANGED, latestScore: null, state })
+        : deferNextAction({ params: retryParams, nextAction: 'review', readiness, latestScore: null, state });
 }

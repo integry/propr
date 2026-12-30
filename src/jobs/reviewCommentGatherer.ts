@@ -118,6 +118,8 @@ export interface PendingReviewOptions extends GatherOptions {
     currentReviewCommentIds?: readonly number[];
     /** Number of review outputs the completed job attempted to publish. */
     currentReviewResultCount?: number;
+    /** True only when the captured assigned roster has complete, unique publication evidence. */
+    currentReviewPanelComplete?: boolean;
 }
 
 /** Default max age: 7 days */
@@ -283,18 +285,20 @@ function resolvePendingReviewStatusAndScore(
     unprocessedComments: readonly AIReviewComment[],
     expectedIds: ReadonlySet<number> | null,
     expectedResultCount: number | undefined,
+    panelComplete: boolean | undefined,
 ): { reviewStatus: ReviewOutputStatus; latestScore: number | null } {
     const sorted = [...unprocessedComments].sort(
         (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime() || b.id - a.id,
     );
     const latestReview = sorted[0];
     const gatheredIds = new Set(unprocessedComments.map(comment => comment.id));
-    const hasCompleteCurrentResultSet = expectedIds === null || (
+    const hasCompleteCurrentResultSet = panelComplete !== false && (expectedIds === null || (
         expectedIds.size > 0
         && expectedIds.size === expectedResultCount
         && expectedIds.size === gatheredIds.size
+        && gatheredIds.size === unprocessedComments.length
         && [...expectedIds].every(id => gatheredIds.has(id))
-    );
+    ));
     const validComments = unprocessedComments.filter(comment => comment.reviewStatus !== 'invalid');
     const hasCurrentBatchBlocker = expectedIds !== null
         && validComments.some(comment => comment.reviewStatus === 'valid_with_blockers');
@@ -343,6 +347,7 @@ export async function getPendingReviewState(
         unprocessedComments,
         expectedIds,
         expectedResultCount,
+        options.currentReviewPanelComplete,
     );
 
     return {

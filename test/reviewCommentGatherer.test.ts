@@ -396,6 +396,30 @@ describe('structured review finding extraction', () => {
         assert.strictEqual(state.latestScore, null);
     });
 
+    test('a roster mismatch cannot pass even if the fetched clean comment count matches', async () => {
+        const clean = STRUCTURED_REVIEW.replace(
+            /### F1: Preserve terminal state[\s\S]*?(?=\n## Suggestions and Follow-ups)/,
+            'No actionable findings.',
+        ).replace('Score: 7/10', 'Score: 9/10');
+        const comments = [71, 72].map(id => ({
+            id, body: `${clean}\n<!-- propr:ai-review model="same-seat" -->`,
+            user: { login: 'propr-bot', type: 'Bot' }, created_at: new Date().toISOString(),
+        }));
+        const options = {
+            repoOwner: 'o', repoName: 'r', pullRequestNumber: 1,
+            redisClient: { smembers: async () => [] } as any,
+            correlatedLogger: { debug() {}, info() {}, warn() {} } as any,
+            currentReviewCommentIds: [71, 72], currentReviewResultCount: 2, currentReviewPanelComplete: false,
+        };
+        const incomplete = await getStructuredPendingReviewState(comments, options);
+        assert.equal(incomplete.reviewStatus, 'invalid');
+        assert.equal(incomplete.latestScore, null);
+        const withBlocker = await getStructuredPendingReviewState([{ ...comments[0], body:
+            `${STRUCTURED_REVIEW}\n<!-- propr:ai-review model="same-seat" -->` }, comments[1]], options);
+        assert.equal(withBlocker.reviewStatus, 'valid_with_blockers');
+        assert.equal(withBlocker.hasPendingReview, true);
+    });
+
     for (const blockerFirst of [true, false]) {
         for (const blockerScore of [6, 10]) {
             test(`blocker scored ${blockerScore} arriving ${blockerFirst ? 'first' : 'last'} prevents panel approval`, async () => {

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import type { SyntheticAgentConfig } from '@propr/shared';
 
 let prReviewUsePanel = false;
+let panelReadError = false;
+let lastPanelRead: unknown;
 let prReviewModel = 'herc:reviewer';
 let panelSettings = {
     panelSize: 2,
@@ -56,7 +58,11 @@ await mock.module('@propr/core', {
         loadPrReviewModel: async () => prReviewModel,
         loadPrReviewUsePanel: async () => prReviewUsePanel,
         loadSyntheticAgents: async () => MOCK_SYNTHETIC_AGENTS,
-        loadUltrafixReviewPanelSettings: async () => panelSettings,
+        loadUltrafixReviewPanelSettings: async (options: unknown) => {
+            lastPanelRead = options;
+            if (panelReadError) throw new Error('fixture settings read failed');
+            return panelSettings;
+        },
         resolveLlmLabel: async (label: string) => {
             if (label.includes(':')) {
                 const [agentAlias, model] = label.split(':', 2);
@@ -244,4 +250,28 @@ test('Ultrafix review metadata selects its own configured pool and preserves the
     });
     const assignments = await resolveReviewAssignments(['herc:reviewer'], undefined, noopLogger, options);
     assert.deepEqual(assignments.map(a => a.model), ['gpt-6.2-astra', 'antigravity-gemini-4-neon']);
+});
+
+test('Ultrafix preserves required panel cardinality after duplicate or unavailable members', async () => {
+    panelSettings = { panelSize: 2, models: ['claude:claude-opus-5-5', 'CLAUDE:CLAUDE-OPUS-5-5'], excludeAuthor: false };
+    const seen: number[] = [];
+    const assignments = await resolveReviewAssignments(undefined, undefined, noopLogger, { ultrafixPanel: { onPanelSize: size => seen.push(size) } });
+    assert.deepEqual(seen, [2]);
+    assert.deepEqual(lastPanelRead, { fresh: true });
+    assert.ok(assignments.length < 2);
+});
+test('Ultrafix settings read failure never silently falls back to one reviewer', async () => {
+    panelReadError = true;
+    try {
+        await assert.rejects(resolveReviewAssignments(undefined, undefined, noopLogger, { ultrafixPanel: {} }), /fixture settings read failed/);
+    } finally { panelReadError = false; }
+});
+test('strict reviewer pin overrides an inherited panel but refuses a conflicting explicit count', async () => {
+    const pin = { agentId: 'claude-id', agentAlias: 'claude', provider: 'claude', model: 'claude-opus-5-5' };
+    const pins = { reviewer: pin, fixer: pin };
+    const seen: number[] = [];
+    assert.deepEqual(await resolveReviewAssignments(undefined, undefined, noopLogger, { pins, ultrafixPanel: { onPanelSize: size => seen.push(size) } }),
+        [{ agentAlias: pin.agentAlias, model: pin.model, label: pin.model, pin }]);
+    assert.deepEqual(seen, [1]);
+    await assert.rejects(resolveReviewAssignments(undefined, undefined, noopLogger, { pins, ultrafixPanel: { panelSizeOverride: 2 } }), /requires reviewers=1/);
 });

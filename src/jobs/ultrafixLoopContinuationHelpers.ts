@@ -1,3 +1,4 @@
+import { reviewedHeadStillCurrent, REVIEWED_HEAD_CHANGED, ReviewedHeadChangedError } from './ultrafixReviewedHead.js';
 import { createHash } from 'node:crypto';
 import { ultrafixInstructionText, type UltrafixOutcome } from '@propr/shared';
 import {
@@ -102,8 +103,13 @@ export async function finishUltrafixLoop(input: {
     const epicFinalization = {
         owner, repo, pullRequestNumber, correlationId: params.correlationId, currentJobId: params.currentJobId,
         outcome, goal: state.goal, workEpoch,
+        ...(params.reviewedHead && { expectedHeadSha: params.reviewedHead }),
     };
+    let headChanged = false;
     const finishResult = await withUltrafixLabelTransition(redisClient, identity, async () => {
+        if (!await isUltrafixAutomaticWorkCurrent(redisClient, identity, workEpoch)) return false;
+        if (!await reviewedHeadStillCurrent(params)) { headChanged = true; return false; }
+        // The network read above must not relax the existing epoch fence.
         if (!await isUltrafixAutomaticWorkCurrent(redisClient, identity, workEpoch)) return false;
         const completedState = await completeLoop(redisClient, {
             ...identity,
@@ -149,16 +155,16 @@ export async function finishUltrafixLoop(input: {
         await clearDeferredContinuationIfCurrent(redisClient, identity, workEpoch);
         await removeUltrafixLabel(owner, repo, pullRequestNumber, correlatedLogger);
         await maybeEnableAutoMerge(
-            { owner, repo, pullRequestNumber, correlationId: params.correlationId, currentJobId: params.currentJobId },
+            { owner, repo, pullRequestNumber, correlationId: params.correlationId, currentJobId: params.currentJobId, expectedHeadSha: params.reviewedHead },
             correlatedLogger,
         );
         // A completed epic's PR: policy `merge` hands it to auto-merge, `review` notifies it is ready.
         await finalizeEpicPullRequest({ ...epicFinalization, score: completedState.finalScore }, correlatedLogger);
         return true;
     });
-    if (!finishResult) return { continued: false, reason: 'ultrafix_superseded' };
+    if (!finishResult) return { continued: false, reason: headChanged ? REVIEWED_HEAD_CHANGED : 'ultrafix_superseded' };
     // The loop is over: the last reviewed head's `ProPR review` status shows the final review.
-    await publishUltrafixLoopEndStatus({ owner, repo, pullRequestNumber, goalReached, redis: redisClient }, { logger: correlatedLogger });
+    await publishUltrafixLoopEndStatus({ owner, repo, pullRequestNumber, goalReached, expectedHeadSha: params.reviewedHead, redis: redisClient }, { logger: correlatedLogger });
 
     correlatedLogger.info(
         { pullRequestNumber, reason: completionReason, cycleCount: state.cycleCount, finalCycle, goalReached, outcome },
@@ -275,6 +281,10 @@ export async function enqueueNextStep(
         // 'unknown': the job vanished after getJob, so nothing holds the ID.
     }
 
+    if (params.reviewedHead) {
+        if (!await reviewedHeadStillCurrent(params)) throw new ReviewedHeadChangedError();
+        if (!await isUltrafixAutomaticWorkCurrent(params.redisClient, { owner, repo, pr: pullRequestNumber }, ultrafixMeta?.workEpoch ?? 0)) return false;
+    }
     try {
         await issueQueue.add('processPullRequestComment', {
             ...(params.userId ? { userId: params.userId } : {}),

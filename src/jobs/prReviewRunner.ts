@@ -45,6 +45,8 @@ export interface ReviewResult {
     prompt?: string;
     findingCount?: number;
     suggestionCount?: number;
+    /** Local roster/evidence failure; never read from a provider response. */
+    panelFailure?: 'missing' | 'duplicate' | 'invalid_publication' | 'unavailable' | 'unpublishable';
     /** The posted review covered only part of the diff (its comment is marked partial). */
     isPartial?: boolean;
     subReviewCoverage?: OmittedCoverage;

@@ -26,6 +26,8 @@ export interface UltrafixDeferredContinuation {
     userId?: string;
     ultrafixMeta?: UltrafixCommandMeta;
     workEpoch?: number;
+    /** Head whose review authorized a deferred fix/validation step. */
+    reviewedHead?: string;
 }
 
 export async function saveDeferredContinuation(

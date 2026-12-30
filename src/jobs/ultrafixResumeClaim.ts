@@ -168,18 +168,9 @@ export type StrandedLoopRearmDecision =
 export function evaluateStrandedLoopRearm(state: UltrafixLoopState | null): StrandedLoopRearmDecision {
     if (!state || !state.active) return { action: 'skip', reason: 'no_active_loop' };
 
-    // Defensive: `finalScore` is only written when a loop completes, and a loop
-    // whose review reaches the goal completes at once, so an active loop does
-    // not normally carry it. The check keeps a state that does (e.g. written by
-    // an older release or by hand) from cycling past its own goal.
-    if (state.finalScore !== null && state.finalScore !== undefined && state.finalScore >= state.goal) {
-        return {
-            action: 'complete',
-            completionStatus: 'succeeded',
-            reason: `Score ${state.finalScore}/10 already reaches goal ${state.goal}/10`,
-        };
-    }
-
+    // Legacy active states may carry a final score without the reviewed head
+    // or complete panel evidence. Never turn that bare score into a success;
+    // a fresh review must earn a reviewed-head-bound verdict.
     // Same budget as the ordinary continuation (`determineNextAction`): after a
     // fix only the review count is capped, so the final permitted fix still
     // gets its verifying review; after a review, an exhausted fix budget ends

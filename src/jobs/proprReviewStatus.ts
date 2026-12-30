@@ -365,7 +365,7 @@ export function parseStoredLoopVerdict(raw: string | null): StoredLoopVerdict | 
  * whose plan is still incomplete) never shows success.
  */
 export async function publishUltrafixLoopEndStatus(
-    input: { owner: string; repo: string; pullRequestNumber: number; goalReached: boolean; redis: Pick<Redis, 'get' | 'del'> },
+    input: { owner: string; repo: string; pullRequestNumber: number; goalReached: boolean; expectedHeadSha?: string; redis: Pick<Redis, 'get' | 'del'> },
     deps: ReviewStatusDeps = {},
 ): Promise<ReviewStatusPublishOutcome | 'skipped'> {
     const { owner, repo, pullRequestNumber, goalReached, redis } = input;
@@ -373,8 +373,9 @@ export async function publishUltrafixLoopEndStatus(
         const key = loopVerdictKey(owner, repo, pullRequestNumber);
         const raw = await redis.get(key);
         if (!raw) return 'skipped';
-        await redis.del(key);
         const stored = parseStoredLoopVerdict(raw);
+        if (stored && input.expectedHeadSha && stored.headSha !== input.expectedHeadSha) return 'skipped';
+        await redis.del(key);
         if (!stored) return 'skipped';
         return await publishReviewStatus(loopEndPublication(owner, repo, stored, goalReached), deps);
     } catch (error) {

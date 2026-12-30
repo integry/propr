@@ -480,6 +480,8 @@ export async function recordReviewFindings(
         score?: number | null; // kept as the loop's last review score
         /** The review's blockers and coverage, recorded in the score history and stall count. */
         review?: { blockers: number; isPartial: boolean };
+        /** Revalidate after loading state, immediately before saving reviewed findings. */
+        canRecord?: () => Promise<boolean>;
     },
 ): Promise<UltrafixLoopState | null> {
     const state = await loadOwnedState(redis, params, params.workEpoch);
@@ -498,6 +500,7 @@ export async function recordReviewFindings(
     }
     linkReraisedFindings(lifecycle, params.findings, state.cycleCount);
     state.findingLifecycle = lifecycle;
+    if (params.canRecord && !await params.canRecord()) return null;
     return await saveOwnedState(redis, state, params.workEpoch) ? state : null;
 }
 

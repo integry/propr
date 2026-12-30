@@ -320,6 +320,8 @@ export interface AutoMergeReevaluationOptions {
     correlationId: string;
     /** Task/job IDs of the caller's own still-running work, which must not block its merge. */
     ignoreWorkIds?: readonly string[];
+    /** When a reviewed head authorizes this handoff, never switch to a newer commit. */
+    expectedHeadSha?: string;
 }
 
 /** Re-evaluate the PR's current head; the outcome tells the sweep whether a retry is resolved. */
@@ -336,6 +338,10 @@ export async function reevaluatePRAutoMerge(
         return 'inconclusive';
     }
 
+    if (options.expectedHeadSha && headSha !== options.expectedHeadSha) {
+        log.debug({ owner, repoName, prNumber, headSha, expectedHeadSha: options.expectedHeadSha }, 'Reviewed head moved; skipping auto-merge handoff');
+        return 'inconclusive';
+    }
     const ctx: PRContext = { owner, repoName, prNumber, log };
     return processPRAutoMerge(ctx, headSha, options);
 }

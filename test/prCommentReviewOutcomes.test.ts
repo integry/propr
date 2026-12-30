@@ -33,11 +33,12 @@ const octokit = {
     },
 };
 let reviewResults: ReviewResult[] = [];
+let expectedAssignments: ReviewResult['assignment'][] = [];
 let dotParticipates = false;
 let metricsRecorded = 0;
 const scoreRows: ReturnType<typeof buildReviewScoreInputs>[] = [];
 const verdicts: ReturnType<typeof buildReviewStatusVerdict>[] = [];
-const continuations: Array<{ currentReviewCommentIds: number[]; currentReviewResultCount: number }> = [];
+const continuations: Array<{ currentReviewCommentIds: number[]; currentReviewResultCount: number; currentReviewPanelComplete: boolean; reviewedHead: string }> = [];
 let duringContinuation: (() => Promise<void>) | undefined;
 
 await mock.module('@propr/core', { namedExports: { ...core,
@@ -52,7 +53,7 @@ await mock.module('../src/jobs/prReviewRunner.js', { namedExports: {
     },
 } });
 await mock.module('../src/jobs/reviewModelResolution.js', { namedExports: {
-    resolveReviewAssignments: async () => reviewResults.map(result => result.assignment), buildReviewPanelOptions: () => undefined,
+    resolveReviewAssignments: async () => expectedAssignments, buildReviewPanelOptions: () => undefined,
 } });
 await mock.module('../src/jobs/reviewContextHelpers.js', { namedExports: { ...contextHelpers, fetchReviewContext: async () => ({
     allComments: [], commentHistory: '', linkedIssueResult: { context: '', linkedIssueLabels: [], issueBodies: [] },
@@ -118,8 +119,9 @@ type TerminalWinner = 'completed' | 'failed' | 'cancelled' | 'missing' | 'change
 type Replacement = 'before continuation' | 'during continuation' | 'SQLite only';
 
 async function run(results: ReviewResult[], options: { ultrafix?: boolean; cancelled?: boolean; winner?: TerminalWinner; skipped?: boolean; partialPublication?: boolean; replacement?: Replacement; taskId?: string;
-    dotParticipates?: boolean; ownershipChecks?: Array<boolean | 'unavailable'> } = {}) {
+    reviewPanelSize?: number; assignments?: ReviewResult['assignment'][]; dotParticipates?: boolean; ownershipChecks?: Array<boolean | 'unavailable'> } = {}) {
     reviewResults = results;
+    expectedAssignments = options.assignments ?? results.map(result => result.assignment);
     dotParticipates = options.dotParticipates ?? false;
     metricsRecorded = 0;
     const ownershipChecks = options.ownershipChecks;
@@ -161,7 +163,7 @@ async function run(results: ReviewResult[], options: { ultrafix?: boolean; cance
         return currentTask;
     };
     const result = await executeReviewProcessing({
-        job: { id: 'job', data: { commandMode: 'review', ...(options.ultrafix && { ultrafixMeta: { goal: 8, maxCycles: 5, workEpoch: 1 } }) } },
+        job: { id: 'job', data: { commandMode: 'review', ...(options.ultrafix && { ultrafixMeta: { goal: 8, maxCycles: 5, workEpoch: 1, reviewPanelSize: options.reviewPanelSize } }) } },
         context: { repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 42, correlationId: 'review', correlatedLogger: { info() {}, warn() {}, error() {}, debug() {} } },
         taskId, llm: null, redisClient: { get: async () => null }, state: {}, isCurrentPRLease,
         stateManager: {
@@ -214,7 +216,7 @@ test('all failed reviewers fail the job and task, preserving failure evidence, n
     assert.deepEqual(scoreRows, [[]]);
     assert.deepEqual(verdicts, [null]);
     assert.equal(continuations.length, 1);
-    assert.deepEqual(continuations[0].currentReviewCommentIds, [200]);
+    assert.deepEqual(continuations[0].currentReviewCommentIds, []);
     assert.equal(continuations[0].currentReviewResultCount, 2);
     assert.equal(historyPatches.at(-1)?.state, 'failed');
     assert.equal(historyPatches.at(-1)?.metadata.ultrafixOutcome, 'failed');
@@ -243,6 +245,40 @@ test('all posted job keeps its existing successful result and reason', async () 
     assert.equal(terminal!.metadata.reason, 'Review processing completed successfully');
     assert.equal(scoreRows[0].length, 2);
     assert.equal(verdicts[0]?.state, 'success');
+});
+
+test('a configured two-seat panel with one clean score cannot publish a successful receipt or goal', async () => {
+    const { result, terminal } = await run([good('gpt-6-astra', 300)], { ultrafix: true, reviewPanelSize: 2 });
+    assert.equal(result.reviewsPosted, 1);
+    assert.equal(result.reviewsFailed, 1);
+    assert.match(patched[0], /Posted 1 review, 1 failed/);
+    assert.equal(terminal?.metadata.historyMetadata?.reviewedHead, prData.data.head.sha);
+    assert.equal(scoreRows[0][0].goalReached, false);
+    assert.equal(scoreRows[0][0].headSha, prData.data.head.sha);
+    assert.equal(verdicts[0]?.state, 'failure');
+    assert.deepEqual(continuations[0].currentReviewCommentIds, [300]);
+    assert.equal(continuations[0].currentReviewResultCount, 2);
+    assert.equal(continuations[0].currentReviewPanelComplete, false);
+    assert.equal(continuations[0].reviewedHead, prData.data.head.sha);
+});
+
+test('wrong, case-duplicate and repeated comment evidence cannot fill another assigned reviewer seat', async () => {
+    const first = good('gpt-6-astra', 301);
+    const second = good('gpt-6.2-astra', 302);
+    const assignments = [first.assignment, second.assignment];
+    for (const extra of [
+        { ...good('GPT-6-ASTRA', 303), assignment: { ...first.assignment, agentAlias: 'CODEX' } },
+        good('unassigned', 303),
+        { ...second, ...githubFixture(301) },
+    ]) {
+        const { result } = await run([first, extra], { ultrafix: true, reviewPanelSize: 2, assignments });
+        assert.ok(Number(result.reviewsFailed) > 0);
+        assert.equal(Number(result.reviewsPosted) + Number(result.reviewsFailed), 2);
+        assert.equal(continuations[0].currentReviewPanelComplete, false);
+        assert.ok(!scoreRows[0].some(row => row.goalReached));
+        assert.notEqual(verdicts[0]?.state, 'success');
+        assert.equal(continuations[0].currentReviewResultCount, 2);
+    }
 });
 
 test('provider-success output rejected by review publication is failed for the task, not the provider evidence', async () => {

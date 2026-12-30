@@ -18,6 +18,7 @@ import {
     withRetry,
     type EpicMergeLanding,
 } from '@propr/core';
+import { reviewedHeadStillCurrent } from './ultrafixReviewedHead.js';
 import { AUTO_MERGE_LABEL, armAutoMergeAfterUltrafix, type AutoMergeHandoff, type UltrafixPullRequest } from './ultrafixLoopGithub.js';
 
 /** Finalization of a `merge` epic PR whose merge was handed to auto-merge and has not happened yet. */
@@ -77,12 +78,14 @@ export async function finalizeEpicPullRequest(
         const { data } = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
             owner, repo, pull_number: pullRequestNumber,
         });
+        if (pr.expectedHeadSha && data.head?.sha !== pr.expectedHeadSha) return null;
         const headBranch = (data as { head?: { ref?: string } }).head?.ref;
         if (!headBranch || !isEpicBranch(headBranch)) return null;
         const plan = await resolveEpicPullRequestPlan(repository, { number: pullRequestNumber, headBranch });
         if (!plan) return null;
         const result = epicFinalizationResult(epicPlanOnComplete(plan), outcome);
         if (!result) return null;
+        if (!await reviewedHeadStillCurrent({ ...pr, reviewedHead: pr.expectedHeadSha, correlatedLogger }, octokit)) return null;
 
         if (result === 'merged') {
             return await handOffEpicMerge({ pr, octokit, repository, plan, log: correlatedLogger });
@@ -120,6 +123,10 @@ async function handOffEpicMerge(input: {
     } catch (err) {
         log.warn({ error: (err as Error).message, pullRequestNumber }, 'Could not hold the epic merge handoff; not handing the epic PR to auto-merge');
         return needsAttention(`ProPR could not track the merge, so it did not request it; add the \`${AUTO_MERGE_LABEL}\` label to merge the epic pull request.`);
+    }
+    if (!await reviewedHeadStillCurrent({ ...pr, reviewedHead: pr.expectedHeadSha, correlatedLogger: log }, octokit)) {
+        const detail = 'The epic head moved after the review; a fresh review is required.';
+        return (await settleEpicMergeHandoff(target, { merged: false, detail }, { log }))?.result ?? needsAttention(detail);
     }
     const labeled = await safeAddLabel({ octokit, owner, repo, issueNumber: pullRequestNumber, logger: log }, AUTO_MERGE_LABEL);
     if (!labeled) {

@@ -469,18 +469,13 @@ describe('Ultrafix recovery after a CI failure', () => {
         assert.equal(state?.completionStatus, 'failed');
     });
 
-    test('enforces the rating goal circuit breaker', async () => {
-        // Defensive state: a running loop does not record `finalScore` (a loop
-        // that reaches its goal finishes at once), but one that does must not cycle on.
+    test('a legacy score without bound review evidence cannot certify success after CI failure', async () => {
         const redis = await strandLoopAfterCiFailure(107, { finalScore: 9 });
-
         const result = await checksTurnGreen(redis, 107);
-
-        assert.equal(result.continued, false);
-        assert.equal(result.outcome, 'goal_reached');
-        assert.equal(reviewJobs(107).length, 0, 'no further review');
-        // A succeeded loop clears its state, like a normal goal-reached finish.
-        assert.equal(await loadState(redis as never, OWNER, REPO, 107), null);
+        assert.notEqual(result.outcome, 'goal_reached');
+        assert.equal(result.nextAction, 'review');
+        assert.equal(reviewJobs(107).length, 1, 'fresh review required');
+        assert.equal((await loadState(redis as never, OWNER, REPO, 107))?.active, true);
     });
 
     test('respects removal of the ultrafix label while waiting for CI', async () => {
