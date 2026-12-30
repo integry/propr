@@ -1,4 +1,4 @@
-import type { RepositoryBranchOverride } from '../hooks/repositoryVisualPreview';
+import { branchOverrideValue, type RepositoryBranchOverride } from '../hooks/repositoryVisualPreview';
 import { ActiveRuntimeNotes } from './AgentExecutionRuntime';
 import { RelativeTime } from './ui/RelativeTime';
 import { formatWorkflowInput, parseWorkflowInput, toggleWorkflowSelection, workflowMatchesEntry } from './workflowSelectionInput';
@@ -232,8 +232,6 @@ interface RepositorySettingsBarProps {
   onUpdateVisualPreview: (repoId: string, settings: RepositoryVisualPreviewSettings) => void;
   isReadOnly: boolean;
 }
-
-const branchOverrideValue = (value: boolean | null | undefined) => String(value ?? 'inherit');
 
 export const RepositorySettingsBar: React.FC<RepositorySettingsBarProps> = ({
   repo, indexingStatus, onToggle, onRemove, onStopIndexing, onReindex,

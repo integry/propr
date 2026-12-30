@@ -97,11 +97,10 @@ async function claimWithOrdinaryOrdering(ledger: Ledger, job: ConsumeJob, delive
         return deferDelivery(job, pending.releaseAt > now ? pending.releaseAt : now + ORDINARY_QUEUE_ORDER_RECHECK_MS);
     };
     if (decision.outcome === 'defer') {
-        if (decision.persist && !await ledger.holdOrdinaryDelivery(identity, jobId, kind, decision.until)) return preservePending();
+        if (!decision.persist || !await ledger.holdOrdinaryDelivery(identity, jobId, kind, decision.until)) return preservePending();
         return deferDelivery(job, decision.until);
     }
     const ordered = await ledger.claimOrdinaryDelivery(delivery, jobId, snapshot, decision.deadlineAt);
-    if (ordered.outcome === 'changed') return deferDelivery(job, (options.now ?? Date.now)() + ORDINARY_QUEUE_ORDER_RECHECK_MS);
     return ordered.outcome === 'claimed' ? { ...ordered.claimed, withdrawalOnly: decision.withdrawalOnly === true } : preservePending();
 }
 

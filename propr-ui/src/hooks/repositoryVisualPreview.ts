@@ -2,6 +2,7 @@ import { isConnectInlinePreviewPolicy, isGitHubLogin, normalizeGitHubAttachmentP
 import type { MonitoredRepo } from '../api/proprApi';
 
 export type RepositoryBranchOverride = 'autoResolveMergeConflicts' | 'autoUpdateCleanBranches';
+export const branchOverrideValue = (value: boolean | null | undefined) => String(value ?? 'inherit');
 
 export type VisualPreviewSettings = NonNullable<MonitoredRepo['visualPreview']>;
 
