@@ -370,6 +370,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               <input
                 type="text"
                 id="alias"
+                autoComplete="off"
                 value={formData.alias}
                 onChange={(e) => setFormData(prev => ({ ...prev, alias: e.target.value.toLowerCase() }))}
                 placeholder="e.g., primary-claude, fast-antigravity"

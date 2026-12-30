@@ -2,6 +2,7 @@
 import React from 'react';
 import { Image, Video } from 'lucide-react';
 import { BaseBranchSelector } from './BaseBranchSelector';
+import type { GithubReposResponse } from '../api/configApi';
 import type { VisualPreviewSettings } from '../hooks/repositoryVisualPreview';
 
 const FOCUSABLE_SELECTOR = [
@@ -21,6 +22,7 @@ interface AddRepositoryModalProps {
   autoFollowupOnFailedCi: boolean;
   visualPreview: VisualPreviewSettings;
   availableRepos: string[];
+  suggestionScope?: GithubReposResponse['suggestionScope'] | 'unavailable';
   onRepoChange: (value: string) => void;
   onAliasChange: (value: string) => void;
   onBaseBranchChange: (value: string) => void;
@@ -39,6 +41,7 @@ export const AddRepositoryModal: React.FC<AddRepositoryModalProps> = ({
   autoFollowupOnFailedCi,
   visualPreview,
   availableRepos,
+  suggestionScope,
   onRepoChange,
   onAliasChange,
   onBaseBranchChange,
@@ -168,6 +171,7 @@ export const AddRepositoryModal: React.FC<AddRepositoryModalProps> = ({
                 ref={repositoryInputRef}
                 id={repositoryId}
                 list={`${repositoryId}-options`}
+                aria-describedby={`${repositoryId}-help`}
                 value={newRepo}
                 onChange={(e) => onRepoChange(e.target.value)}
                 placeholder="owner/repo"
@@ -177,6 +181,17 @@ export const AddRepositoryModal: React.FC<AddRepositoryModalProps> = ({
               <datalist id={`${repositoryId}-options`}>
                 {availableRepos.map(repo => <option key={repo} value={repo} />)}
               </datalist>
+              <p id={`${repositoryId}-help`} className="text-xs text-gray-500 mt-1">
+                {suggestionScope === 'installation' ? (availableRepos.length
+                  ? 'Suggestions show repositories you can access in this GitHub App installation.'
+                  : 'No repositories are visible to you in this GitHub App installation.')
+                  : suggestionScope === 'unverified' ? 'GitHub could not confirm installation access. Suggestions are from your account and may include repositories outside the installation.'
+                  : suggestionScope === 'unavailable' ? 'Repository suggestions are unavailable. You can still enter owner/repo manually.'
+                  : 'Enter owner/repo or choose a suggestion. If ProPR uses a GitHub App, its installation must include the repository.'}
+                {suggestionScope === 'installation' && /^[^/\s]+\/[^/\s]+$/.test(newRepo.trim())
+                  && !availableRepos.some(repo => repo.toLowerCase() === newRepo.trim().toLowerCase())
+                  && ' This repository was not listed. Check its installation access before adding it manually.'}
+              </p>
             </div>
 
             <div>

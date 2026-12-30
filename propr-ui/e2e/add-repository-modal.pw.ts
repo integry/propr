@@ -195,3 +195,31 @@ test('does not add the repository when Enter is pressed directly in the branch f
     repos_to_monitor: [{ name: 'integry/propr', baseBranch: 'release/2026.09' }],
   });
 });
+
+for (const fixture of [
+  { scope: 'installation', repos: ['acme/covered'], hint: 'Suggestions show repositories you can access' },
+  { scope: 'installation', repos: [], hint: 'No repositories are visible to you' },
+  { scope: 'unverified', repos: ['acme/covered', 'other/not-installed'], hint: 'GitHub could not confirm installation access' },
+  { scope: 'error', repos: [], hint: 'Repository suggestions are unavailable' },
+]) {
+  test(`explains ${fixture.scope} picker suggestions (${fixture.repos.length}) and preserves manual entry`, async ({ page }) => {
+    const writes: ConfigWrite[] = [];
+    await stubRepositoryApis(page, body => writes.push(body));
+    await page.route('**/api/github/repos?scope=installation', route => route.fulfill(
+      fixture.scope === 'error'
+        ? { status: 503, json: { error: 'unavailable' } }
+        : { json: { repos: fixture.repos, suggestionScope: fixture.scope } },
+    ));
+    await page.goto('/repositories');
+    await page.getByRole('button', { name: '+ Add Repository' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add Repository' });
+    const field = dialog.getByLabel('Repository *');
+    await expect(field).toHaveAccessibleDescription(new RegExp(fixture.hint));
+    expect(await dialog.locator('datalist option').evaluateAll(options => options.map(o => (o as HTMLOptionElement).value))).toEqual(fixture.repos);
+    await field.fill('acme/manually-entered');
+    await dialog.getByRole('button', { name: 'Add Repository', exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect.poll(() => writes.length).toBe(1);
+    expect(writes[0].repos_to_monitor[0].name).toBe('acme/manually-entered');
+  });
+}

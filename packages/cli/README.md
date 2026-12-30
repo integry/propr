@@ -696,6 +696,8 @@ End-to-end tests run against a live ProPR instance and exercise the full workflo
 - A running ProPR backend (e.g., `https://api.gitfix.dev`)
 - GitHub authentication (via `gh auth login` or a token)
 - A dedicated test repo on GitHub (e.g., `integry/propr-e2e-test`) — the tests will auto-add and index it if needed
+- On the instance targeted by `PROPR_E2E_API_URL`, open **Settings → AI models & reasoning**. Select a **Planning → Summarization model** and enable **Knowledge base → Enable semantic codebase indexing**. A previously indexed repo is not evidence that indexing is still enabled.
+- For the full suite, the **Planning → Plan generation model** must have a working provider account on that instance. Authenticating the CLI to the ProPR API does not authenticate the planner to its provider. If plan generation fails, model-matrix dispatch cannot be validated until plan creation succeeds.
 
 ### Environment Variables
 
