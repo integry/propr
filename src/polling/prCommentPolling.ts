@@ -9,6 +9,7 @@ import type { Redis } from 'ioredis';
 import { hasUltrafixResumeCandidate } from '../jobs/ultrafixResumeClaim.js';
 import { interceptPolledCommand, hasReceipt, pollingCommandsSince } from './prCommandPolling.js';
 import { createPollingGate, createPollingCiFilter, polledProseIsTriggered, createProsePauseCheck, recordPausedIntake } from './prCommentGate.js';
+import { isOrdinaryAutoMergeCandidate, reconcilePolledAutoMerge } from './polledAutoMerge.js';
 import { verifyReceiptAuthor } from './receiptAuthor.js';
 import { fetchConditionalCommentPages } from './conditionalCommentPages.js';
 import { commentPollPolicy, pollRepositoryCommentChanges, type CommentPollPR } from './repositoryCommentPolling.js';
@@ -87,9 +88,7 @@ export async function pollForPullRequestComments(
     const correlatedLogger = logger.withCorrelation(correlationId);
     const [owner, repo] = repoFullName.split('/');
 
-    correlatedLogger.debug({
-        repository: repoFullName
-    }, 'Checking for PR comments in repository');
+    correlatedLogger.debug({ repository: repoFullName }, 'Checking for PR comments in repository');
 
     try {
         // Start tracking before the first GitHub read, even if it fails or finds no PRs.
@@ -145,6 +144,9 @@ export async function pollForPullRequestComments(
             if (inCooldown()) return;
             await reconcileUltrafixForPR(pr, repoContext, config.redisClient);
         }
+        await reconcilePolledAutoMerge(prs.filter(isOrdinaryAutoMergeCandidate).map(pr => pr.number), {
+            ...repoContext, inCooldown, readPrOrigins: cycleConfig.readPrOrigins,
+        });
     } catch (error) {
         handleError(error, `Error polling PR comments for repository ${repoFullName}`, { correlationId });
     }

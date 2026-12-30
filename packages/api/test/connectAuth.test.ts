@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  acceptsConnectGrant,
   buildConnectAuthorizationUrl,
+  flyLoginRegistration,
   resolveDeviceClientId,
   redeemConnectAuthorizationCode,
   resolveBrowserAuthMode,
@@ -242,4 +244,40 @@ test('preserves expiring OAuth grant fields returned by Connect', async () => {
   assert.equal(user.refreshToken, 'ghr_refresh_secret');
   assert.ok((user.tokenExpiresAt || 0) >= before + 28_800_000);
   assert.ok((user.refreshTokenExpiresAt || 0) >= before + 15_897_600_000);
+});
+
+test('Fly sign-in requires exact opt-ins and selects only this registration on the hosted Connect path', () => {
+  const origin = 'https://fixture.fly.dev';
+  const registration = '44bce1ec-489e-4cb8-8ff3-f8ce7e1d793c';
+  const env = {
+    PROPR_FLY_CONNECT_ORIGIN_PROOF: 'enabled', PROPR_FLY_CONNECT_SIGN_IN: 'enabled',
+    PROPR_FLY_CONNECT_REGISTRATION: registration, GH_AUTH_MODE: 'relay', GH_INSTALLATION_ID: '46',
+    PROPR_GH_RELAY_URL: 'https://webhook.propr.dev/v1', PROPR_GH_RELAY_TOKEN: 'prt_' + 'a'.repeat(43),
+    FRONTEND_URL: origin, API_PUBLIC_URL: origin, GH_OAUTH_CALLBACK_URL: origin + '/api/auth/github/callback',
+  };
+  assert.equal(resolveBrowserAuthMode(env), 'connect');
+  const code = 'pia_origin_' + 'a'.repeat(43);
+  const binding = flyLoginRegistration(env);
+  assert.equal(binding, registration);
+  const target = new URL(buildConnectAuthorizationUrl({callbackUrl: env.GH_OAUTH_CALLBACK_URL, state: 'test-state', originRegistration: binding}));
+  assert.equal(target.searchParams.get('origin_registration'), registration);
+  assert.equal(target.origin, 'https://connect.propr.dev');
+  assert.equal(acceptsConnectGrant(code, binding, env), true);
+  assert.equal(acceptsConnectGrant('pia_old_grant', binding, env), false);
+  assert.equal(acceptsConnectGrant(code, undefined, env), false);
+  assert.equal(acceptsConnectGrant('pia_old_grant', undefined, env), true);
+  for (const change of [
+    {PROPR_FLY_CONNECT_SIGN_IN: undefined}, {PROPR_FLY_CONNECT_ORIGIN_PROOF: 'true'},
+    {PROPR_FLY_CONNECT_REGISTRATION: 'not-a-registration'}, {PROPR_FLY_CONNECT_REGISTRATION: undefined},
+    {COOKIE_DOMAIN: '.fly.dev'}, {GH_AUTH_MODE: 'app'}, {GH_INSTALLATION_ID: '0'}, {PROPR_GH_RELAY_TOKEN: ''},
+    {PROPR_CONNECT_URL: 'https://operator.test'}, {PROPR_GH_RELAY_URL: 'https://operator.test/v1'},
+    {PROPR_GH_RELAY_URL: 'https://webhook.propr.dev/v1/../v1'}, {FRONTEND_URL: 'https://other.fly.dev'},
+    {GH_OAUTH_CALLBACK_URL: 'https://other.fly.dev/api/auth/github/callback'}, {API_PUBLIC_URL: origin + '/'},
+  ]) {
+    const changed = { ...env, ...change };
+    assert.equal(flyLoginRegistration(changed), undefined);
+    assert.notEqual(resolveBrowserAuthMode(changed), 'connect');
+    assert.equal(acceptsConnectGrant(code, binding, changed), false);
+  }
+  assert.equal(resolveBrowserAuthMode({ ...env, PROPR_WEB_AUTH_MODE: 'device' }), 'device');
 });

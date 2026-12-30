@@ -7,6 +7,8 @@ import { Octokit } from '@octokit/core';
 import { paginateRest } from '@octokit/plugin-paginate-rest';
 import { RequestError } from '@octokit/request-error';
 import { refreshGitHubTokenWithResult } from '../authGithubTokens.js';
+import { configuredPickerInstallationId, listUserInstallationRepos } from './githubRepoPicker.js';
+import { isValidGitHubRepositoryPath } from './githubRepositoryPath.js';
 import { isDemoMode } from '../demoMode.js';
 import { loadDemoConfiguredRepoNames, loadDemoRepositoryMetadata } from './demoRepositoryMetadata.js';
 import { listRepositoryWorkflows } from './githubWorkflows.js';
@@ -24,6 +26,7 @@ interface GitHubRoutesDeps {
   redisClient: RedisClientType;
   taskQueue: Queue;
   db: Knex;
+  getPickerInstallationId?: () => string | undefined;
   resolveMetadataToken?: typeof resolveGitHubMetadataToken;
   createMetadataOctokit?: (accessToken: string) => MetadataOctokit;
 }
@@ -91,16 +94,7 @@ export async function handleAuthError(req: Request, res: Response): Promise<void
   });
 }
 
-// GitHub owner and repository path segments. Anything else (a decoded `../`,
-// a slash, whitespace) is refused before a GitHub request is built.
-const GITHUB_OWNER_SEGMENT = /^[A-Za-z0-9_-]{1,100}$/;
-const GITHUB_REPOSITORY_SEGMENT = /^[A-Za-z0-9_.-]{1,100}$/;
-
-export function isValidGitHubRepositoryPath(owner: unknown, repo: unknown): boolean {
-  return typeof owner === 'string' && typeof repo === 'string'
-    && GITHUB_OWNER_SEGMENT.test(owner) && GITHUB_REPOSITORY_SEGMENT.test(repo)
-    && repo !== '.' && repo !== '..';
-}
+export { isValidGitHubRepositoryPath } from './githubRepositoryPath.js';
 
 export function createGitHubRoutes(deps: GitHubRoutesDeps) {
   const { redisClient, taskQueue } = deps;
@@ -168,6 +162,22 @@ export function createGitHubRoutes(deps: GitHubRoutesDeps) {
       const accessToken = await resolveMetadataToken(req);
       const octokit = createMetadataOctokit(accessToken);
 
+      const getInstallationId = deps.getPickerInstallationId
+        ?? configuredPickerInstallationId;
+      const installationId = req.query?.scope === 'installation' ? getInstallationId() : undefined;
+      if (installationId) {
+        try {
+          const repos = await listUserInstallationRepos(octokit, installationId);
+          repos.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+          res.json({ repos, suggestionScope: 'installation' });
+          return;
+        } catch (error) {
+          if (isAuthError(error)) throw error; // Retain the request-specific token refresh path.
+          // OAuth/PAT credentials may list the user's repos but not a GitHub App
+          // installation. Keep the picker useful without implying App coverage.
+        }
+      }
+
       // Fetch all repositories the user has access to with pagination
       const repos: string[] = [];
 
@@ -188,7 +198,7 @@ export function createGitHubRoutes(deps: GitHubRoutesDeps) {
       // Sort alphabetically
       repos.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
 
-      res.json({ repos });
+      res.json(installationId ? { repos, suggestionScope: 'unverified' } : { repos });
     } catch (error) {
       // Check if this is a token expiration/revocation error
       if (error instanceof GitHubMetadataAuthorizationError || isAuthError(error)) {
