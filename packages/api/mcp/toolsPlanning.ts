@@ -26,7 +26,15 @@ const target = { table: 'task_drafts', column: 'draft_id', arg: 'planId', owner:
 const columns = ['draft_id', 'repository', 'name', 'initial_prompt', 'plan_json', 'plan_cause', 'attachments', 'context_config', 'status', 'mcp_revision', 'paused', 'paused_at', 'pause_reason', 'pause_details', 'landed_at', 'created_at', 'updated_at'];
 
 export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: ReturnType<typeof createPlannerRoutes>): void {
-  const plan = z.array(createPlanTaskSchema()).min(1).max(50);
+  const task = createPlanTaskSchema();
+  // Retain the existing 50-item limit, including issue types and all internal
+  // prerequisites. Rich external-blocker lists add a key and up to 20 elements per
+  // task; cap that input variant to retain the MCP tool-input budget headroom.
+  // Both variants are strict: a large plan cannot silently lose blockedByIssues.
+  const plan = z.union([
+    z.array(task.omit({ blockedByIssues: true })).min(1).max(50),
+    z.array(task).min(1).max(29),
+  ]).describe('Up to 50 items, including issueType; up to 29 items when any item supplies blockedByIssues (up to 20 per item). Omit empty blockedByIssues lists for larger plans.');
 
   const { db, policy } = deps;
   const deferredShape = deferredGenerationShape(idSchema);
@@ -94,7 +102,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
     } });
   // A plan created with items is ready to review: 'draft' means "no plan yet"
   // everywhere else (Studio shows only the prompt for it).
-  tools.push({ name: 'create_plan', description: 'Create a draft plan only. This does not publish issues or start execution. With plan items the draft opens in Studio at Review. dependsOnPlans names plans that must land before this one starts: implement_plan then waits for them. onPrerequisitesLanded (generate or generate_and_start, with executionSettings) generates a plan created without items when the last of them lands.', scope: 'plan',
+  tools.push({ name: 'create_plan', description: 'Create a draft plan only. This does not publish issues or start execution. With plan items the draft opens in Studio at Review. Up to 50 items including issueType, or 29 if any supplies blockedByIssues (up to 20 per item). dependsOnPlans names plans that must land before this one starts: implement_plan then waits for them. onPrerequisitesLanded (generate or generate_and_start, with executionSettings) generates a plan created without items when the last of them lands.', scope: 'plan',
     schema: z.object({ ...mutationShape, repository: repositorySchema, name: z.string().min(1).max(256), prompt: textSchema, plan: plan.optional(), todoIds: z.array(z.uuid()).max(20).optional(), dependsOnPlans: dependsOnPlansSchema.optional(), ...deferredShape }).strict(),
     run: async ({ principal, args }) => {
       const id = randomUUID(), status = args.plan?.length ? 'review' : 'draft';
@@ -112,7 +120,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
         ? deferredGenerationSummary((await db('task_drafts').where({ draft_id: id }).first('context_config'))?.context_config) : {};
       return ok({ planId: id, revision: 0, status, ...(args.dependsOnPlans ? { dependsOnPlans: visiblePrerequisites(principal, await listPlanPrerequisites(id, { database: db })) } : {}), ...created });
     } });
-  tools.push({ name: 'update_plan', description: 'Update a draft using its exact revision. Read the plan again on a conflict. dependsOnPlans replaces the plans that must land before this plan starts; it can be changed alone on a published plan until the plan starts. onPrerequisitesLanded and executionSettings set what happens when the last prerequisite lands (see create_plan); removing every prerequisite of a plan set to generate is refused (PLAN_DEFERRED_GENERATION_NO_PREREQUISITES).', scope: 'plan', target,
+  tools.push({ name: 'update_plan', description: 'Update a draft using its exact revision. Read the plan again on a conflict. Up to 50 items including issueType, or 29 if any supplies blockedByIssues (up to 20 per item). dependsOnPlans replaces the plans that must land before this plan starts; it can be changed alone on a published plan until the plan starts. onPrerequisitesLanded and executionSettings set what happens when the last prerequisite lands (see create_plan); removing every prerequisite of a plan set to generate is refused (PLAN_DEFERRED_GENERATION_NO_PREREQUISITES).', scope: 'plan', target,
     schema: z.object({ ...mutationShape, ...planShape, expectedRevision: z.number().int().min(0), name: z.string().min(1).max(256).optional(), prompt: textSchema.optional(), plan: plan.optional(), dependsOnPlans: dependsOnPlansSchema.optional(), ...deferredShape }).strict(),
     run: async ({ principal, args }) => {
       const prepared = args.plan === undefined ? undefined : prepareMcpPlan(args.plan);
