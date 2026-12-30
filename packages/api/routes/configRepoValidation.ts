@@ -3,7 +3,7 @@ import { randomUUID } from 'crypto';
 import type { RepoToMonitor, VisualPreviewSettings, VisualPreviewType } from '@propr/core';
 import { normalizeOptionalBranchName } from './branchNameValidation.js';
 import { normalizeContextRepositories } from './configRepoContext.js';
-import { normalizedOrdinaryIssueQueueField, preserveOrdinaryIssueQueue } from './configRepoOrdinaryIssueQueue.js';
+import { normalizedOrdinaryIssueQueueField, parseRepoObject, preserveOrdinaryIssueQueue } from './configRepoOrdinaryIssueQueue.js';
 import { normalizeRepoAutoAssign, preserveRepoAutoAssign, withDefaultRepoAutoAssign } from './configRepoAutoAssign.js';
 import { preserveRepoPrTitleStatus } from './configRepoPrTitleStatus.js';
 import { isValidBranchOverride, normalizeBranchOverride, preserveRepoBranchOverride, withBranchOverride } from './configRepoAutoResolve.js';
@@ -47,15 +47,6 @@ function normalizeOptionalString(value: unknown, fieldName: string, repoName: st
   if (value === undefined) return success(undefined);
   if (typeof value !== 'string') return failure(`Invalid ${fieldName} format for ${repoName}: must be a string`);
   return success(value.trim() || undefined);
-}
-
-function parseRepoObject(repo: unknown): ValidationResult<Partial<RepoToMonitor>> {
-  if (!repo || typeof repo !== 'object' || Array.isArray(repo)) {
-    return failure('Invalid repository format: name must be owner/repo and enabled must be a boolean');
-  }
-  const candidate = repo as Partial<RepoToMonitor>;
-  try { return success({ ...candidate, ...normalizedOrdinaryIssueQueueField(candidate) }); }
-  catch (error) { return failure((error as Error).message); }
 }
 
 function validateRepoIdentity(candidate: Partial<RepoToMonitor>): ValidationResult<{ name: string; enabled: boolean }> {

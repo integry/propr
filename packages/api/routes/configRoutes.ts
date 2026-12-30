@@ -17,8 +17,8 @@ import { agentNetworkSettingsResponse, agentWatchdogSettingsResponse, followupRe
 import { publishCommittedConfigUpdate, saveThenPublishConfigUpdate } from './configRoutesPersistence.js';
 import type { AgentPreparationDeps } from './configRoutesAgentsTypes.js';
 import type { Knex } from 'knex';
-import { normalizeRepoConfig, preserveRepoSettings } from './configRepoValidation.js';
-import { appendMissingRepos, assertOrdinaryQueueDispatchMode, loadReposWithAttachmentCapacity, setRepositoryRevision } from './configRoutesRepos.js';
+import { normalizeRepoConfig } from './configRepoValidation.js';
+import { prepareRepoConfigMutation, loadReposWithAttachmentCapacity, setRepositoryRevision } from './configRoutesRepos.js';
 interface ConfigRoutesDeps { redisClient: RedisClientType; configStore?: Partial<typeof configManager>; database?: Pick<Knex, 'transaction'>; agentPreparationDeps?: Partial<AgentPreparationDeps>; }
 interface JsonPostHandlerConfig<T> {
   lockKey: string;
@@ -197,11 +197,9 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
       const mutation = await database.transaction(async trx => {
         const previousRepos = await configStore.loadMonitoredReposRaw({ fresh: true }, trx);
         assertConfigRevision(expectedRevision, previousRepos);
-        const processedRepos = addOnly
-          ? appendMissingRepos(previousRepos, validatedRepos, repos_to_monitor)
-          : preserveRepoSettings(previousRepos, validatedRepos, repos_to_monitor);
+        const processedRepos = await prepareRepoConfigMutation({ previous: previousRepos, normalized: validatedRepos, incoming: repos_to_monitor,
+          addOnly, mode: () => configStore.readIssueDispatchMode(trx) });
         if (processedRepos === previousRepos) return { repos: previousRepos, changed: false };
-        await assertOrdinaryQueueDispatchMode(processedRepos, () => configStore.readIssueDispatchMode(trx));
         await lock.assertLockHeld();
         const saved = await configStore.saveMonitoredRepos(processedRepos, trx);
         if (saved === false) {

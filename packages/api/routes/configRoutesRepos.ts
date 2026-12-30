@@ -66,8 +66,17 @@ export function setRepositoryRevision(res: Response, snapshot: unknown): void {
   res.setHeader('Cache-Control', 'no-store');
 }
 
-export async function assertOrdinaryQueueDispatchMode(repos: RepoToMonitor[], mode: () => Promise<'legacy' | 'transition' | 'durable'>): Promise<void> {
+async function assertOrdinaryQueueDispatchMode(repos: RepoToMonitor[], mode: () => Promise<'legacy' | 'transition' | 'durable'>): Promise<void> {
   if (repos.some(repo => ordinaryIssueQueueEnabled(parseOrdinaryIssueQueueSettings(repo.ordinaryIssueQueue))) && await mode() !== 'durable') {
     throw new ConfigRouteError(409, { error: 'Ordinary issue priority and blocked-by scheduling require durable issue dispatch. Complete the documented issue-dispatch cutover, or turn these options off.' });
   }
+}
+
+/** Validate the resulting whole repository policy within the same config transaction. */
+export async function prepareRepoConfigMutation({ previous, normalized, incoming, addOnly, mode }: {
+  previous: RepoToMonitor[]; normalized: RepoToMonitor[]; incoming: unknown[]; addOnly: unknown; mode: () => Promise<'legacy' | 'transition' | 'durable'>;
+}): Promise<RepoToMonitor[]> {
+  const repos = addOnly ? appendMissingRepos(previous, normalized, incoming) : preserveRepoSettings(previous, normalized, incoming);
+  if (repos !== previous) await assertOrdinaryQueueDispatchMode(repos, mode);
+  return repos;
 }
