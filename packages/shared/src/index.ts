@@ -790,4 +790,4 @@ export * from './slackPluginSetup.js';
 
 export * from './providerAccountGroups.js';
 
-export { githubTaskNavigation, githubTaskNavigationBlock } from './githubCommentBadges.js';
+export { githubTaskNavigation, githubTaskNavigationBlock, withGithubTaskBadge } from './githubCommentBadges.js';

@@ -5,7 +5,7 @@
  */
 import type { CommitResult, ClaudeCodeResponse } from '@propr/core';
 import { generateCompletionComment, redactSecrets, safeUpdateLabels } from '@propr/core';
-import { agentFailureLine } from '@propr/shared';
+import { withGithubTaskBadge, agentFailureLine } from '@propr/shared';
 import type { PostProcessingResult } from './issueJobHelpers.js';
 import type { PostProcessOptions } from './issueJobPostProcessing.js';
 import { describePushFailure, formatIssuePushFailure } from './issueJobPush.js';
@@ -75,7 +75,7 @@ export async function handlePostProcessingFailure(
         const completionComment = await generateCompletionComment(
             claudeResult,
             { number: issueRef.number, repoOwner: issueRef.repoOwner, repoName: issueRef.repoName },
-            { publishedAs: 'issue_comment', ...(options.taskId ? { taskUrl: taskPageUrl(options.taskId) } : {}) },
+            { publishedAs: 'issue_comment' },
         ).catch((reportError: unknown) => {
             correlatedLogger.warn({ issueNumber: issueRef.number, error: getErrorMessage(reportError) }, 'Could not build the processing report for the failure comment');
             return '';
@@ -87,7 +87,7 @@ export async function handlePostProcessingFailure(
                 : '❌ **AI processing failed before producing publishable work.**';
         await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
             owner: issueRef.repoOwner, repo: issueRef.repoName, issue_number: issueRef.number,
-            body: `${pushFailure ? formatIssuePushFailure(pushFailure) : `${fallbackHeading}\n\n${formatFallbackDiagnostics(claudeResult, postProcessingError)}`}${completionComment}`,
+            body: withGithubTaskBadge(`${pushFailure ? formatIssuePushFailure(pushFailure) : `${fallbackHeading}\n\n${formatFallbackDiagnostics(claudeResult, postProcessingError)}`}${completionComment}`, taskPageUrl(options.taskId)),
         });
         return { success: false, pr: null, updatedLabels: completedLabels, error: (postProcessingError as Error).message, ...failureFields, ...stepFields };
     } catch (fallbackError) {

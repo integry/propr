@@ -45,6 +45,7 @@ interface OpenCodeParseState {
     /** Cumulative total from a final summary event; supersedes the step sum. */
     cumulativeCost?: number;
     streamTextParts: string[]; assistantMessages: string[];
+    answerMessageId?: string; afterBackgroundWait?: boolean;
 }
 
 interface ExtractedOpenCodeText { streamParts: string[]; assistantMessage?: string; }
@@ -78,10 +79,33 @@ function applyOpenCodeEvent(event: OpenCodeEvent, state: OpenCodeParseState): vo
     applyOpenCodeModel(event, state);
     applyOpenCodeUsage(event, state);
     applyOpenCodeCost(event, state);
+    if (event.type === 'background_wait') state.afterBackgroundWait = true;
+    appendOpenCodeAnswer(event, state);
+    if (event.type?.toLowerCase() === 'error' || event.error) applyOpenCodeError(event, state);
+}
+
+function appendOpenCodeAnswer(event: OpenCodeEvent, state: OpenCodeParseState): void {
     const text = extractOpenCodeText(event);
+    if (!text.streamParts.length && !text.assistantMessage) return;
+
+    // The CLI emits parent text only. A wait can settle without another turn,
+    // and a woken parent can emit a new message without a wait notification.
+    const id = event.part?.messageID;
+    const newMessage = id && state.answerMessageId
+        ? id !== state.answerMessageId
+        : state.afterBackgroundWait;
+    if (newMessage) {
+        // Keep the previous answer through tool, reasoning and empty events.
+        if (event.type === 'reasoning' || event.part?.type === 'reasoning'
+            || !(text.assistantMessage?.trim() || text.streamParts.some(part => part.trim()))) return;
+        state.streamTextParts.length = 0;
+        state.assistantMessages.length = 0;
+        state.answerMessageId = undefined;
+    }
+    state.afterBackgroundWait = false;
+    if (id) state.answerMessageId = id;
     state.streamTextParts.push(...text.streamParts);
     if (text.assistantMessage) state.assistantMessages.push(text.assistantMessage);
-    if (event.type?.toLowerCase() === 'error' || event.error) applyOpenCodeError(event, state);
 }
 
 // OpenCode ends a failed run with a generic server error whose `ref` points at

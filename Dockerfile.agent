@@ -192,7 +192,7 @@ RUN npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
 
 
 FROM agent-base AS opencode-cli
-ARG OPENCODE_CLI_VERSION=2.6.7
+ARG OPENCODE_CLI_VERSION=2.7.0
 USER root
 # Series 1 pins remain available for installations that selected an exact version.
 RUN case "$OPENCODE_CLI_VERSION" in 1.*) package=opencode-ai ;; *) package=@opencode/cli ;; esac \
@@ -216,9 +216,9 @@ USER node
 # hash cannot be pinned. Fetch the immutable versioned binary from the same
 # feed instead and check it against the feed's published .sha256 and, for the
 # default version, against the digest pinned here as well.
-ARG GROK_CLI_VERSION=2.0.25
-ARG GROK_CLI_PINNED_VERSION=2.0.25
-ARG GROK_CLI_PINNED_SHA256=beab55874d800d0c12946f349f2508e83c64cf4773c03f377611dafcf30e6f6f
+ARG GROK_CLI_VERSION=2.0.31
+ARG GROK_CLI_PINNED_VERSION=2.0.31
+ARG GROK_CLI_PINNED_SHA256=096dcc26c625c745dc045761b5ca3025c2c95b954f049af1de4b4af6ec6287fc
 RUN set -eu; \
     test "$(uname -m)" = x86_64; \
     fetch() { \
@@ -308,9 +308,9 @@ RUN npm install -g "agent-tank@${AGENT_TANK_CLI_VERSION}" \
 
 
 FROM agent-base AS antigravity-cli
-ARG ANTIGRAVITY_CLI_VERSION=1.6.4
-ARG ANTIGRAVITY_CLI_RELEASE_ID=4620199824064512
-ARG ANTIGRAVITY_CLI_SHA512=ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272
+ARG ANTIGRAVITY_CLI_VERSION=1.6.6
+ARG ANTIGRAVITY_CLI_RELEASE_ID=5246849309868032
+ARG ANTIGRAVITY_CLI_SHA512=c094bc26f28e5fe1808ad9dc68362cb1e3d3baa02ddbc7431da85aee76a240887556cb34f412810cc953851b32e5cb9667013795d574b1bcfbb637c89f49c96a
 ENV PATH="/home/node/.local/bin:${PATH}" \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
 # Both download URLs resolve the same pinned public GCS object. The JSON API
@@ -536,10 +536,10 @@ ARG AGENT_NODE_VERSION=${AGENT_NODE_DEFAULT_VERSION}
 ARG AGENT_YARN_VERSION
 ARG CLAUDE_CLI_VERSION=2.1.357
 ARG CODEX_CLI_VERSION=0.180.0
-ARG ANTIGRAVITY_CLI_VERSION=1.6.4
-ARG OPENCODE_CLI_VERSION=2.6.7
+ARG ANTIGRAVITY_CLI_VERSION=1.6.6
+ARG OPENCODE_CLI_VERSION=2.7.0
 ARG VIBE_CLI_VERSION=3.2.9
-ARG GROK_CLI_VERSION=2.0.25
+ARG GROK_CLI_VERSION=2.0.31
 ARG PI_CLI_VERSION=1.12.0
 ARG AGENT_TANK_CLI_VERSION=0.11.0
 

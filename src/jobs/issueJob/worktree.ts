@@ -5,7 +5,7 @@
 import { IssuePublicationRetryRequired } from '../issuePublicationCheckpoint.js';
 import { issueTaskPageUrl } from '../taskPageUrl.js';
 import { db, materializeSubmissionAttachments, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readAgentIntakeSkipBlocker, readIssueUpdates, pollIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, promoteIssueUpdatePublication, releaseIssueUpdateDrain, isAuthorizedIssueUpdateComment, type IssueUpdate } from '@propr/core';
-import { githubTaskNavigation, resolveGithubEventIntakeMode } from '@propr/shared';
+import { withGithubTaskBadge, resolveGithubEventIntakeMode } from '@propr/shared';
 import { recordPushedBranch } from '../../taskReplacement/store.js';
 import { simpleGit } from 'simple-git';
 import type { ExecuteWorktreeParams, ExecuteWorktreeResult, ExecutionParams, JobContext } from './types.js';
@@ -79,7 +79,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
 
   // Construct the task dashboard URL
   const taskUrl = issueTaskPageUrl(taskId);
-  const navigation = githubTaskNavigation(taskUrl, 'Track Task Execution');
+  const heading = withGithubTaskBadge(`🤖 AI processing has started for this issue using **${agentAlias}** agent with **${modelName}** model.`, taskUrl);
   const attemptLine = issueRef.replacesTaskId
     ? `- Attempt: ${issueRef.attemptNumber ?? 2} (replaces [${issueRef.replacesTaskId}](${issueTaskPageUrl(issueRef.replacesTaskId)}))\n`
     : '';
@@ -88,7 +88,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   // instead of announcing a new run; another task, a new run, posts its own.
   await publishRepeatedNotice(octokit, { owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number }, {
     kind: 'started', scope: taskId, fingerprint: 'started',
-    body: `🤖 AI processing has started for this issue using **${agentAlias}** agent with **${modelName}** model.\n\nI'll analyze the problem and work on a solution. This may take a few minutes.\n\n**Processing Details:**\n- Agent: \`${agentAlias}\`\n- Model: \`${modelName}\`\n- Branch: \`${worktreeInfo.branchName}\`\n- Base Branch: \`${issueRef.baseBranch || repoValidation.repoData?.defaultBranch || 'main'}\`\n- Worktree: \`${worktreeInfo.worktreePath.split('/').pop()}\`\n${attemptLine}${navigation ? `\n🔍 ${navigation.text}\n\n${navigation.badge}` : ''}`,
+    body: `${heading}\n\nI'll analyze the problem and work on a solution. This may take a few minutes.\n\n**Processing Details:**\n- Agent: \`${agentAlias}\`\n- Model: \`${modelName}\`\n- Branch: \`${worktreeInfo.branchName}\`\n- Base Branch: \`${issueRef.baseBranch || repoValidation.repoData?.defaultBranch || 'main'}\`\n- Worktree: \`${worktreeInfo.worktreePath.split('/').pop()}\`\n${attemptLine}`,
   }, { log: correlatedLogger });
 
   // A fresh issue branch is local until post-processing pushes a commit.

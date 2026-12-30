@@ -1,5 +1,6 @@
 import * as admissionNesting from '../packages/core/src/agents/agentRunNesting.js';
 import assert from 'node:assert/strict';
+import { withGithubTaskBadge } from '@propr/shared';
 import { refineWorkflowPreviews, repositoryWorkflowPrompt } from '../packages/core/src/workflow/repositoryWorkflow.js';
 import { after, beforeEach, mock, test } from 'node:test';
 import knex from 'knex';
@@ -344,7 +345,15 @@ const modules: Record<string, Record<string, unknown>> = {
     },
     closedPullRequestHandoffs: { readPullRequestClosure: async () => null, releaseHeldHandoffOfClosedPullRequest: async () => ({ released: false }) },
     prCommentCollisionRecovery: { createPRCommentTaskStateIfMissing: async ({ taskId }: { taskId: string }) => { if (!taskStates.has(taskId)) taskStates.set(taskId, 'processing'); }, evaluatePRCommentPreExecutionRecovery: async () => ({}), handlePRCommentLockContention: async () => ({ status: 'deferred' }), schedulePRCommentRecovery: async () => undefined, delayPRCommentJobInPlace: async () => false, predecessorWaitDelay: () => 60_000 },
-    prCompletionComment: { buildCompletionComment: async (commit: unknown, comments: unknown, options: unknown, result: unknown) => JSON.stringify({ commit, comments, options, result }), noChangeAnalysisSummary: () => '' },
+    // Match the real formatter's heading/report boundary: publication inserts
+    // fork destination text immediately after the heading, before the report.
+    // Keep the mock payload parseable so recovery assertions can check the
+    // actual instruction IDs and run data delivered to that formatter.
+    prCompletionComment: {
+        buildCompletionComment: async (commit: unknown, comments: unknown, options: { taskUrl?: string }, result: unknown) =>
+            `${withGithubTaskBadge('Follow-up report', options.taskUrl)}\n\n${JSON.stringify({ commit, comments, options, result })}`,
+        noChangeAnalysisSummary: () => '',
+    },
     reviewCommentGatherer: { markReviewFindingsProcessed: noOp },
     // Follow-up assignment is covered by test/prAutoAssignmentFollowup.test.ts.
     prCommentAutoAssignment: { autoAssignFollowUpPullRequest: noOp },
@@ -530,6 +539,9 @@ test('recovery preserves partial execution disposition and original instruction 
     assert.equal(result.status, 'partial');
     assert.equal(prompts.length, 1);
     assert.deepEqual(completions[0].metadata.historyMetadata.incompleteExecution, { reason: 'timeout' });
+    // The recovered completion still publishes its action first and the
+    // continuation link second, without altering the saved instruction payload.
+    assert.match(completionBodies[0], /Follow-up report <a href="[^"]+\/tasks\?task=task-1"[^\n]*\n\nImplementation destination: \[continuation PR #100\]/);
     assert.deepEqual(JSON.parse(completionBodies[0].split('\n\n').at(-1)!).comments.map((c: any) => c.id), [5]);
 });
 
