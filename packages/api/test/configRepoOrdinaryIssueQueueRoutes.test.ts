@@ -22,7 +22,7 @@ test('ordinary issue queue activation rejects legacy mode without persisting or 
       loadMonitoredReposRaw: async () => [repo], saveMonitoredRepos: save, clearRemovedRepositoryIndexData: async () => {},
       readIssueDispatchMode: async () => 'legacy'
     },
-    database: { transaction: async callback => callback({} as never) } as never
+    database: { transaction: async (callback: (transaction: never) => Promise<unknown>) => callback({} as never) } as never
   });
   const response = createResponse();
   await routes.postRepos({ body: { repos_to_monitor: [{ ...repo, ordinaryIssueQueue: policy }] } } as never, response as never);
@@ -42,7 +42,7 @@ test('durable ordinary issue queue settings persist in ordered, repository-wide 
       loadMonitoredReposRaw: async () => stored, saveMonitoredRepos: save, clearRemovedRepositoryIndexData: async () => {},
       loadGitHubAttachmentCapacity: async () => resolveGitHubAttachmentCapacity(), readIssueDispatchMode: async () => 'durable'
     },
-    database: { transaction: async callback => callback({} as never) } as never
+    database: { transaction: async (callback: (transaction: never) => Promise<unknown>) => callback({} as never) } as never
   });
   const update = createResponse();
   const input = { ...policy, priorityLabels: [' p2 ', 'p1', 'P2'] };
@@ -64,14 +64,14 @@ test('durable ordinary issue queue settings persist in ordered, repository-wide 
 
 test('add-only setup cannot silently enable an ordinary queue policy on an existing legacy repository', async () => {
   const previous = [{ id: 'main', name: 'fixture/repo', enabled: true, baseBranch: 'main' }];
-  const save = mock.fn(async (_repos: RepoToMonitor[]) => true);
+  const save = mock.fn(async (repos: RepoToMonitor[]) => repos.length > 0);
   const readMode = mock.fn(async () => 'legacy' as const);
   const routes = createConfigRoutes({
     redisClient: { set: async () => 'OK', eval: async () => 1, publish: async () => 1, lPush: async () => 1, lTrim: async () => 'OK' } as never,
     configStore: {
       loadMonitoredReposRaw: async () => previous, saveMonitoredRepos: save, clearRemovedRepositoryIndexData: async () => {}, readIssueDispatchMode: readMode,
     },
-    database: { transaction: async callback => callback({} as never) } as never
+    database: { transaction: async (callback: (transaction: never) => Promise<unknown>) => callback({} as never) } as never
   });
   const response = createResponse();
   await routes.postRepos({ body: { addOnly: true, repos_to_monitor: [{ id: 'release', name: 'fixture/repo', enabled: true, baseBranch: 'release',
