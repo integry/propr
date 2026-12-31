@@ -141,7 +141,7 @@ export async function resumeOperatorHeldFollowupHandoff(
                 if (state && ![resolved.taskStates.COMPLETED, resolved.taskStates.FAILED].includes(state)) return null;
             }
             return advanceFollowupHandoff(store, fresh, {
-                status: HANDOFF_ACTIVE, status_reason: 'operator_resumed',
+                status: HANDOFF_ACTIVE, status_reason: 'operator_resumed', recovery_attempts: 0, recovery_not_before: null,
                 ...(fresh.settlement === SETTLEMENT_RETRY_SCHEDULING ? { settlement: null } : {}),
             });
         }));

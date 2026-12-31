@@ -17,6 +17,7 @@ import { up as checkpointUp, down as checkpointDown } from '../packages/core/src
 import { up as completionUp, down as completionDown } from '../packages/core/src/db/migrations/20260914020000_add_pr_publication_completion.js';
 import { up as handoffUp } from '../packages/core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
 import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
+import { up as addHandoffRecoveryBudget } from '../packages/core/src/db/migrations/20261231000000_bound_followup_handoff_recovery.js';
 import * as pushSalvageExports from '../packages/core/src/git/pushSalvage.js';
 import { isCurrentPRProcessingLock, persistPRProcessingLockToken } from '../src/jobs/prProcessingLock.js';
 
@@ -26,6 +27,7 @@ await checkpointUp(database);
 await completionUp(database);
 await handoffUp(database);
 await addHandoffAgentRuntime(database);
+await addHandoffRecoveryBudget(database);
 const root = await mkdtemp(path.join(tmpdir(), 'pr-continuation-'));
 // A rejected final push runs the salvage ladder; keep its bundles inside the test root.
 process.env.PUSH_RESCUE_BUNDLE_DIR = path.join(root, 'rescue');
@@ -318,6 +320,7 @@ const modules: Record<string, Record<string, unknown>> = {
         saveDeferredContinuation: async (_redis: unknown, deferred: typeof deferredReviews[number]) => { deferredReviews.push(deferred); },
     },
     // Ultrafix startup selection is covered by test/ultrafixInstructionFix.test.ts.
+    ultrafixPinFailure: { finishUnavailablePin: async (_job: unknown, _redis: unknown, _log: unknown, reason: string) => { events.push(`stopped:${reason}`); } },
     ultrafixStartup: { waitingForUltrafixPredecessor: async () => false, reselectUltrafixStartup: async () => true },
     ultrafixJobHelpers: { resolveUltrafixHistoryMeta: async () => ({}), handleUltrafixContinuation: noOp, markSelectedUltrafixFindings: noOp, restorePendingCommentsIfUltrafixJobSuperseded: async () => false },
     prCommentNoAuthorizedFindings: { handleNoAuthorizedFindings: noOp },
@@ -917,4 +920,19 @@ test('cancelled completion-only checkpoint is retired without completing the ori
     assert.equal(completionBodies.length, 0);
     assert.equal(prompts.length, 1);
     assert.ok(!calls.some(c => c.operation.startsWith('PATCH') || ['git', 'worktree', 'ensureGitRepository', 'auth'].includes(c.operation)));
+});
+
+// Synthetic publication rejection only; no external request or real workflow file.
+test('explicit missing Workflows permission ends the job and its automatic loop without retry or remote salvage', async () => {
+    finalPushError = new Error('remote: refusing to allow a GitHub App to create or update workflow sample without workflows permission');
+    const request = job();
+    Object.assign(request.data, { ultrafixMeta: { mode: 'ultrafix', instructions: 'Selected findings', workEpoch: 12 } });
+    const result = await run(request);
+    assert.equal(result.status, 'failed');
+    assert.match(result.reason ?? '', /lacks Workflows permission/);
+    assert.equal(prompts.length, 1);
+    assert.equal(calls.filter(c => c.operation === 'forkPush').length, 1);
+    assert.equal(prs.length, 0, 'no continuation is attempted to bypass the denial');
+    assert.equal(events.filter(e => e.startsWith('stopped:')).length, 1);
+    assert.equal(taskStates.get('task-1'), 'failed');
 });

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { up } from '../packages/core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
 import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
+import { up as addHandoffRecoveryBudget } from '../packages/core/src/db/migrations/20261231000000_bound_followup_handoff_recovery.js';
 
 /**
  * Worker-restart qualification: a follow-up records its durable handoff, holds
@@ -21,6 +22,7 @@ import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations
 const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await up(database);
 await addHandoffAgentRuntime(database);
+await addHandoffRecoveryBudget(database);
 const root = await mkdtemp(path.join(tmpdir(), 'handoff-restart-'));
 after(async () => { await database.destroy(); await rm(root, { recursive: true, force: true }); });
 
@@ -170,6 +172,7 @@ test('a worker restart recovers the persisted handoff and publishes the retained
     let nextCommentId = 1;
     const octokit = {
         async request(route: string, params?: Record<string, unknown>) {
+            if (route.startsWith('GET ') && route.includes('/pulls/')) return { data: { state: 'open', head: { ref: BRANCH }, base: { ref: 'main' } } };
             if (route.startsWith('POST ')) {
                 const created = { id: nextCommentId++, body: String(params?.body ?? ''), html_url: `https://example.test/c/${nextCommentId}` };
                 comments.push(created);
@@ -319,7 +322,7 @@ test('same-task redelivery is admitted through the real gate, continues checkpoi
     defaultOctokit = {
         async request(route: string, params?: Record<string, unknown>) {
             if (route.startsWith('GET ') && route.includes('/pulls/')) {
-                return { data: { head: { ref: BRANCH43 }, base: { ref: 'main' } } };
+                return { data: { state: 'open', head: { ref: BRANCH43 }, base: { ref: 'main' } } };
             }
             if (route.startsWith('POST ')) {
                 const created = { id: nextCommentId++, body: String(params?.body ?? ''), html_url: `https://example.test/c/${nextCommentId}` };

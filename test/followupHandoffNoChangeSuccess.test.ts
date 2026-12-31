@@ -8,6 +8,7 @@ import path from 'node:path';
 import { up as addContinuations } from '../packages/core/src/db/migrations/20260914000000_add_pr_continuations.js';
 import { up } from '../packages/core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
 import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
+import { up as addHandoffRecoveryBudget } from '../packages/core/src/db/migrations/20261231000000_bound_followup_handoff_recovery.js';
 
 /**
  * F44: an agent that exits reporting full success without changing any file
@@ -24,6 +25,7 @@ const database = knex({ client: 'better-sqlite3', connection: { filename: ':memo
 await up(database);
 await addContinuations(database);
 await addHandoffAgentRuntime(database);
+await addHandoffRecoveryBudget(database);
 const root = await mkdtemp(path.join(tmpdir(), 'followup-handoff-no-change-success-'));
 
 const silentLog = { debug() {}, info() {}, warn() {}, error() {}, child() { return silentLog; } };
@@ -123,7 +125,7 @@ function createOctokit() {
         /** Lets a test kill the worker right after a comment mutation lands. */
         afterMutation: (() => undefined) as () => void,
         async request(route: string, params?: Record<string, unknown>) {
-            if (route.startsWith('GET ') && route.includes('/pulls/')) return { data: { head: { ref: BRANCH }, base: { ref: 'main' } } };
+            if (route.startsWith('GET ') && route.includes('/pulls/')) return { data: { state: 'open', head: { ref: BRANCH }, base: { ref: 'main' } } };
             if (route.startsWith('PATCH ')) {
                 const found = comments.find(comment => comment.id === params?.comment_id);
                 if (!found) throw Object.assign(new Error('Not Found'), { status: 404 });
@@ -345,7 +347,7 @@ for (const phase of ['agent_exited', 'pushed'] as const) {
             async request(route: string, params?: Record<string, unknown>) {
                 if (route.includes('/pulls/')) {
                     reads.push(Number(params?.pull_number));
-                    return { data: { head: { ref: BRANCH, sha: exited.head_sha }, base: { ref: 'release/1.2', sha: base }, mergeable: true } };
+                    return { data: { state: 'open', head: { ref: BRANCH, sha: exited.head_sha }, base: { ref: 'release/1.2', sha: base }, mergeable: true } };
                 }
                 if (route.includes('/compare/')) {
                     assert.equal(params?.basehead, `${base}...${exited.head_sha}`);
@@ -360,7 +362,7 @@ for (const phase of ['agent_exited', 'pushed'] as const) {
         });
         const summary = await recoverInterruptedFollowupHandoffs(h.deps as never);
         assert.equal(summary.errors, 0);
-        assert.deepEqual(reads, [38, 38]);
+        assert.deepEqual(reads, phase === 'agent_exited' ? [38, 38, 38] : [38, 38]);
         assert.deepEqual(h.octokit.mutations, ['PATCH']);
         assert.deepEqual(h.stateManager.transitions, ['completed']);
         assert.equal(await loadFollowupHandoff({ database }, KEY), undefined);
@@ -387,7 +389,7 @@ for (const phase of ['agent_exited', 'committed', 'pushed'] as const) {
             h.octokit.request = async (route, params) => {
                 if (route.includes('/pulls/')) {
                     events.push(`validate:${params?.pull_number}`);
-                    return { data: { head: { ref: 'source-fork' }, base: { ref: 'main' } } };
+                    return { data: { state: 'open', head: { ref: 'source-fork' }, base: { ref: 'main' } } };
                 }
                 return request(route, params);
             };

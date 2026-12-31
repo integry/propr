@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { up as createFollowupHandoffsTable } from '../../core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
 import { up as addHandoffAgentRuntime } from '../../core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
+import { up as addHandoffRecoveryBudget } from '../../core/src/db/migrations/20261231000000_bound_followup_handoff_recovery.js';
 import {
   createFollowupHandoffRoutes,
   followupHandoffTargetKey,
@@ -36,6 +37,7 @@ test('the default deps actually import the recovery module and run against the r
   try {
     await createFollowupHandoffsTable(database);
     await addHandoffAgentRuntime(database);
+    await addHandoffRecoveryBudget(database);
     const statuses = await deps.inspectFollowupHandoffs({ store: { database } });
     assert.deepEqual(statuses, [], 'the loaded module answers with the injected empty store');
   } finally {

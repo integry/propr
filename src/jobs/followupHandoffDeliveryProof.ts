@@ -37,6 +37,18 @@ async function recoveryBinding(params: ResumeFollowupHandoffParams, record: Foll
     return { ...repository, pullNumber: continuation?.continuation_pr ?? null, headRef: record.branch_name, baseRef: continuation?.base_branch };
 }
 
+/** Closure is authoritative only when the trusted PR read explicitly reports closed. */
+export async function recoveryPullClosed(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord): Promise<boolean> {
+    const binding = await recoveryBinding(params, record);
+    if (!binding?.pullNumber) return false; // unpublished continuation has separate publication recovery
+    const { data } = await params.octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
+        owner: binding.owner, repo: binding.repo, pull_number: binding.pullNumber,
+    });
+    const state = (data as { state?: string })?.state;
+    if (state !== 'open' && state !== 'closed') throw new Error('Current pull request state is unavailable');
+    return state === 'closed';
+}
+
 /** Before a recovery push validate the actual destination, not the source fork. */
 export async function recoveryRefsMatch(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord): Promise<boolean> {
     const binding = await recoveryBinding(params, record);

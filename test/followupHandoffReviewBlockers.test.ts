@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { up } from '../packages/core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
 import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
+import { up as addHandoffRecoveryBudget } from '../packages/core/src/db/migrations/20261231000000_bound_followup_handoff_recovery.js';
 
 /**
  * Regressions for review 6228423740 (F9–F14): liveness diagnostics must not
@@ -43,6 +44,7 @@ import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations
 const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await up(database);
 await addHandoffAgentRuntime(database);
+await addHandoffRecoveryBudget(database);
 const root = await mkdtemp(path.join(tmpdir(), 'followup-handoff-blockers-'));
 after(async () => { await database.destroy(); await rm(root, { recursive: true, force: true }); });
 
@@ -285,7 +287,7 @@ function createOctokit(pull: { head: { ref: string }; base: { ref: string } }) {
     return {
         comments, pull,
         async request(route: string, params?: Record<string, unknown>) {
-            if (route.startsWith('GET ') && route.includes('/pulls/')) return { data: this.pull };
+            if (route.startsWith('GET ') && route.includes('/pulls/')) return { data: { state: 'open', ...this.pull } };
             if (route.startsWith('PATCH ')) {
                 const found = comments.find(comment => comment.id === params?.comment_id);
                 if (!found) throw Object.assign(new Error('Not Found'), { status: 404 });
@@ -814,9 +816,12 @@ test('F20: a gate that cannot verify the predecessor reschedules the successor i
     const result = await gatePredecessorHandoff(gateParams(h, 'task-2'));
     assert.ok(result, 'the successor is not admitted');
     assert.equal(result!.status, 'rescheduled');
-    assert.equal((result as { reason?: string }).reason, 'predecessor_recovery_failed');
+    assert.equal((result as { reason?: string }).reason, 'predecessor_retry_pending');
     assert.equal(queuedRecoveryJobs.length, 1, 'a delayed replacement job was queued');
-    assert.equal((await loadFollowupHandoff({ database }, KEY))?.status, HANDOFF_ACTIVE, 'the predecessor obligation is untouched');
+    const retained = await loadFollowupHandoff({ database }, KEY);
+    assert.equal(retained?.status, HANDOFF_ACTIVE, 'the predecessor obligation is untouched');
+    assert.equal(retained?.recovery_attempts, 1);
+    assert.ok(retained?.recovery_not_before);
 });
 
 // --- Review 6229229315 F21: cancellation is re-checked inside comment

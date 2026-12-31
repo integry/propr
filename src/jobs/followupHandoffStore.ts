@@ -60,6 +60,9 @@ export interface FollowupHandoffRecord {
     agent_summary?: string | null;
     status: string;
     status_reason: string | null;
+    /** Durable unavailable-evidence budget; reset only on new incarnation or explicit resume. */
+    recovery_attempts?: number;
+    recovery_not_before?: number | null;
     /** Durable claim-ownership classification; see SETTLEMENT_*. Never overwritten by diagnostics. */
     settlement?: string | null;
     operator_authorized: number;
@@ -214,6 +217,8 @@ export async function recordFollowupHandoff(
         agent_summary: null,
         status: HANDOFF_ACTIVE,
         status_reason: null,
+        recovery_attempts: 0,
+        recovery_not_before: null,
         settlement: null,
         operator_authorized: 0,
         starting_comment_id: params.startingCommentId ?? null,
@@ -271,7 +276,7 @@ async function insertHandoff(deps: FollowupHandoffStoreDeps, record: FollowupHan
 }
 
 export type FollowupHandoffChanges = Partial<Pick<FollowupHandoffRecord,
-    'phase' | 'agent_completed' | 'agent_summary' | 'status' | 'status_reason' | 'settlement' | 'operator_authorized'
+    'phase' | 'agent_completed' | 'agent_summary' | 'status' | 'status_reason' | 'recovery_attempts' | 'recovery_not_before' | 'settlement' | 'operator_authorized'
     | 'commit_hash' | 'completion_comment_url' | 'starting_comment_id' | 'lock_token'
     | 'container_id' | 'successor_task_id'>>;
 

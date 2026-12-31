@@ -1,3 +1,4 @@
+import { WorkflowPublicationDeniedError } from './workflowPublicationDenied.js';
 import { DelayedError, type Job } from 'bullmq';
 import type { Logger } from 'pino';
 import type { Redis } from 'ioredis';
@@ -445,6 +446,7 @@ export async function settleExecutionHandoffAfterError(params: HandoffErrorSettl
         await settleFollowupHandoffAfterFailure({
             ...ref, taskId,
             cancelled: cancelledState?.state === params.cancelledStateName || Boolean(error.message?.includes('aborted by user')),
+            workflowPermissionDenied: error instanceof WorkflowPublicationDeniedError,
         });
     } catch (settleError) {
         correlatedLogger.warn({ error: (settleError as Error).message }, 'Could not settle the follow-up publication handoff after a failure');

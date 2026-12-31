@@ -8,10 +8,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { up } from '../packages/core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
 import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
+import { up as addHandoffRecoveryBudget } from '../packages/core/src/db/migrations/20261231000000_bound_followup_handoff_recovery.js';
 
 const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await up(database);
 await addHandoffAgentRuntime(database);
+await addHandoffRecoveryBudget(database);
 const root = await mkdtemp(path.join(tmpdir(), 'followup-handoff-'));
 after(async () => { await database.destroy(); await rm(root, { recursive: true, force: true }); });
 
@@ -1409,4 +1411,96 @@ test('S22: automatic re-arm rechecks retry state after acquiring the lease', asy
     await recoverInterruptedFollowupHandoffs(h.deps);
     assert.deepEqual(restores, []);
     assert.equal((await loadFollowupHandoff({ database }, KEY))?.status, HANDOFF_AWAITING_OPERATOR);
+});
+
+// #4623: durable recovery progress, never a repeated publish against unavailable evidence.
+const { RemotePublicationEvidenceUnavailable } = await import('../src/jobs/followupHandoffGitOps.js');
+
+test('closed PR stops active work before collecting or publishing retained edits', async () => {
+    const h = await createHarness();
+    const record = await seedHandoff(h);
+    await agentEdit(h);
+    h.octokit.pull.state = 'closed';
+    const summary = await recoverInterruptedFollowupHandoffs(h.deps);
+    assert.equal(summary.awaitingOperator, 1);
+    const held = await loadFollowupHandoff({ database }, KEY);
+    assert.equal(held?.status_reason, 'pr_closed');
+    assert.equal(held?.incarnation, record.incarnation);
+    assert.equal(h.counters.commits, 0);
+    assert.equal(h.counters.pushes, 0);
+    assert.equal(h.restored.length, 0);
+    assert.ok(existsSync(path.join(h.fx.wt, 'feature.txt')));
+});
+
+test('unavailable remote evidence is bounded durably, including across new recovery passes', async () => {
+    const h = await createHarness();
+    await seedHandoff(h);
+    await agentEdit(h);
+    let now = Date.now();
+    const deps = { ...h.deps, store: { database, now: () => now } };
+    let calls = 0;
+    h.gitOps.remoteBranchHead = async () => { calls++; throw new RemotePublicationEvidenceUnavailable('evidence unavailable'); };
+    for (let attempt = 1; attempt <= 5; attempt++) {
+        await recoverInterruptedFollowupHandoffs(deps);
+        assert.equal(calls, attempt);
+        const row = await loadFollowupHandoff({ database }, KEY);
+        assert.equal(row?.recovery_attempts, attempt);
+        if (attempt < 5) {
+            assert.equal(row?.status, HANDOFF_ACTIVE);
+            await recoverInterruptedFollowupHandoffs(deps);
+            assert.equal(calls, attempt, 'a new pass during durable backoff does not fetch again');
+            now = Number(row?.recovery_not_before);
+        } else {
+            assert.equal(row?.status, HANDOFF_AWAITING_OPERATOR);
+            assert.equal(row?.status_reason, 'remote_publication_evidence_unavailable');
+        }
+    }
+    await recoverInterruptedFollowupHandoffs(deps);
+    assert.equal(calls, 5);
+    assert.equal(h.counters.pushes, 0);
+    assert.equal(h.restored.length, 0);
+    assert.ok(existsSync(path.join(h.fx.wt, 'feature.txt')));
+});
+
+test('transient missing evidence may recover successfully before the budget ends', async () => {
+    const h = await createHarness();
+    await seedHandoff(h);
+    await agentEdit(h);
+    let now = Date.now();
+    const deps = { ...h.deps, store: { database, now: () => now } };
+    const healthy = h.gitOps.remoteBranchHead;
+    h.gitOps.remoteBranchHead = async () => { throw new RemotePublicationEvidenceUnavailable('evidence unavailable'); };
+    await recoverInterruptedFollowupHandoffs(deps);
+    now = Number((await loadFollowupHandoff({ database }, KEY))?.recovery_not_before);
+    h.gitOps.remoteBranchHead = healthy;
+    const summary = await recoverInterruptedFollowupHandoffs(deps);
+    assert.equal(summary.published, 1);
+    assert.equal(h.counters.pushes, 1);
+});
+
+test('permanent publication refusal settles as an operator hold without probing the remote', async () => {
+    const h = await createHarness({ taskStates: { 'task-1': 'failed' } });
+    await seedHandoff(h);
+    await agentEdit(h);
+    await settleFollowupHandoffAfterFailure({ repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 7,
+        taskId: 'task-1', cancelled: false, workflowPermissionDenied: true }, h.deps);
+    assert.equal((await loadFollowupHandoff({ database }, KEY))?.status_reason, 'workflow_publication_denied');
+    assert.equal((await recoverInterruptedFollowupHandoffs(h.deps)).inspected, 0);
+    assert.equal(h.counters.pushes, 0);
+    assert.ok(existsSync(path.join(h.fx.wt, 'feature.txt')));
+});
+
+
+test('an unreadable PR state is not closure or authority to publish', async () => {
+    const h = await createHarness();
+    await seedHandoff(h);
+    await agentEdit(h);
+    h.octokit.request = async () => { throw Object.assign(new Error('not found'), { status: 404 }); };
+    await recoverInterruptedFollowupHandoffs(h.deps);
+    const row = await loadFollowupHandoff({ database }, KEY);
+    assert.equal(row?.status, HANDOFF_ACTIVE);
+    assert.equal(row?.recovery_attempts, 1);
+    assert.notEqual(row?.status_reason, 'pr_closed');
+    assert.equal(h.counters.commits, 0);
+    assert.equal(h.counters.pushes, 0);
 });

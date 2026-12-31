@@ -35,6 +35,7 @@ const { up } = await import('../packages/core/src/db/migrations/20261017000000_a
 const { trustManagedGitDirectories, createHooklessGit, createWorktreeFromExistingBranch } = await import('@propr/core');
 await up(db);
 await (await import('../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js')).up(db);
+await (await import('../packages/core/src/db/migrations/20261231000000_bound_followup_handoff_recovery.js')).up(db);
 
 const BRANCH = 'propr/pr-9';
 const git = (cwd: string, ...args: string[]) => execFileSync('git', [
