@@ -58,6 +58,11 @@ export function retainedPartialEpic(state: Pick<UltrafixLoopState, 'originalScop
     return progress?.partial ? { mergedCount: progress.mergedCount, totalCount: progress.totalCount } : null;
 }
 
+function reviewedHeadCompletion(goalReached: boolean, reviewedHead: string | undefined, state: UltrafixLoopState) {
+    if (!goalReached || !reviewedHead) return undefined;
+    return { reviewedHead, reviewCount: state.reviewCount, fixCount: state.fixCount };
+}
+
 /** Finish a loop without allowing an older automatic job to clean up newer work. */
 export async function finishUltrafixLoop(input: {
     params: UltrafixContinuationParams;
@@ -91,9 +96,7 @@ export async function finishUltrafixLoop(input: {
     // finishes from a recorded score (recovery, re-arm) is held to it too.
     const epicIncomplete = goalMet ? params.epicIncomplete ?? retainedPartialEpic(state) : null;
     const goalReached = goalMet && !epicIncomplete;
-    const completion = goalReached && params.reviewedHead
-        ? { reviewedHead: params.reviewedHead, reviewCount: state.reviewCount, fixCount: state.fixCount }
-        : undefined;
+    const completion = reviewedHeadCompletion(goalReached, params.reviewedHead, state);
     let finalScore = latestScore;
     let finalCycle = state.cycleCount;
     const outcome: UltrafixOutcome = goalReached ? 'goal_reached' : epicIncomplete ? 'epic_incomplete' : blocked ? 'stopped'
