@@ -117,6 +117,11 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
     setConfig(prev => ({ ...prev, manualFiles: prev.manualFiles.filter(value => value !== filePath) }));
   const handleExcludeFile = appendConfigArrayValue(setConfig, 'excludedFiles');
   const isMobile = useIsMobile(768);
+  const canvasRef = useRef<HTMLDivElement>(null);
+  // The phone settings scroll below the prompt. The desktop scope starts at the top of a separate pane.
+  React.useLayoutEffect(() => {
+    if (!isMobile && canvasRef.current) canvasRef.current.scrollTop = 0;
+  }, [isMobile]);
   const { importing, isGenerating, importStarting, generateDisabled, generationError, composerBusy, canChangeMode, showPreviewProgress, exportDisabled } =
     getContentControls(props, promptTrimmed, isDemoMode, modeValues, isMobile);
   const showMobileContext = isMobile && !importing;
@@ -153,8 +158,8 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
       extraSettingsRows={mobileSettingsRows}
       granularity={config.granularity}
       onGranularityChange={updateConfigField(setConfig, 'granularity')}
-      modelSelector={<><ModelSelector agents={agents} generationModel={config.generationModel} onModelChange={updateConfigField(setConfig, 'generationModel')} disabled={composerBusy} fullWidth={isMobile} hideLabel={isMobile} wrapLabel />
-        <SetupWizardPeerReview config={config} setConfig={setConfig} disabled={composerBusy} /></>}
+      modelSelector={<ModelSelector agents={agents} generationModel={config.generationModel} onModelChange={updateConfigField(setConfig, 'generationModel')} disabled={composerBusy} fullWidth={isMobile} hideLabel={isMobile} wrapLabel />}
+      peerReview={<SetupWizardPeerReview config={config} setConfig={setConfig} disabled={composerBusy} />}
       onExport={handleExportContext}
       isExporting={contextExport.isExporting}
       exportDisabled={exportDisabled}
@@ -163,7 +168,7 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
   );
   return (
     <div className="h-full flex flex-col bg-white">
-      <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-auto">
+      <div ref={canvasRef} className="flex-1 flex flex-col md:flex-row min-h-0 overflow-auto">
         <SetupWizardLeftPane
           isNewMode={isNewMode}
           {...modeValues}
