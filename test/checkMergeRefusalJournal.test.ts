@@ -53,6 +53,7 @@ await mock.module('../packages/core/src/services/autoMergeGate.js', {
     namedExports: {
         recordAutoMergeDecisionEvent,
         evaluatePullRequestAutoMerge: async () => ({ decision: { arm: true, reason: 'armed' }, pullRequest: { headSha: HEAD, baseRef: 'main' } }),
+        evaluatePullRequestEarlyBranchUpdate: async () => null,
         resolveDirectMergeMethod: async () => 'squash',
         withdrawNativeAutoMergeForUpToDate: async () => false,
         withdrawNativeAutoMergeIfUpToDateRequired: async () => false,

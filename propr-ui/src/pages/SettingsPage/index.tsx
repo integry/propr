@@ -157,7 +157,7 @@ const AdminSettingsPage: React.FC = () => {
     {
       id: 'workflow-processing',
       category: 'workflow',
-      searchText: 'workflow processing worker concurrency provider failure replacements retry retries transient 5xx overloaded usage limits 429 spend cap cost budget max cost usd max_cost_usd workflow.yml unattended plan issue limit epic auto-merge preflight plan_unattended_max_issues plan_dependency_links_readback epic_tracking_issue_enabled tracking issue sub-issues parent issue blocked by dependency links read back graph epic external blocker plan spend ceiling plan budget default_max_plan_cost_usd repository defaults update cleanly behind branches failing active open pull requests resolve merge conflicts follow-up followup comments assignment assignee assigned users propr review status check run commit status required check branch protection',
+      searchText: 'workflow processing worker concurrency provider failure replacements retry retries transient 5xx overloaded usage limits 429 spend cap cost budget max cost usd max_cost_usd workflow.yml unattended plan issue limit epic auto-merge preflight plan_unattended_max_issues plan_dependency_links_readback epic_tracking_issue_enabled tracking issue sub-issues parent issue blocked by dependency links read back graph epic external blocker plan spend ceiling plan budget default_max_plan_cost_usd repository defaults update cleanly behind branches update_before_ci require_up_to_date failing active open pull requests resolve merge conflicts follow-up followup comments assignment assignee assigned users propr review status check run commit status required check branch protection',
       content: (
         <WorkflowSettingsSection
           settings={{

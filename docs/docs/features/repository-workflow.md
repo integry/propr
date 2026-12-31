@@ -34,6 +34,7 @@ auto_merge:
     - "packages/core/src/db/migrations/**"
     - "package.json"
   require_up_to_date: true
+  update_before_ci: false
   max_branch_updates_per_hour: 3
 network:
   mode: restricted
@@ -209,6 +210,7 @@ With `continue` or without the key, prompts and outcomes are unchanged.
 | `method` | repository default | `merge`, `squash` or `rebase`. Without it ProPR uses squash, as before, unless the repository disallows squash merges. |
 | `protected_paths` | none | Globs. If any changed file matches one, auto-merge is not armed. |
 | `require_up_to_date` | `false` | ProPR's own merge waits until the PR head contains the latest base commit. A behind PR is updated from its base and merged only after CI passes on the updated head. See [Up-to-date branches](#up-to-date-branches). |
+| `update_before_ci` | `false` | With `require_up_to_date`, bring the next eligible ordinary auto-merge PR up to date before waiting for CI on the old head. All final merge gates still apply to the updated head. |
 | `max_branch_updates_per_hour` | `3` | With `require_up_to_date`, the most branch updates ProPR requests for one PR in any hour (1 to 30). |
 
 `.propr` and everything below it (`.propr/**`) are always protected, whatever the configuration says, including a `.propr` file or symlink added by the PR, so an agent cannot change repository policy and merge it unattended.
@@ -247,6 +249,8 @@ GitHub only reports a PR as cleanly mergeable for its current head, and a PR tha
 1. When a labelled PR passes every other gate (labels, Ultrafix state, CI, mergeability, active work, policy) ProPR compares its head with the latest commit of the base branch. A head that contains it merges as before.
 2. A behind head is not merged. ProPR updates the branch through GitHub's update-branch API, passing the head SHA it evaluated so a concurrent push is never overwritten.
 3. The updated head runs CI. The check-run webhooks and the auto-merge sweep evaluate it again, and it merges only once its own CI has passed (and the base has not moved again).
+
+**Optional earlier updates:** set `update_before_ci: true` together with `require_up_to_date: true` in the base branch policy. When ordinary labelled auto-merge PRs are polled or evaluated by a check event, the next eligible behind PR can take the same update turn while its old-head checks are pending (or have not registered yet). The update-only path still requires a positively mergeable branch, an explicit `auto-merge` label, no native auto-merge request or active review/work, and a passing repository policy. Epic branches and active Ultrafix loops are excluded. Failed or unreadable CI is not a reason to update early. It waits for the updated head's own CI, rather than repeatedly updating it while checks run, and the final merge rechecks every gate. The repository-wide clean branch update setting is independent and can update multiple other PRs; this option does not change it.
 
 ProPR's comparison and the merge that follows run one at a time per repository, so two PRs that are each current against the same base cannot both merge: the second one is compared again against the base the first merge produced, and is updated instead of merged. ProPR renews that ownership while the merge is in progress and checks it again just before merging. If it was lost (for example, the process stalled past its five-minute expiry), the PR is not merged and is compared again later.
 

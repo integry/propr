@@ -139,6 +139,7 @@ hooks:
 #   protected_paths:
 #     - ".github/workflows/**"
 #   require_up_to_date: false
+#   update_before_ci: false # with require_up_to_date, update the next ordinary PR before waiting for old-head CI
 #   max_branch_updates_per_hour: 3
 # Stop and report a blocker (no commit, no PR) instead of delivering a reduced version.
 # on_blocker: report

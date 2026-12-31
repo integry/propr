@@ -52,6 +52,9 @@ describe("scaffoldProprDirectory", () => {
 
       const workflow = await readFile(path.join(proprDir, "workflow.yml"), "utf-8");
       assert.deepStrictEqual(parseRepositoryWorkflow(workflow), { hooks: { timeout_ms: 600000 } });
+      assert.match(workflow, /^#   update_before_ci: false/m);
+      const earlyUpdate = workflow.replace(/^# auto_merge:$/m, "auto_merge:").replace(/^#   require_up_to_date: false$/m, "  require_up_to_date: true").replace(/^#   update_before_ci: false.*$/m, "  update_before_ci: true");
+      assert.deepStrictEqual(parseRepositoryWorkflow(earlyUpdate).auto_merge, { require_up_to_date: true, update_before_ci: true });
       // Uncommenting the inline after_create example yields a valid policy.
       const inline = workflow.match(/^  # after_create: \|\n((?:  # {3}.*\n)+)/m);
       assert.ok(inline, "workflow.yml has an inline after_create example");

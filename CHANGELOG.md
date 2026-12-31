@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Earlier auto-merge branch updates (opt-in).** With `auto_merge.require_up_to_date`,
+  `update_before_ci` lets the next eligible ordinary PR update before waiting for
+  its old-head CI. The same turn and update limits apply; the updated head must
+  pass all merge gates including its own CI.
 - **Official plugins.** Administrators can install, configure and enable 12
   built-in plugins from the **Plugins** page: Slack, Discord, Microsoft Teams,
   outbound webhooks, Linear, Jira Cloud, Sentry, Notion, Cloudflare and Vercel
