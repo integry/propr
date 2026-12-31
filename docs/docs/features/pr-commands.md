@@ -353,7 +353,13 @@ skip one silently. A decline needs one of these reasons, each with evidence:
 | `immaterial` | How likely the trigger is in this product, and the consequence if it happens |
 
 Difficulty, size or disagreement with style are not reasons, and a finding that
-is partly right is fixed for the part that is right.
+is partly right is fixed for the part that is right. Missing access, required
+data or evidence is not a reason to decline. For example, a skipped required
+integration check does not establish that the finding is immaterial or that a
+failure was not reproduced. The agent should name the unresolved finding and
+what is needed to finish it, rather than claim it is addressed or emit a decline
+marker. Configure [blocker reporting](./repository-workflow.md#reporting-blockers)
+to stop the run on a reported blocker and leave selected findings pending.
 
 The agent reports each decline on its own line of its final message:
 `PROPR_DECLINED: <id> | <reason> | <one-paragraph explanation>`. ProPR removes
@@ -373,7 +379,7 @@ decline it a second time. In an [`/ultrafix`](#ultrafix) loop, the fix cycle
 after a review that raised a declined finding again follows the same rule for
 that finding.
 
-The next review honours the decline. Every review — a `/review` and each
+The next review evaluates the decline. Every review — a `/review` and each
 [`/ultrafix`](#ultrafix) review cycle — reads ProPR's own fix summary comments on
 the pull request and, when they record declines, adds a **Declined findings**
 section to the review prompt. It lists each declined finding with its id, the
@@ -389,19 +395,28 @@ before the original objective.
 Fixed rules for the reviewer go with the section, and a `pr_review_prompt`
 override does not replace them:
 
-- A declined finding is not a blocker by default. The reviewer does not report
-  it again and does not lower the score for it.
-- It may be raised again only with new evidence that answers its reason:
+- The reviewer first checks that the explanation supplies the evidence required
+  by its reason. A supported decline is not a blocker by default. The reviewer
+  does not report it again and does not lower the score for it.
+- A supported decline may be raised again only with new evidence that answers
+  its reason:
   a concrete reproduction for `not_reproduced`; why the named code does not
   resolve it for `already_fixed`; why the decision does not cover it for
   `contradicts_decision`; a reachable trigger and a consequence that matters
   for `immaterial`.
+- Missing access, required data or evidence does not justify a decline. When an
+  unsupported decline leaves a finding that still meets the actionable-finding
+  criteria, the reviewer explains why the evidence is insufficient and raises
+  the finding again against the current code and unmet requirement. No new
+  reproduction is needed merely to show that required verification is missing.
 - A finding raised again is a new `F#` record with an extra
   `reraises: <declined id>` field, published as `- **Reraises:** F3`.
 - The Overall Evaluation lists each declined finding on one line as accepted
   or raised again.
 
-A pull request without declines gets exactly the prompt it got before.
+These evidence rules are instructions to the agents, not an independent proof
+that the evidence is sufficient. A pull request without declines gets exactly
+the prompt it got before.
 
 The next review also checks the findings a fix claimed to address. From ProPR's
 own fix summary comments posted after the previous review, it collects the

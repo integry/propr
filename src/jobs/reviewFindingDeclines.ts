@@ -74,6 +74,8 @@ export function declinePolicySection(selectedComments: readonly AIReviewComment[
         'A selected F# record may be declined instead of implemented, never silently skipped. A decline needs one of these reasons, each with its evidence:',
         ...DECLINE_REASONS.map(reason => `- \`${reason}\`: ${REASON_EVIDENCE[reason]}`),
         'Difficulty, size or disagreement with style are not reasons. A finding that is partly right is fixed for the part that is right.',
+        'Missing access, required data or evidence is not a reason to decline under any of the four reasons. An unrun or skipped check is not evidence that a failure was not reproduced, and inability to verify a requirement does not make it immaterial.',
+        'If a valid finding cannot be resolved, name its F# id, the missing prerequisite and the remaining work, and report it as unresolved rather than addressed or declined. Do not emit a decline marker for it. If the run is configured to report blockers, follow the blocker-reporting instructions for the run.',
         `Report each decline on its own line of your final message, at the start of the line and outside code blocks, quotes and lists: \`${DECLINE_MARKER} <id> | <reason> | <one-paragraph explanation>\`.`,
     ];
     if (mustImplement.length > 0) {
