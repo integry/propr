@@ -31,10 +31,16 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
   // prerequisites. Rich external-blocker lists add a key and up to 20 elements per
   // task; cap that input variant to retain the MCP tool-input budget headroom.
   // Both variants are strict: a large plan cannot silently lose blockedByIssues.
+  const maxPlanItems = 50;
   const plan = z.union([
-    z.array(task.omit({ blockedByIssues: true })).min(1).max(50),
+    z.array(task.omit({ blockedByIssues: true })).min(1).max(maxPlanItems),
     z.array(task).min(1).max(29),
-  ]).describe('Up to 50 items, including issueType; up to 29 items when any item supplies blockedByIssues (up to 20 per item). Omit empty blockedByIssues lists for larger plans.');
+  ], {
+    // Both branches reject oversized plans, so Zod otherwise reports only "Invalid input".
+    error: ({ input }) => Array.isArray(input) && input.length > maxPlanItems
+      ? `A plan may contain at most ${maxPlanItems} items.`
+      : undefined,
+  }).describe('Up to 50 items, including issueType; up to 29 items when any item supplies blockedByIssues (up to 20 per item). Omit empty blockedByIssues lists for larger plans.');
 
   const { db, policy } = deps;
   const deferredShape = deferredGenerationShape(idSchema);
