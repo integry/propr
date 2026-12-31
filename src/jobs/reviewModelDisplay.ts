@@ -10,7 +10,7 @@ export function reviewModelDisplayName(assignment: ReviewAssignment, reportedMod
     // A provider can report the same model using its short alias, provider
     // ID or qualified name. Use the already resolved physical identity
     // rather than re-resolving a historical model to a newer release.
-    const aliases = [`${assignment.agentAlias}:${resolved}`, info?.shortAlias, info?.openRouterId];
+    const aliases = [`${assignment.agentAlias}:${resolved}`, assignment.physicalAgentAlias ? `${assignment.physicalAgentAlias}:${resolved}` : undefined, info?.shortAlias, info?.openRouterId];
     const display = getModelName(!reportedModel || aliases.includes(reportedModel) ? resolved : reportedModel);
     const poolName = assignment.synthetic ? humanizeModelId(assignment.agentAlias) : '';
     const pool = assignment.synthetic ? ` (via ${poolName}${/\bpool$/iu.test(poolName) ? '' : ' pool'})` : '';

@@ -22,6 +22,7 @@ import {
 } from './reviewCommentFormatter.js';
 import type { AcquireReviewRepositoryWorkspace, ReviewRepositoryWorkspace } from './reviewRepositoryWorkspace.js';
 import { buildReviewCommentWithReservedRecordRanges } from './reviewFindingNumberAllocator.js';
+import { reviewModelDisplayName } from './reviewModelDisplay.js';
 
 const REVIEW_TIMEOUT_MS = 30 * 60 * 1000;
 export interface ReviewAssignment {
@@ -41,6 +42,8 @@ export interface ReviewResult {
     analysisResult: AnalysisResult;
     commentId?: number;
     commentUrl?: string;
+    /** Display-only label from the published error comment, when the final fallback differs from the original assignment. */
+    publishedModelLabel?: string;
     error?: string;
     prompt?: string;
     findingCount?: number;
@@ -267,16 +270,19 @@ export async function runSingleReview(
         correlatedLogger.error({ pullRequestNumber, model, error: errorMsg }, 'Review analysis failed');
 
         let errorComment: { data: { id: number; html_url: string } } | undefined;
+        let publishedModelLabel: string | undefined;
         try {
+            const displayLabel = reviewModelDisplayName(attempt.assignment);
             errorComment = await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
                 owner: repoOwner, repo: repoName, issue_number: pullRequestNumber,
                 body: buildReviewErrorComment(attempt.assignment, errorMsg, taskUrl),
             });
+            publishedModelLabel = displayLabel;
         } catch (commentError) {
             correlatedLogger.error({ error: (commentError as Error).message }, 'Failed to post review error comment');
         }
 
-        return { assignment, analysisResult: { response: '', modelUsed: model, executionTimeMs: 0, success: false, error: errorMsg }, commentId: errorComment?.data.id, commentUrl: errorComment?.data.html_url, error: errorMsg, prompt: reviewPrompt, repositoryAccess };
+        return { assignment, analysisResult: { response: '', modelUsed: model, executionTimeMs: 0, success: false, error: errorMsg }, commentId: errorComment?.data.id, commentUrl: errorComment?.data.html_url, publishedModelLabel, error: errorMsg, prompt: reviewPrompt, repositoryAccess };
     } finally {
         await releaseRepositoryWorkspace();
     }

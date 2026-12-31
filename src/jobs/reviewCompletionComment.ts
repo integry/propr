@@ -23,14 +23,14 @@ const reviews = (count: number) => `${count} review${count === 1 ? '' : 's'}`;
 
 /** The body the "starting review" comment is updated to once every reviewer has finished. */
 export function buildReviewCompletionCommentBody(
-    reviewResults: readonly Pick<ReviewResult, 'analysisResult' | 'commentBody' | 'commentUrl' | 'assignment'>[],
+    reviewResults: readonly Pick<ReviewResult, 'analysisResult' | 'commentBody' | 'commentUrl' | 'assignment' | 'publishedModelLabel'>[],
     options: { authorsText: string; taskUrl: string; evidence?: string },
 ): string {
     const { posted, failed } = countReviewOutcomes(reviewResults);
     const statusEmoji = failed === 0 ? '✅' : '⚠️';
     const statusText = failed === 0 ? `Posted ${reviews(posted)}` : `Posted ${reviews(posted)}, ${failed} failed`;
     const reviewLinks = reviewResults.filter(result => result.commentUrl)
-        .map(result => `- [${reviewModelDisplayName(result.assignment, result.analysisResult.success ? result.analysisResult.modelUsed : undefined)}](${result.commentUrl})${isPostedReview(result) ? '' : ' (failed)'}`)
+        .map(result => `- [${result.publishedModelLabel ?? reviewModelDisplayName(result.assignment, result.analysisResult.success ? result.analysisResult.modelUsed : undefined)}](${result.commentUrl})${isPostedReview(result) ? '' : ' (failed)'}`)
         .join('\n');
     const header = withGithubTaskBadge(`${statusEmoji} **AI Code Review Complete** requested by ${options.authorsText}`, options.taskUrl, 'review');
     return `${header}\n\n${statusText}:\n${reviewLinks}${options.evidence ? `\n${options.evidence}` : ''}`;

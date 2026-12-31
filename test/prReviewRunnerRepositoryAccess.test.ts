@@ -7,6 +7,7 @@
  */
 import { describe, test, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { formatModelName } from '@propr/shared';
 import { buildAnalysisSafetySuffix } from '../packages/core/src/agents/impl/utils/analysisPromptSafety.js';
 
 await mock.module('@propr/core', {
@@ -19,7 +20,7 @@ await mock.module('@propr/core', {
         getOpenRouterId: mock.fn(),
         getNonBlockingChecksForRepository: mock.fn(async () => []),
         isNonBlockingCheck: mock.fn(() => false),
-        getModelName: (model: string) => model,
+        getModelName: formatModelName,
     },
 });
 await mock.module('../src/jobs/prCommentJobHelpers.js', {
@@ -243,4 +244,51 @@ describe('runSingleReview repository access', () => {
         assert.equal(timedOutResult.analysisResult.success, false);
         assert.deepEqual(timedOut.events, ['acquire', 'analyze', 'release']);
     });
+});
+
+
+test('terminal and successful synthetic fallback status links identify the physical reviewer without rewriting logical identity', async () => {
+    const { buildReviewCompletionCommentBody } = await import('../src/jobs/reviewCompletionComment.js');
+    const taskUrl = 'https://example.test/tasks?task=task-1';
+    const commentUrl = 'https://example.test/comment';
+    const selected = { config: { alias: 'claude', type: 'claude' } };
+    const fallback = { config: { alias: 'codex', type: 'codex' } };
+    for (const throws of [true, false]) {
+        const h = createHarness();
+        const posted: string[] = [];
+        const logicalAssignment = { agentAlias: 'review-pool', model: 'quality-tier', label: 'review-pool:quality-tier', synthetic: true,
+            physicalAgentAlias: 'claude', physicalModel: 'claude-opus-5-5',
+            routingSession: {
+                select: async () => ({ physicalAgent: selected, physicalAgentAlias: 'claude', physicalModel: 'claude-opus-5-5' }),
+                analyze: async (prepare: (route: unknown) => Promise<unknown>) => {
+                    await prepare({ physicalAgent: selected, physicalAgentAlias: 'claude', physicalModel: 'claude-opus-5-5' });
+                    await prepare({ physicalAgent: fallback, physicalAgentAlias: 'codex', physicalModel: 'gpt-6.3-astra' });
+                    if (throws) throw new Error('terminal fallback failure');
+                    return { success: true, response: '## Overall Evaluation\nok', modelUsed: 'gpt-6.3-astra', executionTimeMs: 1 };
+                },
+            },
+        };
+        const result = await runSingleReview(logicalAssignment as never, { ...h.ctx, taskUrl,
+            octokit: { request: async (_route: string, { body }: { body: string }) => {
+                posted.push(body);
+                return { data: { id: 42, html_url: commentUrl } };
+            } },
+        } as never);
+        assert.equal(posted.length, 1);
+        assert.equal(result.assignment.model, 'quality-tier');
+        if (throws) {
+            assert.equal(result.error, 'terminal fallback failure');
+            assert.equal(result.assignment, logicalAssignment);
+            assert.equal(result.analysisResult.modelUsed, 'quality-tier');
+            assert.match(posted[0].split('\n')[0], /GPT-6\.3 Astra \(via Review Pool\)/);
+            assert.match(posted[0], /<!-- propr:ai-review model="quality-tier" error="true" -->/);
+        } else {
+            assert.equal(result.assignment.physicalModel, 'gpt-6.3-astra');
+            assert.equal(result.analysisResult.modelUsed, 'gpt-6.3-astra');
+            assert.equal(result.analysisResult.success, true);
+        }
+        const completion = buildReviewCompletionCommentBody([result], { authorsText: '@octo', taskUrl });
+        assert.ok(completion.includes(`[GPT-6.3 Astra (via Review Pool)](${commentUrl})${throws ? ' (failed)' : ''}`), completion);
+        assert.equal(completion.split(taskUrl).length - 1, 1);
+    }
 });

@@ -17,6 +17,7 @@ const cases: Array<{ assignment: ReviewAssignment; reported: string; expected: s
     { assignment: { ...claude, label: 'opus55' }, reported: 'opus55', expected: 'Claude Opus 5.5', failedName: 'Claude Opus 5.5' },
     { assignment: { ...claude, label: 'my-custom-reviewer' }, reported: claude.model, expected: 'Claude Opus 5.5', failedName: 'Claude Opus 5.5' },
     { assignment: { agentAlias: 'review-pool', model: 'quality-tier', label: 'review-pool:quality-tier', synthetic: true, physicalAgentAlias: 'claude', physicalModel: claude.model }, reported: claude.model, expected: 'Claude Opus 5.5 (via Review Pool)', failedName: 'Claude Opus 5.5 (via Review Pool)' },
+    { assignment: { agentAlias: 'review-pool', model: 'quality-tier', label: 'review-pool:quality-tier', synthetic: true, physicalAgentAlias: 'claude', physicalModel: claude.model }, reported: 'claude:claude-opus-5-5', expected: 'Claude Opus 5.5 (via Review Pool)', failedName: 'Claude Opus 5.5 (via Review Pool)' },
     { assignment: { agentAlias: 'local', model: 'vendor/experimental-checker', label: 'llm-experimental' }, reported: 'vendor/experimental-checker', expected: 'Experimental Checker', failedName: 'Experimental Checker' },
     { assignment: claude, reported: 'gpt-6.3-astra', expected: 'GPT-6.3 Astra', failedName: 'Claude Opus 5.5' },
 ];
