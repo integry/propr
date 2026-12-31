@@ -13,7 +13,8 @@ import { GitHubRateLimitError } from '../src/auth/githubRateLimit.js';
 import { installSqliteRetry } from '../src/db/sqliteRetry.js';
 import { rollbackIssueDispatch, readIssueDispatchMode } from '../src/queue/issueDispatchCutover.js';
 import { type OrdinaryIssueRead } from '../src/queue/ordinaryIssueQueueAdmission.js';
-import { MAX_ORDINARY_PRIORITY_COHORT, ORDINARY_OBSERVATION_BACKOFF_MS, ORDINARY_OBSERVATION_COMPLETE_REUSE_MS, ORDINARY_OBSERVATION_MAX_WAVE_MS, OrdinaryIssueQueueObservationCache } from '../src/queue/ordinaryIssueQueueObservations.js';
+import { OrdinaryIssueQueueObservationCache } from '../src/queue/ordinaryIssueQueueObservations.js';
+import { up as migrateRankProgress } from '../src/db/migrations/20261231000000_create_ordinary_issue_queue_rank_progress.js';
 import { up as migrateLabelObservations } from '../src/db/migrations/20261230010000_create_ordinary_issue_queue_label_observations.js';
 import { recordOrdinaryQueueLabelObservations, recordOrdinaryQueueWebhookObservation } from '../src/queue/ordinaryIssueQueueLabelObservations.js';
 import { addCutoverLegacyFixture, dispatchMigrations } from './fixtures/issueDispatchCutover.js';
@@ -35,6 +36,7 @@ async function setup(t: TestContext, realTime = false) {
     await addCutoverLegacyFixture(database);
     for (const migration of dispatchMigrations) await migration.up(database);
     await migrateLabelObservations(database);
+    await migrateRankProgress(database);
     await database('issue_dispatch_mode').update({ mode: 'durable' });
     let time = 10_000;
     const now = realTime ? Date.now : () => time;
@@ -156,7 +158,7 @@ test('completed cohort observations are shared by losing deliveries, but a live 
     f.labels.set(1, ['AI', 'P1']);
     assert.equal((await f.consume(a, f.restart, f.read, cache)).outcome, 'defer', 'newly observed rank invalidates the original claim revision');
     assert.equal((await f.consume(a, f.restart, f.read, cache)).outcome, 'processed');
-    assert.ok(f.calls.filter(call => call.number === 2).length > peerReads, 'live rank change forces a fresh wave');
+    assert.equal(f.calls.filter(call => call.number === 2).length, peerReads, 'earliest p1 does not need younger peer reads after its own revision is fenced');
     assert.deepEqual(f.launches, [1]);
     assert.equal((await f.consume(c, f.ledger, f.read, cache)).outcome, 'defer');
     assert.equal((await f.consume(b, f.restart, f.read, cache)).outcome, 'processed');
@@ -214,30 +216,31 @@ test('poll observations catch a rank returning to its prior poll value after a l
     assert.deepEqual(f.launches, [2]);
 });
 
-test('new receipt, completed cache expiry and a process restart all require fresh complete observations', async t => {
+test('new receipt or observed label edit invalidates durable rank coverage; idle progress is refreshed after restart', async t => {
     const f = await setup(t);
     const a = await f.create(1), b = await f.create(2);
     f.labels.set(1, ['AI', 'p3']); f.labels.set(2, ['AI', 'p2']);
-    let clock = 0;
-    const cache = new OrdinaryIssueQueueObservationCache(() => clock);
+    const cache = new OrdinaryIssueQueueObservationCache();
     assert.equal((await f.consume(a, f.ledger, f.read, cache)).outcome, 'defer');
+    const before = await f.ledger.ordinaryQueueSnapshot(a.identity, a.jobId, a.kind);
+    assert.ok(before);
+    assert.equal((await f.restart.loadOrdinaryQueueRanks(before)).ranks.length, 2);
     const c = await f.create(3); f.labels.set(3, ['AI', 'p1']);
-    assert.equal((await f.consume(a, f.restart, f.read, cache)).outcome, 'defer');
+    const after = await f.ledger.ordinaryQueueSnapshot(a.identity, a.jobId, a.kind);
+    assert.ok(after);
+    assert.equal((await f.restart.loadOrdinaryQueueRanks(after)).ranks.length, 0, 'new cohort cannot reuse the old completed ordering');
+    assert.equal((await f.consume(a, f.restart, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'defer');
     assert.ok(f.calls.some(call => call.number === 3));
-    const before = f.calls.filter(call => call.number === 3).length;
-    clock += ORDINARY_OBSERVATION_COMPLETE_REUSE_MS + 1;
     f.labels.set(3, ['AI', 'p3']);
-    assert.equal((await f.consume(a, f.ledger, f.read, cache)).outcome, 'defer'); // b p2 wins
-    assert.ok(f.calls.filter(call => call.number === 3).length > before, 'expired complete observations were refreshed');
-    const again = f.calls.filter(call => call.number === 2).length;
-    const restarted = new OrdinaryIssueQueueObservationCache();
+    await recordOrdinaryQueueLabelObservations(f.second, repository, [issue(3, ['AI', 'p3'])]);
+    assert.equal((await f.consume(a, f.restart, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'defer'); // b p2 wins
     f.labels.set(2, ['AI', 'p3']);
-    assert.equal((await f.consume(a, f.restart, f.read, restarted)).outcome, 'defer', 'restart observes a new durable rank revision');
-    assert.equal((await f.consume(a, f.restart, f.read, restarted)).outcome, 'processed');
-    assert.ok(f.calls.filter(call => call.number === 2).length > again, 'a new process/cache starts from no observations');
+    f.advance(5 * 60_000 + 1); // idle outage, not an actively progressing wave
+    assert.equal((await f.consume(a, f.restart, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'defer', 'newly observed edit fences prior revision');
+    assert.equal((await f.consume(a, f.restart, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'processed');
     assert.deepEqual(f.launches, [1]);
-    assert.equal((await f.consume(c, f.ledger, f.read, restarted)).outcome, 'defer'); // b older tied
-    assert.equal((await f.consume(b, f.restart, f.read, restarted)).outcome, 'processed');
+    assert.equal((await f.consume(c, f.ledger, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'defer'); // b older tied
+    assert.equal((await f.consume(b, f.restart, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'processed');
 });
 
 test('genuine peer cooldown expires and is rechecked even before the cohort changes', async t => {
@@ -255,31 +258,134 @@ test('genuine peer cooldown expires and is rechecked even before the cohort chan
     assert.deepEqual(f.launches, [3]);
 });
 
-test('oversized cohort and expired partial observation wave visibly back off without silent FIFO or terminal ACK', async t => {
+test('129+ distinct waiting receipts make bounded durable rank progress without overtaking the newest p1', async t => {
     const f = await setup(t);
-    const a = await f.create(1);
-    for (let n = 2; n <= MAX_ORDINARY_PRIORITY_COHORT + 1; n++) await f.create(n);
-    const cache = new OrdinaryIssueQueueObservationCache();
-    assert.equal((await f.consume(a, f.ledger, f.read, cache)).outcome, 'defer');
-    assert.equal(f.deferred.at(-1), f.now() + ORDINARY_OBSERVATION_BACKOFF_MS);
-    assert.equal(f.calls.length, 2, 'oversized cohort does not amplify peer reads');
-    assert.deepEqual(f.launches, []);
-    const other = await f.create(999, 'other/repo');
-    assert.equal((await f.consume(other, f.restart, f.read, cache)).outcome, 'processed');
-    assert.equal((await f.database('issue_dispatch_jobs').where('id', a.jobId).first()).state, 'pending');
-    // Reduce the ready cohort, then simulate an interrupted partial wave aging
-    // past its bounded proof window. It backs off instead of claiming.
-    await f.database('issue_dispatch_jobs').whereNot('id', a.jobId).where('state', 'pending').update({ hold_until: f.now() + 100_000 });
-    const b = await f.create(500);
+    await f.setPolicy({ priorityLabels: ['p1', 'p2', 'p3'], respectBlockedBy: false });
+    const candidates: IssueDispatchEnvelope[] = [];
+    for (let n = 1; n <= 145; n++) {
+        candidates.push(await f.create(n));
+        f.labels.set(n, ['AI', n === 145 ? 'p1' : 'p3']);
+    }
+    for (let attempt = 0; attempt < 4; attempt++) {
+        const before = f.calls.length;
+        assert.equal((await f.consume(candidates[attempt], attempt % 2 ? f.restart : f.ledger, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'defer');
+        assert.ok(f.calls.length - before <= 51, `bounded peer page, got ${f.calls.length - before} reads`);
+        assert.deepEqual(f.launches, [], 'no lower rank may overtake unseen or known higher work');
+        f.advance(7_000);
+    }
+    const newest = candidates.at(-1)!;
+    assert.equal((await f.consume(newest, f.restart, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'processed');
+    assert.deepEqual(f.launches, [145]);
+    assert.ok(f.calls.length <= 165, `restart should reuse each durable rank, got ${f.calls.length} reads`);
+    for (let retry = 0; retry < 5 && f.launches.length === 1; retry++) await f.consume(candidates[0], f.restart, f.read, new OrdinaryIssueQueueObservationCache());
+    assert.deepEqual(f.launches, [145, 1], 'remaining 144 ready ties preserve oldest FIFO and continue to drain');
+});
+
+test('sixteen individually valid 7s observations keep rank progress beyond the former 90s wave limit and restart', async t => {
+    const f = await setup(t);
+    const candidates: IssueDispatchEnvelope[] = [];
+    for (let n = 1; n <= 16; n++) {
+        candidates.push(await f.create(n));
+        f.labels.set(n, ['AI', n === 16 ? 'p1' : 'p3']);
+    }
     let clock = 0;
-    const expiring = new OrdinaryIssueQueueObservationCache(() => clock);
-    const snap = await f.ledger.ordinaryQueueSnapshot(a.identity, a.jobId, a.kind);
-    assert.ok(snap);
-    expiring.get(snap, f.now());
-    clock = ORDINARY_OBSERVATION_MAX_WAVE_MS + 1;
-    assert.equal((await f.consume(a, f.restart, f.read, expiring)).outcome, 'defer');
-    assert.equal(f.deferred.at(-1), f.now() + ORDINARY_OBSERVATION_BACKOFF_MS);
-    assert.equal((await f.database('issue_dispatch_jobs').where('id', b.jobId).first()).state, 'pending');
+    for (let i = 0; i < 16; i++) {
+        const item = candidates[i];
+        const target = i % 2 ? f.restart : f.ledger;
+        const snapshot = await target.ordinaryQueueSnapshot(item.identity, item.jobId, item.kind);
+        assert.ok(snapshot);
+        const progress = await target.beginOrdinaryQueueRanks(item, snapshot);
+        const cache = new OrdinaryIssueQueueObservationCache(() => clock);
+        const { wave } = cache.get(snapshot, f.now(), progress);
+        assert.equal(wave.entries.size, i, 'every prior rank survives a separate connection and fresh process cache');
+        // One valid full-window delivery consumes seven seconds. No shortened
+        // peer blocker proof can be assumed ready or unavailable in that time.
+        clock += 7000;
+        f.advance(7000);
+        const observed = { id: i + 1, labels: ['AI', i === 15 ? 'p1' : 'p3'], state: 'open' };
+        const rank = i === 15 ? 0 : 2;
+        cache.recordDirect(wave, item.identity.dispatch_id, { state: 'ready', rank, observation: observed });
+        await target.recordOrdinaryQueueLabels(snapshot, [observed]);
+        assert.ok(await target.recordOrdinaryQueueRanks(item, snapshot, {
+            waveId: progress.waveId, ranks: [{ dispatchId: item.identity.dispatch_id, issue: item.identity.issue, rank }],
+        }));
+    }
+    assert.ok(clock > 90_000);
+    const high = candidates[15];
+    assert.equal((await f.consume(high, f.restart, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'processed');
+    assert.deepEqual(f.launches, [16]);
+    assert.equal(f.calls.filter(call => call.route === BLOCKED_BY).length, 1, 'only the real winner requires blocker proof after rank discovery');
+});
+
+test('earliest verified p1 needs no younger rank or dependency reads even in a large cohort', async t => {
+    const f = await setup(t);
+    const first = await f.create(1);
+    f.labels.set(1, ['AI', 'p1']);
+    for (let n = 2; n <= 130; n++) await f.create(n);
+    assert.equal((await f.consume(first)).outcome, 'processed');
+    assert.deepEqual(f.launches, [1]);
+    assert.equal(f.calls.length, 2);
+    assert.ok(f.calls.every(call => call.number === 1));
+});
+
+test('a consumed durable rank epoch cannot be resurrected by a suspended worker after an identical retry', async t => {
+    const f = await setup(t);
+    const item = await f.create(1);
+    const snapshot = await f.ledger.ordinaryQueueSnapshot(item.identity, item.jobId, item.kind);
+    assert.ok(snapshot);
+    const progress = await f.ledger.beginOrdinaryQueueRanks(item, snapshot);
+    assert.ok(progress.waveId);
+    await f.ledger.recordOrdinaryQueueLabels(snapshot, [issue(1, ['AI', 'p1'])]);
+    const oldDelta = { waveId: progress.waveId, ranks: [{ dispatchId: item.identity.dispatch_id, issue: item.identity.issue, rank: 0 }] };
+    assert.equal(await f.ledger.recordOrdinaryQueueRanks(item, snapshot, oldDelta), progress.waveId);
+    const claim = await f.ledger.claimOrdinaryDelivery(item, item.jobId, snapshot, { rankWaveId: progress.waveId });
+    assert.equal(claim.outcome, 'claimed');
+    if (claim.outcome !== 'claimed') throw new Error('claim required');
+    assert.ok(await f.ledger.allowRetry(claim.claimed.owner));
+    const retried = await f.restart.ordinaryQueueSnapshot(item.identity, item.jobId, item.kind);
+    assert.ok(retried);
+    const replacement = await f.restart.beginOrdinaryQueueRanks(item, retried);
+    assert.ok(replacement.waveId);
+    assert.notEqual(replacement.waveId, progress.waveId);
+    assert.deepEqual(replacement.ranks, []);
+    assert.equal(await f.ledger.recordOrdinaryQueueRanks(item, snapshot, oldDelta), null, 'stale writer cannot restore old rank evidence');
+    assert.equal((await f.ledger.claimOrdinaryDelivery(item, item.jobId, snapshot, { rankWaveId: progress.waveId })).outcome, 'changed');
+    assert.deepEqual((await f.restart.loadOrdinaryQueueRanks(retried)).ranks, []);
+});
+
+test('observed label revision fences a stale rank writer and two independent caches order one claim', async t => {
+    const f = await setup(t);
+    const low = await f.create(1), high = await f.create(2);
+    f.labels.set(1, ['AI', 'p3']); f.labels.set(2, ['AI', 'p2']);
+    const old = await f.ledger.ordinaryQueueSnapshot(low.identity, low.jobId, low.kind);
+    assert.ok(old);
+    const progress = await f.ledger.beginOrdinaryQueueRanks(low, old);
+    assert.ok(progress.waveId);
+    f.labels.set(2, ['AI', 'p1']);
+    await recordOrdinaryQueueLabelObservations(f.second, repository, [issue(2, ['AI', 'p1'])]);
+    assert.equal(await f.ledger.recordOrdinaryQueueRanks(low, old, { waveId: progress.waveId,
+        ranks: [{ dispatchId: low.identity.dispatch_id, issue: low.identity.issue, rank: 2 }] }), null);
+    const [loser, winner] = await Promise.all([
+        f.consume(low, f.ledger, f.read, new OrdinaryIssueQueueObservationCache()),
+        f.consume(high, f.restart, f.read, new OrdinaryIssueQueueObservationCache()),
+    ]);
+    assert.equal(loser.outcome, 'defer');
+    if (winner.outcome !== 'processed') assert.equal((await f.consume(high, f.restart, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'processed');
+    assert.deepEqual(f.launches, [2]);
+});
+
+test('40 healthy slow reads never authorize the older p3 ahead of a newer p1', { timeout: 30_000 }, async t => {
+    const f = await setup(t, true);
+    const candidates: IssueDispatchEnvelope[] = [];
+    for (let n = 1; n <= 40; n++) {
+        candidates.push(await f.create(n));
+        f.labels.set(n, ['AI', n === 40 ? 'p1' : 'p3']);
+    }
+    const slow: OrdinaryIssueRead = async (route, params) => { await sleep(400); return f.read(route, params); };
+    assert.equal((await f.consume(candidates[0], f.ledger, slow, new OrdinaryIssueQueueObservationCache())).outcome, 'defer');
+    assert.deepEqual(f.launches, []);
+    for (let retry = 0; retry < 3 && !f.launches.length; retry++) await f.consume(candidates[39], f.restart, slow, new OrdinaryIssueQueueObservationCache());
+    assert.deepEqual(f.launches, [40]);
 });
 
 test('a pending receipt not claimable by this transport cannot starve independent ready work', async t => {
@@ -386,12 +492,12 @@ test('lost dependency hold race keeps the exact existing hold and does not ACK a
 
 test('winner must re-prove a blocker that reopens while its waiting peers are read', async t => {
     const f = await setup(t);
-    const a = await f.create(1), b = await f.create(2);
+    const b = await f.create(2), a = await f.create(1);
     f.labels.set(1, ['AI', 'p1']); f.labels.set(2, ['AI', 'p2']);
     f.links.set(1, () => [blocker(90)]);
     f.state.set(`${repository}#90`, issue(90, [], 'closed'));
     const racing: OrdinaryIssueRead = async (route, params) => {
-        if (route === BLOCKED_BY && params.issue_number === 2) f.state.set(`${repository}#90`, issue(90, [], 'open'));
+        if (route === ISSUE && params.issue_number === 2) f.state.set(`${repository}#90`, issue(90, [], 'open'));
         return f.read(route, params);
     };
     assert.equal((await f.consume(a, f.restart, racing)).outcome, 'defer');
@@ -402,7 +508,7 @@ test('winner must re-prove a blocker that reopens while its waiting peers are re
 
 test('winner whose live priority changes during cohort read is re-ranked before it can claim', async t => {
     const f = await setup(t);
-    const a = await f.create(1), b = await f.create(2);
+    const b = await f.create(2), a = await f.create(1);
     f.labels.set(1, ['AI', 'p1']); f.labels.set(2, ['AI', 'p2']);
     const racing: OrdinaryIssueRead = async (route, params) => {
         if (route === ISSUE && params.issue_number === 2) f.labels.set(1, ['AI', 'p3']);

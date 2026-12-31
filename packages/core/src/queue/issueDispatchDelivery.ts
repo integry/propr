@@ -83,19 +83,27 @@ async function deferDelivery(job: ConsumeJob, until: number): Promise<never> {
     throw new bullmq.DelayedError();
 }
 
+async function persistOrdinaryObservations(ledger: Ledger, delivery: OrdinaryQueueDelivery,
+    snapshot: Awaited<ReturnType<Ledger['ordinaryQueueSnapshot']>>, decision: OrdinaryQueueDecision) {
+    if (!snapshot) return undefined;
+    if (decision.observedIssues?.length && !(decision.outcome === 'claim' && decision.withdrawalOnly)) {
+        await ledger.recordOrdinaryQueueLabels(snapshot, decision.observedIssues);
+    }
+    const token = decision.rankProgress ? await ledger.recordOrdinaryQueueRanks(delivery, snapshot, decision.rankProgress) : undefined;
+    if (token) decision.observationsPersisted?.(token);
+    return token;
+}
+
 async function claimWithOrdinaryOrdering(ledger: Ledger, job: ConsumeJob, delivery: OrdinaryQueueDelivery, options: ConsumeOptions) {
     const { identity, jobId, kind } = delivery;
     const snapshot = await ledger.ordinaryQueueSnapshot(identity, jobId, kind);
     const { decideOrdinaryIssueAdmission, ORDINARY_QUEUE_ORDER_RECHECK_MS } = await import('./ordinaryIssueQueueAdmission.js');
     // Null can also mean a transient hold or an ineligible receipt at the
     // observed instant. It is not permission to bypass the writer-lock check.
-    const decision: OrdinaryQueueDecision = snapshot ? await decideOrdinaryIssueAdmission(snapshot, jobId, options) : { outcome: 'claim' };
-    // Persist the actual live rank baseline before any claim, including peer
-    // observations shared by another delivery. A changed known fingerprint or
-    // intervening webhook/poll revision is fenced by the claim's original CAS.
-    if (snapshot && decision.observedIssues?.length && !(decision.outcome === 'claim' && decision.withdrawalOnly)) {
-        await ledger.recordOrdinaryQueueLabels(snapshot, decision.observedIssues);
-    }
+    const rankProgress = snapshot?.settings.priorityLabels.length ? await ledger.beginOrdinaryQueueRanks(delivery, snapshot) : undefined;
+    const decision: OrdinaryQueueDecision = snapshot ? await decideOrdinaryIssueAdmission(snapshot, jobId, { ...options, rankProgress }) : { outcome: 'claim' };
+    // Persist fresh rank evidence only after its live label baseline.
+    const rankWaveId = await persistOrdinaryObservations(ledger, delivery, snapshot, decision);
     const preservePending = async (retryAt?: number) => {
         const pending = await ledger.pendingDeliveryState(identity, jobId, kind);
         if (!pending) return null;
@@ -107,7 +115,10 @@ async function claimWithOrdinaryOrdering(ledger: Ledger, job: ConsumeJob, delive
         if (!await ledger.holdOrdinaryDelivery(identity, jobId, kind, decision.until)) return preservePending();
         return deferDelivery(job, decision.until);
     }
-    const ordered = await ledger.claimOrdinaryDelivery(delivery, jobId, snapshot, { deadlineAt: decision.deadlineAt, stillCurrent: decision.observationCurrent });
+    // A changed or superseded durable rank wave cannot authorize a claim
+    // using the old rank scan, even if its direct winner read was successful.
+    if (decision.rankProgress && !rankWaveId) return preservePending();
+    const ordered = await ledger.claimOrdinaryDelivery(delivery, jobId, snapshot, { deadlineAt: decision.deadlineAt, stillCurrent: decision.observationCurrent, rankWaveId: rankWaveId ?? undefined });
     if (ordered.outcome !== 'claimed') return preservePending();
     decision.observationConsumed?.();
     return { ...ordered.claimed, withdrawalOnly: decision.withdrawalOnly === true };

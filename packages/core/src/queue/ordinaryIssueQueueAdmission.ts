@@ -3,8 +3,9 @@ import { parentScopeFromIssueBody } from '../agents/agentRunNesting.js';
 import logger from '../utils/logger.js';
 import type { OrdinaryObservedIssue } from './ordinaryIssueQueueLabelObservations.js';
 import type { OrdinaryIssueQueueSnapshot, OrdinaryWaitingIssue } from './ordinaryIssueQueueLedger.js';
-import { distinctOrdinaryCandidates, MAX_ORDINARY_PRIORITY_COHORT, ORDINARY_OBSERVATION_BACKOFF_MS, ordinaryIssueQueueObservationCache,
+import { distinctOrdinaryCandidates, ordinaryIssueQueueObservationCache,
     type OrdinaryIssueQueueObservationCache, type OrdinaryObservationWave, type OrdinaryPeerObservation, type OrdinaryPeerVerdict } from './ordinaryIssueQueueObservations.js';
+import { MAX_ORDINARY_RANK_DELTA, type OrdinaryRankProgress } from './ordinaryIssueQueueRankProgress.js';
 
 const ISSUE = 'GET /repos/{owner}/{repo}/issues/{issue_number}';
 const BLOCKED_BY = 'GET /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by';
@@ -14,6 +15,7 @@ const READ_TIMEOUT_MS = 8_000;
 const WINNER_RECHECK_RESERVE_MS = 2_000;
 const BLOCKER_READ_BATCH = 4;
 const PEER_READ_CONCURRENCY = 4;
+const MAX_PEER_CHECKS_PER_DELIVERY = 48;
 export const ORDINARY_QUEUE_RECHECK_MS = 30_000;
 export const ORDINARY_QUEUE_ORDER_RECHECK_MS = 1_000;
 
@@ -107,34 +109,53 @@ function timeoutRead(read: OrdinaryIssueRead, signal: AbortSignal, cohortBudget?
     };
 }
 
-async function evaluate(candidate: OrdinaryWaitingIssue, snapshot: OrdinaryIssueQueueSnapshot, read: OrdinaryIssueRead, now: () => number): Promise<OrdinaryPeerObservation> {
+function heldPeer(error: unknown, context: { snapshot: OrdinaryIssueQueueSnapshot; candidate: OrdinaryWaitingIssue; now: () => number },
+    evidence: { observation?: OrdinaryObservedIssue; rank?: number } = {}): OrdinaryPeerVerdict {
+    const { snapshot, candidate, now } = context;
+    const retryAt = error instanceof GitHubRateLimitError ? Math.max(now() + ORDINARY_QUEUE_RECHECK_MS, error.retryAt) : now() + ORDINARY_QUEUE_RECHECK_MS;
+    logger.debug({ repository: snapshot.repository, issue: candidate.data.number, retryAt }, 'Ordinary issue readiness could not be verified; retaining its dispatch');
+    return { state: 'held', retryAt, ...evidence };
+}
+
+async function evaluateRank(candidate: OrdinaryWaitingIssue, snapshot: OrdinaryIssueQueueSnapshot, read: OrdinaryIssueRead, now: () => number): Promise<OrdinaryPeerObservation> {
     const { data } = candidate;
     let observation: OrdinaryObservedIssue | undefined;
     try {
         const issue = exactIssue((await read(ISSUE, { owner: data.repoOwner, repo: data.repoName, issue_number: data.number })).data);
         if (`github/issue/${issue.id}` !== candidate.issue || issue.number !== data.number) throw new Error('Issue identity changed');
-        // Never retain body or other issue contents in the ranking cache.
         observation = { id: issue.id, labels: issue.labels, state: issue.state };
-        // A verified goal child's policy belongs to its parent, not ordinary work.
         if (parentScopeFromIssueBody(issue.body, data)) return { state: 'exempt', observation };
-        // Release to the existing withdrawal guard rather than hide a withdrawn
-        // receipt behind a dependency. Never authorize a launch on this read.
         if (issue.state === 'closed' || !data.triggeringLabel || !issue.labels.includes(data.triggeringLabel)) return { state: 'withdrawal', observation };
-        if (snapshot.settings.respectBlockedBy && !await blockersClosed(read, { owner: data.repoOwner, repo: data.repoName, issue_number: data.number })) {
-            return { state: 'held', retryAt: now() + ORDINARY_QUEUE_RECHECK_MS, observation };
-        }
         const labels = new Set(issue.labels.map(label => label.toLowerCase()));
         const rank = snapshot.settings.priorityLabels.findIndex(label => labels.has(label.toLowerCase()));
-        return { state: 'ready', rank: rank < 0 ? snapshot.settings.priorityLabels.length : rank, observation };
+        return { state: 'ranked', rank: rank < 0 ? snapshot.settings.priorityLabels.length : rank, observation };
     } catch (error) {
-        if (error instanceof CohortReadBudgetExhausted) return { state: 'unevaluated' };
-        const retryAt = error instanceof GitHubRateLimitError ? Math.max(now() + ORDINARY_QUEUE_RECHECK_MS, error.retryAt) : now() + ORDINARY_QUEUE_RECHECK_MS;
-        logger.debug({ repository: snapshot.repository, issue: data.number, retryAt }, 'Ordinary issue readiness could not be verified; retaining its dispatch');
-        return { state: 'held', retryAt, observation };
+        return error instanceof CohortReadBudgetExhausted ? { state: 'unevaluated' } : heldPeer(error, { snapshot, candidate, now }, { observation });
     }
 }
 
-export type OrdinaryQueueDecision = ({ outcome: 'claim'; withdrawalOnly?: true; deadlineAt?: number; observationCurrent?: () => boolean; observationConsumed?: () => void } | { outcome: 'defer'; until: number; persist: boolean }) & { observedIssues?: OrdinaryObservedIssue[] };
+async function completeReadiness(candidate: OrdinaryWaitingIssue, snapshot: OrdinaryIssueQueueSnapshot, ranked: OrdinaryPeerVerdict,
+    { read, now }: { read: OrdinaryIssueRead; now: () => number }): Promise<OrdinaryPeerObservation> {
+    if (ranked.state !== 'ranked') return ranked;
+    const { data } = candidate;
+    try {
+        if (snapshot.settings.respectBlockedBy && !await blockersClosed(read, { owner: data.repoOwner, repo: data.repoName, issue_number: data.number })) {
+            return { state: 'held', retryAt: now() + ORDINARY_QUEUE_RECHECK_MS, observation: ranked.observation, rank: ranked.rank };
+        }
+        return { ...ranked, state: 'ready' };
+    } catch (error) {
+        // A shortened peer dependency budget cannot negate its independently
+        // confirmed label rank. Preserve rank, not a held/ready verdict.
+        return error instanceof CohortReadBudgetExhausted ? ranked : heldPeer(error, { snapshot, candidate, now }, { observation: ranked.observation, rank: ranked.rank });
+    }
+}
+
+async function evaluate(candidate: OrdinaryWaitingIssue, snapshot: OrdinaryIssueQueueSnapshot, read: OrdinaryIssueRead, now: () => number): Promise<OrdinaryPeerObservation> {
+    const ranked = await evaluateRank(candidate, snapshot, read, now);
+    return ranked.state === 'unevaluated' ? ranked : completeReadiness(candidate, snapshot, ranked, { read, now });
+}
+
+export type OrdinaryQueueDecision = ({ outcome: 'claim'; withdrawalOnly?: true; deadlineAt?: number; observationCurrent?: () => boolean; observationConsumed?: () => void } | { outcome: 'defer'; until: number; persist: boolean }) & { observedIssues?: OrdinaryObservedIssue[]; rankProgress?: OrdinaryRankProgress; observationsPersisted?: (waveId: string) => void };
 
 function withObservations(decision: OrdinaryQueueDecision, ...verdicts: OrdinaryPeerVerdict[]): OrdinaryQueueDecision {
     const issues = [...verdicts.flatMap(verdict => verdict.observation ? [verdict.observation] : []), ...(decision.observedIssues ?? [])];
@@ -145,24 +166,49 @@ function deferOrdering(now: () => number): OrdinaryQueueDecision {
     return { outcome: 'defer', until: now() + ORDINARY_QUEUE_ORDER_RECHECK_MS, persist: false };
 }
 
-type PeerScanContext = { cache: OrdinaryIssueQueueObservationCache; wave: OrdinaryObservationWave; read: OrdinaryIssueRead; now: () => number; budget: AbortSignal };
+function earlier(left: OrdinaryWaitingIssue, right: OrdinaryWaitingIssue): boolean {
+    return left.fifo < right.fifo || (left.fifo === right.fifo && left.jobOrder < right.jobOrder);
+}
 
-async function scanMissingPeers(candidates: OrdinaryWaitingIssue[], snapshot: OrdinaryIssueQueueSnapshot, context: PeerScanContext): Promise<void> {
-    const { cache, wave, read, budget, now } = context;
+function outranks(peer: OrdinaryWaitingIssue, peerRank: number, current: OrdinaryWaitingIssue, rank: number): boolean {
+    return peerRank < rank || (peerRank === rank && earlier(peer, current));
+}
+
+type PeerScanContext = { cache: OrdinaryIssueQueueObservationCache; wave: OrdinaryObservationWave; read: OrdinaryIssueRead; now: () => number; budget: AbortSignal; current: OrdinaryWaitingIssue; rank: number };
+
+function needsPeerProof(item: OrdinaryWaitingIssue, context: PeerScanContext): boolean {
+    const existing = context.wave.entries.get(item.dispatchId);
+    return !existing || (existing.state === 'ranked' && outranks(item, existing.rank, context.current, context.rank));
+}
+
+async function scanBatch(items: OrdinaryWaitingIssue[], context: PeerScanContext,
+    observe: (item: OrdinaryWaitingIssue, bounded: OrdinaryIssueRead) => Promise<OrdinaryPeerObservation>): Promise<void> {
+    const { cache, wave, read, budget } = context;
     const generation = wave.generation;
-    const missing = candidates.filter(item => !wave.entries.has(item.dispatchId));
     let next = 0;
-    await Promise.all(Array.from({ length: Math.min(PEER_READ_CONCURRENCY, missing.length) }, async () => {
-        while (next < missing.length && !budget.aborted && cache.isCurrent(wave, generation)) {
-            const item = missing[next++];
-            if (wave.entries.has(item.dispatchId)) continue;
-            // A cohort deadline is not a target-specific failure, even
-            // midway through several successful blocker pages. Leave that
-            // peer unevaluated; its own full-window delivery can finish it.
-            const observed = await evaluate(item, snapshot, timeoutRead(read, AbortSignal.any([budget]), budget), now);
+    await Promise.all(Array.from({ length: Math.min(PEER_READ_CONCURRENCY, items.length) }, async () => {
+        while (next < items.length && !budget.aborted && cache.isCurrent(wave, generation)) {
+            const item = items[next++];
+            const observed = await observe(item, timeoutRead(read, budget, budget));
             if (observed.state !== 'unevaluated') cache.recordPeer(wave, generation, item.dispatchId, observed);
         }
     }));
+}
+
+async function scanMissingPeers(candidates: OrdinaryWaitingIssue[], snapshot: OrdinaryIssueQueueSnapshot, context: PeerScanContext): Promise<void> {
+    const { wave, now, budget, current, rank } = context;
+    // Rank discovery is independent of slow dependency checks. Finish a
+    // bounded page of unseen labels first; a slow superior peer cannot keep
+    // all subsequent ranks unexamined on each retry.
+    const missing = candidates.filter(item => !wave.entries.has(item.dispatchId)).slice(0, MAX_PEER_CHECKS_PER_DELIVERY);
+    await scanBatch(missing, context, (item, bounded) => evaluateRank(item, snapshot, bounded, now));
+    if (budget.aborted || candidates.some(item => !wave.entries.has(item.dispatchId))) return;
+    const superior = candidates.filter(item => {
+        const observed = wave.entries.get(item.dispatchId);
+        return observed?.state === 'ranked' && outranks(item, observed.rank, current, rank);
+    }).sort((a, b) => (wave.entries.get(a.dispatchId) as { rank: number }).rank - (wave.entries.get(b.dispatchId) as { rank: number }).rank
+        || a.fifo - b.fifo || a.jobOrder - b.jobOrder).slice(0, Math.max(0, MAX_PEER_CHECKS_PER_DELIVERY - missing.length));
+    await scanBatch(superior, context, (item, bounded) => evaluate(item, snapshot, bounded, now));
 }
 
 async function waitForSharedScan(scan: Promise<void>, budget: AbortSignal): Promise<void> {
@@ -179,7 +225,7 @@ async function waitForSharedScan(scan: Promise<void>, budget: AbortSignal): Prom
 
 async function fillObservationWave(candidates: OrdinaryWaitingIssue[], snapshot: OrdinaryIssueQueueSnapshot, context: PeerScanContext): Promise<boolean> {
     const { cache, wave, budget } = context;
-    if (cache.markComplete(wave, candidates)) return true;
+    if (candidates.every(item => !needsPeerProof(item, context)) && cache.markComplete(wave, candidates)) return true;
     if (!wave.scanning) {
         // At most one bounded peer scan per exact cohort in this process.
         const scan = scanMissingPeers(candidates, snapshot, context);
@@ -187,7 +233,7 @@ async function fillObservationWave(candidates: OrdinaryWaitingIssue[], snapshot:
         void scan.finally(() => { if (wave.scanning === scan) wave.scanning = null; }).catch(() => undefined);
     }
     await waitForSharedScan(wave.scanning, budget);
-    return cache.markComplete(wave, candidates);
+    return candidates.every(item => !needsPeerProof(item, context)) && cache.markComplete(wave, candidates);
 }
 
 function winnerFor(snapshot: OrdinaryIssueQueueSnapshot, entries: Map<string, OrdinaryPeerVerdict>): string | undefined {
@@ -198,21 +244,21 @@ function winnerFor(snapshot: OrdinaryIssueQueueSnapshot, entries: Map<string, Or
 }
 
 async function confirmWinner(current: OrdinaryWaitingIssue, snapshot: OrdinaryIssueQueueSnapshot, originalRank: number,
-    context: { read: OrdinaryIssueRead; now: () => number; deadlineAt: number; cache: OrdinaryIssueQueueObservationCache; wave: OrdinaryObservationWave }): Promise<OrdinaryQueueDecision> {
+    context: { read: OrdinaryIssueRead; now: () => number; deadlineAt: number; cache: OrdinaryIssueQueueObservationCache; wave: OrdinaryObservationWave; relevant: ReadonlySet<string> }): Promise<OrdinaryQueueDecision> {
     const { cache, wave, now, deadlineAt } = context;
     const generation = wave.generation;
     // The target may have been observed before its peers. Reuse this delivery's
     // same absolute deadline for the final full live proof, never a cached launch.
     const fresh = await evaluate(current, snapshot, context.read, now);
-    if (fresh.state === 'unevaluated') return deferOrdering(now);
+    if (fresh.state === 'unevaluated' || fresh.state === 'ranked') return deferOrdering(now);
     if (cache.isCurrent(wave, generation)) cache.recordDirect(wave, current.dispatchId, fresh);
     if (fresh.state === 'held') return withObservations({ outcome: 'defer', until: fresh.retryAt, persist: true }, fresh);
-    if (fresh.state !== 'ready' || fresh.rank !== originalRank || !cache.proofCurrent(wave, generation, now())) return withObservations(deferOrdering(now), fresh);
-    return withObservations(liveClaim(deadlineAt, now, undefined, observationProof(cache, wave, generation, now)), fresh);
+    if (fresh.state !== 'ready' || fresh.rank !== originalRank || !cache.proofCurrent(wave, generation, now(), context.relevant)) return withObservations(deferOrdering(now), fresh);
+    return withObservations(liveClaim(deadlineAt, now, undefined, observationProof(cache, wave, generation, { now, relevant: context.relevant })), fresh);
 }
 
-function observationProof(cache: OrdinaryIssueQueueObservationCache, wave: OrdinaryObservationWave, generation: number, now: () => number) {
-    return { observationCurrent: () => cache.proofCurrent(wave, generation, now()), observationConsumed: () => cache.consume(wave) };
+function observationProof(cache: OrdinaryIssueQueueObservationCache, wave: OrdinaryObservationWave, generation: number, { now, relevant }: { now: () => number; relevant: ReadonlySet<string> }) {
+    return { observationCurrent: () => cache.proofCurrent(wave, generation, now(), relevant), observationConsumed: () => cache.consume(wave) };
 }
 
 function liveClaim(deadlineAt: number, now: () => number, withdrawalOnly?: true, proof?: ReturnType<typeof observationProof>): OrdinaryQueueDecision {
@@ -221,13 +267,26 @@ function liveClaim(deadlineAt: number, now: () => number, withdrawalOnly?: true,
     return performance.now() >= deadlineAt ? deferOrdering(now) : { outcome: 'claim', withdrawalOnly, deadlineAt, ...proof };
 }
 
-function deferredObservation(snapshot: OrdinaryIssueQueueSnapshot, cache: OrdinaryIssueQueueObservationCache, candidates: OrdinaryWaitingIssue[], now: () => number) {
-    if (candidates.length > MAX_ORDINARY_PRIORITY_COHORT) {
-        if (cache.warnOverfull(snapshot.repository)) logger.warn({ repository: snapshot.repository, waiting: candidates.length, limit: MAX_ORDINARY_PRIORITY_COHORT },
-            'Ordinary priority cohort exceeds the safe observation limit; reduce waiting processing-label receipts or disable priority ordering. No lower-priority receipt will bypass it.');
-        return { outcome: 'defer' as const, until: now() + ORDINARY_OBSERVATION_BACKOFF_MS, persist: false };
-    }
-    return null;
+/** Publish only bounded fresh evidence, never rewrite the whole wave on each delivery. */
+function finishObservation(decision: OrdinaryQueueDecision, snapshot: OrdinaryIssueQueueSnapshot, current: OrdinaryWaitingIssue,
+    context: { cache: OrdinaryIssueQueueObservationCache; wave: OrdinaryObservationWave; now: () => number }): OrdinaryQueueDecision {
+    const { cache, wave, now } = context;
+    const currentEntry = wave.dirty.get(current.dispatchId);
+    const batch = [...(currentEntry ? [[current.dispatchId, currentEntry] as [string, OrdinaryPeerVerdict]] : []),
+        ...[...wave.dirty].filter(([id]) => id !== current.dispatchId)].slice(0, MAX_ORDINARY_RANK_DELTA);
+    if (decision.outcome === 'claim' && wave.dirty.size > batch.length) decision = deferOrdering(now);
+    const byId = new Map(snapshot.candidates.map(item => [item.dispatchId, item]));
+    const ranks = batch.flatMap(([dispatchId, verdict]) => {
+        const item = byId.get(dispatchId);
+        return item && 'rank' in verdict && verdict.rank !== undefined ? [{ dispatchId, issue: item.issue, rank: verdict.rank }] : [];
+    });
+    return withObservations({
+        ...decision, rankProgress: { ranks, waveId: wave.durableWaveId }, observationsPersisted: waveId => cache.persisted(wave, batch, waveId),
+    }, ...batch.map(([, verdict]) => verdict));
+}
+
+function missingRankEpoch(snapshot: OrdinaryIssueQueueSnapshot, progress?: OrdinaryRankProgress): boolean {
+    return !!snapshot.settings.priorityLabels.length && !!progress && !progress.waveId;
 }
 
 /** Rank current waiting receipts by live labels, then SQLite receipt order.
@@ -235,9 +294,12 @@ function deferredObservation(snapshot: OrdinaryIssueQueueSnapshot, cache: Ordina
  * candidates remain held, and do not prevent an independently verified one
  * from taking a worker slot. No GitHub writes, agents or task effects here. */
 export async function decideOrdinaryIssueAdmission(snapshot: OrdinaryIssueQueueSnapshot, jobId: string,
-    options: { read?: OrdinaryIssueRead; now?: () => number; observationCache?: OrdinaryIssueQueueObservationCache } = {}): Promise<OrdinaryQueueDecision> {
+    options: { read?: OrdinaryIssueRead; now?: () => number; observationCache?: OrdinaryIssueQueueObservationCache; rankProgress?: OrdinaryRankProgress } = {}): Promise<OrdinaryQueueDecision> {
     const now = options.now ?? Date.now;
     if (!snapshot.settings.respectBlockedBy && snapshot.settings.priorityLabels.length === 0) return { outcome: 'claim' };
+    // A changed initial snapshot has no exact durable epoch. Do not retain
+    // observations that could later be mistaken for a newly allocated wave.
+    if (missingRankEpoch(snapshot, options.rankProgress)) return deferOrdering(now);
     let read = options.read;
     if (!read) {
         try {
@@ -256,29 +318,28 @@ export async function decideOrdinaryIssueAdmission(snapshot: OrdinaryIssueQueueS
     // Read the arriving delivery first, so a large or unhealthy cohort cannot
     // prevent its own withdrawal or independently ready dependency decision.
     const currentVerdict = await evaluate(current, snapshot, boundedRead, now);
-    if (currentVerdict.state === 'unevaluated') return deferOrdering(now);
+    if (currentVerdict.state === 'unevaluated' || currentVerdict.state === 'ranked') return deferOrdering(now);
     if (currentVerdict.state === 'held') return withObservations({ outcome: 'defer', until: currentVerdict.retryAt, persist: true }, currentVerdict);
     if (currentVerdict.state === 'withdrawal') return withObservations(liveClaim(deadlineAt, now, true), currentVerdict);
     if (currentVerdict.state !== 'ready' || !snapshot.settings.priorityLabels.length) return withObservations(liveClaim(deadlineAt, now), currentVerdict);
-    const candidates = distinctOrdinaryCandidates(snapshot);
-    const overfull = deferredObservation(snapshot, cache, candidates, now);
-    if (overfull) return withObservations(overfull, currentVerdict);
-    // A matrix sibling may have the same dispatch but still has its own FIFO
-    // job order. Keep the exact full cohort in the writer-lock comparison.
-    const { wave, waitingMs, expiredIncomplete } = cache.get(snapshot, now());
-    if (waitingMs > 0) {
-        if (expiredIncomplete) logger.warn({ repository: snapshot.repository, waiting: candidates.length },
-            'Ordinary priority observations did not complete within the bounded wave; waiting rather than bypassing unread peers. Reduce the backlog if this persists.');
-        return withObservations({ outcome: 'defer', until: now() + Math.ceil(waitingMs), persist: false }, currentVerdict);
-    }
+    // A P1 candidate can only lose to a prior FIFO receipt; younger
+    // unexamined candidates cannot beat the earliest possible priority.
+    const allCandidates = currentVerdict.rank === 0
+        ? snapshot.candidates.filter(item => item.dispatchId === current.dispatchId || earlier(item, current)) : snapshot.candidates;
+    const candidates = distinctOrdinaryCandidates({ ...snapshot, candidates: allCandidates });
+    const relevant = new Set(candidates.map(item => item.dispatchId));
+    const { wave } = cache.get(snapshot, now(), options.rankProgress);
     cache.recordDirect(wave, current.dispatchId, currentVerdict);
     const peerBudget = Math.max(1, Math.floor(deadlineAt - performance.now() - WINNER_RECHECK_RESERVE_MS));
     const budget = AbortSignal.any([deadline, AbortSignal.timeout(peerBudget)]);
-    const finish = (decision: OrdinaryQueueDecision) => withObservations(decision, ...wave.entries.values(), currentVerdict);
-    if (!await fillObservationWave(candidates, snapshot, { cache, wave, read, now, budget })) return finish(deferOrdering(now));
-    if (winnerFor(snapshot, wave.entries) !== jobId) return finish(deferOrdering(now));
+    const finish = (decision: OrdinaryQueueDecision) => {
+        if (options.rankProgress?.waveId && wave.durableWaveId !== options.rankProgress.waveId) return withObservations(deferOrdering(now), currentVerdict);
+        return finishObservation(decision, snapshot, current, { cache, wave, now });
+    };
+    if (!await fillObservationWave(candidates, snapshot, { cache, wave, read, now, budget, current, rank: currentVerdict.rank })) return finish(deferOrdering(now));
+    if (winnerFor({ ...snapshot, candidates: allCandidates }, wave.entries) !== jobId) return finish(deferOrdering(now));
     if (cache.peersObservedBefore(wave, candidates, current.dispatchId, directStartedAt)) {
-        return finish(liveClaim(deadlineAt, now, undefined, observationProof(cache, wave, wave.generation, now)));
+        return finish(liveClaim(deadlineAt, now, undefined, observationProof(cache, wave, wave.generation, { now, relevant })));
     }
-    return finish(await confirmWinner(current, snapshot, currentVerdict.rank, { read: boundedRead, now, deadlineAt, cache, wave }));
+    return finish(await confirmWinner(current, snapshot, currentVerdict.rank, { read: boundedRead, now, deadlineAt, cache, wave, relevant }));
 }
