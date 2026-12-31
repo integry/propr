@@ -1,4 +1,5 @@
 import { createRepositoryImageControllerHandler } from './routes/repositoryImageControllerRoutes.js';
+import { registerFlyOriginProof } from './flyConnectOrigin.js';
 import { checkApiQueueLayouts } from '@propr/core';
 import { once } from 'node:events';
 import { createScopedTokenPreflightRoute } from './routes/scopedTokenPreflightRoutes.js';
@@ -256,6 +257,7 @@ app.disable('x-powered-by');
 installApiFinalHandler(app);
 app.use(apiSecurityHeaders);
 app.use(refusePublicFleetData);
+registerFlyOriginProof(app);
 // Opt-in idle shutdown: in-flight requests keep the instance awake, and the
 // Connect wake ping (or any first request) names what woke it.
 app.use(createIdleActivityMiddleware(() => ioRedisClient));

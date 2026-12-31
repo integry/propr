@@ -36,6 +36,8 @@ export interface LaunchConnect {
     label: string;
     tokenId: string;
     tokenPrefix: string;
+    /** Verified hosted relay origin; never set by the legacy device or own-App flow. */
+    originRegistration?: string;
     /** The /wake URL registered with Connect, when idle shutdown was chosen. */
     wakeTarget?: string;
 }
@@ -44,7 +46,7 @@ export interface LaunchConnect {
  * Env only the ProPR App path writes. Storing an own App clears them, so a
  * relay token from an abandoned Connect enrollment never outranks the App.
  */
-export const CONNECT_ONLY_ENV_KEYS = ['PROPR_GH_RELAY_URL', 'PROPR_GH_RELAY_TOKEN', 'PROPR_WEB_AUTH_MODE'] as const;
+export const CONNECT_ONLY_ENV_KEYS = ['PROPR_GH_RELAY_URL', 'PROPR_GH_RELAY_TOKEN', 'PROPR_WEB_AUTH_MODE', 'PROPR_FLY_CONNECT_REGISTRATION'] as const;
 
 export interface LaunchConfig {
     version: 1;
@@ -80,7 +82,7 @@ export function readLaunchConfig(store: LaunchStore): LaunchConfig {
         config.repositories ??= legacyRepositories.split(',').map(repo => repo.trim()).filter(Boolean);
         delete config.env.GITHUB_REPOS_TO_MONITOR;
     }
-    if (config.connect && !config.completedAt && config.env.PROPR_WEB_AUTH_MODE !== 'device') {
+    if (config.connect && !config.connect.originRegistration && !config.completedAt && config.env.PROPR_WEB_AUTH_MODE !== 'device') {
         // Resume older enrollments at device sign-in so their admin can also sign in after launch.
         delete config.env.GH_OAUTH_CLIENT_ID;
         delete config.env.GH_OAUTH_CLIENT_SECRET;

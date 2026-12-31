@@ -131,14 +131,18 @@ test('require_up_to_date is off by default and carries the hourly update allowan
     assert.deepEqual(decideAutoMerge(valid({ require_up_to_date: true, max_branch_updates_per_hour: 5 }), ['a.ts'], context).upToDate, { maxBranchUpdatesPerHour: 5 });
     // The allowance alone does not turn the option on, and a skipped decision carries none.
     assert.equal(decideAutoMerge(valid({ max_branch_updates_per_hour: 5 }), ['a.ts'], context).upToDate, undefined);
+    assert.equal(decideAutoMerge(valid({ update_before_ci: true }), ['a.ts'], context).upToDate, undefined);
+    assert.deepEqual(decideAutoMerge(valid({ require_up_to_date: true, update_before_ci: true }), ['a.ts'], context).upToDate, { maxBranchUpdatesPerHour: 3, updateBeforeCi: true });
+    assert.deepEqual(decideAutoMerge(valid({ require_up_to_date: true, update_before_ci: false }), ['a.ts'], context).upToDate, { maxBranchUpdatesPerHour: 3 });
     assert.equal(decideAutoMerge(valid({ require_up_to_date: true }), ['.propr/x'], context).upToDate, undefined);
 });
 
 test('workflow parser accepts require_up_to_date and a bounded update allowance', () => {
     const config = parseRepositoryWorkflow('auto_merge:\n  require_up_to_date: true\n  max_branch_updates_per_hour: 30\n');
     assert.deepEqual(config.auto_merge, { require_up_to_date: true, max_branch_updates_per_hour: 30 });
+    assert.deepEqual(parseRepositoryWorkflow('auto_merge:\n  require_up_to_date: true\n  update_before_ci: true\n').auto_merge, { require_up_to_date: true, update_before_ci: true });
     for (const source of [
-        'auto_merge:\n  require_up_to_date: "yes"', 'auto_merge:\n  max_branch_updates_per_hour: 0',
+        'auto_merge:\n  require_up_to_date: "yes"', 'auto_merge:\n  update_before_ci: "yes"', 'auto_merge:\n  max_branch_updates_per_hour: 0',
         'auto_merge:\n  max_branch_updates_per_hour: 31', 'auto_merge:\n  max_branch_updates_per_hour: 1.5',
         'auto_merge:\n  max_branch_updates_per_hour: "3"',
     ]) {

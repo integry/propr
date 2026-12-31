@@ -152,7 +152,7 @@ const WorkflowSettingsSection: React.FC<WorkflowSettingsSectionProps> = ({
 
     <SettingsSection title="Repository defaults">
       <SettingsField label="Update cleanly behind PR branches" htmlFor="clean_branch_update_mode"
-        helperText="Refresh CI by merging the latest base into eligible branches. Each PR can update once per hour.">
+        helperText="Refresh CI by merging the latest base into eligible branches. Each PR can update once per hour. To update only the next auto-merge PR before its old-head CI finishes, use auto_merge.update_before_ci with require_up_to_date in the repository’s .propr/workflow.yml.">
         <select id="clean_branch_update_mode" name="clean_branch_update_mode" className={SETTINGS_CONTROL}
           value={settings.clean_branch_update_mode ?? 'off'} onChange={onSettingChange} onBlur={onBlur}>
           <option value="off">Off</option>

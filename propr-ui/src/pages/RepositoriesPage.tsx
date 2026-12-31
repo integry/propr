@@ -30,7 +30,7 @@ const RepositoriesPage: React.FC = () => {
   const isReadOnly = readOnlyReason !== undefined;
 
   const {
-    repos, loading, error, availableRepos, indexingStatuses, saveStatus, showHiddenRepos,
+    repos, loading, error, availableRepos, suggestionScope, indexingStatuses, saveStatus, showHiddenRepos,
     filteredRepos, hiddenCount, handleStopIndexing, handleReindexRepo, handleAddRepo,
     handleRemoveRepo, handleToggleRepo, handleToggleStar, handleToggleHidden,
     handleToggleAutoUltrafixOnOpen, handleToggleAutoCiFollowup, handleToggleCancelCiDuringFollowup, handleUpdateCancelCiWorkflows, handleUpdateNonBlockingChecks,
@@ -202,6 +202,7 @@ const RepositoriesPage: React.FC = () => {
         autoFollowupOnFailedCi={autoFollowupOnFailedCi}
         visualPreview={newVisualPreview}
         availableRepos={availableRepos}
+        suggestionScope={suggestionScope}
         onRepoChange={setNewRepo}
         onAliasChange={setNewAlias}
         onBaseBranchChange={setNewBaseBranch}

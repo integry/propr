@@ -116,6 +116,12 @@ describe('useRepositoryManagement', () => {
     mockUpdateRepoConfig.mockResolvedValue({ success: true, revision: 'saved-revision', repos_to_monitor: [{ id: 'repo-1', name: 'integry/propr', enabled: true, baseBranch: 'release/2026' }] });
   });
 
+  it('requests installation-scoped suggestions only for repository management', async () => {
+    const { result } = renderHook(() => useRepositoryManagement());
+    await waitFor(() => expect(result.current.availableRepos).toEqual(['integry/propr']));
+    expect(mockGetAvailableGithubRepos).toHaveBeenCalledWith('installation');
+  });
+
   afterEach(() => {
     vi.clearAllMocks();
     setAuthenticatedApiReadIdentity(null);

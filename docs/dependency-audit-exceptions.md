@@ -16,12 +16,19 @@ patched versions:
   the asar that `@electron/packager` uses to build `app.asar` and match the
   `unpack` glob.
 
-Both packages only use the `minimatch`, `Minimatch` and `braceExpand` exports,
+The original overrides were compatible with the `minimatch`, `Minimatch` and `braceExpand` exports,
 which minimatch 11 keeps. Repomix packing (include and ignore patterns,
 ignore-control files, nested paths, dotfiles) and asar `unpack` produce the same
 file sets as with minimatch 10. `test/minimatchAdvisory.test.mjs` guards the
-lockfile and this matching behaviour. Remove the overrides once Repomix and
-`@electron/asar` declare minimatch 11 themselves.
+lockfile and this matching behaviour. Repomix 1.20.0 now declares `minimatch ^11.0.21`; its scoped override has
+therefore been removed and the lockfile resolves 11.0.31. The remaining
+`@electron/asar@4` override stays until its upstream declares minimatch 11.
+
+GHSA-p9q2-3w37-w9wr (moderate, `minimatch >=11.0.0 <11.0.25`, superlinear
+compile-time CPU in `mergeRows`) was remediated 2026-12-30 by moving the
+`@electron/asar@4` override from 11.0.10 to 11.0.31, the version Repomix
+already resolves. `test/minimatchAdvisory.test.mjs` now requires 11.0.25 or
+later on these paths.
 
 The audits stay fail-closed, and the wrapper's thresholds are unchanged. The
 following dev-only paths still use vulnerable minimatch. The runtime audit omits

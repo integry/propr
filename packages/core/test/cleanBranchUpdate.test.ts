@@ -25,6 +25,7 @@ await mock.module('../src/config/configManager.js', { namedExports: { loadPrLabe
 await mock.module('../src/config/configStore.js', { namedExports: { getConfig() {}, getConfigStrict: readConfig } });
 await mock.module('../src/webhook/checkRunHelpers.js', { namedExports: {
     getUltrafixStateRedis: () => ({ get: readMarker }), readLinkedIssueAutoMergeLabel() {},
+    getPRAutoMergeInfo() { throw Error('Unexpected live PR admission read in clean branch review test'); },
     getCheckRunsStatusForRepo() {}, getUltrafixLoopState() {}, readActiveTasksForPR() {},
 } });
 await mock.module('../src/webhook/followupAssignmentGate.js', { namedExports: { isSystemBotLogin: (login: string) => login === 'app[bot]' } });

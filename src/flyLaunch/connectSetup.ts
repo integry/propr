@@ -128,7 +128,7 @@ export async function discoverInstallations(call: RelayCall): Promise<RelayInsta
 }
 
 /** The repositories the installation was given, read with one installation token minted by the relay token. */
-async function relayRepositories(call: RelayCall, installationId: string): Promise<string[]> {
+export async function relayRepositories(call: RelayCall, installationId: string): Promise<string[]> {
     const minted = await relayJson<{ token?: string }>(call, '/installation-token', 'repositories', { method: 'POST', body: { installation_id: Number(installationId) } });
     if (!minted.token) throw new GithubSetupError('ProPR Connect did not return an installation token. Try again.');
     return listInstallationRepositories(call.fetcher, minted.token);
@@ -215,6 +215,7 @@ export function storeConnectEnrollment(store: LaunchStore, config: LaunchConfig,
     store.remove(GITHUB_APP_KEY_FILE);
     const env = { ...config.env };
     for (const key of OWN_APP_ENV_KEYS) delete env[key];
+    delete env.PROPR_FLY_CONNECT_REGISTRATION;
     Object.assign(env, {
         GH_AUTH_MODE: 'relay',
         PROPR_WEB_AUTH_MODE: 'device',
@@ -224,11 +225,15 @@ export function storeConnectEnrollment(store: LaunchStore, config: LaunchConfig,
         GITHUB_EVENT_INTAKE_MODE: 'routing_websocket',
         PROPR_DEMO_MODE: 'false',
     });
+    if (enrollment.originRegistration) {
+        env.PROPR_FLY_CONNECT_REGISTRATION = enrollment.originRegistration;
+        delete env.PROPR_WEB_AUTH_MODE; // Infer registered Connect only with the operator's two runtime gates.
+    }
     const rest: LaunchConfig = { ...config };
     delete rest.github;
     delete rest.admin;
     const { installationId, accountLogin, label, tokenId, tokenPrefix } = enrollment;
-    return { ...rest, env, repositories: enrollment.repositories, connect: { installationId, accountLogin, label, tokenId, tokenPrefix } };
+    return { ...rest, env, repositories: enrollment.repositories, connect: { installationId, accountLogin, label, tokenId, tokenPrefix, ...(enrollment.originRegistration ? { originRegistration: enrollment.originRegistration } : {}) } };
 }
 
 /**

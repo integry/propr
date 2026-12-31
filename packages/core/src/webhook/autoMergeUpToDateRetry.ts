@@ -6,7 +6,17 @@
  * is recorded here so the sweep re-evaluates it through the guarded merge path.
  */
 import { getUltrafixStateRedis } from './checkRunHelpers.js';
-import type { UpToDateRedis } from './autoMergeUpToDate.js';
+
+export interface UpToDateRedis {
+    get(key: string): Promise<string | null>;
+    set(key: string, value: string, secondsToken: 'EX', seconds: number, nx?: 'NX'): Promise<unknown>;
+    del(key: string): Promise<unknown>;
+    expire(key: string, seconds: number): Promise<unknown>;
+    zadd(key: string, score: number, member: string): Promise<unknown>;
+    zrange(key: string, start: number, stop: number, withScores?: 'WITHSCORES'): Promise<string[]>;
+    zrem(key: string, member: string): Promise<unknown>;
+    eval(script: string, numberOfKeys: number, ...args: Array<string | number>): Promise<unknown>;
+}
 
 /**
  * A deferred candidate that has not been deferred again for this long is
@@ -34,7 +44,11 @@ const redisOf = (deps: RetryDependencies): UpToDateRedis => deps.redis ?? (getUl
 const deferredMember = (owner: string, repo: string, prNumber: number) => `${owner}/${repo}#${prNumber}`;
 
 /** Record that this candidate waits on `require_up_to_date`, so the sweep re-evaluates it. */
-export async function deferForRetry(redis: UpToDateRedis, target: { owner: string; repo: string; prNumber: number }, now: number): Promise<void> {
+export async function deferForRetry(redis: UpToDateRedis, target: { owner: string; repo: string; prNumber: number; retryViaPolling?: boolean }, now: number): Promise<void> {
+    // A polled label is rediscovered on every monitored polling cycle. Do not
+    // grant the independent sweep permission to act on it after polling stops.
+    // Existing entries from webhook/plan work retain their original semantics.
+    if (target.retryViaPolling) return;
     await redis.zadd(DEFERRED_KEY, now, deferredMember(target.owner, target.repo, target.prNumber));
 }
 
