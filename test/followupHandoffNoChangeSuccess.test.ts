@@ -449,3 +449,25 @@ test('a stated source merge cannot pass on an uncreated continuation with a diff
     assert.equal((await loadFollowupHandoff({ database }, KEY))?.status_reason, 'base_integration_unverified');
     assert.deepEqual(h.stateManager.transitions, []);
 });
+
+
+test('closed original discussion cannot be requeued even while the continuation remains open', async () => {
+    const h = await createHarness();
+    const exited = await exitAgent(h, false);
+    await database(PR_FOLLOWUP_HANDOFFS_TABLE).where(KEY).update({ head_ref: 'source-fork' });
+    await database('pr_continuations').insert({
+        repository: KEY.repository, source_pr: 7, source_sha: 'f'.repeat(40), branch_name: BRANCH,
+        base_branch: 'main', source_title: 'widget', source_body: '', source_author: 'alice', continuation_pr: 38,
+    });
+    const request = h.octokit.request;
+    Object.assign(h.octokit, { async request(route: string, params?: Record<string, unknown>) {
+        if (route.includes('/pulls/')) return { data: { state: params?.pull_number === 7 ? 'closed' : 'open', head: { ref: BRANCH, sha: exited.head_sha }, base: { ref: 'main' } } };
+        return request(route, params);
+    } });
+    const summary = await recoverInterruptedFollowupHandoffs(h.deps as never);
+    assert.equal(summary.awaitingOperator, 1);
+    assert.equal((await loadFollowupHandoff({ database }, KEY))?.status_reason, 'pr_closed');
+    assert.deepEqual(h.restored, []);
+    assert.deepEqual(h.scheduled, []);
+    assert.deepEqual(h.octokit.mutations, []);
+});

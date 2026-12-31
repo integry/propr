@@ -38,11 +38,21 @@ async function recoveryBinding(params: ResumeFollowupHandoffParams, record: Foll
 }
 
 /** Closure is authoritative only when the trusted PR read explicitly reports closed. */
-export async function recoveryPullClosed(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord): Promise<boolean> {
+export async function recoveryPullClosed(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord, includeDiscussion = false): Promise<boolean> {
     const binding = await recoveryBinding(params, record);
-    if (!binding?.pullNumber) return false; // unpublished continuation has separate publication recovery
+    if (binding?.pullNumber && await readClosed(params, binding.owner, binding.repo, binding.pullNumber)) return true;
+    // Recovery may publish a continuation, but restored requests always go back
+    // to the original discussion. Verify that PR too, not the continuation alone.
+    if (includeDiscussion && binding?.pullNumber !== record.pull_request) {
+        const { owner, repo } = splitHandoffRepository(record.repository);
+        return readClosed(params, owner, repo, record.pull_request);
+    }
+    return false;
+}
+
+async function readClosed(params: ResumeFollowupHandoffParams, owner: string, repo: string, pullNumber: number): Promise<boolean> {
     const { data } = await params.octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
-        owner: binding.owner, repo: binding.repo, pull_number: binding.pullNumber,
+        owner, repo, pull_number: pullNumber,
     });
     const state = (data as { state?: string })?.state;
     if (state !== 'open' && state !== 'closed') throw new Error('Current pull request state is unavailable');

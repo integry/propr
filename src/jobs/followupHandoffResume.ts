@@ -128,7 +128,7 @@ async function publishOwedComment(
     params: ResumeFollowupHandoffParams,
     record: FollowupHandoffRecord,
     body: string,
-    { supersedeFailure = false, verifyIntegration = false }: { supersedeFailure?: boolean; verifyIntegration?: boolean } = {},
+    { supersedeFailure = false, verifyIntegration = false, requireOpenForRetry = false }: { supersedeFailure?: boolean; verifyIntegration?: boolean; requireOpenForRetry?: boolean } = {},
 ): Promise<OwedCommentDelivery | { done: ResumeOutcome }> {
     if (record.completion_comment_url) return { url: record.completion_comment_url, delivery: 'recovery' };
     const { owner, repo } = splitHandoffRepository(record.repository);
@@ -141,9 +141,10 @@ async function publishOwedComment(
     if (verifyIntegration && !await recoveredBaseIntegrationVerified(params, record)) {
         return { done: await holdForOperator(params, record, 'base_integration_unverified') };
     }
+    const mutationHold = requireOpenForRetry ? noChangeRequeueHold : cancellationHold;
     const patchTarget = existing?.id ?? record.starting_comment_id;
     if (patchTarget) {
-        const hold = await cancellationHold(params, record);
+        const hold = await mutationHold(params, record);
         if (hold) return { done: hold };
         try {
             const { data } = await params.octokit.request('PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}', {
@@ -154,7 +155,7 @@ async function publishOwedComment(
             if ((error as { status?: number }).status !== 404) throw error;
         }
     }
-    const hold = await cancellationHold(params, record);
+    const hold = await mutationHold(params, record);
     if (hold) return { done: hold };
     const { data } = await params.octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
         owner, repo, issue_number: record.pull_request, body,
@@ -350,12 +351,18 @@ async function restoreDeletedWorktree(params: ResumeFollowupHandoffParams, recor
     return { record: marked };
 }
 
+/** Check the current PR just before a no-change attempt can return claims to intake.
+ * Cancellation and lease authority must be rechecked after the remote read as well. */
+async function noChangeRequeueHold(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord): Promise<ResumeOutcome | null> {
+    return await cancellationHold(params, record) ?? await closureHold(params, record, true, true) ?? await cancellationHold(params, record);
+}
+
 async function finishWithoutChanges(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord): Promise<ResumeOutcome> {
     // Cancellation or lease loss may land while the Git evidence or the notice
     // request is awaited: publication re-checks both before its mutation, and
     // they are re-checked again before restoring the claimed comments, or a
     // cancelled request would be requeued (or a successor's raced).
-    const notice = await publishOwedComment(params, record, interruptedWithoutChangesBody(record));
+    const notice = await publishOwedComment(params, record, interruptedWithoutChangesBody(record), { requireOpenForRetry: true });
     if ('done' in notice) return notice.done;
     if (notice.delivery === 'normal_completion') {
         // The normal path already delivered its (no-change) completion and the
@@ -364,7 +371,7 @@ async function finishWithoutChanges(params: ResumeFollowupHandoffParams, record:
         return delivered ? finishPublishedComment(params, delivered) : { outcome: 'superseded' };
     }
     if (notice.delivery === 'normal_failure') return finishDeliveredFailure(params, record, notice.url);
-    const hold = await cancellationHold(params, record);
+    const hold = await noChangeRequeueHold(params, record);
     if (hold) return hold;
     await params.restoreComments(record, parseClaimedComments(record));
     // A successor that adopts this phase restores (deduplicated) and schedules
@@ -373,9 +380,11 @@ async function finishWithoutChanges(params: ResumeFollowupHandoffParams, record:
     // the pending list (so no follow-up job picks them up) before the handoff
     // is held for an explicit operator decision. A worker death before that
     // withdrawal is reconciled by the next pass's initial cancellation hold.
-    const lateHold = await cancellationHold(params, record);
+    const lateHold = await noChangeRequeueHold(params, record);
     if (lateHold) return lateHold;
     await params.scheduleRestoredComments?.(record);
+    const scheduledHold = await noChangeRequeueHold(params, record);
+    if (scheduledHold) return scheduledHold;
     // The user can cancel while the follow-up job is being queued, too. The
     // finalizer's state read is the last one before cleanup: a cancellation it
     // finds withdraws the restored claims and holds the handoff, so the job

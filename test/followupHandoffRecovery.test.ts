@@ -280,6 +280,10 @@ async function createHarness(options: { taskStates?: Record<string, string>; liv
         inspectLiveness: async () => ({ liveness: options.liveness ?? 'not_found' }),
         git: gitOps,
         restoreComments: async (_record: unknown, claimed: Array<{ id: number }>) => { restored.push(...claimed); },
+        withdrawRestoredComments: async (_record: unknown, claimed: Array<{ id: number }>) => {
+            const ids = new Set(claimed.map(comment => comment.id));
+            for (let index = restored.length - 1; index >= 0; index--) if (ids.has(restored[index].id)) restored.splice(index, 1);
+        },
         taskStates: { COMPLETED: 'completed', FAILED: 'failed', CANCELLED: 'cancelled' },
     };
     return { fx, counters, gitOps, redis, stateManager, octokit, restored, deps };
@@ -1503,4 +1507,60 @@ test('an unreadable PR state is not closure or authority to publish', async () =
     assert.notEqual(row?.status_reason, 'pr_closed');
     assert.equal(h.counters.commits, 0);
     assert.equal(h.counters.pushes, 0);
+});
+
+
+test('a PR closed during local no-change recovery inspection never restores or schedules the request', async () => {
+    const h = await createHarness();
+    await seedHandoff(h);
+    h.gitOps.hasUncommittedChanges = async () => { h.octokit.pull.state = 'closed'; return false; };
+    let schedules = 0;
+    const summary = await recoverInterruptedFollowupHandoffs({ ...h.deps, scheduleRestoredComments: async () => { schedules++; } });
+    assert.equal(summary.awaitingOperator, 1);
+    assert.equal(summary.noChanges, 0);
+    assert.equal((await loadFollowupHandoff({ database }, KEY))?.status_reason, 'pr_closed');
+    assert.equal(h.restored.length, 0);
+    assert.equal(schedules, 0);
+    assert.equal(h.octokit.comments.length, 0, 'no new retry notice is sent to the closed PR');
+});
+
+for (const phase of ['restore', 'schedule'] as const) {
+    test(`a PR closed during no-change ${phase} withdraws its restored claims before releasing the lease`, async () => {
+        const h = await createHarness();
+        await seedHandoff(h);
+        let schedules = 0;
+        const deps = { ...h.deps,
+            restoreComments: async (_record: unknown, claimed: Array<{ id: number }>) => {
+                h.restored.push(...claimed);
+                if (phase === 'restore') h.octokit.pull.state = 'closed';
+            },
+            scheduleRestoredComments: async () => { schedules++; if (phase === 'schedule') h.octokit.pull.state = 'closed'; },
+        };
+        const summary = await recoverInterruptedFollowupHandoffs(deps as never);
+        assert.equal(summary.awaitingOperator, 1);
+        assert.equal(summary.noChanges, 0);
+        assert.equal((await loadFollowupHandoff({ database }, KEY))?.status_reason, 'pr_closed');
+        assert.equal(h.restored.length, 0);
+        assert.equal(schedules, phase === 'restore' ? 0 : 1);
+    });
+}
+
+test('unknown PR state after restoring claims withdraws them and keeps a bounded retry, not closure', async () => {
+    const h = await createHarness();
+    await seedHandoff(h);
+    let schedules = 0;
+    const deps = { ...h.deps,
+        restoreComments: async (_record: unknown, claimed: Array<{ id: number }>) => {
+            h.restored.push(...claimed);
+            h.octokit.request = async () => { throw Object.assign(new Error('Unavailable'), { status: 404 }); };
+        },
+        scheduleRestoredComments: async () => { schedules++; },
+    };
+    await recoverInterruptedFollowupHandoffs(deps as never);
+    const row = await loadFollowupHandoff({ database }, KEY);
+    assert.equal(row?.status, HANDOFF_ACTIVE);
+    assert.equal(row?.recovery_attempts, 1);
+    assert.notEqual(row?.status_reason, 'pr_closed');
+    assert.equal(h.restored.length, 0);
+    assert.equal(schedules, 0);
 });

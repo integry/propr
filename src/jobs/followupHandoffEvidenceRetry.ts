@@ -1,4 +1,4 @@
-import { advanceFollowupHandoff, HANDOFF_AWAITING_OPERATOR, parseSourceTaskIds, type FollowupHandoffRecord } from './followupHandoffStore.js';
+import { advanceFollowupHandoff, HANDOFF_AWAITING_OPERATOR, parseClaimedComments, parseSourceTaskIds, type FollowupHandoffRecord } from './followupHandoffStore.js';
 import { recoveryPullClosed } from './followupHandoffDeliveryProof.js';
 import type { ResumeFollowupHandoffParams, ResumeOutcome } from './followupHandoffResumeTypes.js';
 
@@ -65,17 +65,33 @@ export async function retryPublicationEvidence(params: ResumeFollowupHandoffPara
     return { outcome: 'retry_pending' };
 }
 
-export async function closureHold(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord): Promise<ResumeOutcome | null> {
-    let closed: boolean;
-    try { closed = await recoveryPullClosed(params, record); }
-    catch { return retryPublicationEvidence(params, record); }
+/** A previous recovery pass may have restored claims before a crash; withdrawing only
+ * this handoff's claims is idempotent and keeps unrelated requests untouched. */
+async function withdrawBlockedClaims(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord): Promise<boolean> {
+    try {
+        await params.withdrawRestoredComments?.(record, parseClaimedComments(record));
+        return true;
+    } catch (error) {
+        params.log.warn({ taskId: record.task_id, error: (error as Error).message }, 'Could not withdraw restored follow-up claims; publication remains blocked');
+        return false;
+    }
+}
+
+export async function closureHold(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord, withdrawClaims = false, includeDiscussion = false): Promise<ResumeOutcome | null> {
+    let closed: boolean | undefined;
+    try { closed = await recoveryPullClosed(params, record, includeDiscussion); }
+    catch { /* An unreadable state is not closure or authority to requeue work. */ }
     if (ownershipLost(params, record)) return { outcome: 'ownership_lost' };
-    return closed ? holdForOperator(params, record, 'pr_closed') : null;
+    if (closed === false) return null;
+    const withdrawn = !withdrawClaims || await withdrawBlockedClaims(params, record);
+    if (ownershipLost(params, record)) return { outcome: 'ownership_lost' };
+    if (!withdrawn) return holdForOperator(params, record, 'publication_claim_withdrawal_failed');
+    return closed ? holdForOperator(params, record, 'pr_closed') : retryPublicationEvidence(params, record);
 }
 
 /** Already-pushed work may settle its existing receipt without another push. */
 export async function prePublicationHold(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord): Promise<ResumeOutcome | null> {
     if (!['agent_running', 'agent_exited', 'committed'].includes(record.phase)) return null;
     if ((record.recovery_not_before ?? 0) > (params.store.now ?? Date.now)()) return { outcome: 'retry_pending' };
-    return closureHold(params, record);
+    return closureHold(params, record, record.phase !== 'committed');
 }

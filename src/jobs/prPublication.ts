@@ -274,10 +274,10 @@ export class PullRequestPublication {
                 if (integrated) return integrated;
             } catch (integrationError) {
                 if (integrationError instanceof DotMergePublicationStoppedError) throw integrationError.cause;
-                if (!(integrationError instanceof DotMergePublicationRefusedError)) throw integrationError;
+                if (!(integrationError instanceof DotMergePublicationRefusedError) && !(integrationError instanceof WorkflowPublicationDeniedError)) throw integrationError;
                 failure = integrationError;
             }
-            const denied = isWorkflowPublicationDenied(failure);
+            let denied = failure instanceof WorkflowPublicationDeniedError || isWorkflowPublicationDenied(failure);
             if (!options.salvage) throw denied ? new WorkflowPublicationDeniedError(failure) : failure;
             const target = this.target;
             try {
@@ -289,6 +289,10 @@ export class PullRequestPublication {
                     worktreePath,
                     error: failure,
                     localOnly: denied || failure instanceof DotMergePublicationRefusedError,
+                    stopRemoteRecovery: retryError => {
+                        denied = retryError instanceof WorkflowPublicationDeniedError || isWorkflowPublicationDenied(retryError);
+                        return denied;
+                    },
                     onEvent: options.salvage.onEvent,
                     operations: createWorktreePushSalvageOperations({
                         worktreePath,
@@ -317,7 +321,8 @@ export class PullRequestPublication {
             const result = await integrate(worktreePath);
             return result ? { rebased: false, commitHash: result.commitHash } : null;
         } catch (integrationError) {
-            if (integrationError instanceof DotMergePublicationStoppedError || integrationError instanceof DotMergePublicationRefusedError) throw integrationError;
+            if (integrationError instanceof DotMergePublicationStoppedError || integrationError instanceof DotMergePublicationRefusedError
+                || integrationError instanceof WorkflowPublicationDeniedError) throw integrationError;
             logger.warn({ worktreePath, error: (integrationError as Error).message }, 'Integrating the moved PR branch failed; falling back to push salvage');
             return null;
         }
