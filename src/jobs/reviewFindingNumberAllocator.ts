@@ -82,9 +82,9 @@ export async function buildReviewCommentWithReservedRecordRanges(
     if (!analysisResult.success) {
         return {
             reviewCommentBody: buildReviewErrorComment(
-                assignment.label,
-                assignment.model,
+                assignment,
                 analysisResult.error || 'Unknown error',
+                taskUrl,
             ),
             findingCount: 0,
             suggestionCount: 0,

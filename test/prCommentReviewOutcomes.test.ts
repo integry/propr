@@ -208,7 +208,7 @@ test('all failed reviewers fail the job and task, preserving failure evidence, n
     assert.equal(terminal!.metadata.historyMetadata?.notificationRecap, '2 reviewers failed');
     assert.equal(terminal!.metadata.historyMetadata?.notificationSummary, undefined);
     assert.ok(!JSON.stringify({ terminal, result }).includes(secret));
-    assert.ok(!buildReviewErrorComment('Claude', 'claude-opus-5-5', error).includes(secret));
+    assert.ok(!buildReviewErrorComment({ agentAlias: 'claude', label: 'Claude', model: 'claude-opus-5-5' }, error).includes(secret));
     assert.match(patched[0], /Posted 0 reviews, 2 failed/);
     assert.ok(patched[0].includes(buildWorkEvidenceMarker('failed', [123])!));
     assert.deepEqual(scoreRows, [[]]);
@@ -319,7 +319,7 @@ test('opaque reviewer diagnostics never enter task history, the job receipt, or 
         raw,
     ];
     const { result, terminal } = await run(errors.map((error, index) => bad(`fixture-model-${index}`, error)));
-    const outputs = JSON.stringify({ result, terminal, publicComments: errors.map(error => buildReviewErrorComment('Claude', 'fixture', error)), patched });
+    const outputs = JSON.stringify({ result, terminal, publicComments: errors.map(error => buildReviewErrorComment({ agentAlias: 'claude', label: 'Claude', model: 'fixture' }, error)), patched });
     for (const secret of [basic, bearer, apiKey, raw]) assert.ok(!outputs.includes(secret), 'opaque diagnostic escaped');
     assert.match(terminal!.metadata.reason!, /claude:fixture-model-0 failed: Runner refused the request/);
     assert.match(terminal!.metadata.reason!, /claude:fixture-model-1 failed: API Error: HTTP 401/);

@@ -41,7 +41,7 @@ after(async () => {
 
 describe('failed or invalid review comments (PR #3573, PR #3454)', () => {
     test('"Review failed:" with an empty message says why and carries the error marker', () => {
-        const comment = buildReviewErrorComment('Claude Sonnet', 'claude-sonnet', '');
+        const comment = buildReviewErrorComment(assignment, '');
 
         assert.ok(comment.includes('❌ **Review failed.** The provider call failed without an error message.'));
         assert.doesNotMatch(comment, /\*\*Review failed:\*\* *\n/);
@@ -50,7 +50,7 @@ describe('failed or invalid review comments (PR #3573, PR #3454)', () => {
     });
 
     test('a provider error becomes one sentence without the upstream page title', () => {
-        const comment = buildReviewErrorComment('Claude Sonnet', 'claude-sonnet', 'API Error: 403 Attention Required! | Cloudflare');
+        const comment = buildReviewErrorComment(assignment, 'API Error: 403 Attention Required! | Cloudflare');
 
         assert.ok(comment.includes('❌ **Review failed.** The provider call failed: API Error: HTTP 403.'));
         assert.ok(!comment.includes('Cloudflare'));
@@ -177,7 +177,7 @@ describe('failure comments (#3523, #3529, #3479)', () => {
         assert.ok(buildFollowupFailureCommentBody({
             authorsText: '@octocat', errorMessage: message, comments: [],
         }).includes(sentence));
-        const review = buildReviewErrorComment('Claude Sonnet', 'claude-sonnet', message);
+        const review = buildReviewErrorComment(assignment, message);
         assert.ok(review.includes(`❌ **Review failed.** ${sentence}`));
         assert.ok(!review.includes('The provider call failed'));
         // Other provider failures keep their generic wording.

@@ -130,7 +130,11 @@ test('a one-click review prompt amends the original objective with the completed
     } as never);
 
     assert.equal(result.status, 'complete');
-    assert.ok(postedComments.some(body => body.includes('Starting AI Code Review** requested by @integry, [github-actions](https://github.com/apps/github-actions)')));
+    const start = postedComments.find(body => body.includes('Starting AI Code Review** requested by @integry, [github-actions](https://github.com/apps/github-actions)'));
+    assert.ok(start);
+    assert.match(start.split('\n')[0], /href="[^"]+task=review-task"/);
+    assert.equal(start.split('task=review-task').length - 1, 1);
+    assert.doesNotMatch(start, /\[View Task(?: Details| Progress| Execution)?\]\(/i);
     assert.equal(prompts.length, 1);
     const [prompt] = prompts;
     const objectiveStart = prompt.indexOf('**ORIGINAL PR OBJECTIVE');
