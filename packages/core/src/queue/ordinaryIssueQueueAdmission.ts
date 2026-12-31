@@ -366,5 +366,9 @@ export async function decideOrdinaryIssueAdmission(snapshot: OrdinaryIssueQueueS
     if (cache.peersObservedBefore(wave, candidates, current.dispatchId, directStartedAt)) {
         return finish(liveClaim(deadlineAt, now, undefined, observationProof(cache, wave, wave.generation, { now, relevant })));
     }
-    return finish(await confirmWinner(current, snapshot, currentVerdict.rank, { read: boundedRead, now, deadlineAt, cache, wave, relevant }));
+    // The final proof has only the remainder of this delivery's deadline,
+    // just like the bounded peer scan. A cutoff in our own remaining budget
+    // is unevaluated, not evidence that the provider or target is unavailable.
+    const recheck = timeoutRead(read, deadline, deadline);
+    return finish(await confirmWinner(current, snapshot, currentVerdict.rank, { read: recheck, now, deadlineAt, cache, wave, relevant }));
 }

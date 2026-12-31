@@ -146,6 +146,85 @@ test('a slow but valid high-priority proof remains unevaluated, then its own ful
     assert.equal((await f.database('issue_dispatch_jobs').where('id', high.jobId).first()).hold_until, null);
 });
 
+test('a concurrent unchanged lower-priority refresh cannot turn a slow valid P1 proof into a hold', { timeout: 30_000 }, async t => {
+    const f = await setup(t, true);
+    const low = await f.create(1), high = await f.create(2);
+    f.labels.set(1, ['AI', 'p3']); f.labels.set(2, ['AI', 'p1']);
+    const cache = new OrdinaryIssueQueueObservationCache();
+    // Warm the same durable wave; the lower-ranked delivery loses.
+    assert.equal((await f.consume(low, f.ledger, f.read, cache)).outcome, 'defer');
+    let entered!: () => void;
+    const inside = new Promise<void>(resolve => { entered = resolve; });
+    let blockers = 0;
+    f.links.set(2, async () => { blockers++; entered(); await sleep(6_500); return []; });
+    const admission = f.consume(high, f.restart, f.read, cache);
+    await inside;
+    // A uses the first SQLite connection and refreshes its unchanged P3.
+    // B's full valid P1 proof is still underway on the second connection.
+    assert.equal((await f.consume(low, f.ledger, f.read, cache)).outcome, 'defer');
+    assert.equal((await admission).outcome, 'processed');
+    assert.equal(blockers, 1, 'a stable lower rank cannot force a shortened duplicate proof');
+    assert.equal((await f.database('issue_dispatch_jobs').where('id', high.jobId).first()).hold_until, null);
+    assert.equal((await f.consume(low, f.ledger, f.read, cache)).outcome, 'processed');
+    assert.deepEqual(f.launches, [2, 1]);
+});
+
+test('a first-time cohort recheck that exhausts only the remaining delivery budget never persists a false hold', { timeout: 35_000 }, async t => {
+    const f = await setup(t, true);
+    const low = await f.create(1), high = await f.create(2);
+    f.labels.set(1, ['AI', 'p3']); f.labels.set(2, ['AI', 'p1']);
+    const cache = new OrdinaryIssueQueueObservationCache();
+    let blockers = 0;
+    f.links.set(2, async () => {
+        // First full proof is valid; first-time peer observation requires a
+        // final recheck with only the rest of the original 8s budget.
+        await sleep(++blockers === 2 ? 6_500 : 5_000);
+        return [];
+    });
+    assert.equal((await f.consume(high, f.ledger, f.read, cache)).outcome, 'defer');
+    assert.equal(blockers, 2, 'the first-time cohort really required a final live recheck');
+    const pending = await f.database('issue_dispatch_jobs').where('id', high.jobId).first();
+    assert.equal(pending.state, 'pending');
+    assert.equal(pending.hold_until, null, 'our shortened recheck was not a provider failure');
+    assert.deepEqual(f.launches, []);
+    // A complete rank wave lets the next normal full-window P1 proof finish.
+    assert.equal((await f.consume(high, f.restart, f.read, cache)).outcome, 'processed');
+    assert.equal(blockers, 3);
+    assert.equal((await f.consume(low, f.ledger, f.read, cache)).outcome, 'processed');
+    assert.deepEqual(f.launches, [2, 1]);
+});
+
+test('ordering age survives equal rank and genuine hold refresh but not new exclusions, recovery or a clock rollback', async t => {
+    const f = await setup(t);
+    const low = await f.create(1), high = await f.create(2);
+    const snapshot = await f.ledger.ordinaryQueueSnapshot(high.identity, high.jobId, high.kind);
+    assert.ok(snapshot);
+    let clock = 100;
+    const cache = new OrdinaryIssueQueueObservationCache(() => clock);
+    const { wave } = cache.get(snapshot, f.now());
+    const id = low.identity.dispatch_id, current = high.identity.dispatch_id;
+    cache.recordDirect(wave, id, { state: 'ranked', rank: 2 });
+    clock = 200;
+    const started = clock;
+    clock = 300;
+    cache.recordDirect(wave, id, { state: 'ready', rank: 2 });
+    assert.equal(cache.peersObservedBefore(wave, snapshot.candidates, current, started), true, 'unchanged rank is older than its refresh');
+    assert.equal(wave.observedAt.get(id), clock, 'transient readiness freshness still advances');
+    clock = 400;
+    cache.recordDirect(wave, id, { state: 'held', rank: 2, retryAt: f.now() + 30_000 });
+    assert.equal(cache.peersObservedBefore(wave, snapshot.candidates, current, started), false, 'new negative proof cannot borrow the old rank age');
+    clock = 500;
+    const heldStarted = clock;
+    clock = 600;
+    cache.recordDirect(wave, id, { state: 'held', rank: 2, retryAt: f.now() + 31_000 });
+    assert.equal(cache.peersObservedBefore(wave, snapshot.candidates, current, heldStarted), true, 'unchanged live hold retains its original exclusion age');
+    clock = 700;
+    cache.recordDirect(wave, id, { state: 'ready', rank: 2 });
+    assert.equal(cache.peersObservedBefore(wave, snapshot.candidates, current, heldStarted), false, 'recovery is contradictory evidence');
+    const reset = cache.get(snapshot, f.now() - 1).wave;
+    assert.equal(reset.entries.has(id), false, 'wall-clock rollback invalidates stable in-process observations');
+});
+
 test('completed cohort observations are shared by losing deliveries, but a live priority edit invalidates the wave', async t => {
     const f = await setup(t);
     const a = await f.create(1), b = await f.create(2), c = await f.create(3);

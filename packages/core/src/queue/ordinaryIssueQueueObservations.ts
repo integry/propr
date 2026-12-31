@@ -20,9 +20,13 @@ export interface OrdinaryObservationWave {
     durableRevision?: number;
     generation: number;
     lastActivity: number;
+    lastWallActivity: number;
     completedAt: number | null;
     entries: Map<string, OrdinaryPeerVerdict>;
+    /** Freshness of transient readiness and the timestamp of durable writes. */
     observedAt: Map<string, number>;
+    /** When this unchanged ordering fact first became known in the wave. */
+    orderingObservedAt: Map<string, number>;
     /** Fresh reads not yet published with the durable label baseline. */
     dirty: Map<string, OrdinaryPeerVerdict>;
     scanning: Promise<void> | null;
@@ -43,11 +47,25 @@ function sameVerdict(left: OrdinaryPeerVerdict, right: OrdinaryPeerVerdict): boo
     if ('rank' in left && 'rank' in right && left.rank === right.rank
         && (left.state === 'ranked' || left.state === 'ready') && (right.state === 'ranked' || right.state === 'ready')) return true;
     if (left.state === 'ranked' && right.state === 'held' && (right.rank === undefined || right.rank === left.rank)) return true;
-    return left.state === right.state && (left.state !== 'held' || (right.state === 'held' && left.rank === right.rank));
+    return left.state === right.state && (left.state !== 'held' || (right.state === 'held' && left.rank === right.rank && right.retryAt >= left.retryAt));
 }
 
-function newWave(key: string, scope: string, now: number): OrdinaryObservationWave {
-    return { key, scope, generation: 0, lastActivity: now, completedAt: null, entries: new Map(), observedAt: new Map(), dirty: new Map(), scanning: null };
+/** Rank-only and ready evidence of the same rank establish the same ordering
+ * fact. A new exclusion cannot borrow its earlier rank age; a still-live
+ * hold extended without rank change remains the same negative proof. */
+function sameOrderingFact(left: OrdinaryPeerVerdict, right: OrdinaryPeerVerdict, wallNow: number): boolean {
+    if (left.state === 'ranked' || left.state === 'ready') {
+        return (right.state === 'ranked' || right.state === 'ready') && left.rank === right.rank;
+    }
+    if (left.state === 'held') {
+        return right.state === 'held' && left.rank === right.rank && left.retryAt > wallNow && right.retryAt >= left.retryAt;
+    }
+    return left.state === right.state;
+}
+
+function newWave(key: string, scope: string, now: number, wallNow: number): OrdinaryObservationWave {
+    return { key, scope, generation: 0, lastActivity: now, lastWallActivity: wallNow, completedAt: null, entries: new Map(),
+        observedAt: new Map(), orderingObservedAt: new Map(), dirty: new Map(), scanning: null };
 }
 
 /**
@@ -72,6 +90,7 @@ export class OrdinaryIssueQueueObservationCache {
         wave.completedAt = null;
         wave.entries.clear();
         wave.observedAt.clear();
+        wave.orderingObservedAt.clear();
         wave.dirty.clear();
     }
 
@@ -84,7 +103,7 @@ export class OrdinaryIssueQueueObservationCache {
         this.activeCohort.set(scope, key);
         this.trim(this.activeCohort);
         const now = this.clock();
-        const wave = this.waves.get(key) ?? newWave(key, scope, now);
+        const wave = this.waves.get(key) ?? newWave(key, scope, now, wallNow);
         this.waves.delete(key);
         this.waves.set(key, wave);
         this.trim(this.waves);
@@ -96,14 +115,17 @@ export class OrdinaryIssueQueueObservationCache {
         // No absolute age or receipt-count cutoff: a continuously progressing
         // wave is entitled to finish. An inactive process or changed durable
         // wave must not revive stale dependency/state observations.
-        if (now - wave.lastActivity > ORDINARY_OBSERVATION_IDLE_MS || (progress && wave.entries.size > 0 && (wave.durableWaveId !== progress.waveId || wave.durableRevision !== progress.revision))) {
+        const clockRollback = now < wave.lastActivity || wallNow < wave.lastWallActivity;
+        if (clockRollback || now - wave.lastActivity > ORDINARY_OBSERVATION_IDLE_MS || (progress && wave.entries.size > 0 && (wave.durableWaveId !== progress.waveId || wave.durableRevision !== progress.revision))) {
             this.reset(wave, now);
         }
         if (progress) { wave.durableWaveId = progress.waveId; wave.durableRevision = progress.revision; }
         wave.lastActivity = now;
+        wave.lastWallActivity = wallNow;
         for (const [id, verdict] of wave.entries) if (verdict.state === 'held' && verdict.retryAt <= wallNow) {
             wave.entries.delete(id);
             wave.observedAt.delete(id);
+            wave.orderingObservedAt.delete(id);
             wave.dirty.delete(id);
             wave.completedAt = null;
             wave.generation++;
@@ -114,15 +136,19 @@ export class OrdinaryIssueQueueObservationCache {
         for (const [id, verdict] of wave.entries) {
             if (now - (wave.observedAt.get(id) ?? now) <= ORDINARY_TRANSIENT_OBSERVATION_MS) continue;
             if (verdict.state === 'ready') wave.entries.set(id, { state: 'ranked', rank: verdict.rank });
-            else if (verdict.state === 'exempt' || verdict.state === 'withdrawal') wave.entries.delete(id);
+            else if (verdict.state === 'exempt' || verdict.state === 'withdrawal') {
+                wave.entries.delete(id);
+                wave.observedAt.delete(id);
+                wave.orderingObservedAt.delete(id);
+            }
             else continue;
             wave.generation++;
             wave.completedAt = null;
         }
-        this.hydrate(wave, wallNow, progress);
+        this.hydrate(wave, wallNow, progress, clockRollback ? now : -Infinity);
     }
 
-    private hydrate(wave: OrdinaryObservationWave, wallNow: number, progress?: OrdinaryRankProgress): void {
+    private hydrate(wave: OrdinaryObservationWave, wallNow: number, progress: OrdinaryRankProgress | undefined, orderingAt: number): void {
         // These observations were loaded before the current live proof began.
         // They are only rank facts; an outranking candidate still needs its own
         // full readiness check, never a cached permission to launch.
@@ -132,6 +158,7 @@ export class OrdinaryIssueQueueObservationCache {
             } else if (item.rank !== undefined) wave.entries.set(item.dispatchId, { state: 'ranked', rank: item.rank });
             else continue;
             wave.observedAt.set(item.dispatchId, -Infinity);
+            wave.orderingObservedAt.set(item.dispatchId, orderingAt);
         }
     }
 
@@ -151,6 +178,9 @@ export class OrdinaryIssueQueueObservationCache {
         wave.dirty.set(dispatchId, verdict);
         wave.lastActivity = this.clock();
         wave.observedAt.set(dispatchId, wave.lastActivity);
+        if (!previous || !sameOrderingFact(previous, verdict, wave.lastWallActivity)) {
+            wave.orderingObservedAt.set(dispatchId, wave.lastActivity);
+        }
     }
 
     recordDirect(wave: OrdinaryObservationWave, dispatchId: string, verdict: OrdinaryPeerVerdict): void {
@@ -173,8 +203,8 @@ export class OrdinaryIssueQueueObservationCache {
     }
 
     peersObservedBefore(wave: OrdinaryObservationWave, candidates: OrdinaryWaitingIssue[], currentId: string, startedAt: number): boolean {
-        return candidates.every(item => item.dispatchId === currentId || (wave.entries.has(item.dispatchId)
-            && (wave.observedAt.get(item.dispatchId) ?? Infinity) < startedAt));
+        return startedAt <= this.clock() && candidates.every(item => item.dispatchId === currentId || (wave.entries.has(item.dispatchId)
+            && (wave.orderingObservedAt.get(item.dispatchId) ?? Infinity) < startedAt));
     }
 
     /** Mark this decision's fresh bounded proof, not an expiry of observation progress. */
@@ -189,12 +219,14 @@ export class OrdinaryIssueQueueObservationCache {
     }
 
     proofCurrent(wave: OrdinaryObservationWave, generation: number, wallNow: number, relevant?: ReadonlySet<string>): boolean {
+        const now = this.clock();
         return this.isCurrent(wave, generation) && wave.completedAt !== null
-            && this.clock() - wave.completedAt < ORDINARY_OBSERVATION_COMPLETE_REUSE_MS
+            && now >= wave.completedAt && wallNow >= wave.lastWallActivity
+            && now - wave.completedAt < ORDINARY_OBSERVATION_COMPLETE_REUSE_MS
             && [...wave.entries].every(([id, verdict]) => {
                 if (relevant && !relevant.has(id)) return true;
                 if (verdict.state === 'held') return verdict.retryAt > wallNow;
-                if (verdict.state === 'exempt' || verdict.state === 'withdrawal') return this.clock() - (wave.observedAt.get(id) ?? -Infinity) < ORDINARY_TRANSIENT_OBSERVATION_MS;
+                if (verdict.state === 'exempt' || verdict.state === 'withdrawal') return now - (wave.observedAt.get(id) ?? -Infinity) < ORDINARY_TRANSIENT_OBSERVATION_MS;
                 return true;
             });
     }
