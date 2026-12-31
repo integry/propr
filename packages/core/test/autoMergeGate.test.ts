@@ -16,7 +16,7 @@ await mock.module('../src/auth/githubAuth.js', { namedExports: { getAuthenticate
 await mock.module('../src/config/planIssueManager.js', { namedExports: { findPlanIssueByRepoAndPR: async () => planIssue } });
 
 const {
-    gateAutoMergeArming, resolveDirectMergeMethod, reevaluateArmedAutoMergeOnNewHead, handleAutoMergePolicyPullRequestEvent, loadBaseAutoMergePolicy, recordAutoMergeDecisionEvent,
+    gateAutoMergeArming, evaluatePullRequestEarlyBranchUpdate, resolveDirectMergeMethod, reevaluateArmedAutoMergeOnNewHead, handleAutoMergePolicyPullRequestEvent, loadBaseAutoMergePolicy, recordAutoMergeDecisionEvent,
 } = await import('../src/services/autoMergeGate.js');
 type GateOctokit = import('../src/services/autoMergeGate.js').AutoMergeGateOctokit;
 
@@ -448,4 +448,27 @@ test('a lifecycle transition racing a decision event is never overwritten by a s
     }
     assert.equal(await latestLifecycleState(), 'cancelled');
     assert.equal((await decisionEvents()).length, 3, 'the follow-up entry, the decision event and the transition were all written');
+});
+
+
+test('early branch update policy probes only the base YAML until both options are enabled', async () => {
+    const input = { owner: 'acme', repo: 'repo', prNumber: 7, opportunity: 'check_merge' as const };
+    for (const policy of [undefined, 'auto_merge: { require_up_to_date: true }', 'auto_merge: { update_before_ci: true }',
+        'auto_merge: { require_up_to_date: true, update_before_ci: false }', 'auto_merge: { require_up_to_date: true, update_before_ci: "yes" }']) {
+        const github = fakeGitHub({ workflowByRef: { main: policy, feature: 'auto_merge: { require_up_to_date: true, update_before_ci: true }' }, files: [{ filename: 'src/a.ts' }], headSha: 'head', baseRef: 'main', headRef: 'feature' });
+        assert.equal(await evaluatePullRequestEarlyBranchUpdate(input, { octokit: github.octokit }), null);
+        assert.ok(!github.calls.some(c => c.route.endsWith('/files')));
+        assert.equal(github.calls.find(c => c.route.includes('/contents/'))?.params.ref, 'main');
+    }
+    const policy = 'auto_merge: { require_up_to_date: true, update_before_ci: true, protected_paths: ["src/private/**"] }';
+    const state = { workflowByRef: { main: policy }, files: [{ filename: 'src/a.ts' }], headSha: 'head', baseRef: 'main', headRef: 'feature' };
+    const github = fakeGitHub(state);
+    const allowed = await evaluatePullRequestEarlyBranchUpdate(input, { octokit: github.octokit });
+    assert.deepEqual(allowed?.decision.upToDate, { maxBranchUpdatesPerHour: 3, updateBeforeCi: true });
+    assert.equal(allowed?.decision.arm, true);
+    assert.ok(github.calls.some(c => c.route.endsWith('/files')));
+    state.files = [{ filename: 'src/private/a.ts' }];
+    const refused = await evaluatePullRequestEarlyBranchUpdate(input, { octokit: github.octokit });
+    assert.equal(refused?.decision.arm, false);
+    assert.equal(refused?.decision.reason, 'skipped_protected_path');
 });

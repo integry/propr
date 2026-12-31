@@ -138,10 +138,19 @@ export async function fetchPullRequestChangedFiles(octokit: AutoMergeGateOctokit
     return [...paths];
 }
 
+interface AutoMergeEvaluationInput { owner: string; repo: string; prNumber: number; opportunity: AutoMergeOpportunity }
+
 /** Evaluate the policy for a PR's current head without side effects on GitHub. */
-export async function evaluatePullRequestAutoMerge(input: {
-    owner: string; repo: string; prNumber: number; opportunity: AutoMergeOpportunity;
-}, deps: AutoMergeGateDependencies = {}): Promise<AutoMergeEvaluation> {
+export async function evaluatePullRequestAutoMerge(input: AutoMergeEvaluationInput, deps: AutoMergeGateDependencies = {}): Promise<AutoMergeEvaluation> {
+    return (await evaluateCurrentAutoMergePolicy(input, deps, false))!;
+}
+
+/** A pending-CI candidate only needs a diff read if the base policy opts in. */
+export function evaluatePullRequestEarlyBranchUpdate(input: AutoMergeEvaluationInput, deps: AutoMergeGateDependencies = {}): Promise<AutoMergeEvaluation | null> {
+    return evaluateCurrentAutoMergePolicy(input, deps, true);
+}
+
+async function evaluateCurrentAutoMergePolicy(input: AutoMergeEvaluationInput, deps: AutoMergeGateDependencies, earlyOnly: boolean): Promise<AutoMergeEvaluation | null> {
     const { owner, repo, prNumber, opportunity } = input;
     let pullRequest: PullRequestSnapshot | null = null;
     let octokit: AutoMergeGateOctokit;
@@ -153,6 +162,7 @@ export async function evaluatePullRequestAutoMerge(input: {
         return { decision: decideAutoMerge({ status: 'invalid', error: (error as Error).message }, null, { opportunity }), pullRequest };
     }
     const policy = await loadBaseAutoMergePolicy(octokit, owner, repo, pullRequest.baseRef);
+    if (earlyOnly && (policy.status !== 'valid' || !policy.config?.require_up_to_date || !policy.config.update_before_ci)) return null;
     let changedFiles: string[] | null = null;
     if (policy.status === 'valid' && policy.config?.enabled !== false) {
         try {
