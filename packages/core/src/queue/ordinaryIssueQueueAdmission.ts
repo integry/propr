@@ -3,9 +3,9 @@ import { parentScopeFromIssueBody } from '../agents/agentRunNesting.js';
 import logger from '../utils/logger.js';
 import type { OrdinaryObservedIssue } from './ordinaryIssueQueueLabelObservations.js';
 import type { OrdinaryIssueQueueSnapshot, OrdinaryWaitingIssue } from './ordinaryIssueQueueLedger.js';
-import { distinctOrdinaryCandidates, ordinaryIssueQueueObservationCache,
+import { distinctOrdinaryCandidates, ordinaryIssueQueueObservationCache, ORDINARY_TRANSIENT_OBSERVATION_MS,
     type OrdinaryIssueQueueObservationCache, type OrdinaryObservationWave, type OrdinaryPeerObservation, type OrdinaryPeerVerdict } from './ordinaryIssueQueueObservations.js';
-import { MAX_ORDINARY_RANK_DELTA, type OrdinaryRankProgress } from './ordinaryIssueQueueRankProgress.js';
+import { MAX_ORDINARY_RANK_DELTA, type OrdinaryRankProgress, type OrdinaryRankFact } from './ordinaryIssueQueueRankProgress.js';
 
 const ISSUE = 'GET /repos/{owner}/{repo}/issues/{issue_number}';
 const BLOCKED_BY = 'GET /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by';
@@ -182,12 +182,12 @@ function needsPeerProof(item: OrdinaryWaitingIssue, context: PeerScanContext): b
 }
 
 async function scanBatch(items: OrdinaryWaitingIssue[], context: PeerScanContext,
-    observe: (item: OrdinaryWaitingIssue, bounded: OrdinaryIssueRead) => Promise<OrdinaryPeerObservation>): Promise<void> {
+    observe: (item: OrdinaryWaitingIssue, bounded: OrdinaryIssueRead) => Promise<OrdinaryPeerObservation>, stop?: () => boolean): Promise<void> {
     const { cache, wave, read, budget } = context;
     const generation = wave.generation;
     let next = 0;
     await Promise.all(Array.from({ length: Math.min(PEER_READ_CONCURRENCY, items.length) }, async () => {
-        while (next < items.length && !budget.aborted && cache.isCurrent(wave, generation)) {
+        while (next < items.length && !budget.aborted && cache.isCurrent(wave, generation) && !stop?.()) {
             const item = items[next++];
             const observed = await observe(item, timeoutRead(read, budget, budget));
             if (observed.state !== 'unevaluated') cache.recordPeer(wave, generation, item.dispatchId, observed);
@@ -208,7 +208,13 @@ async function scanMissingPeers(candidates: OrdinaryWaitingIssue[], snapshot: Or
         return observed?.state === 'ranked' && outranks(item, observed.rank, current, rank);
     }).sort((a, b) => (wave.entries.get(a.dispatchId) as { rank: number }).rank - (wave.entries.get(b.dispatchId) as { rank: number }).rank
         || a.fifo - b.fifo || a.jobOrder - b.jobOrder).slice(0, Math.max(0, MAX_PEER_CHECKS_PER_DELIVERY - missing.length));
-    await scanBatch(superior, context, (item, bounded) => evaluate(item, snapshot, bounded, now));
+    // A single live ready superior is enough to defer this delivery.
+    // Avoid re-proving every other superior on each losing worker restart.
+    const readySuperior = () => candidates.some(item => {
+        const seen = wave.entries.get(item.dispatchId);
+        return seen?.state === 'ready' && outranks(item, seen.rank, current, rank);
+    });
+    await scanBatch(superior, context, (item, bounded) => evaluate(item, snapshot, bounded, now), readySuperior);
 }
 
 async function waitForSharedScan(scan: Promise<void>, budget: AbortSignal): Promise<void> {
@@ -226,13 +232,20 @@ async function waitForSharedScan(scan: Promise<void>, budget: AbortSignal): Prom
 async function fillObservationWave(candidates: OrdinaryWaitingIssue[], snapshot: OrdinaryIssueQueueSnapshot, context: PeerScanContext): Promise<boolean> {
     const { cache, wave, budget } = context;
     if (candidates.every(item => !needsPeerProof(item, context)) && cache.markComplete(wave, candidates)) return true;
-    if (!wave.scanning) {
-        // At most one bounded peer scan per exact cohort in this process.
+    const joined = wave.scanning;
+    if (joined) {
+        await waitForSharedScan(joined, budget);
+        if (candidates.every(item => !needsPeerProof(item, context)) && cache.markComplete(wave, candidates)) return true;
+    }
+    // A lower-ranked arrival's scan may legitimately stop once it knows it
+    // loses. A joining winner can spend its own bounded page on the remaining
+    // relevant peers if the shared scan finished within its delivery budget.
+    if (!wave.scanning && !budget.aborted) {
         const scan = scanMissingPeers(candidates, snapshot, context);
         wave.scanning = scan;
         void scan.finally(() => { if (wave.scanning === scan) wave.scanning = null; }).catch(() => undefined);
+        await waitForSharedScan(scan, budget);
     }
-    await waitForSharedScan(wave.scanning, budget);
     return candidates.every(item => !needsPeerProof(item, context)) && cache.markComplete(wave, candidates);
 }
 
@@ -276,9 +289,18 @@ function finishObservation(decision: OrdinaryQueueDecision, snapshot: OrdinaryIs
         ...[...wave.dirty].filter(([id]) => id !== current.dispatchId)].slice(0, MAX_ORDINARY_RANK_DELTA);
     if (decision.outcome === 'claim' && wave.dirty.size > batch.length) decision = deferOrdering(now);
     const byId = new Map(snapshot.candidates.map(item => [item.dispatchId, item]));
-    const ranks = batch.flatMap(([dispatchId, verdict]) => {
+    const ranks = batch.flatMap<OrdinaryRankFact>(([dispatchId, verdict]) => {
         const item = byId.get(dispatchId);
-        return item && 'rank' in verdict && verdict.rank !== undefined ? [{ dispatchId, issue: item.issue, rank: verdict.rank }] : [];
+        if (!item) return [];
+        const observedAge = cache.monotonicNow() - (wave.observedAt.get(dispatchId) ?? -Infinity);
+        const identity = { dispatchId, issue: item.issue, observedAt: Math.max(0, Math.floor(now() - observedAge)) };
+        if ('rank' in verdict && verdict.rank !== undefined) return [{ ...identity, rank: verdict.rank,
+            ...(verdict.state === 'held' && verdict.retryAt > now() ? { heldUntil: verdict.retryAt } : {}) }];
+        // Genuine no-rank terminal/held reads are advisory exclusions only.
+        // Preserve the original retry horizon (never extend it on persistence).
+        const remaining = ORDINARY_TRANSIENT_OBSERVATION_MS - observedAge;
+        const heldUntil = verdict.state === 'held' ? verdict.retryAt : now() + Math.floor(remaining);
+        return Number.isSafeInteger(heldUntil) && heldUntil > now() ? [{ ...identity, heldUntil }] : [];
     });
     return withObservations({
         ...decision, rankProgress: { ranks, waveId: wave.durableWaveId }, observationsPersisted: waveId => cache.persisted(wave, batch, waveId),

@@ -9,7 +9,8 @@ export const MAX_ORDINARY_RANK_DELTA = 64;
 // Discard stale *inactive* work, never an old but steadily progressing scan.
 export const ORDINARY_RANK_IDLE_MS = 5 * 60_000;
 
-export interface OrdinaryRankFact { dispatchId: string; issue: string; rank: number }
+export type OrdinaryRankFact = { dispatchId: string; issue: string; observedAt?: number } & ({ rank: number; heldUntil?: number } | { rank?: never; heldUntil: number });
+interface RankRow { dispatchId: string; issue: string; rank: number | null; heldUntil: number | null }
 export interface OrdinaryRankProgress { waveId?: string; ranks: OrdinaryRankFact[] }
 interface RankWave { repository: string; cohort: string; wave_id: string; last_activity: number }
 
@@ -17,10 +18,12 @@ function eligibleWave(row: RankWave | undefined, cohort: string, now: number): r
     return !!row && row.cohort === cohort && row.last_activity <= now && now - row.last_activity <= ORDINARY_RANK_IDLE_MS;
 }
 
-function validRanks(snapshot: OrdinaryIssueQueueSnapshot, facts: readonly OrdinaryRankFact[]): OrdinaryRankFact[] {
+function validRanks(snapshot: OrdinaryIssueQueueSnapshot, facts: readonly OrdinaryRankFact[], now: number): OrdinaryRankFact[] {
     const candidates = new Map(snapshot.candidates.map(item => [item.dispatchId, item.issue]));
-    return facts.filter(fact => candidates.get(fact.dispatchId) === fact.issue && Number.isSafeInteger(fact.rank)
-        && fact.rank >= 0 && fact.rank <= snapshot.settings.priorityLabels.length);
+    return facts.filter(fact => candidates.get(fact.dispatchId) === fact.issue && (fact.observedAt === undefined
+        || (Number.isSafeInteger(fact.observedAt) && fact.observedAt >= 0 && fact.observedAt <= now)) && (fact.rank !== undefined ? Number.isSafeInteger(fact.rank) && fact.rank >= 0 && fact.rank <= snapshot.settings.priorityLabels.length
+            : Number.isSafeInteger(fact.heldUntil) && fact.heldUntil > now)
+        && (fact.heldUntil === undefined || Number.isSafeInteger(fact.heldUntil)));
 }
 
 /** Durable rank coverage survives a process or worker restart. It is not a
@@ -31,8 +34,13 @@ export async function loadOrdinaryRankProgress(database: Knex, snapshot: Ordinar
     const wave = await database<RankWave>(WAVES).where({ repository: snapshot.repository }).first();
     if (!eligibleWave(wave, cohort, now)) return { ranks: [] };
     const rows = await database(RANKS).where({ repository: snapshot.repository, wave_id: wave.wave_id })
-        .select<OrdinaryRankFact[]>('dispatch_id as dispatchId', 'issue', 'rank');
-    return { waveId: wave.wave_id, ranks: validRanks(snapshot, rows) };
+        .select<RankRow[]>('dispatch_id as dispatchId', 'issue', 'rank', 'held_until as heldUntil');
+    const facts: OrdinaryRankFact[] = rows.flatMap<OrdinaryRankFact>(row => {
+        const identity = { dispatchId: row.dispatchId, issue: row.issue };
+        if (row.rank !== null) return [{ ...identity, rank: row.rank, ...(row.heldUntil !== null && row.heldUntil > now ? { heldUntil: row.heldUntil } : {}) }];
+        return row.heldUntil !== null && row.heldUntil > now ? [{ ...identity, heldUntil: row.heldUntil }] : [];
+    });
+    return { waveId: wave.wave_id, ranks: validRanks(snapshot, facts, now) };
 }
 
 async function startWave(trx: Knex, repository: string, cohort: string, now: number): Promise<RankWave> {
@@ -43,8 +51,11 @@ async function startWave(trx: Knex, repository: string, cohort: string, now: num
 
 async function storeRanks(trx: Knex, wave: RankWave, ranks: OrdinaryRankFact[], now: number): Promise<void> {
     if (ranks.length) await trx(RANKS).insert(ranks.map(fact => ({
-        repository: wave.repository, wave_id: wave.wave_id, dispatch_id: fact.dispatchId, issue: fact.issue, rank: fact.rank,
-    }))).onConflict(['repository', 'dispatch_id']).merge();
+        repository: wave.repository, wave_id: wave.wave_id, dispatch_id: fact.dispatchId, issue: fact.issue, rank: fact.rank ?? null, held_until: fact.heldUntil ?? null, observed_at: fact.observedAt ?? now,
+    }))).onConflict(['repository', 'dispatch_id']).merge().whereRaw(
+        'excluded.wave_id != ?? OR excluded.observed_at > ?? OR (excluded.observed_at = ?? AND excluded.rank IS NOT NULL AND excluded.held_until IS NULL)',
+        [`${RANKS}.wave_id`, `${RANKS}.observed_at`, `${RANKS}.observed_at`]
+    );
     await trx(WAVES).where({ repository: wave.repository, wave_id: wave.wave_id }).update({ last_activity: now });
     // Bounded cleanup, including old cohorts from an interrupted process.
     await trx(RANKS).where({ repository: wave.repository }).whereIn('dispatch_id', trx(RANKS).where({ repository: wave.repository })
@@ -74,7 +85,7 @@ export async function beginOrdinaryRankProgress(database: Knex, delivery: Ordina
 export async function saveOrdinaryRankProgress(database: Knex, delivery: OrdinaryQueueDelivery, snapshot: OrdinaryIssueQueueSnapshot,
     { delta, now }: { delta: OrdinaryRankProgress; now: () => number }): Promise<string | null> {
     if (!snapshot.settings.priorityLabels.length || !delta.waveId || delta.ranks.length > MAX_ORDINARY_RANK_DELTA) return null;
-    const ranks = validRanks(snapshot, delta.ranks);
+
     const cohort = ordinaryCohortKey(snapshot);
     return database.transaction(async trx => {
         // Acquire the writer lock before checking the exact pending receipt set and label revision.
@@ -84,7 +95,8 @@ export async function saveOrdinaryRankProgress(database: Knex, delivery: Ordinar
         const time = now();
         const old = await trx<RankWave>(WAVES).where({ repository: snapshot.repository }).first();
         if (!eligibleWave(old, cohort, time) || old.wave_id !== delta.waveId) return null;
-        await storeRanks(trx, old, ranks, time);
+        await storeRanks(trx, old, validRanks(snapshot, delta.ranks, time).map(fact => fact.rank !== undefined && fact.heldUntil !== undefined && fact.heldUntil <= time
+            ? { ...fact, heldUntil: undefined } : fact), time);
         return old.wave_id;
     });
 }

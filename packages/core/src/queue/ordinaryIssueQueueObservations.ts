@@ -9,6 +9,7 @@ export type OrdinaryPeerVerdict = ({ state: 'ranked' | 'ready'; rank: number } |
 export type OrdinaryPeerObservation = OrdinaryPeerVerdict | { state: 'unevaluated' };
 
 export const ORDINARY_OBSERVATION_COMPLETE_REUSE_MS = 10_000;
+export const ORDINARY_TRANSIENT_OBSERVATION_MS = 30_000;
 const ORDINARY_OBSERVATION_IDLE_MS = 5 * 60_000;
 const MAX_WAVES = 32;
 
@@ -110,7 +111,7 @@ export class OrdinaryIssueQueueObservationCache {
         // change without a label edit. Age only those transient verdicts,
         // never the already proved rank coverage of a progressing cohort.
         for (const [id, verdict] of wave.entries) {
-            if (now - (wave.observedAt.get(id) ?? now) <= 30_000) continue;
+            if (now - (wave.observedAt.get(id) ?? now) <= ORDINARY_TRANSIENT_OBSERVATION_MS) continue;
             if (verdict.state === 'ready') wave.entries.set(id, { state: 'ranked', rank: verdict.rank });
             else if (verdict.state === 'exempt' || verdict.state === 'withdrawal') wave.entries.delete(id);
             else continue;
@@ -121,7 +122,10 @@ export class OrdinaryIssueQueueObservationCache {
         // They are only rank facts; an outranking candidate still needs its own
         // full readiness check, never a cached permission to launch.
         for (const item of progress?.ranks ?? []) if (!wave.entries.has(item.dispatchId)) {
-            wave.entries.set(item.dispatchId, { state: 'ranked', rank: item.rank });
+            if (item.heldUntil !== undefined && item.heldUntil > wallNow) {
+                wave.entries.set(item.dispatchId, { state: 'held', retryAt: item.heldUntil, ...(item.rank !== undefined ? { rank: item.rank } : {}) });
+            } else if (item.rank !== undefined) wave.entries.set(item.dispatchId, { state: 'ranked', rank: item.rank });
+            else continue;
             wave.observedAt.set(item.dispatchId, -Infinity);
         }
     }
@@ -149,7 +153,18 @@ export class OrdinaryIssueQueueObservationCache {
     }
 
     recordPeer(wave: OrdinaryObservationWave, generation: number, dispatchId: string, verdict: OrdinaryPeerVerdict): void {
-        if (this.isCurrent(wave, generation)) this.record(wave, dispatchId, verdict);
+        if (!this.isCurrent(wave, generation)) return;
+        const previous = wave.entries.get(dispatchId);
+        // A rank-only read already in flight must not downgrade a concurrent
+        // delivery's full readiness proof at the same observed priority. Keep
+        // the proof's original age while recording the latest label baseline.
+        if (previous?.state === 'ready' && verdict.state === 'ranked' && previous.rank === verdict.rank) {
+            wave.entries.set(dispatchId, { ...previous, observation: verdict.observation ?? previous.observation });
+            wave.dirty.set(dispatchId, verdict);
+            wave.lastActivity = this.clock();
+            return;
+        }
+        this.record(wave, dispatchId, verdict);
     }
 
     peersObservedBefore(wave: OrdinaryObservationWave, candidates: OrdinaryWaitingIssue[], currentId: string, startedAt: number): boolean {
@@ -171,7 +186,12 @@ export class OrdinaryIssueQueueObservationCache {
     proofCurrent(wave: OrdinaryObservationWave, generation: number, wallNow: number, relevant?: ReadonlySet<string>): boolean {
         return this.isCurrent(wave, generation) && wave.completedAt !== null
             && this.clock() - wave.completedAt < ORDINARY_OBSERVATION_COMPLETE_REUSE_MS
-            && [...wave.entries].every(([id, verdict]) => (relevant && !relevant.has(id)) || verdict.state !== 'held' || verdict.retryAt > wallNow);
+            && [...wave.entries].every(([id, verdict]) => {
+                if (relevant && !relevant.has(id)) return true;
+                if (verdict.state === 'held') return verdict.retryAt > wallNow;
+                if (verdict.state === 'exempt' || verdict.state === 'withdrawal') return this.clock() - (wave.observedAt.get(id) ?? -Infinity) < ORDINARY_TRANSIENT_OBSERVATION_MS;
+                return true;
+            });
     }
 
     /** Only acknowledge the exact fresh records published by this delivery. */

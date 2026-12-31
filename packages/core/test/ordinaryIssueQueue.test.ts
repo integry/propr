@@ -281,6 +281,97 @@ test('129+ distinct waiting receipts make bounded durable rank progress without 
     assert.deepEqual(f.launches, [145, 1], 'remaining 144 ready ties preserve oldest FIFO and continue to drain');
 });
 
+test('bounded pages of genuine unavailable peers survive fresh worker caches and expire at their original retry time', async t => {
+    const f = await setup(t);
+    await f.setPolicy({ priorityLabels: ['p1', 'p2', 'p3'], respectBlockedBy: false });
+    const peers: IssueDispatchEnvelope[] = [];
+    for (let n = 1; n <= 49; n++) {
+        peers.push(await f.create(n));
+        f.state.set(`${repository}#${n}`, Object.assign(new Error('forbidden'), { status: 403 }));
+    }
+    const newest = await f.create(50); f.labels.set(50, ['AI', 'p1']);
+    assert.equal((await f.consume(newest, f.ledger, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'defer');
+    assert.equal(f.calls.some(call => call.number === 49), false);
+    const snapshot = await f.restart.ordinaryQueueSnapshot(newest.identity, newest.jobId, newest.kind);
+    assert.ok(snapshot);
+    const progress = await f.restart.loadOrdinaryQueueRanks(snapshot);
+    assert.equal(progress.ranks.filter(fact => fact.heldUntil === f.now() + 30_000).length, 48);
+    f.advance(1001);
+    assert.equal((await f.consume(newest, f.restart, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'processed');
+    assert.ok(f.calls.some(call => call.number === 49));
+    assert.deepEqual(f.launches, [50]);
+    // Repeat with a fresh current cohort and let the genuine hold expire:
+    // the recovered oldest P1 must win, never an old advisory exclusion.
+    const next = await f.create(51); f.labels.set(51, ['AI', 'p1']);
+    assert.equal((await f.consume(next, f.ledger, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'defer');
+    f.advance(30_001);
+    f.state.delete(`${repository}#1`); f.labels.set(1, ['AI', 'p1']);
+    assert.equal((await f.consume(next, f.restart, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'defer');
+    assert.equal((await f.consume(peers[0], f.ledger, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'processed');
+    assert.deepEqual(f.launches, [50, 1]);
+});
+
+test('known-rank blocked peers persist only genuine negative readiness across bounded fresh worker pages', async t => {
+    const f = await setup(t);
+    for (let n = 1; n <= 49; n++) {
+        await f.create(n); f.labels.set(n, ['AI', 'p1']);
+        f.links.set(n, () => [blocker(100 + n, 'open')]);
+    }
+    const newest = await f.create(50); f.labels.set(50, ['AI', 'p1']);
+    // One page of rank discovery, one page of blocked verdicts, then the
+    // final peer; readiness itself is never persisted as launch authority.
+    for (let attempt = 0; attempt < 4 && !f.launches.length; attempt++) {
+        await f.consume(newest, attempt % 2 ? f.restart : f.ledger, f.read, new OrdinaryIssueQueueObservationCache());
+        f.advance(1001);
+    }
+    assert.deepEqual(f.launches, [50]);
+    assert.equal(f.calls.filter(call => call.route === BLOCKED_BY && call.number < 50).length, 49);
+});
+
+test('a persisted peer hold that expires just before the claim writer lock cannot authorize younger P1', async t => {
+    const f = await setup(t);
+    const a = await f.create(1), b = await f.create(2);
+    f.labels.set(1, ['AI', 'p1']); f.labels.set(2, ['AI', 'p1']);
+    const snapshot = await f.ledger.ordinaryQueueSnapshot(b.identity, b.jobId, b.kind);
+    assert.ok(snapshot);
+    const progress = await f.ledger.beginOrdinaryQueueRanks(b, snapshot);
+    assert.ok(progress.waveId);
+    const expiry = f.now() + 30_000;
+    await f.ledger.recordOrdinaryQueueRanks(b, snapshot, { waveId: progress.waveId, ranks: [{
+        dispatchId: a.identity.dispatch_id, issue: a.identity.issue, heldUntil: expiry,
+    }] });
+    let reachedClaim = false;
+    const target = { ...f.restart, claimOrdinaryDelivery: async (...args: Parameters<typeof f.restart.claimOrdinaryDelivery>) => {
+        reachedClaim = true;
+        f.advance(30_001); // same epoch/cohort; only the relevant hold has expired
+        return f.restart.claimOrdinaryDelivery(...args);
+    } };
+    assert.equal((await f.consume(b, target, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'defer');
+    assert.ok(reachedClaim, 'the expired peer evidence is checked inside the actual claim path');
+    assert.deepEqual(f.launches, []);
+    assert.equal((await f.consume(a, f.ledger, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'processed');
+    assert.deepEqual(f.launches, [1]);
+});
+
+test('a late rankless observation cannot overwrite a more recent successful rank within the same durable epoch', async t => {
+    const f = await setup(t);
+    const a = await f.create(1), b = await f.create(2);
+    const snapshot = await f.ledger.ordinaryQueueSnapshot(b.identity, b.jobId, b.kind);
+    assert.ok(snapshot);
+    const progress = await f.ledger.beginOrdinaryQueueRanks(b, snapshot);
+    const waveId = progress.waveId;
+    assert.ok(waveId);
+    const identity = { dispatchId: a.identity.dispatch_id, issue: a.identity.issue };
+    const earlier = f.now(); f.advance(1001);
+    assert.ok(await f.restart.recordOrdinaryQueueRanks(b, snapshot, { waveId, ranks: [{ ...identity, rank: 0, observedAt: f.now() }] }));
+    assert.ok(await f.ledger.recordOrdinaryQueueRanks(b, snapshot, { waveId, ranks: [{ ...identity, heldUntil: earlier + 30_000, observedAt: earlier }] }));
+    assert.deepEqual((await f.restart.loadOrdinaryQueueRanks(snapshot)).ranks, [{ ...identity, rank: 0 }]);
+    f.labels.set(1, ['AI', 'p1']); f.labels.set(2, ['AI', 'p1']);
+    assert.equal((await f.consume(b, f.restart, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'defer');
+    assert.equal((await f.consume(a, f.ledger, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'processed');
+    assert.deepEqual(f.launches, [1]);
+});
+
 test('sixteen individually valid 7s observations keep rank progress beyond the former 90s wave limit and restart', async t => {
     const f = await setup(t);
     const candidates: IssueDispatchEnvelope[] = [];

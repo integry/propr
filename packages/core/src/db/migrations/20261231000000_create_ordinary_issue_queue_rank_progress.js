@@ -11,7 +11,9 @@ export async function up(knex) {
     t.text('dispatch_id').notNullable();
     t.text('wave_id').notNullable();
     t.text('issue').notNullable();
-    t.integer('rank').notNullable();
+    t.integer('rank').nullable();
+    t.bigInteger('held_until').nullable();
+    t.bigInteger('observed_at').notNullable();
     t.primary(['repository', 'dispatch_id']);
     t.index(['repository', 'wave_id']);
   });
