@@ -337,7 +337,7 @@ test('a persisted peer hold that expires just before the claim writer lock canno
     const progress = await f.ledger.beginOrdinaryQueueRanks(b, snapshot);
     assert.ok(progress.waveId);
     const expiry = f.now() + 30_000;
-    await f.ledger.recordOrdinaryQueueRanks(b, snapshot, { waveId: progress.waveId, ranks: [{
+    await f.ledger.recordOrdinaryQueueRanks(b, snapshot, { waveId: progress.waveId, revision: progress.revision, ranks: [{
         dispatchId: a.identity.dispatch_id, issue: a.identity.issue, heldUntil: expiry,
     }] });
     let reachedClaim = false;
@@ -353,6 +353,36 @@ test('a persisted peer hold that expires just before the claim writer lock canno
     assert.deepEqual(f.launches, [1]);
 });
 
+test('a newer contradictory recovery recorded by another worker fences the previously ready lower claim', async t => {
+    const f = await setup(t);
+    const a = await f.create(1), b = await f.create(2);
+    f.labels.set(1, ['AI', 'p1']); f.labels.set(2, ['AI', 'p1']);
+    const snapshot = await f.ledger.ordinaryQueueSnapshot(b.identity, b.jobId, b.kind);
+    assert.ok(snapshot);
+    const progress = await f.ledger.beginOrdinaryQueueRanks(b, snapshot);
+    const waveId = progress.waveId;
+    assert.ok(waveId);
+    const identity = { dispatchId: a.identity.dispatch_id, issue: a.identity.issue };
+    const initial = await f.ledger.recordOrdinaryQueueRanks(b, snapshot, { waveId, revision: progress.revision, ranks: [{ ...identity, heldUntil: f.now() + 30_000 }] });
+    assert.ok(initial);
+    let recovered = false;
+    const target = { ...f.restart, claimOrdinaryDelivery: async (...args: Parameters<typeof f.restart.claimOrdinaryDelivery>) => {
+        f.advance(1001);
+        const live = await f.ledger.recordOrdinaryQueueRanks(b, snapshot, { waveId, revision: initial.revision, ranks: [{ ...identity, rank: 0 }] });
+        assert.ok(live); assert.equal(live.revision, initial.revision + 1);
+        recovered = true;
+        return f.restart.claimOrdinaryDelivery(...args);
+    } };
+    assert.equal((await f.consume(b, target, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'defer');
+    assert.ok(recovered); assert.deepEqual(f.launches, []);
+    const after = await f.restart.loadOrdinaryQueueRanks(snapshot);
+    assert.equal(after.waveId, waveId, 'contradictory recovery preserves established rank coverage');
+    assert.equal(after.ranks.length, 2);
+    assert.equal((await f.consume(b, f.restart, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'defer');
+    assert.equal((await f.consume(a, f.ledger, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'processed');
+    assert.deepEqual(f.launches, [1]);
+});
+
 test('a late rankless observation cannot overwrite a more recent successful rank within the same durable epoch', async t => {
     const f = await setup(t);
     const a = await f.create(1), b = await f.create(2);
@@ -363,8 +393,8 @@ test('a late rankless observation cannot overwrite a more recent successful rank
     assert.ok(waveId);
     const identity = { dispatchId: a.identity.dispatch_id, issue: a.identity.issue };
     const earlier = f.now(); f.advance(1001);
-    assert.ok(await f.restart.recordOrdinaryQueueRanks(b, snapshot, { waveId, ranks: [{ ...identity, rank: 0, observedAt: f.now() }] }));
-    assert.ok(await f.ledger.recordOrdinaryQueueRanks(b, snapshot, { waveId, ranks: [{ ...identity, heldUntil: earlier + 30_000, observedAt: earlier }] }));
+    assert.ok(await f.restart.recordOrdinaryQueueRanks(b, snapshot, { waveId, revision: progress.revision, ranks: [{ ...identity, rank: 0, observedAt: f.now() }] }));
+    assert.equal(await f.ledger.recordOrdinaryQueueRanks(b, snapshot, { waveId, revision: progress.revision, ranks: [{ ...identity, heldUntil: earlier + 30_000, observedAt: earlier }] }), null);
     assert.deepEqual((await f.restart.loadOrdinaryQueueRanks(snapshot)).ranks, [{ ...identity, rank: 0 }]);
     f.labels.set(1, ['AI', 'p1']); f.labels.set(2, ['AI', 'p1']);
     assert.equal((await f.consume(b, f.restart, f.read, new OrdinaryIssueQueueObservationCache())).outcome, 'defer');
@@ -398,7 +428,7 @@ test('sixteen individually valid 7s observations keep rank progress beyond the f
         cache.recordDirect(wave, item.identity.dispatch_id, { state: 'ready', rank, observation: observed });
         await target.recordOrdinaryQueueLabels(snapshot, [observed]);
         assert.ok(await target.recordOrdinaryQueueRanks(item, snapshot, {
-            waveId: progress.waveId, ranks: [{ dispatchId: item.identity.dispatch_id, issue: item.identity.issue, rank }],
+            waveId: progress.waveId, revision: progress.revision, ranks: [{ dispatchId: item.identity.dispatch_id, issue: item.identity.issue, rank }],
         }));
     }
     assert.ok(clock > 90_000);
@@ -427,9 +457,11 @@ test('a consumed durable rank epoch cannot be resurrected by a suspended worker 
     const progress = await f.ledger.beginOrdinaryQueueRanks(item, snapshot);
     assert.ok(progress.waveId);
     await f.ledger.recordOrdinaryQueueLabels(snapshot, [issue(1, ['AI', 'p1'])]);
-    const oldDelta = { waveId: progress.waveId, ranks: [{ dispatchId: item.identity.dispatch_id, issue: item.identity.issue, rank: 0 }] };
-    assert.equal(await f.ledger.recordOrdinaryQueueRanks(item, snapshot, oldDelta), progress.waveId);
-    const claim = await f.ledger.claimOrdinaryDelivery(item, item.jobId, snapshot, { rankWaveId: progress.waveId });
+    const oldDelta = { waveId: progress.waveId, revision: progress.revision, ranks: [{ dispatchId: item.identity.dispatch_id, issue: item.identity.issue, rank: 0 }] };
+    const fence = await f.ledger.recordOrdinaryQueueRanks(item, snapshot, oldDelta);
+    assert.deepEqual(fence, { waveId: progress.waveId, revision: progress.revision });
+    assert.ok(fence);
+    const claim = await f.ledger.claimOrdinaryDelivery(item, item.jobId, snapshot, { rankFence: fence });
     assert.equal(claim.outcome, 'claimed');
     if (claim.outcome !== 'claimed') throw new Error('claim required');
     assert.ok(await f.ledger.allowRetry(claim.claimed.owner));
@@ -440,7 +472,7 @@ test('a consumed durable rank epoch cannot be resurrected by a suspended worker 
     assert.notEqual(replacement.waveId, progress.waveId);
     assert.deepEqual(replacement.ranks, []);
     assert.equal(await f.ledger.recordOrdinaryQueueRanks(item, snapshot, oldDelta), null, 'stale writer cannot restore old rank evidence');
-    assert.equal((await f.ledger.claimOrdinaryDelivery(item, item.jobId, snapshot, { rankWaveId: progress.waveId })).outcome, 'changed');
+    assert.equal((await f.ledger.claimOrdinaryDelivery(item, item.jobId, snapshot, { rankFence: fence })).outcome, 'changed');
     assert.deepEqual((await f.restart.loadOrdinaryQueueRanks(retried)).ranks, []);
 });
 
@@ -454,7 +486,7 @@ test('observed label revision fences a stale rank writer and two independent cac
     assert.ok(progress.waveId);
     f.labels.set(2, ['AI', 'p1']);
     await recordOrdinaryQueueLabelObservations(f.second, repository, [issue(2, ['AI', 'p1'])]);
-    assert.equal(await f.ledger.recordOrdinaryQueueRanks(low, old, { waveId: progress.waveId,
+    assert.equal(await f.ledger.recordOrdinaryQueueRanks(low, old, { waveId: progress.waveId, revision: progress.revision,
         ranks: [{ dispatchId: low.identity.dispatch_id, issue: low.identity.issue, rank: 2 }] }), null);
     const [loser, winner] = await Promise.all([
         f.consume(low, f.ledger, f.read, new OrdinaryIssueQueueObservationCache()),

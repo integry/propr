@@ -11,8 +11,9 @@ export const ORDINARY_RANK_IDLE_MS = 5 * 60_000;
 
 export type OrdinaryRankFact = { dispatchId: string; issue: string; observedAt?: number } & ({ rank: number; heldUntil?: number } | { rank?: never; heldUntil: number });
 interface RankRow { dispatchId: string; issue: string; rank: number | null; heldUntil: number | null }
-export interface OrdinaryRankProgress { waveId?: string; ranks: OrdinaryRankFact[] }
-interface RankWave { repository: string; cohort: string; wave_id: string; last_activity: number }
+export interface OrdinaryRankFence { waveId: string; revision: number }
+export interface OrdinaryRankProgress { waveId?: string; revision?: number; ranks: OrdinaryRankFact[] }
+interface RankWave { repository: string; cohort: string; wave_id: string; last_activity: number; revision: number }
 
 function eligibleWave(row: RankWave | undefined, cohort: string, now: number): row is RankWave {
     return !!row && row.cohort === cohort && row.last_activity <= now && now - row.last_activity <= ORDINARY_RANK_IDLE_MS;
@@ -40,11 +41,11 @@ export async function loadOrdinaryRankProgress(database: Knex, snapshot: Ordinar
         if (row.rank !== null) return [{ ...identity, rank: row.rank, ...(row.heldUntil !== null && row.heldUntil > now ? { heldUntil: row.heldUntil } : {}) }];
         return row.heldUntil !== null && row.heldUntil > now ? [{ ...identity, heldUntil: row.heldUntil }] : [];
     });
-    return { waveId: wave.wave_id, ranks: validRanks(snapshot, facts, now) };
+    return { waveId: wave.wave_id, revision: wave.revision, ranks: validRanks(snapshot, facts, now) };
 }
 
 async function startWave(trx: Knex, repository: string, cohort: string, now: number): Promise<RankWave> {
-    const wave = { repository, cohort, wave_id: randomUUID(), last_activity: now };
+    const wave = { repository, cohort, wave_id: randomUUID(), last_activity: now, revision: 0 };
     await trx(WAVES).where({ repository }).update(wave);
     return wave;
 }
@@ -62,6 +63,34 @@ async function storeRanks(trx: Knex, wave: RankWave, ranks: OrdinaryRankFact[], 
         .whereNot({ wave_id: wave.wave_id }).orderBy('dispatch_id').limit(MAX_ORDINARY_RANK_DELTA).select('dispatch_id')).delete();
 }
 
+type StoredRank = RankRow & { observedAt: number };
+function contradictory(old: StoredRank, fresh: OrdinaryRankFact, now: number): boolean {
+    const priorHeld = old.heldUntil !== null && old.heldUntil > now;
+    const newHeld = fresh.heldUntil !== undefined && fresh.heldUntil > now;
+    // Extending a genuine hold doesn't make a shorter existing exclusion
+    // unsafe. A recovered peer or shortened hold must fence old proofs.
+    return (old.rank !== null && fresh.rank !== undefined && old.rank !== fresh.rank)
+        || (priorHeld !== newHeld && (old.rank !== null || priorHeld))
+        || (priorHeld && newHeld && fresh.heldUntil! < old.heldUntil!);
+}
+
+async function conflictingObservations(trx: Knex, wave: RankWave, facts: OrdinaryRankFact[], now: number): Promise<'same' | 'changed' | 'stale'> {
+    if (!facts.length) return 'same';
+    const rows = await trx(RANKS).where({ repository: wave.repository, wave_id: wave.wave_id }).whereIn('dispatch_id', facts.map(fact => fact.dispatchId))
+        .select<StoredRank[]>('dispatch_id as dispatchId', 'issue', 'rank', 'held_until as heldUntil', 'observed_at as observedAt');
+    const previous = new Map(rows.map(row => [row.dispatchId, row]));
+    let changed = false;
+    for (const fact of facts) {
+        const old = previous.get(fact.dispatchId);
+        if (!old || !contradictory(old, fact, now)) continue;
+        const time = fact.observedAt ?? now;
+        const replaces = time > old.observedAt || (time === old.observedAt && fact.rank !== undefined && fact.heldUntil === undefined);
+        if (!replaces) return 'stale';
+        changed = true;
+    }
+    return changed ? 'changed' : 'same';
+}
+
 /** Allocate a durable epoch before any live read. A claim and subsequent
  * retry of the same receipt set cannot resurrect a pre-claim observation. */
 export async function beginOrdinaryRankProgress(database: Knex, delivery: OrdinaryQueueDelivery, snapshot: OrdinaryIssueQueueSnapshot,
@@ -70,40 +99,45 @@ export async function beginOrdinaryRankProgress(database: Knex, delivery: Ordina
     if (existing.waveId || !snapshot.settings.priorityLabels.length) return existing;
     const cohort = ordinaryCohortKey(snapshot);
     return database.transaction(async trx => {
-        await trx(WAVES).insert({ repository: snapshot.repository, cohort: '', wave_id: '', last_activity: 0 }).onConflict('repository').ignore();
+        await trx(WAVES).insert({ repository: snapshot.repository, cohort: '', wave_id: '', last_activity: 0, revision: 0 }).onConflict('repository').ignore();
         const actual = await readOrdinaryIssueQueueSnapshot(trx, delivery, now());
         if (!actual || !sameOrdinaryIssueQueueSnapshot(snapshot, actual) || ordinaryCohortKey(actual) !== cohort) return { ranks: [] };
         const concurrent = await loadOrdinaryRankProgress(trx, snapshot, now());
         if (concurrent.waveId) return concurrent;
         const wave = await startWave(trx, snapshot.repository, cohort, now());
-        return { waveId: wave.wave_id, ranks: [] };
+        return { waveId: wave.wave_id, revision: wave.revision, ranks: [] };
     });
 }
 
 /** Persist only newly observed ranks, after their label baselines. A stale
  * delivery may not resurrect a superseded cohort or overwrite its progress. */
 export async function saveOrdinaryRankProgress(database: Knex, delivery: OrdinaryQueueDelivery, snapshot: OrdinaryIssueQueueSnapshot,
-    { delta, now }: { delta: OrdinaryRankProgress; now: () => number }): Promise<string | null> {
-    if (!snapshot.settings.priorityLabels.length || !delta.waveId || delta.ranks.length > MAX_ORDINARY_RANK_DELTA) return null;
+    { delta, now }: { delta: OrdinaryRankProgress; now: () => number }): Promise<OrdinaryRankFence | null> {
+    if (!snapshot.settings.priorityLabels.length || !delta.waveId || delta.revision === undefined || delta.ranks.length > MAX_ORDINARY_RANK_DELTA) return null;
 
     const cohort = ordinaryCohortKey(snapshot);
     return database.transaction(async trx => {
         // Acquire the writer lock before checking the exact pending receipt set and label revision.
-        await trx(WAVES).insert({ repository: snapshot.repository, cohort: '', wave_id: '', last_activity: 0 }).onConflict('repository').ignore();
+        await trx(WAVES).insert({ repository: snapshot.repository, cohort: '', wave_id: '', last_activity: 0, revision: 0 }).onConflict('repository').ignore();
         const actual = await readOrdinaryIssueQueueSnapshot(trx, delivery, now());
         if (!actual || !sameOrdinaryIssueQueueSnapshot(snapshot, actual) || ordinaryCohortKey(actual) !== cohort) return null;
         const time = now();
         const old = await trx<RankWave>(WAVES).where({ repository: snapshot.repository }).first();
-        if (!eligibleWave(old, cohort, time) || old.wave_id !== delta.waveId) return null;
-        await storeRanks(trx, old, validRanks(snapshot, delta.ranks, time).map(fact => fact.rank !== undefined && fact.heldUntil !== undefined && fact.heldUntil <= time
-            ? { ...fact, heldUntil: undefined } : fact), time);
-        return old.wave_id;
+        if (!eligibleWave(old, cohort, time) || old.wave_id !== delta.waveId || old.revision !== delta.revision) return null;
+        const facts = validRanks(snapshot, delta.ranks, time).map(fact => fact.rank !== undefined && fact.heldUntil !== undefined && fact.heldUntil <= time
+            ? { ...fact, heldUntil: undefined } : fact);
+        const changes = await conflictingObservations(trx, old, facts, time);
+        if (changes === 'stale') return null;
+        const revision = old.revision + (changes === 'changed' ? 1 : 0);
+        await storeRanks(trx, old, facts, time);
+        if (revision !== old.revision) await trx(WAVES).where({ repository: old.repository, wave_id: old.wave_id }).update({ revision });
+        return { waveId: old.wave_id, revision };
     });
 }
 
-export async function rankWaveCurrent(database: Knex, snapshot: OrdinaryIssueQueueSnapshot, waveId: string, now: number): Promise<boolean> {
-    const row = await database<RankWave>(WAVES).where({ repository: snapshot.repository, wave_id: waveId }).first();
-    return eligibleWave(row, ordinaryCohortKey(snapshot), now);
+export async function rankWaveCurrent(database: Knex, snapshot: OrdinaryIssueQueueSnapshot, fence: OrdinaryRankFence, now: number): Promise<boolean> {
+    const row = await database<RankWave>(WAVES).where({ repository: snapshot.repository, wave_id: fence.waveId }).first();
+    return eligibleWave(row, ordinaryCohortKey(snapshot), now) && row.revision === fence.revision;
 }
 
 /** A successful claim invalidates the exact completed ordering, even if a

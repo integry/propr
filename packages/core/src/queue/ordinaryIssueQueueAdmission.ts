@@ -5,7 +5,7 @@ import type { OrdinaryObservedIssue } from './ordinaryIssueQueueLabelObservation
 import type { OrdinaryIssueQueueSnapshot, OrdinaryWaitingIssue } from './ordinaryIssueQueueLedger.js';
 import { distinctOrdinaryCandidates, ordinaryIssueQueueObservationCache, ORDINARY_TRANSIENT_OBSERVATION_MS,
     type OrdinaryIssueQueueObservationCache, type OrdinaryObservationWave, type OrdinaryPeerObservation, type OrdinaryPeerVerdict } from './ordinaryIssueQueueObservations.js';
-import { MAX_ORDINARY_RANK_DELTA, type OrdinaryRankProgress, type OrdinaryRankFact } from './ordinaryIssueQueueRankProgress.js';
+import { MAX_ORDINARY_RANK_DELTA, type OrdinaryRankProgress, type OrdinaryRankFact, type OrdinaryRankFence } from './ordinaryIssueQueueRankProgress.js';
 
 const ISSUE = 'GET /repos/{owner}/{repo}/issues/{issue_number}';
 const BLOCKED_BY = 'GET /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by';
@@ -155,7 +155,7 @@ async function evaluate(candidate: OrdinaryWaitingIssue, snapshot: OrdinaryIssue
     return ranked.state === 'unevaluated' ? ranked : completeReadiness(candidate, snapshot, ranked, { read, now });
 }
 
-export type OrdinaryQueueDecision = ({ outcome: 'claim'; withdrawalOnly?: true; deadlineAt?: number; observationCurrent?: () => boolean; observationConsumed?: () => void } | { outcome: 'defer'; until: number; persist: boolean }) & { observedIssues?: OrdinaryObservedIssue[]; rankProgress?: OrdinaryRankProgress; observationsPersisted?: (waveId: string) => void };
+export type OrdinaryQueueDecision = ({ outcome: 'claim'; withdrawalOnly?: true; deadlineAt?: number; observationCurrent?: () => boolean; observationConsumed?: () => void } | { outcome: 'defer'; until: number; persist: boolean }) & { observedIssues?: OrdinaryObservedIssue[]; rankProgress?: OrdinaryRankProgress; observationsPersisted?: (fence: OrdinaryRankFence) => void; observationsRejected?: () => void };
 
 function withObservations(decision: OrdinaryQueueDecision, ...verdicts: OrdinaryPeerVerdict[]): OrdinaryQueueDecision {
     const issues = [...verdicts.flatMap(verdict => verdict.observation ? [verdict.observation] : []), ...(decision.observedIssues ?? [])];
@@ -302,8 +302,11 @@ function finishObservation(decision: OrdinaryQueueDecision, snapshot: OrdinaryIs
         const heldUntil = verdict.state === 'held' ? verdict.retryAt : now() + Math.floor(remaining);
         return Number.isSafeInteger(heldUntil) && heldUntil > now() ? [{ ...identity, heldUntil }] : [];
     });
+    const revision = wave.durableRevision;
+    const generation = wave.generation;
     return withObservations({
-        ...decision, rankProgress: { ranks, waveId: wave.durableWaveId }, observationsPersisted: waveId => cache.persisted(wave, batch, waveId),
+        ...decision, rankProgress: { ranks, waveId: wave.durableWaveId, revision }, observationsPersisted: fence => cache.persisted(wave, batch, fence),
+        observationsRejected: () => { if (wave.durableRevision === revision && cache.isCurrent(wave, generation)) cache.consume(wave); },
     }, ...batch.map(([, verdict]) => verdict));
 }
 
@@ -355,7 +358,7 @@ export async function decideOrdinaryIssueAdmission(snapshot: OrdinaryIssueQueueS
     const peerBudget = Math.max(1, Math.floor(deadlineAt - performance.now() - WINNER_RECHECK_RESERVE_MS));
     const budget = AbortSignal.any([deadline, AbortSignal.timeout(peerBudget)]);
     const finish = (decision: OrdinaryQueueDecision) => {
-        if (options.rankProgress?.waveId && wave.durableWaveId !== options.rankProgress.waveId) return withObservations(deferOrdering(now), currentVerdict);
+        if (options.rankProgress?.waveId && (wave.durableWaveId !== options.rankProgress.waveId || wave.durableRevision !== options.rankProgress.revision)) return withObservations(deferOrdering(now), currentVerdict);
         return finishObservation(decision, snapshot, current, { cache, wave, now });
     };
     if (!await fillObservationWave(candidates, snapshot, { cache, wave, read, now, budget, current, rank: currentVerdict.rank })) return finish(deferOrdering(now));

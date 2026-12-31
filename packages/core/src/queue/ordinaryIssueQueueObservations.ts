@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { OrdinaryObservedIssue } from './ordinaryIssueQueueLabelObservations.js';
 import type { OrdinaryIssueQueueSnapshot, OrdinaryWaitingIssue } from './ordinaryIssueQueueLedger.js';
-import type { OrdinaryRankProgress } from './ordinaryIssueQueueRankProgress.js';
+import type { OrdinaryRankProgress, OrdinaryRankFence } from './ordinaryIssueQueueRankProgress.js';
 
 /** Rank-only evidence never establishes dependency readiness. */
 export type OrdinaryPeerVerdict = ({ state: 'ranked' | 'ready'; rank: number } | { state: 'withdrawal' | 'exempt' }
@@ -17,6 +17,7 @@ export interface OrdinaryObservationWave {
     readonly key: string;
     readonly scope: string;
     durableWaveId?: string;
+    durableRevision?: number;
     generation: number;
     lastActivity: number;
     completedAt: number | null;
@@ -95,10 +96,10 @@ export class OrdinaryIssueQueueObservationCache {
         // No absolute age or receipt-count cutoff: a continuously progressing
         // wave is entitled to finish. An inactive process or changed durable
         // wave must not revive stale dependency/state observations.
-        if (now - wave.lastActivity > ORDINARY_OBSERVATION_IDLE_MS || (progress && wave.entries.size > 0 && wave.durableWaveId !== progress.waveId)) {
+        if (now - wave.lastActivity > ORDINARY_OBSERVATION_IDLE_MS || (progress && wave.entries.size > 0 && (wave.durableWaveId !== progress.waveId || wave.durableRevision !== progress.revision))) {
             this.reset(wave, now);
         }
-        if (progress) wave.durableWaveId = progress.waveId;
+        if (progress) { wave.durableWaveId = progress.waveId; wave.durableRevision = progress.revision; }
         wave.lastActivity = now;
         for (const [id, verdict] of wave.entries) if (verdict.state === 'held' && verdict.retryAt <= wallNow) {
             wave.entries.delete(id);
@@ -118,6 +119,10 @@ export class OrdinaryIssueQueueObservationCache {
             wave.generation++;
             wave.completedAt = null;
         }
+        this.hydrate(wave, wallNow, progress);
+    }
+
+    private hydrate(wave: OrdinaryObservationWave, wallNow: number, progress?: OrdinaryRankProgress): void {
         // These observations were loaded before the current live proof began.
         // They are only rank facts; an outranking candidate still needs its own
         // full readiness check, never a cached permission to launch.
@@ -180,7 +185,7 @@ export class OrdinaryIssueQueueObservationCache {
     }
 
     consume(wave: OrdinaryObservationWave): void {
-        this.waves.delete(wave.key);
+        if (this.waves.get(wave.key) === wave) this.waves.delete(wave.key);
     }
 
     proofCurrent(wave: OrdinaryObservationWave, generation: number, wallNow: number, relevant?: ReadonlySet<string>): boolean {
@@ -195,9 +200,10 @@ export class OrdinaryIssueQueueObservationCache {
     }
 
     /** Only acknowledge the exact fresh records published by this delivery. */
-    persisted(wave: OrdinaryObservationWave, batch: readonly [string, OrdinaryPeerVerdict][], waveId: string): void {
-        if (wave.durableWaveId !== undefined && wave.durableWaveId !== waveId) return;
-        wave.durableWaveId = waveId;
+    persisted(wave: OrdinaryObservationWave, batch: readonly [string, OrdinaryPeerVerdict][], fence: OrdinaryRankFence): void {
+        if ((wave.durableWaveId !== undefined && wave.durableWaveId !== fence.waveId)
+            || (wave.durableRevision !== undefined && wave.durableRevision > fence.revision)) return;
+        wave.durableWaveId = fence.waveId; wave.durableRevision = fence.revision;
         for (const [id, verdict] of batch) if (wave.dirty.get(id) === verdict) wave.dirty.delete(id);
     }
 }

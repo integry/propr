@@ -6,7 +6,7 @@ import type { Knex } from 'knex';
 import { readIssueDispatchMode } from './issueDispatchCutover.js';
 import type { DispatchProcessIdentity } from './issueDispatchProcessProof.js';
 import type { OrdinaryObservedIssue } from './ordinaryIssueQueueLabelObservations.js';
-import type { OrdinaryRankProgress } from './ordinaryIssueQueueRankProgress.js';
+import type { OrdinaryRankProgress, OrdinaryRankFence } from './ordinaryIssueQueueRankProgress.js';
 import type { OrdinaryIssueQueueSnapshot, OrdinaryQueueDelivery } from './ordinaryIssueQueueLedger.js';
 
 const SLOTS = 'issue_dispatch';
@@ -155,7 +155,7 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
     const recordOrdinaryQueueRanks = async (delivery: OrdinaryQueueDelivery, snapshot: OrdinaryIssueQueueSnapshot, delta: OrdinaryRankProgress) =>
         (await import('./ordinaryIssueQueueRankProgress.js')).saveOrdinaryRankProgress(database, delivery, snapshot, { delta, now });
 
-    async function claimOrdinaryDelivery(delivery: OrdinaryQueueDelivery, runKey: string, snapshot: OrdinaryIssueQueueSnapshot | null, proof?: number | { deadlineAt?: number; stillCurrent?: () => boolean; rankWaveId?: string }) {
+    async function claimOrdinaryDelivery(delivery: OrdinaryQueueDelivery, runKey: string, snapshot: OrdinaryIssueQueueSnapshot | null, proof?: number | { deadlineAt?: number; stillCurrent?: () => boolean; rankFence?: OrdinaryRankFence }) {
         const { identity, jobId, kind } = delivery;
         const { readOrdinaryIssueQueueSnapshot, sameOrdinaryIssueQueueSnapshot } = await import('./ordinaryIssueQueueLedger.js');
         const { rankWaveCurrent, consumeRankWave } = await import('./ordinaryIssueQueueRankProgress.js');
@@ -165,8 +165,8 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
                 .update({ state: 'pending' })) return { outcome: 'stale' as const };
             const current = await readOrdinaryIssueQueueSnapshot(trx, delivery, now());
             const deadlineAt = typeof proof === 'number' ? proof : proof?.deadlineAt;
-            const waveId = typeof proof === 'object' ? proof.rankWaveId : undefined;
-            const staleRankWave = waveId && (!current || !await rankWaveCurrent(trx, current, waveId, now()));
+            const rankFence = typeof proof === 'object' ? proof.rankFence : undefined;
+            const staleRankWave = rankFence && (!current || !await rankWaveCurrent(trx, current, rankFence, now()));
             const staleObservation = typeof proof === 'object' && proof.stillCurrent && !proof.stillCurrent();
             if (!sameOrdinaryIssueQueueSnapshot(snapshot, current) || staleObservation || staleRankWave || (deadlineAt !== undefined && performance.now() >= deadlineAt)) {
                 return { outcome: 'changed' as const };

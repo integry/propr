@@ -91,6 +91,7 @@ async function persistOrdinaryObservations(ledger: Ledger, delivery: OrdinaryQue
     }
     const token = decision.rankProgress ? await ledger.recordOrdinaryQueueRanks(delivery, snapshot, decision.rankProgress) : undefined;
     if (token) decision.observationsPersisted?.(token);
+    else if (decision.rankProgress) decision.observationsRejected?.();
     return token;
 }
 
@@ -103,7 +104,7 @@ async function claimWithOrdinaryOrdering(ledger: Ledger, job: ConsumeJob, delive
     const rankProgress = snapshot?.settings.priorityLabels.length ? await ledger.beginOrdinaryQueueRanks(delivery, snapshot) : undefined;
     const decision: OrdinaryQueueDecision = snapshot ? await decideOrdinaryIssueAdmission(snapshot, jobId, { ...options, rankProgress }) : { outcome: 'claim' };
     // Persist fresh rank evidence only after its live label baseline.
-    const rankWaveId = await persistOrdinaryObservations(ledger, delivery, snapshot, decision);
+    const rankFence = await persistOrdinaryObservations(ledger, delivery, snapshot, decision);
     const preservePending = async (retryAt?: number) => {
         const pending = await ledger.pendingDeliveryState(identity, jobId, kind);
         if (!pending) return null;
@@ -117,8 +118,8 @@ async function claimWithOrdinaryOrdering(ledger: Ledger, job: ConsumeJob, delive
     }
     // A changed or superseded durable rank wave cannot authorize a claim
     // using the old rank scan, even if its direct winner read was successful.
-    if (decision.rankProgress && !rankWaveId) return preservePending();
-    const ordered = await ledger.claimOrdinaryDelivery(delivery, jobId, snapshot, { deadlineAt: decision.deadlineAt, stillCurrent: decision.observationCurrent, rankWaveId: rankWaveId ?? undefined });
+    if (decision.rankProgress && !rankFence) return preservePending();
+    const ordered = await ledger.claimOrdinaryDelivery(delivery, jobId, snapshot, { deadlineAt: decision.deadlineAt, stillCurrent: decision.observationCurrent, rankFence: rankFence ?? undefined });
     if (ordered.outcome !== 'claimed') return preservePending();
     decision.observationConsumed?.();
     return { ...ordered.claimed, withdrawalOnly: decision.withdrawalOnly === true };

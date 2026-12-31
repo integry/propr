@@ -5,6 +5,7 @@ export async function up(knex) {
     t.text('cohort').notNullable();
     t.text('wave_id').notNullable();
     t.bigInteger('last_activity').notNullable();
+    t.bigInteger('revision').notNullable();
   });
   await knex.schema.createTable('ordinary_issue_queue_rank_progress', t => {
     t.text('repository').notNullable();
