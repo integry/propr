@@ -1,7 +1,7 @@
-import { getModelName } from '@propr/core';
 import { withGithubTaskBadge } from '@propr/shared';
 import type { ReviewResult } from './prReviewRunner.js';
 import { isErrorReviewComment } from './reviewCommentFormatter.js';
+import { reviewModelDisplayName } from './reviewModelDisplay.js';
 
 type CountedReview = Pick<ReviewResult, 'analysisResult' | 'commentBody'>;
 
@@ -30,7 +30,7 @@ export function buildReviewCompletionCommentBody(
     const statusEmoji = failed === 0 ? '✅' : '⚠️';
     const statusText = failed === 0 ? `Posted ${reviews(posted)}` : `Posted ${reviews(posted)}, ${failed} failed`;
     const reviewLinks = reviewResults.filter(result => result.commentUrl)
-        .map(result => `- [${getModelName(result.assignment.model)}](${result.commentUrl})${isPostedReview(result) ? '' : ' (failed)'}`)
+        .map(result => `- [${reviewModelDisplayName(result.assignment, result.analysisResult.success ? result.analysisResult.modelUsed : undefined)}](${result.commentUrl})${isPostedReview(result) ? '' : ' (failed)'}`)
         .join('\n');
     const header = withGithubTaskBadge(`${statusEmoji} **AI Code Review Complete** requested by ${options.authorsText}`, options.taskUrl, 'review');
     return `${header}\n\n${statusText}:\n${reviewLinks}${options.evidence ? `\n${options.evidence}` : ''}`;

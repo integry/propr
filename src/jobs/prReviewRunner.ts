@@ -270,7 +270,7 @@ export async function runSingleReview(
         try {
             errorComment = await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
                 owner: repoOwner, repo: repoName, issue_number: pullRequestNumber,
-                body: buildReviewErrorComment(label, model, errorMsg),
+                body: buildReviewErrorComment(attempt.assignment, errorMsg, taskUrl),
             });
         } catch (commentError) {
             correlatedLogger.error({ error: (commentError as Error).message }, 'Failed to post review error comment');

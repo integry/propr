@@ -220,8 +220,19 @@ describe('runSingleReview repository access', () => {
 
     test('releases the checkout when the review fails or times out', async () => {
         const thrown = createHarness({ mode: 'always', analyze: async () => { throw new Error('container exited'); } });
-        const thrownResult = await runSingleReview(assignment, thrown.ctx as never);
+        const failureComments: string[] = [];
+        const taskUrl = 'https://example.test/tasks?task=task-1';
+        const thrownResult = await runSingleReview(assignment, { ...thrown.ctx, taskUrl,
+            octokit: { request: async (_route: string, { body }: { body: string }) => {
+                failureComments.push(body);
+                return { data: { id: 1, html_url: 'https://example.test/comment' } };
+            } },
+        } as never);
         assert.equal(thrownResult.error, 'container exited');
+        assert.equal(failureComments.length, 1);
+        assert.ok(failureComments[0].split('\n')[0].includes(`<a href="${taskUrl}">`));
+        assert.equal(failureComments[0].split(taskUrl).length - 1, 1);
+        assert.match(failureComments[0], /<!-- propr:ai-review model="claude-opus-5-5" error="true" -->/);
         assert.deepEqual(thrown.events, ['acquire', 'analyze', 'release']);
 
         const timedOut = createHarness({
