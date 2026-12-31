@@ -2,14 +2,14 @@
 
 Mistral Vibe CLI options and commands for agentic code generation.
 
-> **Note:** This reference was written against `mistral-vibe==3.2.9` (pinned in
+> **Note:** This reference was written against `mistral-vibe==3.2.10` (pinned in
 > `Dockerfile.agent`). Flags and commands may change between releases. Always
 > verify against your installed version with `vibe --help` before treating this
 > as authoritative. ProPR allows overriding the default CLI invocation via the
 > `VIBE_CLI_ARGS` environment variable.
 
 > **Verified vs inferred:** The global options table below was derived from
-> `vibe --help` output for `mistral-vibe==3.2.9`. Programmatic execution behavior
+> `vibe --help` output for `mistral-vibe==3.2.10`. Programmatic execution behavior
 > (structured output and the `--prompt` flag) is verified through ProPR
 > integration tests but is not considered stable API by Mistral — pin the CLI
 > version and use `VIBE_CLI_ARGS` to override if a future release changes flags.
@@ -38,6 +38,7 @@ Mistral Vibe CLI options and commands for agentic code generation.
 | `--trust` | boolean | `false` | Trust the working directory for this invocation |
 | `--continue`, `-c` | boolean | `false` | Continue the most recent saved session |
 | `--resume` | session ID | — | Resume a saved session or open the picker |
+| `--session-id` | UUID | — | Start a new session with a specific ID for later use with `--resume` |
 
 ProPR mounts each prompt read-only and passes its path through the native
 `--prompt-file` option. For older pinned CLIs without this option, the container

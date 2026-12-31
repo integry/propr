@@ -279,6 +279,18 @@ for (const success of [true, false]) {
     });
 }
 
+test('cleanup unlinks an ignored directory symlink without deleting its target', async () => {
+    await finishedTask();
+    const external = path.join(root, 'shared-dependency');
+    const sentinel = path.join(external, 'keep.txt');
+    await fs.outputFile(sentinel, 'shared data');
+    await fs.symlink(external, path.join(worktree, 'node_modules', 'shared'), 'dir');
+
+    await cleanupWorktree(repo, worktree, 'task', { success: true, retentionStrategy: 'always_delete' });
+    assert.equal(await fs.pathExists(worktree), false);
+    assert.equal(await fs.readFile(sentinel, 'utf8'), 'shared data');
+});
+
 test('cleanup keeps a clean worktree whose detached HEAD no ref contains', async () => {
     await finishedTask();
     const wt = simpleGit(worktree);

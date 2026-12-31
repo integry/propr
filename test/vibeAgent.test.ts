@@ -178,6 +178,17 @@ describe('parseVibeOutput', () => {
         assert.strictEqual(parseVibeOutput(output).summary, 'Final response');
     });
 
+    test('keeps the final answer after a large Vibe history in JSON and streaming modes', () => {
+        const entries = Array.from({ length: 128 }, (_, i) => ({
+            sessionId: 'large', id: String(i), type: 'message', role: 'assistant',
+            generationStatus: 'completed', content: [{ type: 'text', text: 'x'.repeat(65536) }]
+        }));
+        entries.at(-1)!.content[0].text = 'Complete';
+        for (const output of [JSON.stringify(entries), entries.map(entry => JSON.stringify(entry)).join('\n')]) {
+            assert.equal(parseVibeOutput(output).summary, 'Complete');
+        }
+    });
+
     test('parses Vibe 3 history arrays and streamed entries', () => {
         const base = { sessionId: 'session-3', generationStatus: 'completed' };
         const entries = [
@@ -504,7 +515,7 @@ describe('VibeAgent Docker args', () => {
             assert.ok(args.includes('PROPR_AGENT_TYPE=vibe'));
             // Vibe 3.2 defaults to OIDC sign-in; ProPR keeps the stored API-key flow.
             assert.ok(args.includes('VIBE_CLI_OIDC_ENABLED=0'));
-            // Vibe 3.2.9's built-in web_search stays off by default.
+            // Vibe 3.2.10's built-in web_search stays off by default.
             assert.ok(args.includes('VIBE_DISABLED_TOOLS=["web_search"]'));
 
             const imageIndex = args.indexOf('propr/agent:bundle-test');
@@ -809,7 +820,7 @@ test('GLM selection supplies a Mistral preset for execution and read-only analys
 
 // Optional contract check against the actual pinned PyPI package (no API calls).
 // PROPR_VIBE_PYTHON=/path/to/venv/bin/python npx tsx --test test/vibeAgent.test.ts
-// Install mistral-vibe==3.2.9 in that venv first.
+// Install mistral-vibe==3.2.10 in that venv first.
 test('installed Vibe resolves Docker model overrides and preserves user models', {
     skip: !process.env.PROPR_VIBE_PYTHON,
 }, () => {
@@ -836,7 +847,7 @@ import asyncio, json
 from importlib.metadata import version
 from vibe.core.config.harness_files import init_harness_files_manager
 from vibe.core.config.default_orchestrator import build_default_orchestrator
-assert version("mistral-vibe") == "3.2.9"
+assert version("mistral-vibe") == "3.2.10"
 init_harness_files_manager("user")
 async def main():
     config = (await build_default_orchestrator()).config

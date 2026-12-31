@@ -12,13 +12,15 @@ import { test } from 'node:test';
 const binary = process.env.AGY_BINARY;
 const options = { skip: !binary && 'Set AGY_BINARY to the verified agy executable' };
 
-async function run(t, args, respond) {
-  const home = mkdtempSync(join(tmpdir(), 'propr-agy-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+async function run(t, args, respond, previous) {
+  const home = previous?.home ?? mkdtempSync(join(tmpdir(), 'propr-agy-'));
   const real = join(home, 'repo');
   const cwd = join(home, 'workspace');
-  mkdirSync(real);
-  symlinkSync(real, cwd);
+  if (!previous) {
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    mkdirSync(real);
+    symlinkSync(real, cwd);
+  }
   const env = { HOME: home, PWD: cwd, PATH: process.env.PATH, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' };
   const version = execFileSync(binary, ['--version'], { cwd, env, encoding: 'utf8' }).trim();
   assert.equal(version, JSON.parse(readFileSync(new URL('./fixtures/antigravity-verifier-canonical.json', import.meta.url))).cliVersion);
@@ -43,7 +45,7 @@ async function run(t, args, respond) {
   child.stdin.end();
   const [code, signal] = await once(child, 'close');
   assert.equal(signal, null, stderr);
-  return { code, stdout, stderr, requests, real, cwd };
+  return { code, stdout, stderr, requests, real, cwd, home };
 }
 
 const stream = ['--output-format', 'stream-json'];
@@ -105,4 +107,21 @@ test('accept-edits permits a real-path write inside a symlinked workspace', opti
   assert.equal(result.code, 0, result.stderr);
   assert.equal(events(result.stdout)[0].init.cwd, result.cwd);
   assert.equal(readFileSync(join(result.real, 'sample.txt'), 'utf8'), 'ok');
+});
+
+test('headless agy resumes the saved conversation through a symlinked workspace', options, async t => {
+  const respond = res => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.end(chunk({ text: 'done' }));
+  };
+  const args = ['--dangerously-skip-permissions', ...stream, '-p', 'hello'];
+  const first = await run(t, args, respond);
+  assert.equal(first.code, 0, first.stderr);
+  const id = events(first.stdout)[0].conversation_id;
+  assert.ok(id);
+  const resumed = await run(t, ['--conversation', id, ...args], respond, first);
+  assert.equal(resumed.code, 0, resumed.stderr);
+  const output = events(resumed.stdout);
+  assert.equal(output[0].conversation_id, id);
+  assert.equal(output.at(-1).result.status, 'SUCCESS');
 });
