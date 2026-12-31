@@ -33,7 +33,7 @@ export { autoMergeUpdateTurnKey, autoMergeRepositoryOwnershipKey, ELIGIBLE_TTL_S
 export type { UpToDateRedis } from './autoMergeUpToDateRetry.js';
 import { recordDecision } from './autoMergeUpToDateDecision.js';
 import { handleUpdateConflict } from './autoMergeUpToDateConflict.js';
-import { prepareConfirmedBoundProof, discardBoundProof, enrollBoundUpdate, admitBoundConflict, releaseBoundTurnIfOwned, type BoundReviewProofDependencies, type BoundUpdateOwnership } from './boundCleanBranchUpdate.js';
+import { prepareConfirmedBoundProof, discardBoundProof, enrollBoundUpdate, admitBoundConflict, releaseBoundTurnIfOwned, type BoundReviewProofDependencies, type BoundUpdateOwnership, type BoundUpdateProof } from './boundCleanBranchUpdate.js';
 import { BRANCH_UPDATE_PENDING_MS, MARKER_TTL_SECONDS, readMarker, recentUpdates, countUpdate, durableUpdateEnabled, reservePendingUpdate, renewPendingUpdateTurn, definiteUpdateRejection, restorePriorPendingUpdate, type BranchUpdateMarker, type PendingUpdateIntent } from './autoMergeUpdateIntent.js';
 export { BRANCH_UPDATE_PENDING_MS } from './autoMergeUpdateIntent.js';
 
@@ -227,10 +227,7 @@ async function admitBranchUpdate(target: UpToDateTarget, redis: UpToDateRedis, n
 
 async function requestBranchUpdate(target: UpToDateTarget, input: ComparedUpdate & { settings: UpToDateSettings },
     deps: UpToDateDependencies, ownership?: BoundUpdateOwnership): Promise<UpToDateOutcome> {
-    const { owner, repo, prNumber, headSha } = target;
-    const { settings, comparison, redis, octokit } = input;
-    const { baseSha } = comparison;
-    const k = keys(owner, repo, prNumber);
+    const { settings, comparison: { baseSha }, redis, octokit } = input;
     const preparation = target.preserveBoundReview ? await prepareConfirmedBoundProof({ target, baseSha, ownership, redis, client: octokit, deps: deps.boundReviewProof }) : null;
     if (preparation?.kind === 'conflict') {
         return await admitBoundConflict(target, redis, ownership) ? handleUpdateConflict(target, baseSha, deps) : 'waiting';
@@ -258,6 +255,16 @@ async function requestBranchUpdate(target: UpToDateTarget, input: ComparedUpdate
             throw error;
         }
     }
+    return dispatchBranchUpdate(target, input, deps, { now, intent, proof });
+}
+
+async function dispatchBranchUpdate(target: UpToDateTarget, input: ComparedUpdate, deps: UpToDateDependencies,
+    dispatch: { now: number; intent: PendingUpdateIntent | null; proof?: BoundUpdateProof }): Promise<UpToDateOutcome> {
+    const { now, intent, proof } = dispatch;
+    const { owner, repo, prNumber, headSha } = target;
+    const { comparison, redis, octokit } = input;
+    const { baseSha } = comparison;
+    const k = keys(owner, repo, prNumber);
     try {
         await octokit.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch', {
             owner, repo, pull_number: prNumber, expected_head_sha: headSha,
