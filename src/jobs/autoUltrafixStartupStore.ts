@@ -1,7 +1,7 @@
 import type { Redis } from 'ioredis';
 import type { AutoUltrafixOpenReceipt } from '@propr/core';
 import type { UltrafixLoopState } from './ultrafixOrchestrationService.js';
-import { getUltrafixAutomaticWorkEpochKey, getUltrafixDeferredKey } from './ultrafixAutomaticWorkEpoch.js';
+import { completedUltrafixHeadKey, ULTRAFIX_COMPLETION_TTL_SECONDS, getUltrafixAutomaticWorkEpochKey, getUltrafixDeferredKey } from './ultrafixAutomaticWorkEpoch.js';
 import { getUltrafixRearmRetryKey, ULTRAFIX_RESUME_INDEX_KEY, type UltrafixPrRef } from './ultrafixResumeIndex.js';
 
 export interface AutoUltrafixStartup {
@@ -19,24 +19,28 @@ const admissionKey = ({ repositoryId, prId }: AutoUltrafixOpenReceipt) => `ultra
 
 const RESERVE = `
 -- reserve automatic-open startup
-if (redis.call('GET', KEYS[1]) or '0') ~= '0' or redis.call('EXISTS', KEYS[2], KEYS[3], KEYS[4], KEYS[5]) ~= 0 then return 0 end
+if (redis.call('GET', KEYS[1]) or '0') ~= ARGV[4] or redis.call('EXISTS', KEYS[3], KEYS[4], KEYS[7]) ~= 0 then return 0 end
+local prior = redis.call('GET', KEYS[5])
+if prior and prior ~= KEYS[2] and prior ~= '1' and redis.call('EXISTS', prior) == 1 then return 0 end
+local current = redis.call('GET', KEYS[2])
+if current and cjson.decode(current).active ~= false then return 0 end
 redis.call('INCR', KEYS[1])
 redis.call('SET', KEYS[2], ARGV[1])
 redis.call('SET', KEYS[3], ARGV[2])
-redis.call('SET', KEYS[5], '1')
+redis.call('SET', KEYS[5], KEYS[2], 'EX', ARGV[5])
 redis.call('SADD', KEYS[6], ARGV[3])
 return 1`;
 
-/** Reserve the one lifetime admission, complete state and resume obligation in
- * one Redis transaction before any remote mutation. Never release the tombstone. */
+/** Reserve the next epoch and resume obligation together. The bounded stable-ID
+ * pointer protects an existing loop across renames without blocking later runs. */
 export async function reserveAutoUltrafixStartup(redis: Redis, state: UltrafixLoopState & { autoOpenStartup: AutoUltrafixStartup }): Promise<boolean> {
     const { owner, repo, pr, autoOpenStartup } = state;
     const identity = { owner, repo, pr };
-    if (state.workEpoch !== 1) throw new Error('Automatic startup must own the first epoch');
-    const retry = { ...identity, workEpoch: 1, reason: AUTO_START_RETRY_REASON, savedAt: new Date().toISOString() };
-    return Number(await redis.eval(RESERVE, 6, epochKey(identity), stateKey(identity), retryKey(identity),
+    const retry = { ...identity, workEpoch: state.workEpoch, reason: AUTO_START_RETRY_REASON, savedAt: new Date().toISOString() };
+    return Number(await redis.eval(RESERVE, 7, epochKey(identity), stateKey(identity), retryKey(identity),
         getUltrafixDeferredKey(owner, repo, pr), admissionKey(autoOpenStartup.receipt), ULTRAFIX_RESUME_INDEX_KEY,
-        JSON.stringify(state), JSON.stringify(retry), JSON.stringify([owner, repo, pr]))) === 1;
+        completedUltrafixHeadKey(identity, autoOpenStartup.receipt.head),
+        JSON.stringify(state), JSON.stringify(retry), JSON.stringify([owner, repo, pr]), String(state.workEpoch - 1), String(ULTRAFIX_COMPLETION_TTL_SECONDS))) === 1;
 }
 
 export interface AutoStartupSnapshot { raw: string; state: UltrafixLoopState & { autoOpenStartup: AutoUltrafixStartup } }
@@ -52,9 +56,10 @@ const ADVANCE = `
 if (redis.call('GET', KEYS[1]) or '0') ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end
 if ARGV[4] == 'failed' then
     redis.call('INCR', KEYS[1])
-    redis.call('DEL', KEYS[4])
+    redis.call('DEL', KEYS[2], KEYS[4])
+else
+    redis.call('SET', KEYS[2], ARGV[3])
 end
-redis.call('SET', KEYS[2], ARGV[3])
 if ARGV[4] == 'admitted' or ARGV[4] == 'failed' then
     local retry = redis.call('GET', KEYS[3])
     if retry then

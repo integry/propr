@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { autoUltrafixOpenIdentity, sameAutoUltrafixOpenIdentity, type AutoUltrafixOpenReceipt } from '../packages/core/src/webhook/autoUltrafixOpenIdentity.js';
 import { createUltrafixRedis, withResumeIndex } from './fixtures/ultrafixRedisDouble.js';
-import { getUltrafixAutomaticWorkEpoch, invalidateUltrafixAutomaticWork } from '../src/jobs/ultrafixAutomaticWorkEpoch.js';
+import { clearUltrafixStateIfCurrent, getUltrafixAutomaticWorkEpoch, invalidateUltrafixAutomaticWork } from '../src/jobs/ultrafixAutomaticWorkEpoch.js';
 import { getUltrafixStepJobId } from '../src/jobs/ultrafixStepIdentity.js';
 import { advanceAutoStartup, readAutoStartup, reserveAutoUltrafixStartup } from '../src/jobs/autoUltrafixStartupStore.js';
 import type { StartLoopOptions, UltrafixLoopState } from '../src/jobs/ultrafixOrchestrationService.js';
@@ -21,8 +21,13 @@ let enabled = true, actor = true, planned = false, lookup: 'self' | 'foreign' | 
 let onLock = () => {}, beforeQueue = () => {}, labelLost = false, enqueueLost: 'accepted' | 'absent' | false = false;
 let labelWrites = 0, queueWrites = 0;
 const jobs = new Map<string, { name: string; data: { repoOwner: string; repoName: string; pullRequestNumber: number; commandMode: string; ultrafixMeta: { workEpoch: number; autoOpenReceiptId: string; autoOpenStepId: string } }; getState: () => Promise<string> }>();
-const request = mock.fn(async (route: string) => {
-    if (route.startsWith('POST')) { labelWrites++; pull.labels.push({ name: 'ultrafix' }); if (labelLost) throw new Error('label ACK lost'); }
+let beforeRollback = async () => {};
+let rejectComment = false, missingAfterAdd = false;
+const request = mock.fn(async (route: string, _args: Record<string, unknown>) => {
+    if (rejectComment && route.endsWith('/comments')) throw new Error('Comments unavailable');
+    if (route.startsWith('GET')) await beforeRollback();
+    if (route.startsWith('DELETE')) pull.labels = pull.labels.filter(label => label.name !== 'ultrafix');
+    if (route.startsWith('POST') && route.endsWith('/labels')) { labelWrites++; pull.labels.push({ name: 'ultrafix' }); if (labelLost) throw new Error('label ACK lost'); }
     return { data: pull };
 });
 const defaultState = (options: StartLoopOptions) => ({ ...options, goal: options.goal ?? 8, maxCycles: options.maxCycles ?? 4, pauseSeconds: 30, reviewModel: 'reviewer',
@@ -40,7 +45,8 @@ mock.module('../src/jobs/ultrafixOrchestrationService.js', { namedExports: { cre
 mock.module('../src/jobs/ultrafixLoopContinuationHelpers.js', { namedExports: {
     enqueueNextStep: async (params: { ultrafixMeta: { workEpoch: number; autoOpenReceiptId: string }; beforeInitialAutoOpenAdd: () => Promise<void> }) => {
         beforeQueue(); await params.beforeInitialAutoOpenAdd(); queueWrites++;
-        if (enqueueLost !== 'absent') jobs.set(firstJob, { name: 'processPullRequestComment', data: { repoOwner: 'org', repoName: 'repo', pullRequestNumber: 12, commandMode: 'review', ultrafixMeta: { ...params.ultrafixMeta, autoOpenStepId: firstJob } }, getState: async () => 'waiting' });
+        const jobId = params.ultrafixMeta.autoOpenReceiptId;
+        if (!missingAfterAdd && enqueueLost !== 'absent') jobs.set(jobId, { name: 'processPullRequestComment', data: { repoOwner: 'org', repoName: 'repo', pullRequestNumber: 12, commandMode: 'review', ultrafixMeta: { ...params.ultrafixMeta, autoOpenStepId: jobId } }, getState: async () => 'waiting' });
         if (enqueueLost) throw new Error('enqueue ACK lost');
         return true;
     },
@@ -50,6 +56,8 @@ const { autoUltrafixOnOpen, reconcileAutoUltrafixStartup, authorizeOwnedInitialA
 
 function fixture() {
     pull = createPull(); enabled = actor = true; planned = false; lookup = 'self'; onLock = () => {}; beforeQueue = () => {}; labelLost = false; enqueueLost = false;
+    rejectComment = missingAfterAdd = false;
+    request.mock.resetCalls(); beforeRollback = async () => {};
     labelWrites = queueWrites = 0; jobs.clear();
     const redis = withResumeIndex(createUltrafixRedis());
     const runtime = { redisClient: redis as never, correlatedLogger: log };
@@ -60,7 +68,7 @@ function fixture() {
     return { redis, runtime, params, get, expire, job };
 }
 
-test('current authorized exact event admits one lifetime only, including after stop, new head and restart', async () => {
+test('duplicate delivery is idempotent and a new head after stop owns a fresh epoch', async () => {
     const f = fixture();
     await autoUltrafixOnOpen(f.params); await autoUltrafixOnOpen(f.params);
     assert.equal(labelWrites, 1); assert.equal(queueWrites, 1);
@@ -70,7 +78,8 @@ test('current authorized exact event admits one lifetime only, including after s
     await f.redis.del('ultrafix:state:org:repo:12'); pull.labels = [{ name: 'AI' }]; pull.head.sha = 'c'.repeat(40);
     await autoUltrafixOnOpen(f.params);
     await autoUltrafixOnOpen({ ...f.params, receipt: { ...receipt(), head: pull.head.sha, deliveryId: 'new-delivery' } });
-    assert.equal(labelWrites, 1); assert.equal(queueWrites, 1);
+    assert.equal(labelWrites, 2); assert.equal(queueWrites, 2);
+    assert.equal((await f.get())?.state.autoOpenStartup.jobId, stepId('review', 3, 1));
     assert.equal(await authorizeOwnedInitialAutoUltrafixJob(f.job, f.runtime), false);
 });
 
@@ -96,7 +105,8 @@ test('lost label ACK remains durable, fails closed when expired, never deletes/r
     assert.equal((await f.get())?.state.autoOpenStartup.phase, 'label-uncertain'); assert.equal(f.redis.index.size, 1);
     await reconcileAutoUltrafixStartup(identity, f.runtime); assert.equal(labelWrites, 1); assert.equal(queueWrites, 0);
     await f.expire(); await reconcileAutoUltrafixStartup(identity, f.runtime);
-    assert.equal((await f.get())?.state.completionStatus, 'failed'); assert.equal(await getUltrafixAutomaticWorkEpoch(f.runtime.redisClient, 'org', 'repo', 12), 2);
+    assert.equal(await f.get(), null); assert.equal(await f.redis.get('ultrafix:state:org:repo:12'), null); assert.equal(await getUltrafixAutomaticWorkEpoch(f.runtime.redisClient, 'org', 'repo', 12), 2);
+    assertFailureNotice(false);
     assert.ok(pull.labels.some(label => label.name === 'ultrafix')); assert.equal(labelWrites, 1);
 });
 
@@ -106,14 +116,15 @@ test('lost enqueue ACK recovers only an exact live job; a missing job is never r
     await reconcileAutoUltrafixStartup(identity, f.runtime); assert.equal((await f.get())?.state.autoOpenStartup.phase, 'admitted');
     assert.equal(queueWrites, 1); assert.equal(await authorizeOwnedInitialAutoUltrafixJob(f.job, f.runtime), true);
     f = fixture(); enqueueLost = 'absent'; await autoUltrafixOnOpen(f.params); await f.expire(); await reconcileAutoUltrafixStartup(identity, f.runtime);
-    assert.equal((await f.get())?.state.completionStatus, 'failed'); assert.equal(queueWrites, 1);
+    assert.equal(await f.get(), null); assert.equal(await f.redis.get('ultrafix:state:org:repo:12'), null); assert.equal(queueWrites, 1);
+    assertFailureNotice(true);
     assert.equal(await authorizeOwnedInitialAutoUltrafixJob(f.job, f.runtime), false);
 });
 
 test('late revocation fences queued initial work and stale recovery cannot modify a replacement epoch', async () => {
     let f = fixture(); await autoUltrafixOnOpen(f.params); enabled = false;
     assert.equal(await authorizeOwnedInitialAutoUltrafixJob(f.job, f.runtime), false);
-    assert.equal((await f.get())?.state.completionStatus, 'failed');
+    assert.equal(await f.get(), null); assert.equal(await f.redis.get('ultrafix:state:org:repo:12'), null);
     f = fixture(); labelLost = true; await autoUltrafixOnOpen(f.params); await f.expire();
     await invalidateUltrafixAutomaticWork(f.runtime.redisClient, 'org', 'repo', 12);
     const replacement = { active: true, workEpoch: 2, reviewCount: 0 };
@@ -125,10 +136,13 @@ test('late revocation fences queued initial work and stale recovery cannot modif
 
 test('opt-out during queue preparation and a different actual review head fence the admitted epoch', async () => {
     let f = fixture(); beforeQueue = () => { enabled = false; }; await autoUltrafixOnOpen(f.params);
-    assert.equal(labelWrites, 1); assert.equal(queueWrites, 0); assert.equal((await f.get())?.state.completionStatus, 'failed');
+    assert.equal(labelWrites, 1); assert.equal(queueWrites, 0); assert.equal(await f.get(), null); assert.equal(await f.redis.get('ultrafix:state:org:repo:12'), null);
+    assertFailureNotice(true);
     f = fixture(); await autoUltrafixOnOpen(f.params);
+    pull.head.sha = 'c'.repeat(40);
     assert.equal(await authorizeOwnedInitialAutoUltrafixJob(f.job, f.runtime, 'c'.repeat(40)), false);
-    assert.equal((await f.get())?.state.completionStatus, 'failed');
+    assertFailureNotice(true);
+    assert.equal(await f.get(), null); assert.equal(await f.redis.get('ultrafix:state:org:repo:12'), null);
 });
 
 
@@ -215,5 +229,62 @@ test('a stranded first review rearmed under a new epoch keeps its original recei
     assert.equal(await authorizeOwnedInitialAutoUltrafixJob(rearmed, f.runtime), true);
     pull.head.sha = 'c'.repeat(40);
     assert.equal(await authorizeOwnedInitialAutoUltrafixJob(rearmed, f.runtime), false, 'rearm cannot exchange the exact original head');
-    assert.equal((await f.get())?.state.completionStatus, 'failed');
+    assert.equal(await f.get(), null); assert.equal(await f.redis.get('ultrafix:state:org:repo:12'), null);
+});
+
+function assertFailureNotice(removed: boolean) {
+    const calls = request.mock.calls.map(call => call.arguments);
+    assert.equal(calls.filter(([route]) => route.startsWith('DELETE')).length, Number(removed));
+    assert.equal(pull.labels.some(label => label.name === 'ultrafix'), !removed);
+    assert.match(String(calls.find(([route]) => route.endsWith('/comments'))?.[1].body), /\/ultrafix/);
+    const checks = calls.filter(([route]) => route.endsWith('/check-runs'));
+    assert.equal(checks.length, 1);
+    const check = checks[0][1];
+    assert.deepEqual([check.name, check.conclusion, check.head_sha], ['ProPR review', 'failure', head]);
+}
+
+test('a takeover during rollback target verification prevents stale GitHub writes', async () => {
+    const f = fixture();
+    await autoUltrafixOnOpen(f.params);
+    beforeRollback = async () => { await invalidateUltrafixAutomaticWork(f.runtime.redisClient, 'org', 'repo', 12); };
+    assert.equal(await authorizeOwnedInitialAutoUltrafixJob(f.job, f.runtime, 'moved'), false);
+    assert.equal(request.mock.calls.filter(({ arguments: [route] }) => !route.startsWith('GET')).length, 1);
+});
+
+test('only the completed SHA is suppressed and a stale epoch cannot mark a different head', async () => {
+    const f = fixture();
+    await autoUltrafixOnOpen(f.params);
+    const next = 'c'.repeat(40);
+    assert.equal(await clearUltrafixStateIfCurrent(f.runtime.redisClient, identity, 0, { reviewedHead: next, reviewCount: 0, fixCount: 0 }), false);
+    assert.equal(await clearUltrafixStateIfCurrent(f.runtime.redisClient, identity, 1, { reviewedHead: next, reviewCount: 1, fixCount: 0 }), false);
+    assert.equal(await clearUltrafixStateIfCurrent(f.runtime.redisClient, identity, 1, { reviewedHead: head, reviewCount: 0, fixCount: 0 }), true);
+    pull = createPull();
+    await autoUltrafixOnOpen(f.params);
+    assert.equal(labelWrites, 1);
+    pull.head.sha = next;
+    await autoUltrafixOnOpen({ ...f.params, receipt: { ...receipt(), head: next } });
+    assert.equal(labelWrites, 2);
+    assert.equal((await f.get())?.state.workEpoch, 2);
+});
+
+test('queue acknowledgement alone cannot release the startup retry, and a comment error still allows the failed check', async () => {
+    const f = fixture();
+    missingAfterAdd = true;
+    await autoUltrafixOnOpen(f.params);
+    assert.equal((await f.get())?.state.autoOpenStartup.phase, 'enqueue-uncertain');
+    assert.ok([...f.redis.store.values()].some(value => value.includes('automatic_open_startup_pending')));
+    rejectComment = true;
+    await f.expire();
+    await reconcileAutoUltrafixStartup(identity, f.runtime);
+    assertFailureNotice(true);
+    assert.equal(await f.get(), null);
+});
+
+test('policy revoked after label confirmation rolls back before enqueue', async () => {
+    const f = fixture();
+    beforeRollback = async () => { if (labelWrites) enabled = false; };
+    await autoUltrafixOnOpen(f.params);
+    assert.equal(queueWrites, 0);
+    assert.equal(await f.get(), null);
+    assertFailureNotice(true);
 });

@@ -104,7 +104,7 @@ export interface JobResult {
 
 async function handleUltrafixContinuation(
     action: UltrafixAction,
-    params: { job: Job<CommentJobData>; stateManager: WorkerStateManager; taskId: string; redisClient: Redis; repoOwner: string; repoName: string; pullRequestNumber: number; correlatedLogger: Logger; correlationId: string; currentReviewCommentIds: number[]; currentReviewResultCount: number; settlement: ReviewTaskSettlement; epicIncomplete?: { mergedCount: number; totalCount: number } }
+    params: { job: Job<CommentJobData>; stateManager: WorkerStateManager; taskId: string; redisClient: Redis; repoOwner: string; repoName: string; pullRequestNumber: number; correlatedLogger: Logger; correlationId: string; reviewedHead?: string; currentReviewCommentIds: number[]; currentReviewResultCount: number; settlement: ReviewTaskSettlement; epicIncomplete?: { mergedCount: number; totalCount: number } }
 ): Promise<void> {
     if (!params.job.data.ultrafixMeta) return;
     if (!ownsReviewTaskSettlement(await params.stateManager.getTaskState(params.taskId), params.settlement)) return;
@@ -114,7 +114,7 @@ async function handleUltrafixContinuation(
             owner: repoOwner, repo: repoName, pullRequestNumber, completedAction: action, userId: job.data.userId,
             ultrafixMeta: job.data.ultrafixMeta!, redisClient, correlatedLogger, correlationId,
             currentJobId: job.id,
-            currentReviewCommentIds: params.currentReviewCommentIds, currentReviewResultCount: params.currentReviewResultCount,
+            reviewedHead: params.reviewedHead, currentReviewCommentIds: params.currentReviewCommentIds, currentReviewResultCount: params.currentReviewResultCount,
             ...(params.epicIncomplete && { epicIncomplete: params.epicIncomplete }),
         });
         correlatedLogger.info({ pullRequestNumber, ...continuationResult }, `Ultrafix loop continuation after ${action}`);
@@ -313,6 +313,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const reviewScope = consistent.reviewScope;
     if (consistent.snapshot.prData !== prData) {
         prData = consistent.snapshot.prData;
+        await assertAutomaticOpenReviewAdmission(params.confirmInitialAutoOpen, prData.data.head.sha);
         reviewContext = consistent.snapshot.reviewContext;
         ({ allComments, commentHistory, linkedIssueResult, prDiff, preparedDiff, changedFilePaths, fileContents, checkSummary, hasCurrentCheckFailure } = reviewContext);
     }
@@ -426,6 +427,6 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     correlatedLogger.info({ pullRequestNumber, successCount: result.reviewsPosted, failCount: result.reviewsFailed, totalReviews: assignments.length }, 'Review processing finished');
     const currentReviewCommentIds = reviewResults.flatMap(result => result.commentId === undefined ? [] : [result.commentId]);
     await handleUltrafixContinuation('review', { job, stateManager, taskId, redisClient, repoOwner, repoName, pullRequestNumber, correlatedLogger, correlationId, currentReviewCommentIds, currentReviewResultCount: reviewResults.length,
-        settlement, epicIncomplete: partialEpicCounts(epicProgress) });
+        settlement, reviewedHead: prData!.data.head.sha, epicIncomplete: partialEpicCounts(epicProgress) });
     return result;
 }

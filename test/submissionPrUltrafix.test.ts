@@ -124,7 +124,10 @@ test('a submitted task carries its own ultrafix bounds onto the new pull request
 });
 
 test('a submitted auto-merge task without ultrafix enables auto-merge on the new pull request', async () => {
-    assert.deepEqual(await runWithSubmission({ instruction: 'Fix dates', autoMerge: true }, ['AI', 'auto-merge']), []);
+    automaticStart.mock.resetCalls();
+    const receipt = { repository: 'owner/repo', repositoryId: 21, pr: 101, prId: 123, head: 'a'.repeat(40), headRef: 'feature', baseRef: 'main', base: 'b'.repeat(40), source: 'publication', publicationId: 'task-7' } as const;
+    assert.deepEqual(await runWithSubmission({ instruction: 'Fix dates', autoMerge: true }, ['AI'], { receipt, liveLabels: ['AI', 'auto-merge'] }), []);
+    assert.equal(automaticStart.mock.callCount(), 0);
     assert.deepEqual(autoMerges, [101]);
 });
 

@@ -237,6 +237,35 @@ describe('Ultrafix continuation entry point', () => {
         assert.equal(mockQueueAdd.mock.callCount(), 1);
     });
 
+    test('an automatic loop marks the final reviewed SHA, even when it differs from the opening SHA', async () => {
+        const redis = createUltrafixRedis();
+        const owner = 'acme', repo = 'web', pr = 188, workEpoch = 3;
+        const head = 'a'.repeat(40), reviewedHead = 'c'.repeat(40);
+        const jobId = getUltrafixStepJobId(owner, repo, pr, { action: 'review', workEpoch, stepNumber: 1 });
+        const autoOpenStepId = getUltrafixStepJobId(owner, repo, pr, { action: 'review', workEpoch, stepNumber: 2 });
+        await redis.set('ultrafix:automatic-work-epoch:acme:web:188', String(workEpoch));
+        await saveState(redis as never, {
+            ...createDefaultState({ owner, repo, pr, workEpoch, goal: 9 }), lastAction: 'fix', reviewCount: 1, fixCount: 1,
+            autoOpenStartup: { jobId, phase: 'admitted', deadline: 0, receipt: {
+                repository: 'acme/web', repositoryId: 21, pr, prId: 188, head, headRef: 'feature', baseRef: 'main',
+                base: 'b'.repeat(40), source: 'webhook', actor: 'fixture', action: 'opened', deliveryId: 'original',
+            } },
+        });
+        mockGetPendingReviewState.mock.mockImplementationOnce(async () => ({
+            latestScore: 9, reviewStatus: 'valid_clean', hasPendingReview: false, unprocessedComments: [], isPartial: false,
+        }));
+        const result = await continueUltrafixLoop({
+            owner, repo, pullRequestNumber: pr, completedAction: 'review', reviewedHead,
+            ultrafixMeta: { mode: 'ultrafix', goal: 9, instructions: '', workEpoch, autoOpenReceiptId: jobId, autoOpenStepId },
+            redisClient: redis as never, correlatedLogger: logger as never, correlationId: 'auto-final',
+            currentReviewCommentIds: [1881], currentReviewResultCount: 1,
+        });
+        assert.equal(result.outcome, 'goal_reached');
+        assert.equal(await redis.get(`ultrafix:completed:acme:web:188:${head}`), null);
+        assert.equal(await redis.get(`ultrafix:completed:acme:web:188:${reviewedHead}`), '1');
+        assert.equal(await loadState(redis as never, owner, repo, pr), null);
+    });
+
     test('a clean final review publishes success on the newly reviewed head', async context => {
         const redis = createUltrafixRedis();
         const identity = { owner: 'acme', repo: 'web', pr: 88 };
@@ -281,10 +310,11 @@ describe('Ultrafix continuation entry point', () => {
                 isPartial: false,
             }));
             const afterReview = await continueUltrafixLoop({
-                ...params, completedAction: 'review', currentReviewCommentIds: [881], currentReviewResultCount: 1,
+                ...params, completedAction: 'review', reviewedHead: head, currentReviewCommentIds: [881], currentReviewResultCount: 1,
             });
 
             assert.equal(afterReview.outcome, 'goal_reached');
+            assert.equal(await redis.get(`ultrafix:completed:acme:web:88:${head}`), '1');
             assert.equal(mockQueueAdd.mock.callCount(), 1);
             const writes = checkRequests.mock.calls.map(call => call.arguments).filter(([route]) => route.includes('/check-runs') && /^(POST|PATCH) /.test(route));
             assert.deepEqual(writes.map(([, body]) => [body?.head_sha, body?.check_run_id, body?.status, body?.conclusion]), [

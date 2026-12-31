@@ -52,7 +52,7 @@ async function eligible(identity: UltrafixPrRef, receipt: AutoUltrafixOpenReceip
     return data;
 }
 
-async function buildInitialState(identity: UltrafixPrRef, params: AutoOpenParams, data: NonNullable<Awaited<ReturnType<typeof eligible>>>) {
+async function buildInitialState(identity: UltrafixPrRef, params: AutoOpenParams, workEpoch: number, data: NonNullable<Awaited<ReturnType<typeof eligible>>>) {
     const [goal, maxCycles, pauseSeconds, reviewModel, validation, reviewPanelSize] = await Promise.all([
         loadUltrafixRatingGoal(), loadUltrafixMaxCycles(), loadUltrafixPauseSeconds(), loadPrReviewModel(), loadUltrafixValidation(), loadUltrafixReviewPanelSize(),
     ]);
@@ -63,20 +63,52 @@ async function buildInitialState(identity: UltrafixPrRef, params: AutoOpenParams
         const pins = await resolveLoopPins(reviewModel || prModel || 'default', prModel, params.correlatedLogger);
         roles = { independent: true, pins, reviewModel: pins.reviewer.agentAlias + ':' + pins.reviewer.model, fixModel: pins.fixer.agentAlias + ':' + pins.fixer.model };
     }
-    const state = createDefaultState({ ...identity, goal, maxCycles, pauseSeconds, ...roles, validation, reviewPanelSize, workEpoch: 1 });
+    const state = createDefaultState({ ...identity, goal, maxCycles, pauseSeconds, ...roles, validation, reviewPanelSize, workEpoch });
     state.lastAction = 'review';
     state.lastActionTimestamp = new Date().toISOString();
     return state;
 }
 
-async function failStartup(runtime: Runtime, snapshot: AutoStartupSnapshot, reason: string): Promise<boolean> {
+async function failStartup(runtime: Runtime, snapshot: AutoStartupSnapshot, assertHeld: AssertHeld, reason: string): Promise<boolean> {
+    await assertHeld();
     const failed = await advanceAutoStartup(runtime.redisClient, snapshot, 'failed', `${reason}; automatic startup stopped. Use /ultrafix to retry.`);
     if (!failed) return false;
     const { owner, repo, pr } = failed.state;
     signalPullRequestStatus(`${owner}/${repo}`, pr);
     await writeUltrafixJournalEvent(ultrafixEndedEvent(snapshot.state, { outcome: 'failed', finalScore: null, reason: failed.state.completionReason })).catch(() => undefined);
     runtime.correlatedLogger.warn({ owner, repo, pr, reason }, 'Automatic Ultrafix startup failed; manual review required');
-    // Never delete an ambiguously owned label or unarm an existing native merge.
+    const { receipt, phase } = snapshot.state.autoOpenStartup;
+    const hint = 'Automatic Ultrafix startup failed. Use `/ultrafix` to retry.';
+    try {
+        const octokit = await getAuthenticatedOctokit();
+        const { data } = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', target(failed.state));
+        // A moved head still needs a check on the original SHA. A reused slug
+        // must never receive mutations intended for the previous repository.
+        if (data.id !== receipt.prId || data.base.repo.id !== receipt.repositoryId) return true;
+        const attempt = async (send: () => Promise<unknown>) => {
+            try {
+                await assertHeld();
+                if (await getUltrafixAutomaticWorkEpoch(runtime.redisClient, owner, repo, pr) !== failed.state.workEpoch) return;
+                await send();
+            } catch (err) {
+                runtime.correlatedLogger.warn({ err, owner, repo, pr }, 'Automatic Ultrafix rollback action failed');
+            }
+        };
+        if (['label-confirmed', 'enqueue-uncertain', 'admitted'].includes(phase) && hasLabel(data.labels, 'ultrafix')) {
+            await attempt(() => octokit.request('DELETE /repos/{owner}/{repo}/issues/{issue_number}/labels/{name}', {
+                owner, repo, issue_number: pr, name: 'ultrafix',
+            }));
+        }
+        await attempt(() => octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
+            owner, repo, issue_number: pr, body: hint,
+        }));
+        await attempt(() => octokit.request('POST /repos/{owner}/{repo}/check-runs', {
+            owner, repo, name: 'ProPR review', head_sha: receipt.head, status: 'completed', conclusion: 'failure',
+            output: { title: 'Ultrafix startup failed', summary: hint },
+        }));
+    } catch (err) {
+        runtime.correlatedLogger.warn({ err, owner, repo, pr }, 'Could not verify automatic Ultrafix rollback target');
+    }
     return true;
 }
 
@@ -90,19 +122,20 @@ export async function autoUltrafixOnOpen(params: AutoOpenParams): Promise<void> 
     const identity = { owner, repo, pr };
     if (!receipt || !await isAutoUltrafixOnOpenEnabledForRepository(owner, repo)) return;
     await withUltrafixLabelTransition(redisClient, identity, async assertHeld => {
-        if (await getUltrafixAutomaticWorkEpoch(redisClient, owner, repo, pr) !== 0) return;
+        const workEpoch = await getUltrafixAutomaticWorkEpoch(redisClient, owner, repo, pr) + 1;
         const octokit = await getAuthenticatedOctokit();
         const data = await eligible(identity, receipt, octokit, false);
         if (!data) return;
-        const state = await buildInitialState(identity, params, data);
+        const state = await buildInitialState(identity, params, workEpoch, data);
         // Model resolution may take time. Re-read all admission facts under the lease.
         if (!await eligible(identity, receipt, octokit, false)) return;
         await assertHeld();
-        const autoOpenStartup = { receipt, jobId: getUltrafixStepJobId(owner, repo, pr, { action: 'review', workEpoch: 1, stepNumber: 1 }),
+        const autoOpenStartup = { receipt, jobId: getUltrafixStepJobId(owner, repo, pr, { action: 'review', workEpoch, stepNumber: 1 }),
             phase: 'reserved' as const, deadline: Date.now() + STARTUP_RECONCILIATION_MS };
         if (!await reserveAutoUltrafixStartup(redisClient, { ...state, autoOpenStartup })) return;
         const reserved = await readAutoStartup(redisClient, identity);
-        if (reserved && await currentSnapshot(params, identity, reserved)) await startReserved(params, reserved, octokit, assertHeld);
+        if (reserved?.state.workEpoch !== workEpoch || reserved.state.autoOpenStartup.phase !== 'reserved') return;
+        if (await currentSnapshot(params, identity, reserved)) await startReserved(params, reserved, octokit, assertHeld);
     });
 }
 
@@ -119,7 +152,7 @@ async function startReserved(runtime: Runtime, reserved: AutoStartupSnapshot, oc
     const label = await advanceAutoStartup(runtime.redisClient, reserved, 'label-uncertain');
     if (!label) return;
     try {
-        if (!await eligible(identity, receipt, octokit, false)) { await failStartup(runtime, label, 'Admission policy changed before label mutation'); return; }
+        if (!await eligible(identity, receipt, octokit, false)) { await failStartup(runtime, label, assertHeld, 'Admission policy changed before label mutation'); return; }
         await assertHeld();
         if (!await currentSnapshot(runtime, identity, label)) return;
         await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/labels', { owner, repo, issue_number: pr, labels: ['ultrafix'] });
@@ -137,7 +170,7 @@ async function enqueueConfirmed(runtime: Runtime, confirmed: AutoStartupSnapshot
     const { owner, repo, pr, autoOpenStartup: startup } = state;
     const identity = { owner, repo, pr };
     const { redisClient } = runtime;
-    if (!await eligible(identity, startup.receipt, octokit, true)) { await failStartup(runtime, confirmed, 'Admission policy changed before enqueue'); return; }
+    if (!await eligible(identity, startup.receipt, octokit, true)) { await failStartup(runtime, confirmed, assertHeld, 'Admission policy changed before enqueue'); return; }
     await assertHeld();
     const pending = await advanceAutoStartup(redisClient, confirmed, 'enqueue-uncertain');
     if (!pending) return;
@@ -149,13 +182,17 @@ async function enqueueConfirmed(runtime: Runtime, confirmed: AutoStartupSnapshot
                 validation: state.validationMode, goal: state.goal, maxCycles: state.maxCycles, pauseSeconds: state.pauseSeconds,
                 reviewPanelSize: state.reviewPanelSize, workEpoch: state.workEpoch, autoOpenReceiptId: startup.jobId }, beforeInitialAutoOpenAdd: async () => {
             if (!await eligible(identity, startup.receipt, octokit, true)) {
-                await failStartup(runtime, pending, 'Admission policy changed before queue insertion');
+                await failStartup(runtime, pending, assertHeld, 'Admission policy changed before queue insertion');
                 throw new Error('Automatic startup admission revoked');
             }
             await assertHeld();
             if (!await currentSnapshot(runtime, identity, pending)) throw new Error('Automatic startup superseded before queue insertion');
         } }, 'review', 0, 1);
-        if (added) await advanceAutoStartup(redisClient, pending, 'admitted');
+        // BullMQ may acknowledge a duplicate without inserting our payload.
+        if (added && await hasExactLiveInitialJob(identity, pending)) {
+            await assertHeld();
+            await advanceAutoStartup(redisClient, pending, 'admitted');
+        }
     } catch (error) {
         runtime.correlatedLogger.warn({ err: error, ...identity }, 'Automatic Ultrafix enqueue acknowledgment uncertain');
     }
@@ -183,7 +220,7 @@ export async function reconcileAutoUltrafixStartup(identity: UltrafixPrRef, runt
         if (!snapshot || ['admitted', 'failed'].includes(snapshot.state.autoOpenStartup.phase)) return;
         if (!await currentSnapshot(runtime, identity, snapshot)) { await discardSupersededAutoStartup(redisClient, snapshot); return; }
         const startup = snapshot.state.autoOpenStartup;
-        if (Date.now() >= startup.deadline) { await assertHeld(); await failStartup(runtime, snapshot, 'Startup acknowledgment could not be verified'); return; }
+        if (Date.now() >= startup.deadline) { await failStartup(runtime, snapshot, assertHeld, 'Startup acknowledgment could not be verified'); return; }
         if (startup.phase === 'reserved' || startup.phase === 'label-confirmed') {
             const octokit = await getAuthenticatedOctokit();
             if (startup.phase === 'reserved') await startReserved(runtime, snapshot, octokit, assertHeld);
@@ -192,9 +229,12 @@ export async function reconcileAutoUltrafixStartup(identity: UltrafixPrRef, runt
         }
         if (startup.phase === 'enqueue-uncertain' && await hasExactLiveInitialJob(identity, snapshot)) {
             const octokit = await getAuthenticatedOctokit();
-            if (!await eligible(identity, startup.receipt, octokit, true)) { await failStartup(runtime, snapshot, 'Recovered startup no longer authorized'); return; }
+            if (!await eligible(identity, startup.receipt, octokit, true)) { await failStartup(runtime, snapshot, assertHeld, 'Recovered startup no longer authorized'); return; }
             await assertHeld();
+            if (!await currentSnapshot(runtime, identity, snapshot)) return;
             await recordUltrafixStepEnqueue(redisClient, identity, { jobId: startup.jobId, workEpoch: snapshot.state.workEpoch, delayMs: 0 });
+            if (!await hasExactLiveInitialJob(identity, snapshot)) return;
+            await assertHeld();
             await advanceAutoStartup(redisClient, snapshot, 'admitted');
         }
     });
@@ -219,7 +259,7 @@ export async function authorizeOwnedInitialAutoUltrafixJob(job: AutoOpenJob, run
         const octokit = await getAuthenticatedOctokit();
         if ((reviewedHead !== undefined && reviewedHead !== snapshot.state.autoOpenStartup.receipt.head)
             || !await eligible(identity, snapshot.state.autoOpenStartup.receipt, octokit, true)) {
-            await assertHeld(); await failStartup(runtime, snapshot, 'Initial review no longer authorized'); return false;
+            await failStartup(runtime, snapshot, assertHeld, 'Initial review no longer authorized'); return false;
         }
         await assertHeld();
         return currentSnapshot(runtime, identity, snapshot);

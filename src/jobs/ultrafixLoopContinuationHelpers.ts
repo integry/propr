@@ -1,3 +1,4 @@
+import { signalPullRequestStatus } from './pullRequestStatusSignal.js';
 import { getUltrafixStepJobId, withAutoOpenStepId } from './ultrafixStepIdentity.js';
 import { ultrafixInstructionText, type UltrafixOutcome } from '@propr/shared';
 import {
@@ -90,6 +91,9 @@ export async function finishUltrafixLoop(input: {
     // finishes from a recorded score (recovery, re-arm) is held to it too.
     const epicIncomplete = goalMet ? params.epicIncomplete ?? retainedPartialEpic(state) : null;
     const goalReached = goalMet && !epicIncomplete;
+    const completion = goalReached && params.reviewedHead
+        ? { reviewedHead: params.reviewedHead, reviewCount: state.reviewCount, fixCount: state.fixCount }
+        : undefined;
     let finalScore = latestScore;
     let finalCycle = state.cycleCount;
     const outcome: UltrafixOutcome = goalReached ? 'goal_reached' : epicIncomplete ? 'epic_incomplete' : blocked ? 'stopped'
@@ -108,6 +112,12 @@ export async function finishUltrafixLoop(input: {
             ...identity,
             completionStatus: goalReached ? 'succeeded' : 'failed',
             completionReason,
+            // Commit success and the reviewed SHA before journal or GitHub I/O.
+            persistCompletion: completion ? async () => {
+                const cleared = await clearUltrafixStateIfCurrent(redisClient, identity, workEpoch, completion);
+                if (cleared) signalPullRequestStatus(`${owner}/${repo}`, pullRequestNumber);
+                return cleared;
+            } : undefined,
             finalScore: latestScore,
             workEpoch,
             outcome,
@@ -141,8 +151,9 @@ export async function finishUltrafixLoop(input: {
             return true;
         }
 
-        const stateCleared = await clearUltrafixStateIfCurrent(redisClient, identity, workEpoch);
-        if (!stateCleared) return false;
+        // Legacy completions without SHA evidence retain their ordinary cleanup.
+        if (!completion && !await clearUltrafixStateIfCurrent(redisClient, identity, workEpoch)) return false;
+        if (!await isUltrafixAutomaticWorkCurrent(redisClient, identity, workEpoch)) return false;
         await clearDeferredContinuationIfCurrent(redisClient, identity, workEpoch);
         await removeUltrafixLabel(owner, repo, pullRequestNumber, correlatedLogger);
         await maybeEnableAutoMerge(

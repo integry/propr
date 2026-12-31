@@ -46,10 +46,24 @@ redis.call('SET', KEYS[2], ARGV[2])
 return 1
 `;
 
+export const ULTRAFIX_COMPLETION_TTL_SECONDS = 90 * 24 * 60 * 60;
+
+export function completedUltrafixHeadKey({ owner, repo, pr }: { owner: string; repo: string; pr: number }, head: string): string {
+    return `ultrafix:completed:${owner.toLowerCase()}:${repo.toLowerCase()}:${pr}:${head.toLowerCase()}`;
+}
+
 const CLEAR_STATE_IF_CURRENT_SCRIPT = `
 local current_epoch = redis.call('GET', KEYS[1]) or '0'
 if current_epoch ~= ARGV[1] then
     return 0
+end
+if KEYS[3] then
+    local raw = redis.call('GET', KEYS[2])
+    if not raw then return 0 end
+    local loop = cjson.decode(raw)
+    if not loop.active or tostring(loop.workEpoch or 0) ~= ARGV[1]
+        or loop.reviewCount ~= tonumber(ARGV[3]) or loop.fixCount ~= tonumber(ARGV[4]) then return 0 end
+    redis.call('SET', KEYS[3], '1', 'EX', ARGV[2])
 end
 redis.call('DEL', KEYS[2])
 return 1
@@ -305,13 +319,16 @@ export async function clearUltrafixStateIfCurrent(
     redis: Redis,
     identity: { owner: string; repo: string; pr: number },
     workEpoch: number,
+    completion?: { reviewedHead: string; reviewCount: number; fixCount: number },
 ): Promise<boolean> {
     const cleared = await redis.eval(
         CLEAR_STATE_IF_CURRENT_SCRIPT,
-        2,
+        completion ? 3 : 2,
         getUltrafixAutomaticWorkEpochKey(identity.owner, identity.repo, identity.pr),
         `${ULTRAFIX_STATE_KEY_PREFIX}:${identity.owner}:${identity.repo}:${identity.pr}`,
+        ...(completion ? [completedUltrafixHeadKey(identity, completion.reviewedHead)] : []),
         String(workEpoch),
+        ...(completion ? [String(ULTRAFIX_COMPLETION_TTL_SECONDS), String(completion.reviewCount), String(completion.fixCount)] : []),
     );
     return Number(cleared) === 1;
 }

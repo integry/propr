@@ -430,7 +430,7 @@ export async function handleCreatedPlanIssuePR(options: {
         return;
     }
 
-    if (!planIssue) await startAutomaticRepositoryUltrafix(options, sourceIssueLabels);
+    if (!planIssue && !hasAutoMergeLabel) await startAutomaticRepositoryUltrafix(options, sourceIssueLabels);
 
     if (!hasAutoMergeLabel) return;
 

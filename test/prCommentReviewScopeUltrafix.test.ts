@@ -153,6 +153,7 @@ test('an Ultrafix review cycle after /scope judges the PR with the acknowledged 
     assert.ok(!followups.includes(UNTRUSTED_REQUEST));
     assert.ok(!prompt.includes(HISTORICAL_SUGGESTION));
     assert.equal(continuations.length, 1, 'the Ultrafix loop continues after the review');
+    assert.equal((continuations[0] as { reviewedHead: string }).reviewedHead, prData.data.head.sha);
 });
 
 test('automatic initial review passes the actually fetched head through admission before any reviewer or starting comment', async () => {

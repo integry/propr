@@ -124,7 +124,7 @@ const {
     startLoop,
 } = await import('../src/jobs/ultrafixOrchestrationService.js');
 const {
-    getUltrafixDeferredKey,
+    clearUltrafixStateIfCurrent, completedUltrafixHeadKey, getUltrafixDeferredKey,
     reserveEpochAndReplaceStateIfUnchanged,
     restoreDeferredContinuationIfUnchanged,
 } = await import('../src/jobs/ultrafixAutomaticWorkEpoch.js');
@@ -243,7 +243,7 @@ describe('Ultrafix recovery on real Redis and BullMQ', () => {
         });
     });
 
-    test('one-shot automatic startup atomically reserves stable identity, epoch, state and recovery obligation', async t => {
+    test('automatic startup atomically reserves stable identity, epoch, state and recovery obligation', async t => {
         const client = requireRedis(t);
         if (!client) return;
         const { reserveAutoUltrafixStartup, readAutoStartup, advanceAutoStartup } = await import('../src/jobs/autoUltrafixStartupStore.js');
@@ -261,15 +261,25 @@ describe('Ultrafix recovery on real Redis and BullMQ', () => {
             assert.equal(await getUltrafixAutomaticWorkEpoch(client, OWNER, REPO, id.pr), 1);
             assert.equal((await loadRearmRetry(client, OWNER, REPO, id.pr))?.reason, 'automatic_open_startup_pending');
             assert.ok((await listIndexedUltrafixResumeCandidates(client))?.some(item => item.owner === OWNER && item.pr === id.pr));
+            const renamed = { ...state, repo: 'renamed', autoOpenStartup: { ...state.autoOpenStartup, receipt: { ...receipt, repository: `${OWNER}/renamed` } } };
+            assert.equal(await reserveAutoUltrafixStartup(client, renamed), false, 'stable GitHub ID survives slug changes');
+            assert.ok(await client.ttl(admission) > 0);
             const reserved = await readAutoStartup(client, id); assert.ok(reserved);
             const uncertain = await advanceAutoStartup(client, reserved, 'enqueue-uncertain'); assert.ok(uncertain);
             assert.equal(await advanceAutoStartup(other, reserved, 'admitted'), null, 'stale startup snapshot cannot admit');
             const failed = await advanceAutoStartup(other, uncertain, 'failed'); assert.ok(failed);
             assert.equal(await getUltrafixAutomaticWorkEpoch(client, OWNER, REPO, id.pr), 2);
-            assert.equal((await loadState(client, OWNER, REPO, id.pr))?.completionStatus, 'failed');
+            assert.equal(await loadState(client, OWNER, REPO, id.pr), null);
+            assert.ok(await reserveAutoUltrafixStartup(client, { ...state, workEpoch: 3 }));
+            const retry = await readAutoStartup(client, id); assert.ok(retry);
+            assert.ok(await advanceAutoStartup(client, retry, 'admitted'));
+            assert.ok(await clearUltrafixStateIfCurrent(client, id, 3, { reviewedHead: receipt.head, reviewCount: 0, fixCount: 0 }));
+            const marker = completedUltrafixHeadKey(id, receipt.head);
+            const ttl = await client.ttl(marker);
+            assert.ok(ttl > 90 * 86400 - 10 && ttl <= 90 * 86400);
+            assert.equal(await reserveAutoUltrafixStartup(client, { ...state, workEpoch: 4 }), false);
+            await client.del(marker);
             assert.equal(await loadRearmRetry(client, OWNER, REPO, id.pr), null);
-            const renamed = { ...state, repo: 'renamed', autoOpenStartup: { ...state.autoOpenStartup, receipt: { ...receipt, repository: `${OWNER}/renamed` } } };
-            assert.equal(await reserveAutoUltrafixStartup(client, renamed), false, 'stable GitHub ID survives slug changes');
         } finally { if (owned) await client.del(admission); }
     });
 
