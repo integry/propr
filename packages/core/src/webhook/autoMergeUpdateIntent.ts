@@ -46,6 +46,7 @@ export async function countUpdate(redis: UpToDateRedis, key: string, now: number
 const RESERVE_PENDING_UPDATE_SCRIPT = `
 if redis.call('get', KEYS[1]) ~= ARGV[1] or redis.call('get', KEYS[2]) ~= ARGV[2] then return 0 end
 if (redis.call('get', KEYS[3]) or '') ~= ARGV[3] then return 0 end
+if KEYS[5] and redis.call('get', KEYS[5]) ~= ARGV[8] then return 0 end
 redis.call('set', KEYS[3], ARGV[4], 'EX', ARGV[5])
 redis.call('set', KEYS[4], ARGV[6], 'EX', ARGV[7])
 return 1
@@ -67,7 +68,7 @@ function pendingMarkerBlocks(target: UpToDateTarget, marker: BranchUpdateMarker,
 
 export interface PendingUpdateIntent { raw: string; previousRaw: string | null }
 
-export async function reservePendingUpdate(redis: UpToDateRedis, target: UpToDateTarget, input: { settings: UpToDateSettings; baseSha?: string; now: number }): Promise<PendingUpdateIntent | null> {
+export async function reservePendingUpdate(redis: UpToDateRedis, target: UpToDateTarget, input: { settings: UpToDateSettings; baseSha?: string; now: number; proof?: { key: string; value: string; confirm(): Promise<boolean> } }): Promise<PendingUpdateIntent | null> {
     const { owner, repo, prNumber, headSha, mergeOwnershipToken } = target;
     if (!mergeOwnershipToken || !input.baseSha) return null;
     const k = keys(owner, repo, prNumber);
@@ -76,8 +77,11 @@ export async function reservePendingUpdate(redis: UpToDateRedis, target: UpToDat
     const attempts = await recentUpdates(redis, k.updates, input.now);
     if (attempts.length >= input.settings.maxBranchUpdatesPerHour) return null;
     const raw = JSON.stringify({ fromHead: headSha, baseSha: input.baseSha, requestedAt: input.now, requestId: mergeOwnershipToken } satisfies BranchUpdateMarker);
-    const reserved = Number(await redis.eval(RESERVE_PENDING_UPDATE_SCRIPT, 4, k.merging, k.turn, k.marker, k.updates,
-        mergeOwnershipToken, String(prNumber), old?.raw ?? '', raw, MARKER_TTL_SECONDS, JSON.stringify([...attempts, input.now]), HOUR_MS / 1000));
+    if (input.proof && !await input.proof.confirm()) return null;
+    const guard = input.proof;
+    const reserved = Number(await redis.eval(RESERVE_PENDING_UPDATE_SCRIPT, guard ? 5 : 4, k.merging, k.turn, k.marker, k.updates,
+        ...(guard ? [guard.key] : []), mergeOwnershipToken, String(prNumber), old?.raw ?? '', raw, MARKER_TTL_SECONDS,
+        JSON.stringify([...attempts, input.now]), HOUR_MS / 1000, ...(guard ? [guard.value] : [])));
     // Only a same-head retry might race a still-unobserved previous acceptance.
     // A different head already completed the old request's observation; normal
     // green-CI retries must retain the usual 422 resolver behavior.

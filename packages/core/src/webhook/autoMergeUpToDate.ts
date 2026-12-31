@@ -33,7 +33,7 @@ export { autoMergeUpdateTurnKey, autoMergeRepositoryOwnershipKey, ELIGIBLE_TTL_S
 export type { UpToDateRedis } from './autoMergeUpToDateRetry.js';
 import { recordDecision } from './autoMergeUpToDateDecision.js';
 import { handleUpdateConflict } from './autoMergeUpToDateConflict.js';
-import { prepareConfirmedBoundProof, discardBoundProof, enrollBoundUpdate, admitBoundConflict, releaseBoundTurnIfOwned, type BoundReviewProofDependencies, type BoundUpdateOwnership, type BoundUpdateProof } from './boundCleanBranchUpdate.js';
+import { prepareConfirmedBoundProof, confirmBoundDispatch, discardBoundProof, enrollBoundUpdate, admitBoundConflict, releaseBoundTurnIfOwned, type BoundReviewProofDependencies, type BoundUpdateOwnership, type BoundUpdateProof } from './boundCleanBranchUpdate.js';
 import { BRANCH_UPDATE_PENDING_MS, MARKER_TTL_SECONDS, readMarker, recentUpdates, countUpdate, durableUpdateEnabled, reservePendingUpdate, renewPendingUpdateTurn, definiteUpdateRejection, restorePriorPendingUpdate, type BranchUpdateMarker, type PendingUpdateIntent } from './autoMergeUpdateIntent.js';
 export { BRANCH_UPDATE_PENDING_MS } from './autoMergeUpdateIntent.js';
 
@@ -145,6 +145,13 @@ async function settleFailedDispatch(definitive: boolean, target: UpToDateTarget,
             return false;
         }
         if (!target.mergeOwnershipToken || !await settleFailedUpdateTurn(redis, target, seen.intent.raw, target.mergeOwnershipToken)) return false;
+    } else if (target.preserveBoundReview && target.mergeOwnershipToken) {
+        const k = keys(target.owner, target.repo, target.prNumber);
+        const ownership = { key: k.merging, token: target.mergeOwnershipToken, turnKey: k.turn,
+            eligibleKey: k.eligible, seenKey: k.seen(target.prNumber) };
+        // A late legacy rejection must not release a successor's turn even
+        // when the same PR number has already acquired another merge lease.
+        return await releaseBoundTurnIfOwned(redis, ownership, target.prNumber) !== 'stale';
     } else await leaveTurn(redis, target);
     return true;
 }
@@ -225,7 +232,25 @@ async function admitBranchUpdate(target: UpToDateTarget, redis: UpToDateRedis, n
     return true;
 }
 
-async function requestBranchUpdate(target: UpToDateTarget, input: ComparedUpdate & { settings: UpToDateSettings },
+type DurableComparedUpdate = ComparedUpdate & { settings: UpToDateSettings };
+
+/** A known-unsent request cannot leave dispatch provenance; an uncertain Redis
+ * reservation itself remains conservative. Recheck live admission after all
+ * marker/budget reads, then bind the exact proof and ownership in the reservation CAS. */
+async function reserveDurableIntent(target: UpToDateTarget, { redis, settings, comparison: { baseSha } }: DurableComparedUpdate,
+    now: number, proof?: BoundUpdateProof): Promise<PendingUpdateIntent | null> {
+    try {
+        await deferForRetry(redis, target, now);
+        return await reservePendingUpdate(redis, target, { settings, baseSha, now,
+            ...(proof && { proof: { ...proof.reservationGuard, confirm: () => confirmBoundDispatch(target, proof) } }),
+        });
+    } catch (error) {
+        if (proof) await discardBoundProof(proof, target);
+        throw error;
+    }
+}
+
+async function requestBranchUpdate(target: UpToDateTarget, input: DurableComparedUpdate,
     deps: UpToDateDependencies, ownership?: BoundUpdateOwnership): Promise<UpToDateOutcome> {
     const { settings, comparison: { baseSha }, redis, octokit } = input;
     const preparation = target.preserveBoundReview ? await prepareConfirmedBoundProof({ target, baseSha, ownership, redis, client: octokit, deps: deps.boundReviewProof }) : null;
@@ -236,24 +261,14 @@ async function requestBranchUpdate(target: UpToDateTarget, input: ComparedUpdate
     if (target.preserveBoundReview && !proof) return waitForBoundProof(target, input, deps, ownership);
     const durable = durableUpdateEnabled(target, settings);
     const now = durable ? (deps.now ?? Date.now)() : input.now;
-    // A worker can stop as soon as GitHub accepts the PUT. Retain the webhook
-    // or plan sweep obligation first; polling deliberately does not enroll one.
-    // Reservation still checks the exact lease and turn after this await.
-    let intent: PendingUpdateIntent | null = null;
-    if (durable) {
-        try {
-            await deferForRetry(redis, target, now);
-            intent = await reservePendingUpdate(redis, target, { settings, baseSha, now });
-            // Reservation awaited Redis after the trial. Recheck the exact proof and lease before dispatch.
-            if (!intent || (proof && !await proof.confirm())) {
-                if (proof) await discardBoundProof(proof, target);
-                if (intent) await settleFailedDispatch(true, target, { baseSha, now, intent }, deps);
-                return 'waiting';
-            }
-        } catch (error) {
-            if (proof) await discardBoundProof(proof, target);
-            throw error;
+    // Keep the durable sweep obligation before accepting the mutation.
+    const intent = durable ? await reserveDurableIntent(target, input, now, proof) : null;
+    if (durable && !intent) {
+        if (proof) {
+            await discardBoundProof(proof, target);
+            return waitForBoundProof(target, input, deps, ownership);
         }
+        return 'waiting';
     }
     return dispatchBranchUpdate(target, input, deps, { now, intent, proof });
 }

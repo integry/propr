@@ -95,8 +95,11 @@ function fakeRedis(options: { expiring?: boolean } = {}) {
                 if (live(key) && values.get(key) === String(args[0])) values.delete(key);
                 return 1;
             }
-            if (_keys === 4 && script.includes('set')) {
-                const [turn, marker, updates, token, pr, expected, raw, markerTtl, attempts, updateTtl] = args.map(String);
+            if ((_keys === 4 || _keys === 5) && script.includes('set') && script.includes('KEYS[4]')) {
+                const [turn, marker, updates] = args.slice(0, 3).map(String);
+                const proofKey = _keys === 5 ? String(args[3]) : undefined;
+                const [token, pr, expected, raw, markerTtl, attempts, updateTtl, proof] = args.slice(_keys - 1).map(String);
+                if (proofKey && (!live(proofKey) || values.get(proofKey) !== proof)) return 0;
                 if (!live(key) || values.get(key) !== token || !live(turn) || values.get(turn) !== pr || (live(marker) ? values.get(marker) : '') !== expected) return 0;
                 values.set(marker, raw); expiresAt.set(marker, clock + Number(markerTtl) * 1000);
                 values.set(updates, attempts); expiresAt.set(updates, clock + Number(updateTtl) * 1000);
@@ -388,6 +391,164 @@ test('bound update preserves ambiguous dispatch proof but removes only a definit
         assert.equal(redis.values.has(BOUND_PROOF_KEY), retained);
         assert.equal(f.witnesses.size, retained ? 1 : 0);
     }
+});
+
+const BOUND_INTENT_KEY = 'auto-merge:up-to-date:marker:org/repo#7';
+const BOUND_BUDGET_KEY = 'auto-merge:up-to-date:updates:org/repo#7';
+const durableSettings = { ...settings, updateBeforeCi: true as const };
+
+for (const mode of ['early', 'green'] as const) test(`durable ${mode} bound update records both exact proof and pending intent before PUT and retains them after lost acknowledgement`, async () => {
+    const f = boundFixture({ updateError: { status: 503, message: 'synthetic lost acknowledgement' } });
+    const request = f.octokit.request;
+    let sent = 0;
+    f.octokit.request = async (route, args = {}) => {
+        if (route.includes('/update-branch')) {
+            sent++;
+            const proof = JSON.parse((await redis.get(BOUND_PROOF_KEY))!);
+            assert.ok(f.witnesses.has(proof.attemptId));
+            const intent = JSON.parse((await redis.get(BOUND_INTENT_KEY))!);
+            assert.equal(intent.fromHead, 'head-7'); assert.equal(intent.baseSha, 'base-sha');
+            assert.equal(JSON.parse((await redis.get(BOUND_BUDGET_KEY))!).length, 1);
+            assert.equal((await loadDeferredUpToDateCandidates(f.dependencies)).length, 1);
+        }
+        return request(route, args);
+    };
+    const result = mode === 'early' ? await updateBranchBeforeCi(boundTarget(), durableSettings, f.dependencies)
+        : await mergeWhenUpToDate(boundTarget(), durableSettings, async () => assert.fail('must not merge'), f.dependencies);
+    assert.equal(result, 'waiting'); assert.equal(sent, 1);
+    const previousIntent = await redis.get(BOUND_INTENT_KEY), previousProof = await redis.get(BOUND_PROOF_KEY);
+    assert.ok(previousIntent); assert.ok(previousProof); assert.equal(f.witnesses.size, 1);
+    assert.equal(await redis.get(BOUND_TURN_KEY), '7');
+    assert.equal(await updateBranchBeforeCi({ ...boundTarget(), headSha: 'head-7-updated' }, durableSettings, f.dependencies), 'waiting');
+    assert.equal(sent, 1); assert.equal(await redis.get(BOUND_INTENT_KEY), previousIntent);
+    assert.equal(await redis.get(BOUND_PROOF_KEY), previousProof);
+});
+
+for (const conflict of [false, true]) test(`durable bound ${conflict ? 'conflict' : 'unknown proof'} withdraws eligibility without reserving intent or budget`, async () => {
+    const f = boundFixture({ trial: { mergeable: conflict ? 'CONFLICTING' : 'UNKNOWN', potentialMergeCommit: null } });
+    redis.values.set(BOUND_TURN_KEY, '7');
+    assert.equal(await updateBranchBeforeCi(boundTarget(), durableSettings, f.dependencies), 'waiting');
+    assert.equal(await redis.get(BOUND_INTENT_KEY), null); assert.equal(await redis.get(BOUND_BUDGET_KEY), null);
+    assert.equal(await redis.get(BOUND_PROOF_KEY), null); assert.equal(f.witnesses.size, 0); assert.equal(f.github.updates.length, 0);
+    assert.equal(await redis.get(BOUND_SEEN_KEY), null); assert.equal(await redis.get(BOUND_TURN_KEY), null);
+    assert.deepEqual(await redis.zrange(BOUND_ELIGIBLE_KEY, 0, -1), []);
+    const younger = fakeGitHub({ 8: { behindBy: 1 } });
+    assert.equal(await updateBranchBeforeCi(target(8), durableSettings, deps(younger)), 'updated');
+});
+
+test('durable reservation binds exact proof in the final atomic write and leaves a replacement marker untouched', async () => {
+    const f = boundFixture();
+    const replacement = JSON.stringify({ base: 'base-sha', tree: 'trial-tree', attemptId: 'other-proof' });
+    const original = redis.eval;
+    redis.eval = async (script, count, key, ...args) => {
+        if ((count === 4 || count === 5) && script.includes("redis.call('set', KEYS[4]")) redis.values.set(BOUND_PROOF_KEY, replacement);
+        return original(script, count, key, ...args);
+    };
+    assert.equal(await updateBranchBeforeCi(boundTarget(), durableSettings, f.dependencies), 'waiting');
+    assert.equal(await redis.get(BOUND_INTENT_KEY), null); assert.equal(await redis.get(BOUND_BUDGET_KEY), null);
+    assert.equal(await redis.get(BOUND_PROOF_KEY), replacement); assert.equal(f.witnesses.size, 0);
+    assert.equal(f.github.updates.length, 0);
+    assert.equal(await redis.get(BOUND_TURN_KEY), null); assert.equal(await redis.get(BOUND_SEEN_KEY), null);
+});
+
+test('durable bound reservation rechecks polling after proof and before intent, without sweep enrollment', async () => {
+    const f = boundFixture();
+    let admissions = 0;
+    const candidate = { ...boundTarget(), retryViaPolling: true, confirmPollAdmission: async () => ++admissions <= 2 };
+    assert.equal(await updateBranchBeforeCi(candidate, durableSettings, f.dependencies), 'waiting');
+    assert.ok(admissions >= 3);
+    assert.equal(await redis.get(BOUND_INTENT_KEY), null); assert.equal(await redis.get(BOUND_BUDGET_KEY), null);
+    assert.equal(await redis.get(BOUND_PROOF_KEY), null); assert.equal(f.witnesses.size, 0);
+    assert.equal(await redis.get(BOUND_TURN_KEY), null); assert.equal(f.github.updates.length, 0);
+    assert.deepEqual(await loadDeferredUpToDateCandidates(f.dependencies), []);
+});
+
+for (const mode of ['defer', 'reservation-read', 'reservation-reply-lost'] as const) test(`known-unsent durable bound ${mode} error removes only its speculative clean proof`, async () => {
+    const f = boundFixture();
+    const zadd = redis.zadd, get = redis.get, evaluate = redis.eval;
+    let markerReads = 0;
+    redis.zadd = async (key, score, member) => {
+        if (mode === 'defer' && key === 'auto-merge:up-to-date:deferred') throw new Error('synthetic before PUT');
+        return zadd(key, score, member);
+    };
+    redis.get = async key => {
+        if (mode === 'reservation-read' && key === BOUND_INTENT_KEY && ++markerReads === 2) throw new Error('synthetic before PUT');
+        return get(key);
+    };
+    redis.eval = async (script, count, key, ...args) => {
+        const result = await evaluate(script, count, key, ...args);
+        if (mode === 'reservation-reply-lost' && (count === 4 || count === 5) && script.includes("redis.call('set', KEYS[4]")) {
+            assert.equal(result, 1, 'reservation wrote before its reply was lost');
+            throw new Error('synthetic before PUT');
+        }
+        return result;
+    };
+    await assert.rejects(updateBranchBeforeCi(boundTarget(), durableSettings, f.dependencies), /synthetic before PUT/);
+    assert.equal(f.github.updates.length, 0);
+    assert.equal(await redis.get(BOUND_PROOF_KEY), null);
+    assert.equal(f.witnesses.size, 0, 'a definitely unsent request cannot leave dispatch provenance');
+    if (mode === 'reservation-reply-lost') assert.ok(await redis.get(BOUND_INTENT_KEY), 'retain uncertain reservation, not false clean proof');
+    else assert.equal(await redis.get(BOUND_INTENT_KEY), null);
+});
+
+test('known-unsent durable bound retry preserves a previous possibly accepted clean proof and exact witness', async () => {
+    const f = boundFixture({ updateError: { status: 503, message: 'synthetic lost acknowledgement' } });
+    assert.equal(await updateBranchBeforeCi(boundTarget(), durableSettings, f.dependencies), 'waiting');
+    const previousIntent = await redis.get(BOUND_INTENT_KEY), previousProof = await redis.get(BOUND_PROOF_KEY);
+    const previousAttempts = [...f.witnesses.keys()];
+    clock += BRANCH_UPDATE_PENDING_MS + 1;
+    const zadd = redis.zadd;
+    redis.zadd = async (key, score, member) => {
+        if (key === 'auto-merge:up-to-date:deferred') throw new Error('synthetic before PUT');
+        return zadd(key, score, member);
+    };
+    await assert.rejects(updateBranchBeforeCi(boundTarget(), durableSettings, f.dependencies), /synthetic before PUT/);
+    assert.equal(await redis.get(BOUND_INTENT_KEY), previousIntent);
+    assert.equal(await redis.get(BOUND_PROOF_KEY), previousProof);
+    assert.deepEqual([...f.witnesses.keys()], previousAttempts, 'remove only the definitely unsent attempt');
+});
+
+test('durable bound rejected retry retains the prior possibly accepted intent and exact proof', async () => {
+    const f = boundFixture({ updateError: { status: 503, message: 'synthetic lost acknowledgement' } });
+    assert.equal(await updateBranchBeforeCi(boundTarget(), durableSettings, f.dependencies), 'waiting');
+    const previousIntent = await redis.get(BOUND_INTENT_KEY), previousProof = await redis.get(BOUND_PROOF_KEY);
+    const original = f.github.octokit.request;
+    f.github.octokit.request = async (route, params) => {
+        if (route.includes('/update-branch')) throw Object.assign(new Error('expected head sha mismatch'), { status: 422 });
+        return original(route, params);
+    };
+    clock += BRANCH_UPDATE_PENDING_MS + 1;
+    assert.equal(await updateBranchBeforeCi(boundTarget(), durableSettings, f.dependencies), 'waiting');
+    assert.equal(await redis.get(BOUND_INTENT_KEY), previousIntent); assert.equal(await redis.get(BOUND_PROOF_KEY), previousProof);
+    assert.equal(f.witnesses.size, 1); assert.equal(await redis.get(BOUND_TURN_KEY), '7');
+});
+
+test('legacy bound rejected response cannot release a replacement same-PR owner turn or enrollment', async () => {
+    const f = boundFixture();
+    const request = f.octokit.request;
+    let sent = 0;
+    f.octokit.request = async (route, args = {}) => {
+        if (route.includes('/update-branch')) {
+            sent++;
+            assert.ok(await redis.get(BOUND_PROOF_KEY), 'the old attempt actually prepared proof before sending');
+            // GitHub has the request in flight while its original merge lease expires.
+            // A successor evaluating the same PR has now acquired a fresh token and turn.
+            await redis.set(BOUND_MERGE_KEY, '7:successor', 'EX', MERGE_OWNERSHIP_TTL_SECONDS);
+            await redis.set(BOUND_TURN_KEY, '7', 'EX', UPDATE_TURN_TTL_SECONDS);
+            await redis.set(BOUND_SEEN_KEY, '7:successor', 'EX', 600);
+            await redis.zadd(BOUND_ELIGIBLE_KEY, 7, '7');
+            throw Object.assign(new Error('expected head sha mismatch'), { status: 422 });
+        }
+        return request(route, args);
+    };
+    assert.equal(await mergeWhenUpToDate(boundTarget(), settings, async () => assert.fail('must not merge'), f.dependencies), 'waiting');
+    assert.equal(sent, 1);
+    assert.equal(await redis.get(BOUND_MERGE_KEY), '7:successor');
+    assert.equal(await redis.get(BOUND_TURN_KEY), '7');
+    assert.equal(await redis.get(BOUND_SEEN_KEY), '7:successor');
+    assert.deepEqual(await redis.zrange(BOUND_ELIGIBLE_KEY, 0, -1), ['7']);
+    assert.equal(await redis.get(BOUND_PROOF_KEY), null, 'definitively rejected own proof removed');
+    assert.equal(f.witnesses.size, 0);
 });
 
 test('an up-to-date head may merge without a branch update', async () => {

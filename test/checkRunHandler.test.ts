@@ -80,11 +80,14 @@ await mock.module('ioredis', {
                         return 2;
                     }
                     if (_keys === 1 && script.includes("redis.call('DEL', KEYS[1])") && script.includes('return 1')) {
-                        if (redisValues.get(key) === args[0]) redisValues.delete(key);
+                        if (redisValues.get(key) === String(args[0])) redisValues.delete(key);
                         return 1;
                     }
-                    if (_keys === 4 && script.includes('set')) {
-                        const [turn, marker, updates, token, pr, expected, raw, _markerTtl, attempts] = args.map(String);
+                    if ((_keys === 4 || _keys === 5) && script.includes('set') && script.includes('KEYS[4]')) {
+                        const [turn, marker, updates] = args.slice(0, 3).map(String);
+                        const proofKey = _keys === 5 ? String(args[3]) : undefined;
+                        const [token, pr, expected, raw, _markerTtl, attempts, _updateTtl, proof] = args.slice(_keys - 1).map(String);
+                        if (proofKey && redisValues.get(proofKey) !== proof) return 0;
                         if (redisValues.get(key) !== token || redisValues.get(turn) !== pr || (redisValues.get(marker) ?? '') !== expected) return 0;
                         redisValues.set(marker, raw); redisValues.set(updates, attempts); return 1;
                     }
@@ -3088,23 +3091,35 @@ describe('auto_merge.require_up_to_date', () => {
         }
     });
 
-    for (const manualRecovery of [false, true]) test(manualRecovery
-        ? 'later manual recovery updates under genuine bound proof and merges only the new head after its own CI passes'
-        : 'bound Ultrafix success updates under genuine clean-tree proof and merges only the new head after its own CI passes', async () => {
+    for (const [manualRecovery, early, failDuringReview] of [[false, false, false], [true, false, false], [false, true, false],
+        [true, true, false], [false, true, true]] as const) test(
+        failDuringReview ? 'early update refuses same-head completion becoming failed during review check'
+            : `${manualRecovery ? 'later manual recovery' : 'bound Ultrafix success'} ${early ? 'early' : 'green'} update preserves genuine proof and merges only after fresh CI`, async () => {
         resetMocks();
         useUpToDatePolicy();
+        if (early) mockEvaluateEarlyBranchUpdate.mock.mockImplementation(async input => ({
+            decision: { ...upToDateDecision, upToDate: { ...upToDateDecision.upToDate, updateBeforeCi: true } } as PolicyDecision,
+            pullRequest: { headSha: await getCurrentPRHead(input.owner, input.repo, input.prNumber), baseRef: 'main', autoMergeArmed: false },
+        }));
         cleanDispatchWitnesses.clear();
         const h1 = 'reviewed-head', h2 = 'clean-updated-head', base = 'base-tip', tree = 'verified-tree';
         const originalBound = manualRecovery ? 'old-bound-head' : h1;
         const markerKey = `clean-branch-update:tree:test-owner/test-repo#42:${h1}`;
         redisValues.set('ultrafix:state:test-owner:test-repo:42', JSON.stringify({ active: false, workEpoch: 0, completionStatus: 'succeeded',
             completedHeadSha: originalBound, completedAt: '2026-12-01T00:01:00Z' }));
-        mockLoadPullRequestScoreHistory.mock.mockImplementation(async () => [{ task_id: 'bound-review', head_sha: originalBound, source: 'ultrafix', score: 9,
+        let scoreReads = 0;
+        mockLoadPullRequestScoreHistory.mock.mockImplementation(async () => {
+            if (++scoreReads === 2 && failDuringReview) {
+                redisValues.set('ultrafix:state:test-owner:test-repo:42', JSON.stringify({ active: false, workEpoch: 0,
+                    completionStatus: 'failed', completedAt: '2026-12-01T00:03:00Z' }));
+            }
+            return [{ task_id: 'bound-review', head_sha: originalBound, source: 'ultrafix', score: 9,
             goal: 8, goal_reached: 1, blocker_count: 0, created_at: '2026-12-01T00:00:00Z' },
             ...(manualRecovery ? [{ task_id: 'later-manual', head_sha: h1, source: 'review', score: 9, goal: null,
-                goal_reached: null, blocker_count: 0, created_at: '2026-12-01T00:02:00Z' }] : [])] as never);
+                goal_reached: null, blocker_count: 0, created_at: '2026-12-01T00:02:00Z' }] : [])] as never;
+        });
         let current = h1;
-        let ci = 'success';
+        let ci = early ? 'pending' : 'success';
         const graphClient = mockOctokit as typeof mockOctokit & { graphql?: (query: string, params: Record<string, unknown>) => Promise<unknown> };
         graphClient.graphql = async (query, params) => {
             assert.match(query, /potentialMergeCommit/);
@@ -3128,6 +3143,11 @@ describe('auto_merge.require_up_to_date', () => {
                 assert.deepEqual({ base: marker.base, tree: marker.tree }, { base, tree });
                 assert.equal(cleanDispatchWitnesses.get(marker.attemptId)?.parent, h1, 'durable witness is present before actual PUT');
                 assert.match(marker.attemptId, /^bound-clean:/);
+                if (early) {
+                    const intent = JSON.parse(redisValues.get('auto-merge:up-to-date:marker:test-owner/test-repo#42')!);
+                    assert.equal(intent.fromHead, h1);
+                    assert.ok(redisSortedSets.get('auto-merge:up-to-date:deferred')?.has('test-owner/test-repo#42'));
+                }
                 assert.equal(params.expected_head_sha, h1);
                 current = h2; ci = 'pending';
                 return { data: { message: 'Updating pull request branch.' } };
@@ -3138,6 +3158,13 @@ describe('auto_merge.require_up_to_date', () => {
         });
         try {
             await handleCheckRunEvent(createMockCheckRunPayload({ headSha: h1 }), 'bound-h1');
+            if (failDuringReview) {
+                assert.ok(scoreReads >= 2, 'the completion changed during the early review admission');
+                assert.equal(updateCalls().length, 0); assert.equal(mergeCalls().length, 0);
+                assert.equal(cleanDispatchWitnesses.size, 0);
+                assert.equal(redisValues.has('auto-merge:up-to-date:marker:test-owner/test-repo#42'), false);
+                return;
+            }
             assert.equal(updateCalls().length, 1);
             assert.equal(mergeCalls().length, 0);
             assert.equal(current, h2);

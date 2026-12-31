@@ -12,13 +12,15 @@ const TRIAL_QUERY = `query BoundReviewMergeTrial($owner:String!,$repo:String!,$n
 }`;
 
 type ProofTarget = { owner: string; repo: string; prNumber: number; headSha: string; baseRef: string };
-type DispatchTarget = ProofTarget & { isForeignBranchUpdate?: () => Promise<boolean>; confirmPollAdmission?: (action: 'update-branch' | 'handle-conflict') => Promise<boolean>; log?: Pick<typeof logger, 'warn'> };
+type DispatchTarget = ProofTarget & { isForeignBranchUpdate?: () => Promise<boolean>; confirmPollAdmission?: (action: 'update-branch' | 'handle-conflict') => Promise<boolean>; confirmMergeOwnership?: () => Promise<boolean>; log?: Pick<typeof logger, 'warn'> };
 export interface BoundUpdateOwnership { key: string; token: string; turnKey: string; eligibleKey: string; seenKey: string }
 export interface BoundReviewProofDependencies {
     recordDispatch?: typeof recordCleanBranchDispatch;
     discardDispatch?: typeof discardCleanBranchDispatch;
 }
 export interface BoundUpdateProof {
+    /** Exact raw proof included in durable intent's atomic reservation. */
+    reservationGuard: { key: string; value: string };
     /** Last check immediately before sending the expected-head-pinned mutation. */
     confirm(): Promise<boolean>;
     /** Only when the attempt was not sent, or GitHub definitively refused it. */
@@ -109,6 +111,7 @@ async function prepareBoundUpdateProof(input: {
         return null;
     }
     return { kind: 'ready', proof: {
+        reservationGuard: { key: marker.key, value: observed },
         confirm: async () => Number(await redis.eval(CONFIRM_TRIAL, 3, ownership.key, ownership.turnKey, marker.key,
             ownership.token, String(prNumber), observed)) === 1,
         discard: () => observed === marker.value ? discardUnsentCleanProof(redis, marker, discardWitness) : discardWitness(),
@@ -148,7 +151,8 @@ export async function releaseBoundTurnIfOwned(redis: Pick<UpToDateRedis, 'eval'>
 export async function admitBoundConflict(target: DispatchTarget, redis: Pick<UpToDateRedis, 'eval'>, ownership?: BoundUpdateOwnership): Promise<boolean> {
     if (!ownership) return false;
     const admitted = !await target.isForeignBranchUpdate?.()
-        && (!target.confirmPollAdmission || await target.confirmPollAdmission('handle-conflict'));
+        && (!target.confirmPollAdmission || await target.confirmPollAdmission('handle-conflict'))
+        && (!target.confirmMergeOwnership || await target.confirmMergeOwnership());
     // Re-check the exact owner after asynchronous admission, and release the
     // ineligible turn even when polling/peer admission no longer allows work.
     const released = await releaseBoundTurnIfOwned(redis, ownership, target.prNumber);
@@ -159,9 +163,10 @@ export async function discardBoundProof(proof: BoundUpdateProof, target: Dispatc
     await proof.discard().catch(error => (target.log ?? logger).warn({ owner: target.owner, repo: target.repo, prNumber: target.prNumber, error: (error as Error).message }, 'Could not confirm cleanup of unsent bound clean-branch proof'));
 }
 
-async function confirmBoundDispatch(target: DispatchTarget, proof: BoundUpdateProof): Promise<boolean> {
+export async function confirmBoundDispatch(target: DispatchTarget, proof: BoundUpdateProof): Promise<boolean> {
     if (await target.isForeignBranchUpdate?.()) return false;
     if (target.confirmPollAdmission && !await target.confirmPollAdmission('update-branch')) return false;
+    if (target.confirmMergeOwnership && !await target.confirmMergeOwnership()) return false;
     return proof.confirm();
 }
 

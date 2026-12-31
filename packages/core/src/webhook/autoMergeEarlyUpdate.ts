@@ -42,7 +42,10 @@ function ordinaryCandidate(pr: PRAutoMergeInfo, action: UpdateAction = 'update-b
 function sameCandidate(ctx: EarlyUpdateContext, pr: PRAutoMergeInfo, action: UpdateAction): boolean {
     return ordinaryCandidate(pr, action) && pr.headSha === ctx.headSha
         && pr.baseBranch === ctx.prInfo.baseBranch && pr.baseSha === ctx.prInfo.baseSha
-        && pr.headBranch === ctx.prInfo.headBranch && acceptsPolledCandidate(pr, ctx.prNumber, ctx.polledLabel);
+        && pr.headBranch === ctx.prInfo.headBranch
+        && pr.ultrafixCompletionStatus === ctx.prInfo.ultrafixCompletionStatus
+        && pr.ultrafixCompletedHeadSha === ctx.prInfo.ultrafixCompletedHeadSha
+        && pr.ultrafixCompletedAt === ctx.prInfo.ultrafixCompletedAt && acceptsPolledCandidate(pr, ctx.prNumber, ctx.polledLabel);
 }
 
 async function foreignOrigin(ctx: EarlyUpdateContext, pr: PRAutoMergeInfo): Promise<boolean> {
@@ -92,6 +95,7 @@ export async function maybeUpdateBranchBeforeCi(ctx: EarlyUpdateContext, ci: CiM
         || !acceptsPolledPolicySnapshot(prInfo, snapshot) || await hasWork(ctx)) return;
     await updateBranchBeforeCi({ owner, repo: repoName, prNumber, headSha, baseRef: snapshot.baseRef, log,
         isForeignBranchUpdate: () => foreignOrigin(ctx, prInfo), retryViaPolling: !!polledLabel,
+        preserveBoundReview: Boolean(prInfo.ultrafixCompletedHeadSha),
         confirmPollAdmission: action => confirmEarlyUpdate(ctx, action),
     }, decision.upToDate);
 }
