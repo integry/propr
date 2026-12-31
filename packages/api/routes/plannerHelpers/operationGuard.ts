@@ -83,20 +83,22 @@ export async function recoverStaleRefinement(
   const draftId = draft.draft_id;
   if (typeof draftId !== 'string' || !draftId) return draft;
 
-  if (await hasOutstandingPlannerOperation(db, draftId)) return draft;
-
-  const recovered = await db('task_drafts')
-    .where({ draft_id: draftId, status: 'refining' })
-    .andWhere('updated_at', updatedAt as string | number | Date)
-    .update({
-      status: 'review',
-      refinement_result: JSON.stringify({
-        status: 'failed',
-        error: STALE_REFINEMENT_ERROR,
-        timestamp: now.toISOString()
-      }),
-      updated_at: db.fn.now()
-    });
+  const recovered = await db.transaction(async trx => {
+    if (await hasOutstandingPlannerOperation(trx, draftId)) return 0;
+    // SQLite timestamps can repeat across runs. Match the exact claim too.
+    return Number(await trx('task_drafts')
+      .where({ draft_id: draftId, status: 'refining', refinement_result: draft.refinement_result ?? null })
+      .andWhere('updated_at', updatedAt as string | number | Date)
+      .update({
+        status: 'review',
+        refinement_result: JSON.stringify({
+          status: 'failed',
+          error: STALE_REFINEMENT_ERROR,
+          timestamp: now.toISOString()
+        }),
+        updated_at: trx.fn.now()
+      }));
+  });
 
   if (recovered === 1) {
     console.warn(`[planner] Recovered stale refinement for draft ${draftId}`);

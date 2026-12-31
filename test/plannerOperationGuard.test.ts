@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import knex from 'knex';
-import { closeConnection, recordPlannerStop } from '@propr/core';
+import { closeConnection, hasOutstandingPlannerOperation, recordPlannerStop } from '@propr/core';
 import {
   claimDraftPreparation,
   claimDraftOperation,
@@ -119,6 +119,36 @@ describe('planner operation guard', () => {
     assert.equal(await claimDraftOperation(database, draftId, 'generating', { runId: 'fresh-generation' }), false);
     await recordPlannerStop(database, draftId, 'peer-run');
     assert.equal(await claimDraftOperation(database, draftId, 'generating', { runId: 'fresh-generation' }), true);
+  });
+
+  test('legacy cancellation history allows retry but active legacy runs still need stop evidence', async () => {
+    for (const status of ['generating', 'refining']) {
+      const draftId = 'legacy-' + status;
+      await database('task_drafts').insert({ draft_id: draftId, user_id: 'user-1', status,
+        generation_trace: JSON.stringify({ runId: 'old-generation', abortedAt: '2026-01-01' }),
+        refinement_result: JSON.stringify({ runId: 'old-refinement', action: 'cancelled' }) });
+      const claim = () => claimDraftOperation(database, draftId, 'refining', { runId: 'retry-' + status });
+      assert.equal(await hasOutstandingPlannerOperation(database, draftId), true);
+      assert.equal(await claim(), false);
+      await database('task_drafts').where({ draft_id: draftId }).update({ status: 'review' });
+      assert.equal(await claim(), true);
+    }
+  });
+
+  test('verified stop recovers only the exact stale refinement even with equal timestamps', async () => {
+    const draftId = 'stale-verified';
+    const row = database('task_drafts').where({ draft_id: draftId });
+    await database('task_drafts').insert({ draft_id: draftId, user_id: 'user-1', status: 'review' });
+    assert.equal(await claimDraftOperation(database, draftId, 'refining', {
+      runId: 'lost', updates: { refinement_result: JSON.stringify({ runId: 'lost' }) },
+    }), true);
+    await row.clone().update({ updated_at: '2026-01-01 11:00:00' });
+    const stale = await row.clone().first();
+    await recordPlannerStop(database, draftId, 'lost');
+    const options = { now: new Date('2026-01-01T12:00:00Z') };
+    assert.equal((await recoverStaleRefinement(database, { ...stale, refinement_result: null }, options)).status, 'refining');
+    assert.equal((await recoverStaleRefinement(database, stale, options)).status, 'review');
+    assert.equal(await claimDraftOperation(database, draftId, 'refining', { runId: 'retry-lost' }), true);
   });
 
   test('does not release a fresh refinement', async () => {

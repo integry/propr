@@ -1,4 +1,5 @@
 import type { Knex } from 'knex';
+import { lockPlanRow } from './planStartAdmission.js';
 import { sealPlannerRuntimeEvidence, withPlannerRuntimeEvidence } from '../../agents/runtime/plannerRuntimeEvidence.js';
 
 type PlannerOperation = 'generation' | 'refinement' | 'peer_review';
@@ -28,18 +29,13 @@ export async function hasOutstandingPlannerOperation(database: Knex, draftId: st
     const active = object(marker.value);
     return !active || active.draftId !== draftId || !await stopped(database, draftId, active.runId);
   }
-  // Existing cancelled/active runs from before this fence was introduced
-  // already carried run identities and may have a separate stop receipt.
-  // Never turn those into new executions just because their row was reset.
+  // Pre-upgrade cancellation history is not an active execution. Aborts
+  // performed after upgrade preserve their exact marker transactionally.
   const draft = await database('task_drafts').where({ draft_id: draftId }).first('status', 'generation_trace', 'refinement_result');
-  if (!draft) return false;
-  const generation = object(draft.generation_trace), refinement = object(draft.refinement_result);
-  const candidates = [
-    ...(draft.status === 'generating' || generation?.abortedAt ? [generation?.runId] : []),
-    ...(draft.status === 'refining' || refinement?.action === 'cancelled' ? [refinement?.runId] : []),
-  ].filter((runId): runId is string => typeof runId === 'string' && runId.length > 0);
-  for (const runId of candidates) if (!await stopped(database, draftId, runId)) return true;
-  return false;
+  const metadata = draft?.status === 'generating' ? draft.generation_trace
+    : draft?.status === 'refining' ? draft.refinement_result : undefined;
+  const runId = object(metadata)?.runId;
+  return typeof runId === 'string' && !!runId && !await stopped(database, draftId, runId);
 }
 
 /** Within the same transaction as the caller's exact draft-state CAS. The
@@ -79,11 +75,11 @@ export async function preservePlannerRunOnAbort(
     .onConflict(['kind', 'id']).merge(['value']);
 }
 
-/** Only the exact execution's exit records stop. Its receipt survives draft
+/** A receipt for an exact execution survives draft
  * edits, resets, later runs and MCP receipt replay. */
-async function insertStop(database: Knex, draftId: string, runId: string): Promise<void> {
+async function insertStop(database: Knex, draftId: string, runId: string, confirmedBy?: string): Promise<void> {
   await database('mcp_records').insert({ kind: STOP, id: runId,
-    value: JSON.stringify({ draftId, runId, stoppedAt: Date.now() }) }).onConflict(['kind', 'id']).ignore();
+    value: JSON.stringify({ draftId, runId, stoppedAt: Date.now(), confirmedBy }) }).onConflict(['kind', 'id']).ignore();
 }
 
 export async function recordPlannerStop(database: Knex, draftId: string, runId: string): Promise<void> {
@@ -116,13 +112,36 @@ export async function recordCompletedGenerationStop(transaction: Knex, draftId: 
   if (!await stopped(transaction, draftId, runId)) throw new Error('Generation completion stop receipt could not be verified');
 }
 
+const executing = new Set<string>();
+
+/** Owner attestation is a separate action from cancellation. Require the
+ * active draft claim to be closed first, and never override a local callback
+ * that could still launch work. Read the marker even after a draft reset. */
+export async function recoverPlannerStop(database: Knex, draftId: string, userId: string, confirmedRunId?: string) {
+  return database.transaction(async trx => {
+    const row = await trx('mcp_records').where({ kind: ACTIVE, id: draftId }).forUpdate().first('value');
+    const active = object(row?.value);
+    const draft = await lockPlanRow(trx, draftId, ['user_id', 'status']);
+    if (!draft || draft.user_id !== userId || active?.draftId !== draftId) return;
+    const { runId, operation } = active;
+    if (typeof runId !== 'string' || !runId || typeof operation !== 'string') return;
+    if (!['generation', 'peer_review', 'refinement'].includes(operation)) return;
+    if (confirmedRunId === undefined) return { runId, operation, stopped: await stopped(trx, draftId, runId) };
+    if (confirmedRunId !== runId || executing.has(runId) || ['generating', 'refining'].includes(String(draft.status))) return;
+    await insertStop(trx, draftId, runId, userId);
+    if (await stopped(trx, draftId, runId)) return { runId, operation, stopped: true };
+  });
+}
+
 /** The planner entry points own the entire callback and receipt. Failure
  * with no launched or only verifiably ended calls can settle; uncertainty
  * stays held even when the planner catches a provider error. */
 export function withPlannerOperationCompletion<T>(database: Knex, draftId: string, runId: string, operation: () => Promise<T>): Promise<T> {
   return withPlannerRuntimeEvidence(draftId, runId, async () => {
+    executing.add(runId);
     try { return await operation(); }
     finally {
+      executing.delete(runId);
       if (sealPlannerRuntimeEvidence(draftId, runId)) await recordPlannerStop(database, draftId, runId);
     }
   });

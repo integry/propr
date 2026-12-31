@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import knex, { type Knex } from 'knex';
 import { closeConnection, planDigest, hasOutstandingPlannerOperation, claimDraftPublication, registerAgentRuntime, runAgent, AgentRunSpecBuilder, agentRunNetwork } from '@propr/core';
 import { createPeerReviewHandler } from '../routes/plannerActionHandlers.js';
-import { createAbortRefinementHandler } from '../routes/plannerAbortHandlers.js';
+import { createAbortGenerationHandler, createAbortRefinementHandler } from '../routes/plannerAbortHandlers.js';
 import { claimDraftOperation } from '../routes/plannerHelpers/operationGuard.js';
 import { runBackgroundRefinement } from '../routes/plannerHelpers/refineBackground.js';
 
@@ -26,10 +26,10 @@ function plannerFixtureRuntime(kind: string, settle: () => Promise<{ exitCode: n
   return () => runAgent({ runtime: kind }, spec, { taskId: draftId, timeout: 1000 });
 }
 
-async function call(handler: ReturnType<typeof createPeerReviewHandler> | ReturnType<typeof createAbortRefinementHandler>, body: Record<string, unknown>) {
+async function call(handler: ReturnType<typeof createPeerReviewHandler> | ReturnType<typeof createAbortRefinementHandler>, body: Record<string, unknown>, userId = owner) {
   let status = 200;
   const res = { status(code: number) { status = code; return res; }, json() { return res; } };
-  await handler({ params: { id: draftId }, user: { id: owner }, body } as never, res as never);
+  await handler({ params: { id: draftId }, user: { id: userId }, body } as never, res as never);
   return status;
 }
 
@@ -54,9 +54,10 @@ test('actual peer and refinement entry points retain unconfirmed and held abort 
   t.after(() => database.destroy());
   await database.migrate.latest({ directory: fileURLToPath(new URL('../../core/src/db/migrations/', import.meta.url)) });
   await database('task_drafts').insert({ draft_id: draftId, user_id: owner, repository: 'acme/repo', status: 'review', plan_json: JSON.stringify(original) });
+  const recovery = createAbortGenerationHandler(database);
   const abort = createAbortRefinementHandler(database, { setAbortSignal: async () => {}, clearAbortSignal: async () => {} });
   for (const action of ['peer', 'refine'] as const) {
-    for (const mode of ['unconfirmed', 'stopped', 'abort'] as const) {
+    for (const mode of ['unconfirmed', 'stopped', 'abort', 'failed'] as const) {
       await database('mcp_records').delete();
       await database('task_drafts').where({ draft_id: draftId }).update({ status: 'review', plan_json: JSON.stringify(original), refinement_result: null, context_config: '{}', generation_trace: JSON.stringify({ steps: [
         { name: 'llm', status: 'completed', data: { authorModels: ['codex:gpt-5.3-codex'], planDigest: planDigest(original) } },
@@ -72,7 +73,7 @@ test('actual peer and refinement entry points retain unconfirmed and held abort 
         if (mode === 'abort') await gate;
         if (mode === 'unconfirmed') throw new Error('provider connection lost');
         live = false;
-        return { exitCode: 0 };
+        return { exitCode: mode === 'failed' ? 1 : 0 };
       }, () => live ? 'running' : 'not_found');
       let runId: string;
       let background: Promise<void> | undefined;
@@ -90,7 +91,10 @@ test('actual peer and refinement entry points retain unconfirmed and held abort 
         assert.equal(await claimDraftOperation(database, draftId, 'refining', { runId, updates: { refinement_result: JSON.stringify({ runId, status: 'in_progress' }) } }), true);
         background = runBackgroundRefinement({ db: database, draftId, currentPlan: original, instruction: 'Review the plan', generationModel: 'codex:gpt-5.3-codex', correlationId: runId, accessToken: 'synthetic-token', runId }, {
           checkAborted: async () => aborted, getRepoContext: async () => ({ worktreePath: 'repo', authToken: 'synthetic-token', repository: 'acme/repo' }),
-          refine: async () => { await model(); return { action: 'answered', summary: 'Done', model: 'codex:gpt-5.3-codex', plan: original } as never; },
+          refine: async () => {
+            if ((await model()).exitCode !== 0) throw new Error('Provider failed after verified exit');
+            return { action: 'answered', summary: 'Done', model: 'codex:gpt-5.3-codex', plan: original } as never;
+          },
         });
       }
       await entered;
@@ -99,6 +103,8 @@ test('actual peer and refinement entry points retain unconfirmed and held abort 
         aborted = true;
         assert.equal(live, true);
         await assertHeld(database, runId);
+        assert.equal(await call(recovery, { draftId, action: 'confirm-stopped', expectedRunId: runId }), 409);
+        await assertHeld(database, runId);
         finish();
       }
       await background;
@@ -106,10 +112,37 @@ test('actual peer and refinement entry points retain unconfirmed and held abort 
       if (mode === 'unconfirmed') {
         assert.equal(live, true, `${action}: unresolved provider survives the returned wrapper`);
         await assertHeld(database, runId);
+        const confirm = { draftId, action: 'confirm-stopped', expectedRunId: runId };
+        assert.equal(await call(recovery, { draftId, action: 'inspect-stop' }), 200);
+        assert.equal(await call(recovery, { ...confirm, expectedRunId: undefined }), 400);
+        assert.equal(await call(recovery, { ...confirm, expectedRunId: 'stale' }), 409);
+        assert.equal(await call(recovery, confirm, 'other-owner'), 409);
+        await assertHeld(database, runId);
+        live = false; // The owner verified provider shutdown independently.
+        assert.equal(await call(recovery, confirm), 200);
+        assert.equal(JSON.parse((await stopReceipt(database, runId)).value).confirmedBy, owner);
+        assert.equal(await hasOutstandingPlannerOperation(database, draftId), false);
+        if (action === 'refine') {
+          assert.equal(await claimDraftOperation(database, draftId, 'refining', {
+            runId: 'retry', updates: { refinement_result: JSON.stringify({ runId: 'retry' }) },
+          }), true);
+          const retry = { draftId, expectedRunId: 'retry' };
+          assert.equal(await call(recovery, { ...retry, action: 'confirm-stopped' }), 409);
+          assert.equal(await call(abort, retry), 200);
+          assert.equal(await call(recovery, confirm), 409);
+          await assertHeld(database, 'retry');
+          assert.equal(await call(recovery, { ...retry, action: 'confirm-stopped' }), 200);
+          assert.equal((await claimDraftPublication(database, draftId, owner, { token: 'after-crash' })).alreadyExecuted, false);
+        } else {
+          assert.equal((await claimDraftPublication(database, draftId, owner, { token: 'publish-recovered' })).alreadyExecuted, false);
+        }
       } else {
         await waitFor(() => stopReceipt(database, runId), `${action}/${mode} did not record exact runtime stop`);
         assert.equal(live, false);
         assert.equal(await hasOutstandingPlannerOperation(database, draftId), false);
+        if (action === 'refine' && mode === 'failed') {
+          assert.equal(JSON.parse((await draft(database)).refinement_result).status, 'failed');
+        }
         if (action === 'peer') assert.equal(await claimDraftOperation(database, draftId, 'refining', { runId: `after-${mode}` }), true);
         else assert.equal((await claimDraftPublication(database, draftId, owner, { token: `publish-${mode}` })).alreadyExecuted, false);
       }

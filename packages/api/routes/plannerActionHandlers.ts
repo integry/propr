@@ -238,7 +238,7 @@ export function createRefineHandler(db: Knex, deps: PlannerActionAuthorizationDe
 
     try {
       // Verify ownership
-      const ownership = await verifyDraftOwnership(db, draftId, req.user!.id, ['user_id', 'status', 'repository', 'context_config']);
+      const ownership = await verifyDraftOwnership(db, draftId, req.user!.id, ['user_id', 'draft_id', 'status', 'updated_at', 'refinement_result', 'repository', 'context_config']);
       if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
       preparationClaimed = claimDraftPreparation(draftId, 'plan-refinement');
       if (!preparationClaimed) {
