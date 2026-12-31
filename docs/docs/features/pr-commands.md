@@ -358,8 +358,13 @@ data or evidence is not a reason to decline. For example, a skipped required
 integration check does not establish that the finding is immaterial or that a
 failure was not reproduced. The agent should name the unresolved finding and
 what is needed to finish it, rather than claim it is addressed or emit a decline
-marker. Configure [blocker reporting](./repository-workflow.md#reporting-blockers)
-to stop the run on a reported blocker and leave selected findings pending.
+marker. This is agent guidance: with the default `on_blocker: continue`, the
+host can still consume selected finding IDs even if the agent describes them
+as unresolved in prose. Configure [blocker reporting](./repository-workflow.md#reporting-blockers)
+(`on_blocker: report`) and have the agent explicitly report the blocker with
+the prescribed `PROPR_BLOCKED:` marker in its final message. Only a recognized
+structured blocker report in that mode triggers the stop-on-blocker behavior
+that leaves the selected findings pending; prose alone does not.
 
 The agent reports each decline on its own line of its final message:
 `PROPR_DECLINED: <id> | <reason> | <one-paragraph explanation>`. ProPR removes
@@ -500,8 +505,11 @@ decision, an `out_of_scope` line is ignored and the finding stays open.
 ProPR posts a **Finding validation** comment listing each finding with its
 verdict and evidence. A `not_reproduced` finding also appears under
 **Declined Findings** with its hidden decline marker, so every rule for declined
-findings applies: a reviewer may raise it again only with new evidence (a
-concrete reproduction), and `/fix F3` selects it again explicitly. An
+findings applies: a reviewer may raise a supported `not_reproduced` decline
+again only with new evidence (a concrete reproduction). An unsupported decline
+must instead be evaluated under [the evidence rules above](#declining-a-finding),
+including when required verification could not be performed. `/fix F3` selects
+it again explicitly. An
 `out_of_scope` finding is shown the same way; the next review's declined
 findings section marks it as demoted, and its rules say it may be raised again
 only as an `S#` suggestion that names the exclusion, unless a newer `/scope`
