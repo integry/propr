@@ -46,6 +46,7 @@ import { McpPolicy, type McpPrincipal } from '../mcp/policy.js';
 import { buildMcpServer } from '../mcp/server.js';
 import { createToolCatalog, executeTool, type ToolDeps } from '../mcp/tools.js';
 import { withLiveOutputReads } from './liveOutputRedisFake.js';
+import { assertPlanInputBoundaries, assertPlanInputSchema } from './mcpIntegrationPlanBudget.fixture.js';
 
 after(async () => closeConnection());
 
@@ -102,13 +103,7 @@ test('both official SDK protocol eras execute real draft/revision/publication/ta
       await client.connect(transport as never);
       try {
         const inventory = await client.listTools();
-        for (const name of ['create_plan', 'update_plan']) {
-          const schema = inventory.tools.find(tool => tool.name === name)?.inputSchema.properties?.plan as { anyOf: Array<{ maxItems: number; items: { additionalProperties: boolean; properties: Record<string, unknown> } }> };
-          assert.deepEqual(schema.anyOf.map(branch => branch.maxItems), [50, 29]);
-          assert.ok(schema.anyOf.every(branch => branch.items.additionalProperties === false && Object.hasOwn(branch.items.properties, 'issueType')));
-          assert.ok(!Object.hasOwn(schema.anyOf[0].items.properties, 'blockedByIssues'));
-          assert.ok(Object.hasOwn(schema.anyOf[1].items.properties, 'blockedByIssues'));
-        }
+        assertPlanInputSchema(inventory);
         assert.ok(inventory.tools.some(tool => tool.name === 'get_agent_activity'));
         assert.ok(!inventory.tools.some(tool => tool.name === 'merge_pull_request'));
         const resources = await client.listResources(); assert.equal(resources.resources.length, 6);
@@ -127,21 +122,7 @@ test('both official SDK protocol eras execute real draft/revision/publication/ta
         const duplicate = await call('create_plan', args); assert.equal(duplicate.data.operationId, create.data.operationId);
         assert.equal(create.data.result.status, 'review');
         const get = await call('get_plan', { repository: 'acme/repo', planId: id }); assert.equal(get.data.status, 'review');
-        // Exercise both wire protocols at the new input boundaries, with no external issue operations.
-        const typedBoundary = Array.from({ length: 50 }, (_, index) => ({ id: `item-${index}`, title: `Item ${index}`, body: 'Example', implementation: 'Example', issueType: 'Feature' }));
-        const boundary = await call('create_plan', { repository: 'acme/repo', name: 'Input boundaries', prompt: 'Example', idempotencyKey: `boundary-plan-${modern}`, plan: typedBoundary });
-        const boundaryId = boundary.data.result.planId;
-        assert.deepEqual(JSON.parse((await db('task_drafts').where({ draft_id: boundaryId }).first()).plan_json), typedBoundary);
-        const richBoundary = typedBoundary.slice(0, 29).map((item, index) => index === 0 ? { ...item, blockedByIssues: ['other/repo#42'] } : item);
-        const updatedBoundary = await call('update_plan', { repository: 'acme/repo', planId: boundaryId, expectedRevision: 0, idempotencyKey: `rich-boundary-${modern}`, plan: richBoundary });
-        assert.equal(updatedBoundary.data.result.revision, 1);
-        const rejectedBoundary = await client.callTool({ name: 'update_plan', arguments: { repository: 'acme/repo', planId: boundaryId, expectedRevision: 1, idempotencyKey: `rejected-boundary-${modern}`, plan: [...richBoundary, typedBoundary[29]] } });
-        assert.equal(rejectedBoundary.isError, true);
-        assert.match(JSON.stringify(rejectedBoundary.content), /Input validation error/);
-        const boundaryRow = await db('task_drafts').where({ draft_id: boundaryId }).first();
-        assert.equal(boundaryRow.mcp_revision, 1);
-        assert.deepEqual(JSON.parse(boundaryRow.plan_json), richBoundary);
-        await db('task_drafts').where({ draft_id: boundaryId }).delete();
+        await assertPlanInputBoundaries(db, client, modern, call);
         // A prompt-only draft stays 'draft' until update_plan gives it a plan.
         const bare = await call('create_plan', { repository: 'acme/repo', name: `Prompt only ${modern}`, prompt: 'Improve reliability', idempotencyKey: `create-bare-plan-${modern}` });
         assert.equal(bare.data.result.status, 'draft');
