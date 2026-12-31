@@ -1,4 +1,4 @@
-import { resolveReviewEvidenceHead, type CleanBranchDispatchLookup } from './cleanBranchReview.js';
+import { resolveReviewEvidenceHead, type CleanBranchDispatchLookup, type ExactCleanBranchDispatchLookup } from './cleanBranchReview.js';
 /**
  * Read-only pull request readiness: one verdict, with a coded reason per gate,
  * from the same signals the auto-merge path evaluates (`processPRAutoMerge`).
@@ -23,7 +23,7 @@ import {
     evaluateAutoMergeEligibilityWithReason, type AutoMergeEligibility, type AutoMergeEligibilityReason,
 } from './autoMergeEvaluation.js';
 import {
-    activeWorkGate, aiReviewGate, checksGate, decideVerdict, draftGate, eligibilityPolicyGate, reviewVerdictForEvidence, humanReviewGate,
+    activeWorkGate, aiReviewGate, checksGate, decideVerdict, draftGate, eligibilityPolicyGate, manualRecoveryHeads, reviewVerdictForEvidence, humanReviewGate,
     mergeableGate, openGate, policyGate, summarizeReview, ultrafixGate,
     type HumanReviewFacts, type PullRequestState, type ReadinessGate, type ReadinessVerdict, type ReviewScoreFact, type ReviewSummary,
     type UltrafixFacts,
@@ -44,6 +44,7 @@ export interface PullRequestReadinessDeps {
     /** Read-only view of the head-observation store; defaults to the shared Ultrafix state Redis. */
     observations?: Pick<Redis, 'get'>;
     loadCleanBranchDispatch?: CleanBranchDispatchLookup;
+    loadExactCleanBranchDispatch?: ExactCleanBranchDispatchLookup;
     loadNonBlockingChecks?: (owner: string, repo: string) => Promise<string[]>;
     loadUltrafixState?: typeof getUltrafixLoopState;
     /** Must throw when the work cannot be read; an error is reported as `active_work_unavailable`. */
@@ -241,17 +242,19 @@ interface ReadReviewProvenance {
     octokit: ReadinessOctokit;
     observations: PullRequestReadinessDeps['observations'];
     loadCleanBranchDispatch: PullRequestReadinessDeps['loadCleanBranchDispatch'];
+    loadExactCleanBranchDispatch: PullRequestReadinessDeps['loadExactCleanBranchDispatch'];
     repository: string;
     prNumber: number;
 }
 
-async function readReadinessReview({ pr, scores, ratingGoal, ultrafixState, octokit, observations, loadCleanBranchDispatch, repository, prNumber }: ReadReviewProvenance) {
+async function readReadinessReview({ pr, scores, ratingGoal, ultrafixState, octokit, observations, loadCleanBranchDispatch, loadExactCleanBranchDispatch, repository, prNumber }: ReadReviewProvenance) {
     const facts = reviewFacts(scores, ratingGoal, pr.head);
     if (scores === null || ratingGoal === null) return { ...facts, readHeadReview: async () => { throw new Error('review scores are unavailable'); } };
     const allowInheritance = !ultrafixState?.active && !ultrafixState?.unavailable && ultrafixState?.completionStatus !== 'failed';
     const completedHeadSha = ultrafixState?.completionStatus === 'succeeded' ? ultrafixState.completedHeadSha : null;
-    const evidence = await resolveReviewEvidenceHead({ github: octokit, redis: () => observations ?? getUltrafixStateRedis(), lookupDispatch: loadCleanBranchDispatch }, {
+    const evidence = await resolveReviewEvidenceHead({ github: octokit, redis: () => observations ?? getUltrafixStateRedis(), lookupDispatch: loadCleanBranchDispatch, lookupExactDispatch: loadExactCleanBranchDispatch }, {
         repository, prNumber, head: pr.head, base: allowInheritance ? pr.baseSha : undefined, completedHeadSha,
+        manualRecoveryHeads: completedHeadSha ? manualRecoveryHeads(scores, ultrafixState?.completedAt) : undefined,
     }, scores);
     // Bound state consumes the exact selected score round, never another
     // head's newest task; leave legacy non-bound presentation unchanged.
@@ -316,7 +319,7 @@ export async function evaluatePullRequestReadiness(
 
     const prInfo = autoMergeInfo(pr, ultrafixState);
     const { review, scoresUnavailable, readHeadReview } = await readReadinessReview({ pr, scores, ratingGoal, ultrafixState, octokit,
-        observations: deps.observations, loadCleanBranchDispatch: deps.loadCleanBranchDispatch, repository, prNumber });
+        observations: deps.observations, loadCleanBranchDispatch: deps.loadCleanBranchDispatch, loadExactCleanBranchDispatch: deps.loadExactCleanBranchDispatch, repository, prNumber });
     const eligibility = await evaluateAutoMergeEligibilityWithReason({
         owner, repoName: repo, prNumber, prInfo, log: quietLog, readLinkedIssueLabel, readHeadReview,
     });

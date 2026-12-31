@@ -5,11 +5,19 @@ const log = { info() {}, warn() {}, error() {}, debug() {}, withCorrelation: () 
 await mock.module('../src/utils/logger.js', { defaultExport: log });
 await mock.module('../src/db/connection.js', { namedExports: { db: () => { throw new Error('no database in this suite'); }, closeConnection: async () => {} } });
 await mock.module('../src/auth/githubAuth.js', { namedExports: { getAuthenticatedOctokit: async () => { throw new Error('use the fake client'); } } });
+await mock.module('../src/services/taskExecutionService.js', { namedExports: { isEpicBranch: () => false } });
+await mock.module('../src/services/epicReviewContext.js', { namedExports: { readEpicPlanCompletion: () => { throw new Error('not an epic fixture'); } } });
+
 
 const {
     ensureUpToDateBeforeMerge, mergeWhenUpToDate, noteCiWaitAfterBranchUpdate, BRANCH_UPDATE_PENDING_MS, UPDATE_TURN_TTL_SECONDS, MERGE_OWNERSHIP_TTL_SECONDS,
 } = await import('../src/webhook/autoMergeUpToDate.js');
 const { loadDeferredUpToDateCandidates, settleDeferredUpToDateCandidate, DEFERRED_RETRY_MAX_AGE_MS } = await import('../src/webhook/autoMergeUpToDateRetry.js');
+const { resolveReviewEvidenceHead } = await import('../src/webhook/cleanBranchReview.js');
+const { evaluateAutoMergeEligibilityWithReason } = await import('../src/webhook/autoMergeEvaluation.js');
+const { manualRecoveryHeads, reviewVerdictForEvidence } = await import('../src/webhook/pullRequestReadinessGates.js');
+const { evaluatePullRequestReadiness } = await import('../src/webhook/pullRequestReadiness.js');
+type DispatchAttempt = import('../src/webhook/cleanBranchDispatchStore.js').CleanBranchDispatchAttempt;
 type Deps = import('../src/webhook/autoMergeUpToDate.js').UpToDateDependencies;
 
 /**
@@ -705,4 +713,73 @@ test('a live holder renews its ownership with its token while it works', async (
     assert.equal(await first, 'up_to_date');
     assert.equal(ownedAtMerge, true);
     assert.equal(await redis.get(ownership), null, 'released with its token');
+});
+
+test('actual bound updater proof carries a later manual recovery into eligibility and readiness', async () => {
+    const f = boundFixture();
+    const original = 'old-bound', manual = 'head-7', updated = 'updated-7', base = 'base-sha', tree = 'trial-tree';
+    const completedAt = '2026-12-07T06:00:00Z';
+    const scores = [
+        { task_id: 'prior-bound', head_sha: original, score: 9, goal: 8, goal_reached: true, source: 'ultrafix', blocker_count: 0 },
+        { task_id: 'later-manual', head_sha: manual, score: 9, goal: 8, goal_reached: null, source: 'review', blocker_count: 0, created_at: '2026-12-07T06:01:00Z' },
+    ];
+    const octokit = {
+        async request(route: string, params: Record<string, unknown> = {}) {
+            if (route === 'GET /repos/{owner}/{repo}/commits/{ref}') {
+                if (params.ref === manual) return { data: { sha: manual, committer: { login: 'user' }, parents: [{ sha: original }] } };
+                assert.equal(params.ref, updated);
+                return { data: { sha: updated, committer: { login: 'web-flow' }, parents: [{ sha: manual }, { sha: base }],
+                    commit: { verification: { verified: true }, tree: { sha: tree } } } };
+            }
+            if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}') return { data: {
+                number: 7, node_id: 'PR_7', state: 'open', draft: false, body: '', changed_files: 1,
+                labels: [{ name: 'auto-merge' }], mergeable: true, mergeable_state: 'clean',
+                head: { sha: updated, ref: 'feature' }, base: { ref: 'main', sha: base, repo: { name: 'Repo', owner: { login: 'Org' } } },
+            } };
+            if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews') return { data: [{ state: 'APPROVED', user: { login: 'maintainer' } }] };
+            if (route === 'GET /repos/{owner}/{repo}/commits/{ref}/check-runs') return { data: { check_runs: [{ name: 'CI', status: 'completed', conclusion: 'success' }] } };
+            if (route === 'GET /repos/{owner}/{repo}/commits/{ref}/status') return { data: { state: 'success', total_count: 0, statuses: [] } };
+            if (route === 'GET /repos/{owner}/{repo}/contents/{path}') throw Object.assign(new Error('not found'), { status: 404 });
+            if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}/files') return { data: Number(params.page) === 1 ? [{ filename: 'src/app.ts' }] : [] };
+            throw new Error(`unexpected fixture route ${route}`);
+        },
+        async graphql<T>(): Promise<T> { return { repository: { pullRequest: { reviewDecision: 'APPROVED' } } } as T; },
+    };
+    const lookupDispatch = async (_repo: string, _pr: number, parent: string) => [...f.witnesses.values()].some(row => row.parent === parent);
+    const lookupExactDispatch = async (attempt: DispatchAttempt) => {
+        const witness = f.witnesses.get(attempt.attemptId);
+        return witness?.repository === attempt.repository && witness.prNumber === attempt.prNumber && witness.parent === attempt.parent && witness.base === attempt.base;
+    };
+    const evaluate = (head: string) => evaluateAutoMergeEligibilityWithReason({
+        owner: 'Org', repoName: 'Repo', prNumber: 7, log: log as never,
+        prInfo: { hasLabel: true, isDraft: false, baseBranch: 'main', baseSha: base, headBranch: 'feature',
+            headSha: head, mergeable: true, mergeableState: 'clean', ultrafixCompletionStatus: 'succeeded',
+            ultrafixCompletedHeadSha: original, ultrafixCompletedAt: completedAt },
+        readHeadReview: async () => {
+            const evidence = await resolveReviewEvidenceHead({ github: octokit, redis: () => redis, lookupDispatch, lookupExactDispatch }, {
+                repository: 'Org/Repo', prNumber: 7, head, base, completedHeadSha: original, manualRecoveryHeads: manualRecoveryHeads(scores, completedAt),
+            }, scores);
+            if (evidence.match === 'unavailable') throw new Error('provenance unavailable');
+            return reviewVerdictForEvidence(scores, evidence, 8);
+        },
+    });
+    const readiness = () => evaluatePullRequestReadiness('Org', 'Repo', 7, {
+        octokit, observations: redis, loadCleanBranchDispatch: lookupDispatch, loadExactCleanBranchDispatch: lookupExactDispatch,
+        loadReviewScores: async () => scores, loadNonBlockingChecks: async () => [],
+        loadUltrafixState: async () => ({ active: false, completionStatus: 'succeeded', completedHeadSha: original, completedAt }),
+        loadActiveWork: async () => ({ activeTasks: [], queuedJobs: [] }), loadRatingGoal: async () => 8, now: () => clock,
+    });
+    assert.equal((await evaluate(manual)).eligibility, 'eligible');
+    assert.equal(await mergeWhenUpToDate(boundTarget(), settings, async () => assert.fail('the behind head must not merge'), f.dependencies), 'updated');
+    assert.equal(f.github.updates.length, 1);
+    assert.deepEqual(await evaluate(updated), { eligibility: 'eligible', reason: 'pr_label' });
+    const ready = await readiness();
+    assert.equal(ready.verdict, 'ready');
+    assert.equal(ready.review?.reviewedHead, manual);
+    assert.equal(ready.review?.matchesCurrentHead, true);
+    // A witness for the same parent/base but a different attempt is not the exact receipt.
+    const [id, witness] = [...f.witnesses][0];
+    f.witnesses.delete(id); f.witnesses.set('another-attempt', witness);
+    assert.deepEqual(await evaluate(updated), { eligibility: 'transient', reason: 'review_unavailable' });
+    assert.equal((await readiness()).autoMerge.eligible, 'transient');
 });

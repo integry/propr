@@ -442,3 +442,84 @@ test('auto-merge reports sub-PR coverage only for a passing stored round; it nev
     await row.clone().update({ goal_reached: 0 });
     assert.deepEqual(await evaluate(), { eligibility: 'ineligible', reason: 'review_failed' });
 });
+
+const MANUAL_UPDATED_HEAD = 'manual-recovery-clean-head';
+const NEXT_CLEAN_HEAD = 'manual-recovery-next-clean-head';
+const BOUND_MANUAL_ATTEMPT = 'bound-clean:12345678-1234-4234-8234-123456789abc';
+
+async function manualRecoveryFixture() {
+    github.prLabels = ['auto-merge'];
+    await reviewed({ head: HEAD, score: 9, source: 'ultrafix', goalReached: true });
+    await loopEnded('succeeded', HEAD);
+    github.head = NEW_HEAD; // the original bound completion no longer covers this ordinary user push
+    await reviewed({ head: NEW_HEAD, score: 9, source: 'review' });
+}
+
+async function stampManualUpdate(parent: string, head: string, options: { attemptId?: string; witnessId?: string; witnessBase?: string; witness?: boolean; proof?: boolean; tree?: string } = {}) {
+    const repository = `${OWNER}/${REPO}`, attemptId = options.attemptId ?? BOUND_MANUAL_ATTEMPT;
+    github.head = head;
+    github.commits.set(head, { sha: head, committer: { login: 'web-flow' }, parents: [{ sha: parent }, { sha: BASE }],
+        commit: { verification: { verified: true }, tree: { sha: options.tree ?? TREE } } });
+    if (options.witness !== false) await recordCleanBranchDispatch({ attemptId: options.witnessId ?? attemptId, repository, prNumber: PR, parent, base: options.witnessBase ?? BASE });
+    if (options.proof !== false) await redis.set(cleanMergeTreeKey(repository, PR, parent), JSON.stringify({ base: BASE, tree: TREE, attemptId }));
+}
+
+test('a later exact manual recovery survives its genuine bound clean update without rebinding completion', async () => {
+    await manualRecoveryFixture();
+    assert.deepEqual(await evaluate(), { eligibility: 'eligible', reason: 'pr_label' }, 'the exact later manual review directly lifts the stale completion');
+    await stampManualUpdate(NEW_HEAD, MANUAL_UPDATED_HEAD);
+    assert.deepEqual(await evaluate(), { eligibility: 'eligible', reason: 'pr_label' });
+    assert.equal((await getPRAutoMergeInfo(OWNER, REPO, PR)).ultrafixCompletedHeadSha, HEAD);
+    // Newer unrelated scores are not ancestors and cannot replace the recovery.
+    await reviewed({ head: 'irrelevant', score: 4, blockers: 1 });
+    await stampManualUpdate(MANUAL_UPDATED_HEAD, NEXT_CLEAN_HEAD, { attemptId: 'later-clean-sweep-witness' });
+    assert.deepEqual(await evaluate(), { eligibility: 'eligible', reason: 'pr_label' });
+    await database('clean_branch_update_dispatches').where({ attempt_id: 'later-clean-sweep-witness' }).delete();
+    assert.deepEqual(await evaluate(), { eligibility: 'transient', reason: 'review_unavailable' });
+    // Exact current-head evidence has priority even when old ancestry is unreadable.
+    await reviewed({ head: NEXT_CLEAN_HEAD, score: 9, source: 'review' });
+    assert.deepEqual(await evaluate(), { eligibility: 'eligible', reason: 'pr_label' });
+});
+
+for (const [description, options, expected] of [
+    ['generic sweep attempt', { attemptId: 'generic-clean-attempt' }, 'ineligible'],
+    ['missing exact receipt', { witness: false }, 'transient'],
+    ['wrong receipt identity', { witnessId: 'another-attempt' }, 'transient'],
+    ['wrong receipt base', { witnessBase: 'another-base' }, 'transient'],
+    ['expired tree marker', { proof: false }, 'transient'],
+    ['wrong signed tree', { tree: 'different-tree' }, 'transient'],
+] as const) test(`manual recovery refuses ${description}`, async () => {
+    await manualRecoveryFixture();
+    await stampManualUpdate(NEW_HEAD, MANUAL_UPDATED_HEAD, options);
+    assert.equal((await evaluate()).eligibility, expected);
+});
+
+for (const nearer of [
+    { score: 9, source: 'ultrafix' as const, goalReached: true },
+    { score: 9, source: 'review' as const, goalReached: false },
+    { score: 9, source: 'review' as const, blockers: 1 },
+]) test(`manual recovery cannot skip the nearer scored group ${JSON.stringify(nearer)}`, async () => {
+    await manualRecoveryFixture();
+    await stampManualUpdate(NEW_HEAD, MANUAL_UPDATED_HEAD);
+    await reviewed({ head: MANUAL_UPDATED_HEAD, ...nearer });
+    await stampManualUpdate(MANUAL_UPDATED_HEAD, NEXT_CLEAN_HEAD, { attemptId: 'bound-clean:87654321-4321-4321-8321-cba987654321' });
+    assert.equal((await evaluate()).eligibility, 'ineligible');
+});
+
+test('manual recovery requires a latest complete manual group strictly after the completion', async () => {
+    await manualRecoveryFixture();
+    await database('review_scores').where({ head_sha: NEW_HEAD }).update({ created_at: '2020-01-01T00:00:00.000Z' });
+    await stampManualUpdate(NEW_HEAD, MANUAL_UPDATED_HEAD);
+    assert.equal((await evaluate()).eligibility, 'ineligible');
+    await reviewed({ head: NEW_HEAD, score: 9, source: 'review' });
+    assert.equal((await evaluate()).eligibility, 'eligible');
+    await reviewed({ head: NEW_HEAD, score: 9, source: 'ultrafix', goalReached: true });
+    assert.equal((await evaluate()).eligibility, 'ineligible', 'a newer automatic review never becomes a manual recovery');
+});
+
+test('an inherited manual recovery never lifts a failed terminal loop', async () => {
+    await manualRecoveryFixture();
+    await stampManualUpdate(NEW_HEAD, MANUAL_UPDATED_HEAD);
+    await loopEnded('failed');
+    assert.deepEqual(await evaluate(), { eligibility: 'ineligible', reason: 'ultrafix_failed' });
+});

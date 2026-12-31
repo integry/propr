@@ -148,6 +148,8 @@ export interface HeadReview {
     inheritedFrom?: string;
     /** The independently verified chain starts at this requested anchor, possibly older than the selected scored head. */
     cleanChainAnchor?: string;
+    /** A later exact manual recovery and its witnessed bound-update proof were both verified. */
+    inheritedManualRecovery?: true;
     coverage?: 'sub_pr_reviews';
     goalReached: boolean;
     ultrafix: boolean;
@@ -166,10 +168,30 @@ export function headReviewVerdict(scores: readonly ReviewScoreFact[], head: stri
     return { goalReached: summary.goalReached, ultrafix, reviewedAt, ...(summary.coverage && { coverage: summary.coverage }) };
 }
 
+/** Only a complete, explicitly manual latest review group on its exact head may recover a moved bound completion. */
+function isLaterManualGroup(rows: readonly ReviewScoreFact[], completed: number): boolean {
+    const group = latestReviewRound(rows);
+    return !!group && group.rows.every(row => {
+        const recorded = row.created_at instanceof Date ? row.created_at.getTime() : Date.parse(row.created_at ?? '');
+        return !!row.task_id && row.source === 'review' && row.cycle_number == null
+            && Number.isFinite(recorded) && recorded > completed && row.goal_reached !== false && row.goal_reached !== 0;
+    });
+}
+
+export function manualRecoveryHeads(scores: readonly ReviewScoreFact[], completedAt?: string | null): ReadonlySet<string> {
+    const completed = completedAt ? Date.parse(completedAt) : NaN;
+    if (!Number.isFinite(completed)) return new Set();
+    const groups = new Map<string, ReviewScoreFact[]>();
+    for (const row of scores) {
+        if (row.head_sha) (groups.get(row.head_sha) ?? groups.set(row.head_sha, []).get(row.head_sha)!).push(row);
+    }
+    return new Set([...groups].filter(([, rows]) => isLaterManualGroup(rows, completed)).map(([head]) => head));
+}
+
 export function reviewVerdictForEvidence(scores: readonly ReviewScoreFact[], evidence: import('./cleanBranchReview.js').ReviewEvidenceHead, goal: number): HeadReview | null {
     const verdict = headReviewVerdict(scores, evidence.head, goal);
     return verdict && evidence.match === 'inherited' && evidence.anchor
-        ? { ...verdict, inheritedFrom: evidence.head, cleanChainAnchor: evidence.anchor } : verdict;
+        ? { ...verdict, inheritedFrom: evidence.head, cleanChainAnchor: evidence.anchor, ...(evidence.manualRecovery && { inheritedManualRecovery: true as const }) } : verdict;
 }
 
 /** Never blocks a PR ProPR is not reviewing: no score and no `ultrafix` label is not applicable. */

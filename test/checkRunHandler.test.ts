@@ -218,6 +218,11 @@ await mock.module('../packages/core/src/webhook/cleanBranchDispatchStore.js', { 
     discardCleanBranchDispatch: async (attemptId: string) => { cleanDispatchWitnesses.delete(attemptId); },
     wasCleanBranchUpdateDispatched: async (repository: string, prNumber: number, parent: string) => [...cleanDispatchWitnesses.values()]
         .some(row => row.repository.toLowerCase() === repository.toLowerCase() && row.prNumber === prNumber && row.parent === parent),
+    wasExactCleanBranchUpdateDispatched: async (attempt: { attemptId: string; repository: string; prNumber: number; parent: string; base: string }) => {
+        const row = cleanDispatchWitnesses.get(attempt.attemptId);
+        return row?.repository.toLowerCase() === attempt.repository.toLowerCase() && row.prNumber === attempt.prNumber
+            && row.parent === attempt.parent && row.base === attempt.base;
+    },
 } });
 
 // Mock the repository auto-merge policy gate (covered by packages/core/test/autoMergeGate.test.ts)
@@ -3047,16 +3052,21 @@ describe('auto_merge.require_up_to_date', () => {
         }
     });
 
-    test('bound Ultrafix success updates under genuine clean-tree proof and merges only the new head after its own CI passes', async () => {
+    for (const manualRecovery of [false, true]) test(manualRecovery
+        ? 'later manual recovery updates under genuine bound proof and merges only the new head after its own CI passes'
+        : 'bound Ultrafix success updates under genuine clean-tree proof and merges only the new head after its own CI passes', async () => {
         resetMocks();
         useUpToDatePolicy();
         cleanDispatchWitnesses.clear();
         const h1 = 'reviewed-head', h2 = 'clean-updated-head', base = 'base-tip', tree = 'verified-tree';
+        const originalBound = manualRecovery ? 'old-bound-head' : h1;
         const markerKey = `clean-branch-update:tree:test-owner/test-repo#42:${h1}`;
         redisValues.set('ultrafix:state:test-owner:test-repo:42', JSON.stringify({ active: false, workEpoch: 0, completionStatus: 'succeeded',
-            completedHeadSha: h1, completedAt: '2026-12-01T00:01:00Z' }));
-        mockLoadPullRequestScoreHistory.mock.mockImplementation(async () => [{ task_id: 'bound-review', head_sha: h1, source: 'ultrafix', score: 9,
-            goal: 8, goal_reached: 1, blocker_count: 0, created_at: '2026-12-01T00:00:00Z' }] as never);
+            completedHeadSha: originalBound, completedAt: '2026-12-01T00:01:00Z' }));
+        mockLoadPullRequestScoreHistory.mock.mockImplementation(async () => [{ task_id: 'bound-review', head_sha: originalBound, source: 'ultrafix', score: 9,
+            goal: 8, goal_reached: 1, blocker_count: 0, created_at: '2026-12-01T00:00:00Z' },
+            ...(manualRecovery ? [{ task_id: 'later-manual', head_sha: h1, source: 'review', score: 9, goal: null,
+                goal_reached: null, blocker_count: 0, created_at: '2026-12-01T00:02:00Z' }] : [])] as never);
         let current = h1;
         let ci = 'success';
         const graphClient = mockOctokit as typeof mockOctokit & { graphql?: (query: string, params: Record<string, unknown>) => Promise<unknown> };
@@ -3073,6 +3083,7 @@ describe('auto_merge.require_up_to_date', () => {
                 head: { ref: 'feature', sha: current, repo: { id: 377, owner: { login: 'test-owner' }, html_url: 'https://github.com/test-owner/test-repo' } } } };
             if (endpoint === 'GET /repos/{owner}/{repo}/compare/{basehead}') return { data: { behind_by: current === h1 ? 1 : 0, base_commit: { sha: base } } };
             if (endpoint === 'GET /repos/{owner}/{repo}/commits/{ref}') {
+                if (manualRecovery && params.ref === h1) return { data: { sha: h1, committer: { login: 'user' }, parents: [{ sha: originalBound }] } };
                 assert.equal(params.ref, h2);
                 return { data: { sha: h2, committer: { login: 'web-flow' }, parents: [{ sha: h1 }, { sha: base }], commit: { verification: { verified: true }, tree: { sha: tree } } } };
             }
@@ -3080,6 +3091,7 @@ describe('auto_merge.require_up_to_date', () => {
                 const marker = JSON.parse(redisValues.get(markerKey)!);
                 assert.deepEqual({ base: marker.base, tree: marker.tree }, { base, tree });
                 assert.equal(cleanDispatchWitnesses.get(marker.attemptId)?.parent, h1, 'durable witness is present before actual PUT');
+                assert.match(marker.attemptId, /^bound-clean:/);
                 assert.equal(params.expected_head_sha, h1);
                 current = h2; ci = 'pending';
                 return { data: { message: 'Updating pull request branch.' } };

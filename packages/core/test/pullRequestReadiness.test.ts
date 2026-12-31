@@ -609,3 +609,46 @@ test('issue #4105: a failed loop and a failing review of the head refuse a reque
 });
 
 const pick = ({ gate, status, reason }: { gate: string; status: string; reason: string }) => ({ gate, status, reason });
+
+test('readiness and eligibility agree on a later manual review with exact bound-dispatch provenance', async () => {
+    const original = 'e'.repeat(40), base = 'c'.repeat(40), tree = 'd'.repeat(40);
+    const attemptId = 'bound-clean:12345678-1234-4234-8234-123456789abc';
+    const state = fixture({ pr: { labels: [{ name: 'auto-merge' }], base: { sha: base, ref: 'main', repo: { name: 'app', owner: { login: 'acme' } } } },
+        workflow: 'auto_merge:\n  require_up_to_date: true\n',
+        commits: {
+            [HEAD]: { sha: HEAD, committer: { login: 'web-flow' }, parents: [{ sha: OLD_HEAD }, { sha: base }],
+                commit: { verification: { verified: true }, tree: { sha: tree } } },
+            [OLD_HEAD]: { sha: OLD_HEAD, committer: { login: 'user' }, parents: [{ sha: original }] },
+        } });
+    const completedAt = '2026-11-12T10:00:00Z';
+    const old = score({ head_sha: original, task_id: 'original', source: 'ultrafix', goal_reached: true });
+    const manual = score({ head_sha: OLD_HEAD, task_id: 'manual', source: 'review', created_at: '2026-11-12T11:00:00Z' });
+    const marker = observationStore({ [`clean-branch-update:tree:acme/app#7:${OLD_HEAD}`]: JSON.stringify({ base, tree, attemptId }) });
+    const common: Partial<Deps> = {
+        observations: marker.store, loadCleanBranchDispatch: async (_repo, _pr, parent) => parent === OLD_HEAD,
+        loadExactCleanBranchDispatch: async attempt => {
+            assert.deepEqual(attempt, { repository: 'acme/app', prNumber: 7, parent: OLD_HEAD, base, attemptId });
+            return true;
+        },
+        loadUltrafixState: async () => ({ active: false, completionStatus: 'succeeded', completedHeadSha: original, completedAt }),
+        loadReviewScores: async () => [old, manual],
+    };
+    const accepted = (await evaluate(state, common)).result;
+    assert.equal(accepted.verdict, 'ready');
+    assert.equal(accepted.autoMerge.eligible, 'eligible');
+    assert.equal(accepted.review?.reviewedHead, OLD_HEAD);
+    assert.equal(gateOf(accepted, 'ultrafix').status, 'pass');
+    for (const row of [{ ...manual, goal_reached: false }, { ...manual, blocker_count: 1 }, { ...manual, source: 'ultrafix' },
+        { ...manual, created_at: '2026-11-12T08:00:00Z' }, { ...manual, source: undefined }]) {
+        const refused = (await evaluate(state, { ...common, loadReviewScores: async () => [old, row] })).result;
+        assert.notEqual(refused.verdict, 'ready');
+        assert.equal(refused.autoMerge.eligible, 'ineligible');
+    }
+    const missingWitness = (await evaluate(state, { ...common, loadExactCleanBranchDispatch: async () => false })).result;
+    assert.equal(missingWitness.autoMerge.eligible, 'transient');
+    assert.equal(gateOf(missingWitness, 'ai_review').status, 'unknown');
+    const genericMarker = observationStore({ [`clean-branch-update:tree:acme/app#7:${OLD_HEAD}`]: JSON.stringify({ base, tree, attemptId: 'ordinary-clean' }) });
+    const generic = (await evaluate(state, { ...common, observations: genericMarker.store })).result;
+    assert.equal(generic.autoMerge.eligible, 'ineligible');
+    assert.deepEqual(marker.writes, []);
+});
