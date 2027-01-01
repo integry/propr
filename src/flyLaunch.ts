@@ -48,7 +48,7 @@ export async function prepareFlyLaunch(env: NodeJS.ProcessEnv = process.env, das
         const publicUrl = launchPublicUrl(env);
         // Hosted Lite: ProPR hosting issued the code and shows it only to the owner.
         const issuedCodeSha256 = issuedSetupCodeDigest(env);
-        const access = createSetupAccess(store, issuedCodeSha256 ? { issuedCodeSha256 } : {});
+        const access = createSetupAccess(store, { issuedCodeSha256 });
         // Otherwise reprinted every minute until claimed, so it stays near the end of Fly's Live Logs.
         const announcer = issuedCodeSha256
             ? announceIssuedSetupCode({ access, publicUrl, log })

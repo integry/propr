@@ -29,9 +29,9 @@ const DIGEST = createHash('sha256').update(CODE).digest('hex');
 
 test('the issued digest is read from the environment and a malformed one stops the boot', () => {
     assert.equal(issuedSetupCodeDigest({}), undefined);
-    assert.equal(issuedSetupCodeDigest({ PROPR_FLY_SETUP_CODE_SHA256: '  ' }), undefined);
+    assert.equal(issuedSetupCodeDigest({ PROPR_FLY_SETUP_CODE_SHA256: DIGEST }), DIGEST);
     assert.equal(issuedSetupCodeDigest({ PROPR_FLY_SETUP_CODE_SHA256: ` ${DIGEST}\n` }), DIGEST);
-    for (const bad of [DIGEST.toUpperCase(), DIGEST.slice(1), `${DIGEST}0`, CODE]) {
+    for (const bad of ['', '  ', '\t\r\n', DIGEST.toUpperCase(), DIGEST.slice(1), `${DIGEST}0`, CODE]) {
         assert.throws(() => issuedSetupCodeDigest({ PROPR_FLY_SETUP_CODE_SHA256: bad }), /64 lowercase hex/);
         assert.throws(() => createSetupAccess(freshStore(), { issuedCodeSha256: bad }), /64 lowercase hex/);
     }

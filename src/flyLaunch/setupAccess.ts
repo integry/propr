@@ -63,7 +63,7 @@ export function normalizeSetupCode(raw: string): string {
  */
 export function issuedSetupCodeDigest(env: NodeJS.ProcessEnv): string | undefined {
     const raw = env[SETUP_CODE_SHA256_ENV];
-    if (raw === undefined || raw.trim() === '') return undefined;
+    if (raw === undefined) return undefined;
     const digest = raw.trim();
     if (!SHA256_HEX.test(digest)) throw new Error(`${SETUP_CODE_SHA256_ENV} must be 64 lowercase hex characters`);
     return digest;
