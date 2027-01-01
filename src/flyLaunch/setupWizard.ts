@@ -59,6 +59,8 @@ export interface SetupWizardOptions {
     store: LaunchStore;
     access: SetupAccess;
     publicUrl: string;
+    /** Hosted Lite: the code came from ProPR hosting (PROPR_FLY_SETUP_CODE_SHA256), not the logs. */
+    issuedSetupCode?: boolean;
     hostedGates?: HostedSetupGates;
     controlPlaneApp?: string;
     /** The ProPR Connect relay (PROPR_GH_RELAY_URL); the hosted one by default. */
@@ -144,7 +146,8 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
     };
 
     const appName = options.controlPlaneApp || new URL(publicUrl).hostname.split('.')[0];
-    const instance: InstanceInfo = { host: new URL(publicUrl).host, ...(options.controlPlaneApp ? { app: options.controlPlaneApp } : {}) };
+    const instance: InstanceInfo = { host: new URL(publicUrl).host, ...(options.controlPlaneApp ? { app: options.controlPlaneApp } : {}),
+        ...(options.issuedSetupCode ? { issuedSetupCode: true } : {}) };
     const spritesPrefix = (): string => spritesNamePrefix(options.instanceId || appName, options.dataDir || join(process.cwd(), 'data'));
     // Counted once: the answer does not change while the wizard runs.
     let machines: Promise<number | undefined> | undefined;
@@ -425,7 +428,7 @@ export function createSetupWizard(options: SetupWizardOptions): SetupWizard {
         }
         if (result.reason === 'already_claimed') return send(response, 403, claimedElsewherePage(instance));
         const limited = result.reason === 'rate_limited';
-        send(response, limited ? 429 : 400, claimPage(instance, limited ? 'Too many wrong codes. Wait a minute and try again.' : 'That code is not valid. Copy the latest code from the logs.'));
+        send(response, limited ? 429 : 400, claimPage(instance, limited ? 'Too many wrong codes. Wait a minute and try again.' : (instance.issuedSetupCode ? 'That code is not valid. Copy it again from your ProPR account.' : 'That code is not valid. Copy the latest code from the logs.')));
     }
 
     async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {

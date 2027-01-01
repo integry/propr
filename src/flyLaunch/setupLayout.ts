@@ -66,6 +66,8 @@ export interface InstanceInfo {
     host: string;
     /** FLY_APP_NAME, linked to the app's Fly dashboard page. */
     app?: string;
+    /** Hosted Lite: ProPR hosting issued the setup code; the logs have none. */
+    issuedSetupCode?: boolean;
 }
 
 export const ASSET_PATHS = { logo: '/setup/assets/logo.png', favicon: '/setup/assets/favicon.png', script: '/setup/assets/wizard.js' } as const;
