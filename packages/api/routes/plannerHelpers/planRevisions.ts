@@ -4,6 +4,7 @@
  */
 
 import type { Knex } from 'knex';
+import { assertDraftPublicationEditable, DraftPublicationError } from '@propr/core';
 import { preparePlanItemsFromModel } from '@propr/shared';
 
 /** Statuses in which a plan's content may be replaced by a restore. */
@@ -168,9 +169,14 @@ export async function restorePlanRevision(
       .where({ draft_id: draftId })
       .modify(query => { if (expectedRevision !== undefined) query.where('mcp_revision', expectedRevision); })
       .where(builder => { builder.whereIn('status', PLAN_RESTORABLE_STATUSES).orWhereNull('status'); });
-    const draft = await restorable().first('plan_json', 'plan_cause', 'status', 'mcp_revision') as
-      { plan_json: string | null; plan_cause: string | null; status: string | null; mcp_revision: number } | undefined;
+    const draft = await restorable().first('plan_json', 'plan_cause', 'status', 'mcp_revision', 'user_id') as
+      { plan_json: string | null; plan_cause: string | null; status: string | null; mcp_revision: number; user_id: string } | undefined;
     if (!draft) return { restored: false, reason: 'conflict' } as const;
+    try { await assertDraftPublicationEditable(tx, draftId, draft.user_id, {}); }
+    catch (error) {
+      if (error instanceof DraftPublicationError) return { restored: false, reason: 'conflict' } as const;
+      throw error;
+    }
 
     if (draft.plan_json !== null && draft.plan_json !== row.plan_json) {
       const latest = await tx('task_draft_plan_revisions').where({ draft_id: draftId })

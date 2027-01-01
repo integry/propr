@@ -8,54 +8,18 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PUBLICATION_LEASE_MS, PUBLICATION_TAKEOVER_GRACE_MS, publicationLeaseLapsed, publicationOwner, publicationOwnerStopped } from '../mcp/planPublication.js';
 import { fileURLToPath } from 'node:url';
-import knex, { type Knex } from 'knex';
-import { closeConnection } from '@propr/core';
-import { createToolCatalog, type ToolDeps } from '../mcp/tools.js';
+import type { Knex } from 'knex';
+import { closeConnection, closeEventPublisher } from '@propr/core';
 import { McpError } from '../mcp/config.js';
-import { McpOperations } from '../mcp/operations.js';
-import type { McpPolicy, McpPrincipal } from '../mcp/policy.js';
+import type { McpPrincipal } from '../mcp/policy.js';
 
-const repository = 'acme/repo';
-const userId = '123';
-const tasks = ['First', 'Second', 'Third'].map(title => ({ title, body: `${title} body`, implementation: `${title} implementation` }));
+import { repository, userId, tasks, setup, tools } from './mcpPublishPlan.fixture.js';
 
-after(async () => closeConnection());
-
-async function setup(t: { after: (fn: () => Promise<void>) => void }, id: string, plan: unknown = tasks, filename = ':memory:'): Promise<Knex> {
-  // A file-backed fixture otherwise fsyncs every migration transaction, which
-  // alone can consume a timed test's budget on a busy disk. Skipping fsync is
-  // safe here: the database is throwaway, and a killed process's committed
-  // writes still reach the shared OS page cache.
-  const pool = filename === ':memory:' ? undefined : {
-    afterCreate: (connection: { pragma: (source: string) => unknown }, done: (error: Error | null, connection: unknown) => void) => {
-      connection.pragma('synchronous = OFF');
-      done(null, connection);
-    },
-  };
-  const db = knex({ client: 'better-sqlite3', connection: { filename }, useNullAsDefault: true, pool });
-  t.after(() => db.destroy());
-  await db.migrate.latest({ directory: fileURLToPath(new URL('../../core/src/db/migrations/', import.meta.url)) });
-  await db('task_drafts').insert({ draft_id: id, user_id: userId, repository, status: 'review', plan_json: JSON.stringify(plan) });
-  return db;
-}
-
-function tools(db: Knex, request: McpPrincipal['github']['request'], authorize: () => Promise<void> = async () => {}) {
-  const principal = { user: { id: userId }, grant: { id: 'grant-1' }, github: { request } } as unknown as McpPrincipal;
-  const deps: ToolDeps = { db, policy: { repository: authorize } as unknown as McpPolicy,
-    taskQueue: {} as never, redisClient: {} as never, runtimeBuildQueue: {} as never };
-  const catalog = createToolCatalog(deps);
-  const publish = catalog.find(tool => tool.name === 'publish_plan')!;
-  const get = catalog.find(tool => tool.name === 'get_plan')!;
-  const callPublish = (id: string, expectedRevision: number, operationId: string, resume = false) => publish.run({ principal, operationId,
-    args: publish.schema.parse({ repository, planId: id, expectedRevision, resume, idempotencyKey: `publish-${operationId}` }) } as never);
-  const callTrackedPublish = (id: string, expectedRevision: number, idempotencyKey: string, resume = false) => {
-    const args = publish.schema.parse({ repository, planId: id, expectedRevision, resume, idempotencyKey });
-    return new McpOperations(db).run(principal, { tool: publish.name, args, repository }, operationId =>
-      publish.run({ principal, operationId, args } as never));
-  };
-  const callGet = (id: string) => get.run({ principal, args: get.schema.parse({ repository, planId: id }) } as never);
-  return { callPublish, callTrackedPublish, callGet };
-}
+after(async () => {
+  await closeConnection();
+  // Graph queue creation journals a repository event; close its best-effort Redis publisher.
+  await closeEventPublisher();
+});
 
 function rejectQueryOnce(db: Knex, predicate: (query: { sql?: string; bindings?: unknown[] }) => boolean): void {
   const query = db.client.query.bind(db.client);
@@ -90,6 +54,23 @@ async function recordAttempt(db: Knex, values: {
     state: values.state, lifecycle: values.lifecycle, result: values.result ?? null, artifacts: '{}',
     accepted_at: claimedAt - 1, created_at: claimedAt - 1, updated_at: claimedAt + 1,
     finished_at: ['completed', 'failed', 'cancelled'].includes(values.lifecycle) ? claimedAt + 1 : null });
+}
+
+for (const status of [404, 422]) {
+  test(`issue type refusal (${status}) retries once with the same publication marker`, async t => {
+    const id = '10000000-0000-4000-8000-000000000001';
+    const db = await setup(t, id, tasks.slice(0, 1));
+    const attempts: Record<string, unknown>[] = [];
+    const request = (async (_route: string, args: Record<string, unknown>) => {
+      attempts.push(args);
+      if (attempts.length === 1) throw Object.assign(new Error('Type unavailable'), { status });
+      return { data: { number: 11, title: args.title, html_url: 'https://github.com/acme/repo/issues/11' } };
+    }) as McpPrincipal['github']['request'];
+    const draft = await db('task_drafts').where({ draft_id: id }).first();
+    await tools(db, request).callPublish(id, draft.mcp_revision, 'type-fallback');
+    assert.deepEqual(attempts.map(args => args.type), ['Task', undefined]);
+    assert.equal(attempts[1].body, attempts[0].body);
+  });
 }
 
 test('a first-issue GitHub rejection releases the claimed review plan and permits a later publication', async t => {
@@ -545,6 +526,7 @@ test('a resume takes over a lapsed claim left by a restarted runtime and adopts 
     { claimedAt, renewedAt: new Date(Date.now() - takeoverAfterMs + 30_000).toISOString() });
   await db('task_drafts').where({ draft_id: id }).update({ status: 'executing', context_config: JSON.stringify(renewing) });
   await db('plan_issues').insert({ draft_id: id, repository, issue_number: 71 });
+  const seedReceipt = await db('plan_issues').where({ draft_id: id, issue_number: 71 }).first('plan_item_id', 'depends_on_issues');
   // The container died mid-POST, so its receipt never stored a result.
   await recordAttempt(db, { id: 'restart-attempt', state: 'unknown', lifecycle: 'unknown', claimedAt });
   assert.equal(publicationOwnerStopped(renewing.publication.owner), false, 'the old PID namespace cannot be inspected');
@@ -579,6 +561,9 @@ test('a resume takes over a lapsed claim left by a restarted runtime and adopts 
   ].entries()) {
     postCount = 0;
     await db('plan_issues').where({ draft_id: id }).whereNot({ issue_number: 71 }).delete();
+    // These are two independent legacy restart scenarios: restore the original receipt as well
+    // as the original no-ID plan, rather than pairing it with the first scenario's generated ID.
+    await db('plan_issues').where({ draft_id: id, issue_number: 71 }).update(seedReceipt);
     await db('task_drafts').where({ draft_id: id }).update({ status: 'executing', plan_json: JSON.stringify(tasks),
       context_config: JSON.stringify(restartedRuntimeClaim('restart-original', 'restart-attempt', times)) });
     const lapsed = await db('task_drafts').where({ draft_id: id }).first();
@@ -876,3 +861,72 @@ test('losing the draft claim during issue creation prevents the old publisher fr
   assert.deepEqual(await db('task_drafts').where({ draft_id: id }).first(), replacement);
   assert.deepEqual(await db('plan_issues').where({ draft_id: id }), []);
 });
+
+for (const { prelinked, revoke, interrupt, refused } of [
+  { prelinked: false, revoke: false }, { prelinked: true, revoke: false },
+  { prelinked: true, refused: true },
+  { prelinked: false, interrupt: true }, { prelinked: true, interrupt: true },
+  { prelinked: false, revoke: true }, { prelinked: true, revoke: true },
+]) {
+  const outcome = refused ? 'retains unverified attachments' : interrupt ? 'resumes after children commit' : revoke ? 'blocks writes after revocation' : 'attaches every child';
+  test(`publish_plan ${outcome} for a ${prelinked ? 'pre-linked' : 'new'} Epic`, async t => {
+    const id = '10000000-0000-4000-8000-000000000001';
+    const db = await setup(t, id, tasks.slice(0, 2));
+    await db('system_configs').insert({ key: 'epic_tracking_issue_enabled', value: 'true' })
+      .onConflict('key').merge();
+    await db('task_drafts').where({ draft_id: id }).update({
+      context_config: JSON.stringify({ useEpic: true, ...(prelinked && { epicTrackingIssue: 90 }) }),
+    });
+    let child = 0;
+    let epics = 0;
+    const attachments: unknown[][] = [];
+    const request = (async (route: string, args: Record<string, unknown>) => {
+      if (route === 'POST /repos/{owner}/{repo}/issues') {
+        if (args.type === 'Epic') epics++;
+        const number = args.type === 'Epic' ? 90 : ++child;
+        return { data: { number, title: args.title, html_url: `https://github.com/acme/repo/issues/${number}` } };
+      }
+      if (route.endsWith('/sub_issues')) {
+        attachments.push([args.issue_number, args.sub_issue_id]);
+        if (refused) throw Object.assign(new Error('Attachment refused'), { status: 422 });
+      }
+      if (route.endsWith('/parent')) {
+        const number = args.issue_number === 1 ? 90 : 91;
+        return { data: { number, url: `https://api.github.com/repos/acme/repo/issues/${number}` } };
+      }
+      return { data: { id: Number(args.issue_number) + 100 } };
+    }) as McpPrincipal['github']['request'];
+    const draft = await db('task_drafts').where({ draft_id: id }).first();
+    let denials = 0;
+    const publisher = tools(db, request, async (_principal, _repository, write) => {
+      if (write && revoke && child === 2) {
+        denials++;
+        throw new McpError('REPOSITORY_FORBIDDEN', 'Write access revoked', 403);
+      }
+    });
+    if (interrupt) {
+      const stop = (_result: unknown, query: { sql: string; bindings: unknown[] }) => {
+        if (query.sql.startsWith('update `task_drafts`') && query.bindings.includes('executed')) {
+          db.off('query-response', stop);
+          throw new Error('Interrupted after commit');
+        }
+      };
+      db.on('query-response', stop);
+      await assert.rejects(publisher.callPublish(id, draft.mcp_revision, 'publish-epic'));
+      const saved = await db('task_drafts').where({ draft_id: id }).first();
+      assert.equal(saved.status, 'executed');
+      assert.equal(epics, 0);
+      assert.deepEqual(attachments, []);
+      await publisher.callPublish(id, saved.mcp_revision, 'resume-epic', true);
+    } else {
+      await publisher.callPublish(id, draft.mcp_revision, 'publish-epic');
+    }
+    const saved = await db('task_drafts').where({ draft_id: id }).first();
+    assert.equal(Boolean(JSON.parse(saved.context_config).pendingPublicationEpic), Boolean(revoke || refused));
+    if (refused) assert.deepEqual(JSON.parse(saved.context_config).epicTrackingIssueSubIssues, [1]);
+    assert.equal(child, 2);
+    assert.equal(denials > 0, Boolean(revoke));
+    assert.equal(epics, revoke || prelinked ? 0 : 1);
+    assert.deepEqual(attachments, revoke ? [] : [[90, 101], [90, 102]]);
+  });
+}

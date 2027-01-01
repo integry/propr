@@ -16,6 +16,7 @@ const blockedBy: string[] = [];
 let dependencyFailure: Error | undefined;
 // Issue creation for this title fails, as an external GitHub failure would.
 let failingTitle: string | undefined;
+let refusedChild: number | undefined;
 let failingStatus = 422;
 let lostResponseTitle: string | undefined;
 const attemptedTitles: string[] = [];
@@ -24,10 +25,14 @@ let holdCreate: (() => Promise<void>) | undefined;
 const octokit = {
   request: async (route: string, args: Record<string, unknown>) => {
     posted.push(route);
+    if (route.endsWith('/sub_issues') && args.sub_issue_id === Number(refusedChild) * 1000) {
+      throw Object.assign(new Error('Already parented'), { status: 422 });
+    }
+    if (route.endsWith('/parent')) return { data: { url: 'https://api.github.com/repos/acme/repo/issues/99' } };
     if (route === 'POST /repos/{owner}/{repo}/issues') {
       attemptedTitles.push(String(args.title));
       await holdCreate?.();
-      if (args.title === failingTitle) throw Object.assign(new Error('Issue creation rejected in fixture'), { status: failingStatus });
+      if (args.title === failingTitle || (failingTitle && args.title === `[Epic] ${failingTitle}`)) throw Object.assign(new Error('Issue creation rejected in fixture'), { status: failingStatus });
       nextIssue += 1;
       if (args.title === lostResponseTitle) throw Object.assign(new Error('Fixture lost issue creation response'), { status: 503 });
       return { data: { id: nextIssue * 1000, number: nextIssue, html_url: `https://github.com/acme/repo/issues/${nextIssue}`, title: args.title } };
@@ -522,6 +527,71 @@ test('idle draft changes retain enum compatibility but cannot inject publication
   assert.equal(attemptedTitles.length, before);
 });
 
+test('generic context updates preserve the legacy no-tombstone representation', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000034';
+  await insertDraft(draftId, [task('Fresh', { id: 'fresh' })], 'review');
+  const stored = () => database('task_drafts').where({ draft_id: draftId }).first();
+  // Idle malformed legacy context may be repaired, but a metadata-only update does not rewrite it.
+  const malformedLegacy = '{"legacy":';
+  await database('task_drafts').where({ draft_id: draftId }).update({ context_config: malformedLegacy });
+  const renamed = await invoke(planner.updateDraft, draftId, 'user-1', { name: 'Updated legacy draft' });
+  assert.equal(renamed.status, 200);
+  assert.equal((await stored()).context_config, malformedLegacy);
+  // Match the pre-existing PUT contract exactly: it serialized the submitted value, even strings.
+  for (const context_config of [' { "mode": "import" } ', '{not-json', null, ['legacy'], { mode: 'import' }]) {
+    const result = await invoke(planner.updateDraft, draftId, 'user-1', { context_config });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal((await stored()).context_config, JSON.stringify(context_config));
+    assert.equal(result.body.context_config, JSON.stringify(context_config));
+  }
+  const before = (await stored()).context_config;
+  const forged = await invoke(planner.updateDraft, draftId, 'user-1', { context_config: JSON.stringify({ epicTrackingIssueRetired: [{ number: 90 }] }) });
+  assert.equal(forged.status, 400);
+  assert.equal(forged.body.code, 'PUBLICATION_FIELDS_READ_ONLY');
+  assert.equal((await stored()).context_config, before);
+});
+
+test('generic context updates preserve retired Epic identities in serialized object submissions', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000035';
+  const retired = [{ number: 90 }, { since: 12345, marker: 'retired-fixture' }];
+  await insertDraft(draftId, [task('Fresh', { id: 'fresh' })], 'review');
+  const original = JSON.stringify({ mode: 'import', epicTrackingIssueRetired: retired });
+  await database('task_drafts').where({ draft_id: draftId }).update({ context_config: original });
+  const stored = () => database('task_drafts').where({ draft_id: draftId }).first();
+  assert.equal((await invoke(planner.updateDraft, draftId, 'user-1', { name: 'Revised draft' })).status, 200);
+  assert.equal((await stored()).context_config, original);
+  for (const input of [{ useEpic: false }, { mode: 'import', epicTrackingIssueRetired: retired }]) {
+    const submitted = JSON.stringify(input);
+    const result = await invoke(planner.updateDraft, draftId, 'user-1', { context_config: submitted });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    const expected = { ...input, epicTrackingIssueRetired: retired };
+    assert.deepEqual(JSON.parse((await stored()).context_config), expected, 'one JSON parse yields the merged object');
+    assert.deepEqual(JSON.parse(String(result.body.context_config)), expected);
+  }
+  const object = await invoke(planner.updateDraft, draftId, 'user-1', { context_config: { mode: 'new' } });
+  assert.equal(object.status, 200);
+  assert.deepEqual(JSON.parse((await stored()).context_config), { mode: 'new', epicTrackingIssueRetired: retired });
+});
+
+test('generic context updates cannot forge or erase retired Epic identities through strings or objects', async () => {
+  const draftId = '20000000-0000-4000-8000-000000000036';
+  const retired = [{ number: 90 }, { since: 12345, marker: 'retired-fixture' }];
+  await insertDraft(draftId, [task('Fresh', { id: 'fresh' })], 'review');
+  const original = JSON.stringify({ mode: 'import', epicTrackingIssueRetired: retired });
+  await database('task_drafts').where({ draft_id: draftId }).update({ context_config: original });
+  for (const context_config of ['{not-json', 'null', '[]', JSON.stringify('not an object'), null, [],
+    JSON.stringify({ epicTrackingIssueRetired: [] }), { epicTrackingIssueRetired: [{ number: 91 }] },
+    JSON.stringify({ epicTrackingIssueRetired: null }), JSON.stringify({ pendingPublicationEpic: 'forged' })]) {
+    const result = await invoke(planner.updateDraft, draftId, 'user-1', { context_config });
+    assert.equal(result.status, 400, JSON.stringify(result.body));
+    assert.equal(result.body.code, 'PUBLICATION_FIELDS_READ_ONLY');
+    assert.equal((await database('task_drafts').where({ draft_id: draftId }).first()).context_config, original);
+  }
+  const unauthorized = await invoke(planner.updateDraft, draftId, 'other-user', { context_config: JSON.stringify({ mode: 'new' }) });
+  assert.equal(unauthorized.status, 403);
+  assert.equal((await database('task_drafts').where({ draft_id: draftId }).first()).context_config, original);
+});
+
 test('legacy issue rows or plan issue references fence ordinary edits even without a context receipt', async () => {
   const draftId = '20000000-0000-4000-8000-000000000016';
   await insertDraft(draftId, [task('Legacy', { id: 'legacy' })], 'review');
@@ -864,4 +934,82 @@ test('unpublished Preview failure stores its request error without erasing fresh
   assert.equal(config.lastPreviewRequestId, accepted.body.previewRequestId);
   assert.equal(config.lastPreviewError, 'Fixture preview failed');
   assert.equal(config.maxPlanCostUsd, 31);
+});
+
+test('publication creates a tracking issue only for Epic batches', async () => {
+  await database('system_configs').insert({ key: 'epic_tracking_issue_enabled', value: 'true' });
+  for (const useEpic of [false, true]) {
+    const draftId = useEpic ? 'epic-batch' : 'plain-batch';
+    await insertDraft(draftId, [task('First'), task('Second')]);
+    await database('task_drafts').where({ draft_id: draftId }).update({ context_config: JSON.stringify({ useEpic }) });
+    const before = nextIssue;
+    await executeDraft(draftId, 'user-1');
+    assert.equal(nextIssue - before, useEpic ? 3 : 2);
+  }
+});
+
+test('REST commits publication completion with the Epic hierarchy already processed', async () => {
+  await database('system_configs').insert({ key: 'epic_tracking_issue_enabled', value: 'true' }).onConflict('key').merge();
+  for (const prelinked of [false, true]) {
+    const draftId = prelinked ? 'rest-existing-epic' : 'rest-new-epic';
+    await insertDraft(draftId, [task('First'), task('Second')]);
+    await database('task_drafts').where({ draft_id: draftId }).update({
+      context_config: JSON.stringify({ useEpic: true, ...(prelinked && { epicTrackingIssue: 90 }) }),
+    });
+    await database.raw(`CREATE TRIGGER require_epic_before_completion BEFORE UPDATE OF status ON task_drafts
+      WHEN NEW.status = 'executed' AND json_array_length(NEW.context_config, '$.epicTrackingIssueSubIssues') IS NOT 2
+      BEGIN SELECT RAISE(ABORT, 'Missing Epic attachments at completion'); END`);
+    try {
+      assert.equal((await executeDraft(draftId, 'user-1')).success, true);
+    } finally {
+      await database.raw('DROP TRIGGER require_epic_before_completion');
+    }
+  }
+});
+
+test('REST retries incomplete Epic setup using the published issues', async () => {
+  for (const creationFailure of [false, true]) {
+    const draftId = `rest-retry-epic-${creationFailure}`;
+    await database('system_configs').insert({ key: 'epic_tracking_issue_enabled', value: 'true' }).onConflict('key').merge();
+    await insertDraft(draftId, [task('First'), task('Second')]);
+    const draft = () => database('task_drafts').where({ draft_id: draftId });
+    await draft().update({ context_config: JSON.stringify({ useEpic: true, ...(!creationFailure && { epicTrackingIssue: 90 }) }) });
+    const children = [nextIssue + 1, nextIssue + 2];
+    if (creationFailure) failingTitle = 'Plan';
+    else refusedChild = children[1];
+    try {
+      const result = await executeDraft(draftId, 'user-1');
+      assert.equal(result.success, false);
+      assert.equal(result.pendingEpicSetup, true);
+      const stored = await draft().first();
+      assert.equal(stored.status, 'failed');
+      const config = JSON.parse(stored.context_config);
+      assert.equal(config.pendingEpicSetup, true);
+      if (!creationFailure) assert.deepEqual(config.epicTrackingIssueSubIssues, children.slice(0, 1));
+    } finally {
+      refusedChild = undefined;
+      failingTitle = undefined;
+    }
+    const result = await executeDraft(draftId, 'user-1');
+    assert.equal(result.success, true);
+    assert.deepEqual(result.results?.map(issue => issue.number), children);
+    assert.equal(nextIssue, children[1] + Number(creationFailure));
+    const stored = await draft().first();
+    assert.equal(stored.status, 'executed');
+    assert.deepEqual(JSON.parse(stored.context_config).epicTrackingIssueSubIssues, children);
+  }
+});
+
+
+test('REST/deferred publication keeps cross-repo prerequisites local without caller authorization', async () => {
+  const { parseStoredExternalIssueRefs } = await import('@propr/shared');
+  const draftId = 'rest-external-denied';
+  await insertDraft(draftId, [task('External', { id: 'external', blockedByIssues: ['other/fixture#12'] })]);
+  const result = await executeDraft(draftId, 'user-1');
+  assert.equal(result.success, true);
+  const saved = await database('task_drafts').where({ draft_id: draftId }).first();
+  const row = await database('plan_issues').where({ draft_id: draftId }).first();
+  assert.equal(JSON.parse(saved.context_config).dependencyLinks.links[0].status, 'failed');
+  assert.deepEqual(parseStoredExternalIssueRefs(row.depends_on_issues), [{ repository: 'other/fixture', number: 12 }]);
+  assert.equal(lookedUpIssueNumbers.includes(12), false, 'installation was not used for a foreign lookup');
 });

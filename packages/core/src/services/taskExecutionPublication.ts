@@ -4,6 +4,7 @@ import type { CreatedIssue, PlanTask } from './githubIssueService.js';
 import type { TaskDraftConfig } from './planning/planningTypes.js';
 import type { PublishFailure } from './taskExecutionPublishTask.js';
 import type { PlanDependencyLinksResult } from './planDependencyLinks.js';
+import { BODY_ISSUES_KEY, CLAIM_KEY, CLOSED_KEY, CREATION_PENDING_KEY, EPIC_TRACKING_ISSUE_KEY, RETIRED_TRACKING_KEY, SUB_ISSUES_KEY, SUB_ISSUES_UNAVAILABLE_KEY, pendingCreationMarker, pendingCreationSince, retiredTrackingIdentities, storedEpicTrackingIssue, parseContext as parseEpicContext } from './taskPlanning/epicTrackingIssueStore.js';
 import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
 import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
 import { markerOf, MARKER_KEY, PUBLICATION_RECEIPT_KEY, REQUESTER_KEY, SETTING_KEY, type DeferredMarker, type DeferredPublicationReceipt } from './taskPlanning/planDeferredGenerationSetting.js';
@@ -23,6 +24,9 @@ export interface TaskDraft {
 
 export type TaskExecutionContextConfig = Partial<TaskDraftConfig> & {
   useEpic?: boolean;
+  pendingEpicSetup?: boolean;
+  pendingPublicationEpic?: string;
+  epicTrackingIssueSubIssues?: number[];
   autoMerge?: boolean;
   runUltrafix?: boolean;
   ultrafixGoal?: number | null;
@@ -144,18 +148,18 @@ export async function inspectPublication(
   plan: PlanTask[],
   context: TaskExecutionContextConfig,
 ): Promise<PublicationInspection> {
-  if (context.publication != null || hasRestPublicationMarker(context)) uncertainPublication();
+  if (context.publication != null || context.pendingPublicationEpic != null || hasRestPublicationMarker(context)) uncertainPublication();
   const rows = await database('plan_issues').where({ draft_id: draft.draft_id })
     .select('repository', 'issue_number', 'plan_item_id') as LinkedRow[];
   const links = matchRows(rows, plan, draft.repository);
   // A complete linked plan is a no-op, including legacy plans lacking item-id receipts.
-  if (links.length === plan.length && !context.executionFailures?.length) return { complete: true, reused: new Map() };
+  if (links.length === plan.length && !context.pendingEpicSetup && !context.executionFailures?.length) return { complete: true, reused: new Map() };
   // Only a stopped deferred callback may reuse its definitive per-item receipts.
   // An active, legacy or lease-only marker may represent another ongoing POST.
   if (hasDeferredPublicationMarker(contextRecord(context)) && !verifiedStoppedDeferred(contextRecord(context))) uncertainPublication();
   if (!links.length && freshPublication(draft, context)) return { complete: false, reused: new Map() };
   const reused = exactResults(links, plan, context);
-  assertRejectedItems(plan, reused, context.executionFailures);
+  if (reused.size !== plan.length || context.executionFailures?.length) assertRejectedItems(plan, reused, context.executionFailures);
   return { complete: false, reused };
 }
 
@@ -170,6 +174,17 @@ function withoutPublicationResults(context: TaskExecutionContextConfig): TaskExe
   delete next[PUBLICATION_RECEIPT_KEY];
   delete next.dependencyLinks;
   delete next[DEPENDENCY_LINKS_READBACK_KEY];
+  const record = contextRecord(context);
+  const retired = retiredTrackingIdentities(record);
+  const tracking = storedEpicTrackingIssue(record);
+  const pending = pendingCreationSince(record);
+  const marker = pendingCreationMarker(record);
+  if (tracking !== null && !retired.some(entry => 'number' in entry && entry.number === tracking)) retired.push({ number: tracking });
+  if (pending !== null && !retired.some(entry => 'since' in entry && entry.since === pending && entry.marker === marker)) {
+    retired.push({ since: pending, ...(marker ? { marker } : {}) });
+  }
+  for (const key of EPIC_PUBLICATION_FIELDS) delete (next as Record<string, unknown>)[key];
+  if (retired.length) (next as Record<string, unknown>)[RETIRED_TRACKING_KEY] = retired;
   return next;
 }
 
@@ -274,7 +289,11 @@ export async function failDraftPublication(database: Knex, draftId: string, user
   });
 }
 
+const EPIC_PUBLICATION_FIELDS = ['pendingPublicationEpic', 'pendingEpicSetup', EPIC_TRACKING_ISSUE_KEY, CLAIM_KEY, CREATION_PENDING_KEY,
+  CLOSED_KEY, SUB_ISSUES_KEY, SUB_ISSUES_UNAVAILABLE_KEY, BODY_ISSUES_KEY] as const;
+
 const PUBLICATION_CONTEXT_FIELDS = [
+  'pendingPublicationEpic', 'pendingEpicSetup', CLAIM_KEY, CREATION_PENDING_KEY,
   'executionResults', 'executionFailures', 'executedAt', 'restPublicationAttempt', 'restPublicationStopped',
   'publication', 'dependencyLinks', DEPENDENCY_LINKS_READBACK_KEY, PUBLICATION_RECEIPT_KEY,
 ] as const;
@@ -307,7 +326,7 @@ function storedPublicationEvidence(draft: TaskDraft): boolean {
   if (draft.status === 'executing') return true;
   try {
     const context = contextRecord(draft.context_config);
-    if (hasPublicationContextFields(context)) return true;
+    if (hasPublicationContextFields(context) || EPIC_PUBLICATION_FIELDS.some(key => Object.hasOwn(context, key))) return true;
     // A real deferred publication is marked before its first POST. A stopped deferred
     // marker remains evidence even when the outcome returned the plan to Review.
     if (hasDeferredPublicationMarker(context)) return true;
@@ -335,9 +354,29 @@ export async function assertDraftPublicationEditable(
     'The plan has a publication or unresolved attempt. Inspect its issues and deliberately revise before changing its tasks, status, or stored context.', 'PUBLICATION_BUSY');
   let submittedContext: Record<string, unknown> = {};
   try { submittedContext = contextRecord(edits.contextConfig); } catch { /* The old generic input contract stores invalid context as-is. */ }
-  if (hasPublicationContextFields(submittedContext) || hasDeferredPublicationMarker(submittedContext) || hasIssueReferences(edits.planJson)) {
+  const storedRetired = parseEpicContext(draft.context_config)[RETIRED_TRACKING_KEY];
+  if (Object.hasOwn(submittedContext, RETIRED_TRACKING_KEY) && JSON.stringify(submittedContext[RETIRED_TRACKING_KEY]) !== JSON.stringify(storedRetired)) {
+    throw new DraftPublicationError(400, 'Retired Epic tracking identities are server-owned fields.', 'PUBLICATION_FIELDS_READ_ONLY');
+  }
+  if (hasPublicationContextFields(submittedContext) || EPIC_PUBLICATION_FIELDS.some(key => Object.hasOwn(submittedContext, key)) || hasDeferredPublicationMarker(submittedContext) || hasIssueReferences(edits.planJson)) {
     throw new DraftPublicationError(400, 'Publication receipts and GitHub issue references are server-owned fields.', 'PUBLICATION_FIELDS_READ_ONLY');
   }
+}
+
+/** Generic editable context replacement cannot erase the server's non-work tombstones. */
+export function preserveRetiredEpicTracking(existing: unknown, submitted: unknown): unknown {
+  const retired = retiredTrackingIdentities(parseEpicContext(existing));
+  if (!retired.length) return submitted;
+  // Only a plan with actual tombstones needs an object merge. A caller may submit that
+  // object as JSON text; parse it once, never change the legacy no-tombstone representation.
+  let value = submitted;
+  if (typeof value === 'string') {
+    try { value = JSON.parse(value) as unknown; } catch { value = null; }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new DraftPublicationError(400, 'Context must be an object to preserve retired Epic tracking identities.', 'PUBLICATION_FIELDS_READ_ONLY');
+  }
+  return { ...value, [RETIRED_TRACKING_KEY]: retired };
 }
 
 function verifiedStoppedDeferred(context: Record<string, unknown>): boolean {

@@ -71,6 +71,7 @@ const target = { draftId: PLAN, owner: 'acme', repo: 'repo' };
 function defaultResponder(route: string, parameters: Record<string, unknown>): Promise<{ data: unknown }> {
     if (route === 'POST /repos/{owner}/{repo}/issues') return Promise.resolve({ data: { number: TRACKING, id: 9000 } });
     if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') return Promise.resolve({ data: { id: 5000 + Number(parameters.issue_number) } });
+    if (route === 'GET /repos/{owner}/{repo}/issues') return Promise.resolve({ data: [] });
     return Promise.resolve({ data: {} });
 }
 
@@ -107,7 +108,8 @@ test('setting on: starting an epic plan creates one tracking issue and attaches 
     assert.equal(number, TRACKING);
     const [created] = routes('POST /repos/{owner}/{repo}/issues');
     assert.equal(routes('POST /repos/{owner}/{repo}/issues').length, 1);
-    assert.equal(created.parameters.title, '[Epic] Checkout revamp');
+    assert.equal(created.parameters.title, 'Checkout revamp');
+    assert.equal(created.parameters.type, 'Epic', 'tracking issue uses native GitHub Epic issue type');
     assert.equal(created.parameters.labels, undefined, 'the tracking issue gets no processing label');
     const body = String(created.parameters.body);
     assert.match(body, /^Rebuild the checkout so it supports saved cards\.\n/);
@@ -314,6 +316,12 @@ test('a creation whose outcome is unknown is looked up before a replacement; one
     respond = (route, parameters) => route === 'GET /repos/{owner}/{repo}/issues' ? Promise.reject(httpError(502)) : defaultResponder(route, parameters);
     assert.equal(await ensureEpicTrackingIssue(target, { database, request, log, enabled: true }), null);
     assert.equal(routes('POST /repos/{owner}/{repo}/issues').length, 1);
+
+    // A malformed listing is also unverifiable, never proof that no issue exists.
+    respond = (route, parameters) => route === 'GET /repos/{owner}/{repo}/issues' ? Promise.resolve({ data: {} }) : defaultResponder(route, parameters);
+    assert.equal(await ensureEpicTrackingIssue(target, { database, request, log, enabled: true }), null);
+    assert.equal(routes('POST /repos/{owner}/{repo}/issues').length, 1);
+    assert.ok((await storedContext()).epicTrackingIssueCreation);
 
     respond = (route, parameters) => route === 'GET /repos/{owner}/{repo}/issues' ? Promise.resolve({ data: [] }) : defaultResponder(route, parameters);
     assert.equal(await ensureEpicTrackingIssue(target, { database, request, log, enabled: true }), TRACKING);
@@ -663,4 +671,66 @@ test('the body shortens the brief to one paragraph and lists the issues', () => 
     const body = buildEpicTrackingIssueBody({ brief: '', issues: [{ number: 1 }, { number: 2, done: true }], epicPrNumber: null });
     assert.match(body, /- \[ \] #1\n- \[x\] #2/);
     assert.match(body, /_not opened yet_/);
+});
+
+
+for (const status of [404, 422]) {
+  test(`falls back to untyped [Epic] title when GitHub rejects native issue type with ${status}`, async () => {
+      let attempts = 0;
+      respond = (route, parameters) => {
+          if (route === 'POST /repos/{owner}/{repo}/issues') {
+              attempts += 1;
+              if (parameters.type) return Promise.reject(Object.assign(new Error('Issue type unavailable'), { status }));
+              return Promise.resolve({ data: { number: TRACKING, id: 9000 } });
+          }
+          return defaultResponder(route, parameters);
+      };
+
+      const number = await ensureEpicTrackingIssue(target, { database, request, log, enabled: true });
+
+      assert.equal(number, TRACKING);
+      assert.equal(attempts, 2);
+      const createdCalls = routes('POST /repos/{owner}/{repo}/issues');
+      assert.equal(createdCalls[0].parameters.type, 'Epic');
+      assert.equal(createdCalls[0].parameters.title, 'Checkout revamp');
+      assert.equal(createdCalls[1].parameters.type, undefined);
+      assert.equal(createdCalls[1].parameters.title, '[Epic] Checkout revamp');
+  });
+}
+
+test('reusing a pre-linked Epic tracking issue attaches missing child sub-issues without creating a duplicate', async () => {
+    await database('task_drafts').where({ draft_id: PLAN }).update({
+        context_config: JSON.stringify({ epicLabel: 'base-101-epic-checkout-abc', epicTrackingIssue: 888 }),
+    });
+
+    const number = await ensureEpicTrackingIssue(target, { database, request, log, enabled: true });
+
+    assert.equal(number, 888);
+    assert.equal(routes('POST /repos/{owner}/{repo}/issues').length, 0, 'existing Epic issue is reused');
+    assert.deepEqual(
+        routes('POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues').map(call => call.parameters),
+        ISSUES.map(issue => ({ owner: 'acme', repo: 'repo', issue_number: 888, sub_issue_id: 5000 + issue })),
+    );
+});
+
+test('publication rechecks Epic mode before retrying an untyped tracking issue', async () => {
+    await database('task_drafts').where({ draft_id: PLAN }).update({ context_config: JSON.stringify({ useEpic: true }) });
+    respond = async () => {
+        await database('task_drafts').where({ draft_id: PLAN }).update({
+            context_config: JSON.stringify({ ...await storedContext(), useEpic: false }),
+        });
+        throw Object.assign(new Error('Issue type unavailable'), { status: 422 });
+    };
+    const number = await ensureEpicTrackingIssue({ ...target, publication: true }, { database, request, log, enabled: true });
+    assert.equal(number, null);
+    assert.equal(routes('POST /repos/{owner}/{repo}/issues').length, 1);
+});
+
+
+test('generation completion preserves the latest server-owned retired Epic identities', async () => {
+    const { withCurrentDeferredConfig } = await import('../src/services/taskPlanning/planDeferredGenerationSetting.js');
+    const prior = { useEpic: true, epicTrackingIssueRetired: [{ since: 123, marker: 'retired' }] };
+    const latest = JSON.stringify({ useEpic: true, epicTrackingIssueRetired: [{ number: 90 }] });
+    assert.deepEqual(withCurrentDeferredConfig(prior, latest).epicTrackingIssueRetired, [{ number: 90 }]);
+    assert.equal(withCurrentDeferredConfig(prior, '{}').epicTrackingIssueRetired, undefined);
 });

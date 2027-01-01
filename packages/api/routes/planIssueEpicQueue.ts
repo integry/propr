@@ -2,6 +2,7 @@ import * as core from '@propr/core';
 import { parseDependsOnIssues, parseUnresolvedDependsOn } from '@propr/shared';
 import { getLlmLabel, getOrCreateEpicLabel } from './planIssueHelpers.js';
 import { persistEffectiveUltrafixSettings } from './planIssueConfigSync.js';
+import type { ImplementationSettingsOverrides } from './planIssueRouteUtils.js';
 
 export class EpicQueueRequestError extends Error {
   readonly status: number = 409;
@@ -100,11 +101,11 @@ export async function assertConsistentWithRunningEpic(draftId: string, useEpic: 
  * A graph epic reads the GitHub "blocked by" links of its pending issues first; they may rewire the stored
  * prerequisites (the issues are read again then). Other starts read nothing.
  */
-async function readBackGraphLinks(draftId: string, issues: core.PlanIssue[], scheduling: EpicScheduling | undefined):
+async function readBackGraphLinks(draftId: string, issues: core.PlanIssue[], scheduling: EpicScheduling | undefined, request?: core.GitHubRequest):
   Promise<{ issues: core.PlanIssue[]; readback: Partial<core.PlanDependencyReadbackResult> }> {
   if (scheduling?.mode !== 'graph') return { issues, readback: {} };
   const readback = await core.readBackPlanDependencyLinks(draftId,
-    { issues: issues.filter(issue => issue.status === core.PlanIssueStatus.PENDING).map(issue => issue.issue_number) });
+    { issues: issues.filter(issue => issue.status === core.PlanIssueStatus.PENDING).map(issue => issue.issue_number), request });
   return { issues: readback.changed?.length ? await core.getPlanIssuesByDraft(draftId) : issues, readback };
 }
 
@@ -150,6 +151,7 @@ export async function enqueueEpicImplementation(params: {
   contextConfig: Record<string, unknown> | null;
   headSelection?: { agent_alias: string; model_name: string };
   scheduling?: EpicScheduling;
+  dependencyRequest?: core.GitHubRequest;
   preflight?: StartPreflight;
   implement: (queue?: core.EpicExecutionQueue) => Promise<unknown>;
 }): Promise<unknown> {
@@ -168,7 +170,7 @@ export async function enqueueEpicImplementation(params: {
   if (loaded.some(issue => isInProgressStatus(issue.status))) {
     throw new EpicQueueRequestError('Wait for the running plan issues to finish before implementing the remaining epic.');
   }
-  const { issues, readback } = await readBackGraphLinks(draftId, loaded, params.scheduling);
+  const { issues, readback } = await readBackGraphLinks(draftId, loaded, params.scheduling, params.dependencyRequest);
   const published = issues.filter(issue => issue.status === PlanIssueStatus.PENDING).sort((left, right) => left.id - right.id);
   const { graph, pending } = await orderEpicStart({ issues, published, issueNumber, scheduling: params.scheduling, readback,
     preflight: params.preflight });
@@ -457,4 +459,27 @@ async function appendToActiveQueue(params: {
   // Compare-and-swap on the per-issue rows so a concurrent advance or completion is not overwritten.
   const appended = await core.appendEpicQueueIssues(queue, params.issues.map(issue => issue.issue_number));
   if (!appended) throw new EpicQueueRequestError('The plan execution changed; refresh and queue again.');
+}
+
+export async function dispatchAdmittedImplementation({ enqueueEpics, useEpic, autoMerge, scheduling, queued, implement, dependencyRequest }: {
+  enqueueEpics: boolean; useEpic: boolean; autoMerge: boolean; scheduling: ReturnType<typeof parseEpicScheduling>;
+  queued: Parameters<typeof enqueueAutoMergeImplementation>[0]; implement: () => Promise<unknown>; dependencyRequest: () => core.GitHubRequest;
+}): Promise<unknown> {
+  if (enqueueEpics) await assertConsistentWithRunningEpic(queued.draftId, useEpic);
+  return enqueueEpics && useEpic ? enqueueEpicImplementation({ ...queued, autoMerge, scheduling, dependencyRequest: dependencyRequest() })
+    : enqueueEpics && autoMerge ? enqueueAutoMergeImplementation(queued) : implement();
+}
+
+/**
+ * Per-request useEpic/autoMerge/epicOnComplete overrides describe how this start runs; store them on the draft so
+ * Planner Studio shows the most recent start's settings. The start already happened, so a failure only logs.
+ */
+export async function recordStartedImplementationSettings(draftId: string, overrides: ImplementationSettingsOverrides): Promise<void> {
+  if (overrides.useEpic === undefined && overrides.autoMerge === undefined && overrides.epicOnComplete === undefined) return;
+  try {
+    const { persistDraftExecutionSettings } = await import('./plannerExecutionSettings.js');
+    await persistDraftExecutionSettings(core.db, draftId, overrides);
+  } catch (error) {
+    core.logger.warn({ draftId, err: error instanceof Error ? error.message : String(error) }, 'Failed to record execution settings for the started plan');
+  }
 }

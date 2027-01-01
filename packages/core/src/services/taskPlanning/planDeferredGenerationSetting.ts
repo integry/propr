@@ -5,6 +5,7 @@
 import { ULTRAFIX_MODEL_TOKEN, type UltrafixRoles } from '@propr/shared';
 import type { Knex } from 'knex';
 import { listPlanPrerequisites } from './planPrerequisites.js';
+import { RETIRED_TRACKING_KEY } from './epicTrackingIssueStore.js';
 import { lockPlanRow } from './planStartAdmission.js';
 import type { PlanStartRequest, PlanStartSource } from './planWaitingStart.js';
 
@@ -253,7 +254,7 @@ export const DEFERRED_CONFIG_KEYS: readonly string[] = [SETTING_KEY, REQUESTER_K
 export function withCurrentDeferredConfig(next: Config, current: unknown): Config {
     const latest = parseConfig(current);
     const merged: Config = { ...next };
-    for (const key of DEFERRED_CONFIG_KEYS) {
+    for (const key of [...DEFERRED_CONFIG_KEYS, RETIRED_TRACKING_KEY]) {
         if (Object.prototype.hasOwnProperty.call(latest, key)) merged[key] = latest[key];
         else delete merged[key];
     }

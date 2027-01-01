@@ -179,9 +179,16 @@ function restoreOmittedIdentity(currentPlan: Plan, refined: TaskRecord[]): TaskR
       restored = { ...item, dependsOn: item.dependsOn.map(entry => typeof entry === 'string' ? replaced.get(entry) ?? entry : entry) };
     }
     const id = itemId(restored);
-    if (id === undefined || !omitsDependencies(restored)) return restored;
+    if (id === undefined) return restored;
     const matches = current.filter(task => itemId(task) === id);
-    const previous = matches.length === 1 ? matches[0].dependsOn : undefined;
+    if (matches.length !== 1) return restored;
+    for (const field of ['issueType', 'blockedByIssues']) {
+      if (!Object.hasOwn(restored, field) && Object.hasOwn(matches[0], field)) {
+        restored = { ...restored, [field]: matches[0][field] };
+      }
+    }
+    if (!omitsDependencies(restored)) return restored;
+    const previous = matches[0].dependsOn;
     return Array.isArray(previous) && previous.length > 0 ? { ...restored, dependsOn: [...previous] } : restored;
   });
 }

@@ -1,12 +1,13 @@
 import type { Knex } from 'knex';
-import { parseDependsOnIssues, parseUnresolvedDependsOn, serializeDependsOnIssues } from '@propr/shared';
+import { parseDependsOnIssues, parseUnresolvedDependsOn, parseStoredExternalIssueRefs, serializeDependsOnIssues } from '@propr/shared';
 import { db } from '../../db/connection.js';
 import logger from '../../utils/logger.js';
 import { getAuthenticatedOctokit } from '../../auth/githubAuth.js';
 import { loadPlanDependencyLinksReadback } from '../../config/configManagerPlanDependencyLinks.js';
 import { listBlockedByIssues, type GitHubRequest, type PlanDependencyLinksResult } from '../planDependencyLinks.js';
-import { epicQueueSchedule, getEpicExecutionQueue, hasExternalBlockersColumn, isSettled, ownedIssue, type EpicExecutionQueue } from './epicQueueState.js';
+import { epicQueueSchedule, getEpicExecutionQueue, hasExternalBlockersColumn, isSettled, ownedIssue, parseExternalBlockers, type EpicExecutionQueue, type EpicQueueIssue } from './epicQueueState.js';
 import { externalBlockerLabel, type EpicExternalBlocker } from './epicQueueSchedule.js';
+import { blockerKey, blockerIdentity, sameBlockers, isClosedBlocker } from './planExternalBlockerIdentity.js';
 
 /**
  * Reads the GitHub "blocked by" links of a graph epic's not-yet-started issues back into
@@ -122,7 +123,7 @@ export async function readPlanDependencyReadbackSummary(draftId: string, context
   const rows: Array<{ depends_on_issues?: unknown }> = await database('plan_issues').where({ draft_id: draftId }).select('depends_on_issues');
   if (!rows.length) return null;
   return summarizePlanDependencyReadback(parseContext(contextConfig), {
-    hasStoredDependencies: rows.some(row => parseDependsOnIssues(row.depends_on_issues).length > 0),
+    hasStoredDependencies: rows.some(row => parseDependsOnIssues(row.depends_on_issues).length > 0 || parseStoredExternalIssueRefs(row.depends_on_issues).length > 0),
     enabled: await loadPlanDependencyLinksReadback(),
   });
 }
@@ -163,8 +164,53 @@ export function describeIssueCycle(cycle: readonly number[]): string {
 const sameRepository = (left: string, right: string) => left.toLowerCase() === right.toLowerCase();
 const sameNumbers = (left: readonly number[], right: readonly number[]) =>
   left.length === right.length && [...left].sort((a, b) => a - b).every((value, index) => value === [...right].sort((a, b) => a - b)[index]);
-const sameBlockers = (left: readonly EpicExternalBlocker[], right: readonly EpicExternalBlocker[]) =>
-  sameNumbers(left.map(blocker => blocker.id), right.map(blocker => blocker.id));
+
+async function readDeclaredBlocker(ref: { repository: string; number: number }, request?: GitHubRequest): Promise<EpicExternalBlocker | null> {
+  const unknown: EpicExternalBlocker = { ...ref, id: null, declared: true };
+  // New foreign references require caller authority. Denied/unknown remains held.
+  if (!request) return unknown;
+  try {
+    const [owner, repo] = ref.repository.split('/');
+    const { data } = await request('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo, issue_number: ref.number });
+    const issue = data as { id?: unknown; state?: unknown; pull_request?: unknown };
+    if (!issue?.pull_request && typeof issue?.id === 'number' && Number.isSafeInteger(issue.id) && issue.id > 0) {
+      if (issue.state === 'closed') return null;
+      if (issue.state === 'open') return { ...ref, id: issue.id, declared: true };
+    }
+  } catch { /* Denied or unknown remains a blocker, without leaking the read failure. */ }
+  return unknown;
+}
+
+/** A local declaration is never erased by a missing native link, denied read, or disabled read-back. */
+async function declaredExternalBlockers(rows: readonly PlanIssueRow[], selected: readonly number[], repository: string,
+  { request, queue }: { request?: GitHubRequest; queue?: EpicExecutionQueue | null }): Promise<Map<number, EpicExternalBlocker[]>> {
+  const result = new Map<number, EpicExternalBlocker[]>();
+  const observations = new Map<string, EpicExternalBlocker | null>();
+  for (const row of rows) {
+    if (!selected.includes(row.issue_number)) continue;
+    const refs = parseStoredExternalIssueRefs(row.depends_on_issues);
+    if (!refs.length) continue;
+    const pending: EpicExternalBlocker[] = [];
+    for (const ref of refs) {
+      const inPlan = sameRepository(ref.repository, repository) && rows.some(other => other.issue_number === ref.number);
+      if (inPlan && ref.number !== row.issue_number) continue; // already an explicit internal merge prerequisite
+      if (inPlan) { pending.push({ ...ref, id: null, declared: true }); continue; } // self-reference stays held
+      const key = blockerKey(ref);
+      // A background refresh lacks caller authority. Preserve the active execution's known
+      // identity, or its prior confirmed-closed absence, rather than resetting it to unknown.
+      if (queue && !request) {
+        const previous = queue.items.find(item => item.issueNumber === row.issue_number)?.externalBlockers.find(blocker => blockerKey(blocker) === key);
+        if (previous) pending.push({ ...previous, declared: true });
+        continue;
+      }
+      if (!observations.has(key)) observations.set(key, await readDeclaredBlocker(ref, request));
+      const blocker = observations.get(key);
+      if (blocker) pending.push(blocker);
+    }
+    result.set(row.issue_number, pending);
+  }
+  return result;
+}
 
 async function defaultRequest(): Promise<GitHubRequest> {
   const octokit = await getAuthenticatedOctokit();
@@ -177,6 +223,37 @@ function unstartedQueueIssues(queue: EpicExecutionQueue, rows: readonly PlanIssu
   return queue.items.filter(item => item.dispatchedAt === null && !isSettled(item) && pending.has(item.issueNumber)).map(item => item.issueNumber);
 }
 
+async function readNativeDependencies({ repository, rows, toRead, declared, request }: { repository: string; rows: readonly PlanIssueRow[]; toRead: number[]; declared: ReadonlyMap<number, EpicExternalBlocker[]>; request: GitHubRequest }) {
+  const [owner, repo] = repository.split('/');
+  const planIssues = new Set(rows.map(row => row.issue_number));
+  const dependsOn = new Map<number, number[]>();
+  const externalBlockers = new Map<number, EpicExternalBlocker[]>();
+  for (const issue of toRead) {
+    const blockers = await listBlockedByIssues(request, owner, repo, issue);
+    const inPlan = (blocker: { repository: string; number: number }) => sameRepository(blocker.repository, repository) && planIssues.has(blocker.number);
+    const refs = parseStoredExternalIssueRefs(rows.find(row => row.issue_number === issue)?.depends_on_issues);
+    const declaredKeys = new Set(refs.map(blockerKey));
+    const declaredInPlan = refs.filter(inPlan).map(ref => ref.number).filter(number => number !== issue);
+    dependsOn.set(issue, [...new Set([...blockers.filter(inPlan).map(blocker => blocker.number).filter(number => number !== issue), ...declaredInPlan])]);
+    // Native-only links may be rewired; explicit declarations use their separate authorized observations.
+    const external = blockers.filter(blocker => !inPlan(blocker) && blocker.state !== 'closed' && !declaredKeys.has(blockerKey(blocker)))
+      .map(({ repository: blockerRepository, number, id }): EpicExternalBlocker => ({ repository: blockerRepository, number, id }));
+    // An explicit rejected/unknown lookup remains held, even if a native link disappeared.
+    for (const blocker of declared.get(issue) ?? []) {
+      const existing = external.findIndex(other => blockerKey(other) === blockerKey(blocker));
+      if (existing < 0) external.push(blocker);
+      else external[existing] = blocker;
+    }
+    externalBlockers.set(issue, external);
+  }
+  return { dependsOn, externalBlockers };
+}
+
+function storedDependencyAuthority(context: Record<string, unknown>, stored: ReadonlyMap<number, number[]>, rows: readonly PlanIssueRow[]) {
+  return planDependencyLinksAuthority(context.dependencyLinks, [...stored.values()].some(list => list.length > 0) ||
+    rows.some(row => parseStoredExternalIssueRefs(row.depends_on_issues).length > 0), hasDependencyLinksReadback(context));
+}
+
 /**
  * Reads the "blocked by" links of the plan's unstarted issues and, when every read succeeded and
  * the result is acyclic, stores them. With an active graph execution (`queue`) its unclaimed rows
@@ -185,55 +262,77 @@ function unstartedQueueIssues(queue: EpicExecutionQueue, rows: readonly PlanIssu
 export async function readBackPlanDependencyLinks(draftId: string, options: PlanDependencyReadbackOptions & { queue?: EpicExecutionQueue | null } = {}):
   Promise<PlanDependencyReadbackResult> {
   const database = options.database ?? db;
-  if (!(options.enabled ?? await loadPlanDependencyLinksReadback())) return { status: 'disabled' };
+  const enabled = options.enabled ?? await loadPlanDependencyLinksReadback();
   const draft = await database('task_drafts').where({ draft_id: draftId }).first('repository', 'context_config');
-  if (!draft) return { status: 'nothing_to_read', reason: 'Plan not found.' };
+  if (!draft) return enabled ? { status: 'nothing_to_read', reason: 'Plan not found.' } : { status: 'disabled' };
   const rows: PlanIssueRow[] = await database('plan_issues').where({ draft_id: draftId })
     .select('issue_number', 'status', 'depends_on_issues').orderBy('id');
   const stored = new Map(rows.map(row => [row.issue_number, parseDependsOnIssues(row.depends_on_issues)]));
   const context = parseContext(draft.context_config);
-  const authority = planDependencyLinksAuthority(context.dependencyLinks, [...stored.values()].some(list => list.length > 0),
-    hasDependencyLinksReadback(context));
-  if (!authority.authoritative) return { status: 'not_authoritative', reason: authority.reason };
-
   const pendingRows = new Set(rows.filter(row => row.status === PENDING).map(row => row.issue_number));
   const toRead = options.queue ? unstartedQueueIssues(options.queue, rows)
     : (options.issues ?? []).filter(issue => pendingRows.has(issue));
-  if (!toRead.length) return { status: 'nothing_to_read' };
-
   const repository = String(draft.repository ?? options.queue?.repository ?? '');
-  const [owner, repo] = repository.split('/');
-  const planIssues = new Set(rows.map(row => row.issue_number));
-  const dependsOn = new Map<number, number[]>();
-  const externalBlockers = new Map<number, EpicExternalBlocker[]>();
-  try {
-    const request = options.request ?? await defaultRequest();
-    for (const issue of toRead) {
-      const blockers = await listBlockedByIssues(request, owner, repo, issue);
-      const inPlan = (blocker: { repository: string; number: number }) => sameRepository(blocker.repository, repository) && planIssues.has(blocker.number);
-      dependsOn.set(issue, [...new Set(blockers.filter(inPlan).map(blocker => blocker.number).filter(number => number !== issue))]);
-      // A closed issue outside the plan no longer blocks anything.
-      externalBlockers.set(issue, blockers.filter(blocker => !inPlan(blocker) && blocker.state !== 'closed')
-        .map(({ repository: blockerRepository, number, id }) => ({ repository: blockerRepository, number, id })));
+  const declared = await declaredExternalBlockers(rows, toRead, repository, options);
+  const fallback = async (result: PlanDependencyReadbackResult): Promise<PlanDependencyReadbackResult> => {
+    // Native authority may be unavailable, but an explicitly authorized recheck still updates
+    // the local declaration's queue state without touching any numeric prerequisites or authority.
+    if (options.queue && options.request && declared.size) {
+      const changed = await storeDeclaredRefresh(database, draftId, options.queue, declared);
+      return { ...result, changed, externalBlockers: declared };
     }
+    return { ...result, ...(declared.size ? { externalBlockers: declared } : {}) };
+  };
+  if (!enabled) return fallback({ status: 'disabled' });
+  const authority = storedDependencyAuthority(context, stored, rows);
+  if (!authority.authoritative) return fallback({ status: 'not_authoritative', reason: authority.reason });
+  if (!toRead.length) return { status: 'nothing_to_read' };
+  let native: Awaited<ReturnType<typeof readNativeDependencies>>;
+  try {
+    native = await readNativeDependencies({ repository, rows, toRead, declared, request: options.request ?? await defaultRequest() });
   } catch (error) {
     const message = (error as Error).message;
     logger.warn({ draftId, repository, error: message },
       'Could not read the plan\'s GitHub "blocked by" links; scheduling keeps the stored dependencies');
-    return { status: 'read_failed', reason: message };
+    return fallback({ status: 'read_failed', reason: message });
   }
 
+  const { dependsOn, externalBlockers } = native;
   const graph = new Map(stored);
   for (const [issue, prerequisites] of dependsOn) graph.set(issue, prerequisites);
   const cycle = findIssueCycle(graph);
   if (cycle) {
     logger.warn({ draftId, repository, cycle }, 'The plan\'s GitHub "blocked by" links form a cycle; scheduling keeps the stored dependencies');
-    return { status: 'cycle', cycle, reason: `The GitHub "blocked by" links form a cycle: ${describeIssueCycle(cycle)}.` };
+    return fallback({ status: 'cycle', cycle, reason: `The GitHub "blocked by" links form a cycle: ${describeIssueCycle(cycle)}.` });
   }
 
   const changed = await storeReadBack(database, { draftId, rows, queue: options.queue ?? null, dependsOn, externalBlockers });
   if (changed.length) logger.info({ draftId, repository, changed }, 'Applied the plan\'s GitHub "blocked by" links to its unstarted issues');
   return { status: 'applied', changed, dependsOn, externalBlockers };
+}
+
+/** Refresh only external declaration observations if the native dependency graph cannot be read. */
+async function storeDeclaredRefresh(database: Knex, draftId: string, queue: EpicExecutionQueue,
+  declared: ReadonlyMap<number, EpicExternalBlocker[]>): Promise<number[]> {
+  const work = async (trx: Knex) => {
+    const locked = await lockExecution(trx, draftId, queue);
+    if (!locked || !await hasExternalBlockersColumn(trx)) return [];
+    const changed: number[] = [];
+    for (const [number, blockers] of declared) {
+      if (!locked.eligible.has(number)) continue;
+      const item = locked.current.items.find(candidate => candidate.issueNumber === number);
+      const previous = queue.items.find(candidate => candidate.issueNumber === number);
+      if (!item || !previous || !sameBlockers(item.externalBlockers, previous.externalBlockers)) continue;
+      const keys = new Set(parseStoredExternalIssueRefs(locked.rows.find(row => row.issue_number === number)?.depends_on_issues).map(blockerKey));
+      const next = [...item.externalBlockers.filter(blocker => !keys.has(blockerKey(blocker))), ...blockers];
+      if (sameBlockers(next, item.externalBlockers)) continue;
+      const updated = await ownedIssue(trx, locked.current, item).whereNull('dispatched_at').where({ state: 'pending' })
+        .update({ external_blockers: JSON.stringify(next), updated_at: Date.now() });
+      if (updated) changed.push(number);
+    }
+    return changed;
+  };
+  return (database as Knex.Transaction).isTransaction ? work(database) : database.transaction(trx => work(trx));
 }
 
 /** Thrown inside the store transaction to roll back an issue whose two representations could not both change. */
@@ -258,6 +357,13 @@ async function storeReadBack(database: Knex, input: { draftId: string; rows: rea
       external: locked ? await hasExternalBlockersColumn(trx) : false };
     for (const [issue, prerequisites] of input.dependsOn) {
       if (locked && !locked.eligible.has(issue)) continue;
+      // A caller-authorized closure or denial may have changed an observation while native
+      // reads were in flight. A background refresh must not restore its stale snapshot.
+      if (locked && queue) {
+        const previous = queue.items.find(item => item.issueNumber === issue);
+        const now = locked.current.items.find(item => item.issueNumber === issue);
+        if (!previous || !now || !sameBlockers(previous.externalBlockers, now.externalBlockers)) continue;
+      }
       if (await storeIssue(scope, issue, prerequisites, input.externalBlockers.get(issue) ?? [])) changed.add(issue);
     }
     await recordReadBack(trx, draftId);
@@ -295,7 +401,7 @@ async function storeIssue({ trx, draftId, rows, current, external }: StoreScope,
   if (!row || sameNumbers(parseDependsOnIssues(row.depends_on_issues), prerequisites)) return changed;
   // Only a still-unstarted issue is rewired; prerequisites that were never published are kept as recorded.
   const updated = await trx('plan_issues').where({ draft_id: draftId, issue_number: issue, status: PENDING })
-    .update({ depends_on_issues: serializeDependsOnIssues(prerequisites, parseUnresolvedDependsOn(row.depends_on_issues)) });
+    .update({ depends_on_issues: serializeDependsOnIssues(prerequisites, parseUnresolvedDependsOn(row.depends_on_issues), parseStoredExternalIssueRefs(row.depends_on_issues)) });
   // The execution row changed but the plan row did not: undo both.
   if (!updated && item) throw new ReadBackConflict(`Issue #${issue} changed while its links were stored.`);
   return changed || updated > 0;
@@ -348,6 +454,47 @@ export async function refreshGraphDependencyLinks(draftId: string, options: Omit
   }
 }
 
+async function collectClosedBlockers(queue: EpicExecutionQueue, blockers: readonly EpicExternalBlocker[], callerRequest?: GitHubRequest): Promise<Set<string>> {
+  let request = callerRequest;
+  const closed = new Set<string>();
+  const looked = new Set<string>();
+  let configured: Set<string> | undefined;
+  for (const blocker of blockers) {
+    const key = blockerIdentity(blocker);
+    if (blocker.declared && sameRepository(blocker.repository, queue.repository) && queue.issues.includes(blocker.number)) continue;
+    if (looked.has(key)) continue;
+    looked.add(key);
+    // Unknown foreign references need a caller-authorized lookup, not the broad installation token.
+    if (!callerRequest && blocker.declared && !sameRepository(blocker.repository, queue.repository)) {
+      if (blocker.id === null) continue;
+      try {
+        const { loadMonitoredReposRaw } = await import('../../config/configManager.js');
+        configured ??= new Set((await loadMonitoredReposRaw()).filter(repo => repo.enabled).map(repo => repo.name.toLowerCase()));
+        if (!configured.has(blocker.repository.toLowerCase())) continue;
+      } catch { continue; }
+    }
+    const [owner, repo] = blocker.repository.split('/');
+    try {
+      const response = await (request ??= await defaultRequest())('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo, issue_number: blocker.number });
+      if (isClosedBlocker(blocker, response.data)) closed.add(key);
+    } catch (error) {
+      logger.warn({ draftId: queue.draftId, blocker: externalBlockerLabel(blocker), error: (error as Error).message },
+        'Could not look up an external blocker of an epic issue; it keeps blocking');
+    }
+  }
+  return closed;
+}
+
+async function storeClosedBlockers(database: Knex, queue: EpicExecutionQueue, item: EpicQueueIssue, remaining: EpicExternalBlocker[]): Promise<boolean> {
+  const ownedPending = () => ownedIssue(database, queue, item).whereNull('dispatched_at').where({ state: 'pending' });
+  const current = await ownedPending().first('external_blockers') as { external_blockers?: string | null } | undefined;
+  if (!current || !sameBlockers(parseExternalBlockers(current.external_blockers), item.externalBlockers)) return false;
+  // JSON object keys can have a different insertion order from the queue parser. The actual raw
+  // snapshot is the CAS token, but only after its complete semantic identity matches this observer.
+  return Boolean(await ownedPending().where({ external_blockers: current.external_blockers })
+    .update({ external_blockers: JSON.stringify(remaining), updated_at: Date.now() }));
+}
+
 /**
  * The sweep's recheck: unstarted graph issues whose only unmet prerequisites are open external
  * blockers get those blockers' states looked up (once per blocker per pass); closed ones are dropped,
@@ -360,30 +507,21 @@ export async function recheckExternalBlockers(queue: EpicExecutionQueue, options
     && (schedule.waiting.get(item.issueNumber) ?? []).length === 0 && (schedule.waitingExternal.get(item.issueNumber) ?? []).length > 0);
   if (!candidates.length) return [];
   const database = options.database ?? db;
-  const request = options.request ?? await defaultRequest();
-  const closed = new Set<number>();
-  const looked = new Set<number>();
-  for (const blocker of candidates.flatMap(item => item.externalBlockers)) {
-    if (looked.has(blocker.id)) continue;
-    looked.add(blocker.id);
-    const [owner, repo] = blocker.repository.split('/');
-    try {
-      const response = await request('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo, issue_number: blocker.number });
-      if ((response.data as { state?: unknown })?.state === 'closed') closed.add(blocker.id);
-    } catch (error) {
-      logger.warn({ draftId: queue.draftId, blocker: externalBlockerLabel(blocker), error: (error as Error).message },
-        'Could not look up an external blocker of an epic issue; it keeps blocking');
-    }
-  }
+  const closed = await collectClosedBlockers(queue, candidates.flatMap(item => item.externalBlockers), options.request);
   if (!closed.size) return [];
-  const released: number[] = [];
-  for (const item of candidates) {
-    const remaining = item.externalBlockers.filter(blocker => !closed.has(blocker.id));
-    if (remaining.length === item.externalBlockers.length) continue;
-    const updated = await ownedIssue(database, queue, item).whereNull('dispatched_at')
-      .where({ external_blockers: JSON.stringify(item.externalBlockers) })
-      .update({ external_blockers: JSON.stringify(remaining), updated_at: Date.now() });
-    if (updated && !remaining.length) released.push(item.issueNumber);
-  }
-  return released;
+  const work = async (trx: Knex) => {
+    // Serialize with native and caller-authorized refreshes after all remote reads, never while awaiting GitHub.
+    const locked = await lockExecution(trx, queue.draftId, queue);
+    if (!locked) return [];
+    const released: number[] = [];
+    for (const item of candidates) {
+      if (!locked.eligible.has(item.issueNumber)) continue;
+      const remaining = item.externalBlockers.filter(blocker => !closed.has(blockerIdentity(blocker)));
+      if (remaining.length === item.externalBlockers.length) continue;
+      const updated = await storeClosedBlockers(trx, queue, item, remaining);
+      if (updated && !remaining.length) released.push(item.issueNumber);
+    }
+    return released;
+  };
+  return (database as Knex.Transaction).isTransaction ? work(database) : database.transaction(trx => work(trx));
 }

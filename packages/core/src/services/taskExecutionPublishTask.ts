@@ -33,6 +33,7 @@ export interface PublishPlanTaskOptions {
   eventPublisher: ReturnType<typeof getEventPublisher>;
   correlatedLogger: Logger | EnhancedLogger;
   correlationId?: string;
+  beforeFallback?: () => Promise<unknown>;
 }
 
 /**
@@ -55,6 +56,7 @@ export async function publishPlanTask(options: PublishPlanTaskOptions): Promise<
     ultrafixMaxCycles: runUltrafix ? contextConfig.ultrafixMaxCycles ?? null : undefined,
     correlatedLogger,
     correlationId: options.correlationId,
+    beforeFallback: options.beforeFallback,
   });
 
   if (result.success && result.issue) {

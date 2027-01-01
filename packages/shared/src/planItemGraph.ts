@@ -13,6 +13,8 @@ export type PlanItemGraphErrorCode =
   | 'invalid_id'
   | 'duplicate_id'
   | 'invalid_depends_on'
+  | 'invalid_external_dependency'
+  | 'invalid_issue_type'
   | 'unknown_dependency'
   | 'self_dependency'
   | 'dependency_cycle';
@@ -128,6 +130,14 @@ export function validatePlanItemGraph(items: readonly unknown[], options: { requ
 
   const edges = new Map<string, string[]>();
   records.forEach((item, index) => {
+    if (item?.issueType !== undefined && (typeof item.issueType !== 'string' || !item.issueType.trim() || item.issueType.length > PLAN_ITEM_ID_MAX_LENGTH)) {
+      errors.push(errorFor('invalid_issue_type', index, item, `${describe(index, item)} has an invalid issueType: supply a nonblank type name.`));
+    }
+    if (item?.blockedByIssues !== undefined && (!Array.isArray(item.blockedByIssues) || item.blockedByIssues.length > 20 ||
+      item.blockedByIssues.some(ref => typeof ref !== 'string' || ref.length > PLAN_ITEM_ID_MAX_LENGTH || !parseExternalIssueRef(ref, 'owner', 'repo')))) {
+      errors.push(errorFor('invalid_external_dependency', index, item,
+        `${describe(index, item)} has invalid blockedByIssues: supply at most 20 valid GitHub issue references (#number, owner/repo#number or GitHub issue URL).`));
+    }
     if (!item || !Object.hasOwn(item, 'dependsOn') || item.dependsOn === undefined) return;
     const dependsOn = item.dependsOn;
     if (!Array.isArray(dependsOn) || dependsOn.some(entry => typeof entry !== 'string')) {
@@ -335,8 +345,11 @@ export function resolvePlanItemIssueDependencies(items: readonly unknown[], issu
  * issue numbers, followed by one `{"unresolved": "<item id>"}` marker per
  * prerequisite that has no issue. Readers of issue numbers skip the markers.
  */
-export function serializeDependsOnIssues(numbers: readonly number[], unresolved: readonly string[] = []): string {
-  return JSON.stringify([...numbers, ...unresolved.map(id => ({ unresolved: id }))]);
+export interface StoredExternalIssueRef { repository: string; number: number }
+
+export function serializeDependsOnIssues(numbers: readonly number[], unresolved: readonly string[] = [],
+  external: readonly StoredExternalIssueRef[] = []): string {
+  return JSON.stringify([...numbers, ...unresolved.map(id => ({ unresolved: id })), ...external.map(ref => ({ external: ref }))]);
 }
 
 function storedDependsOn(value: unknown): unknown[] {
@@ -357,6 +370,36 @@ export function parseUnresolvedDependsOn(value: unknown): string[] {
   return storedDependsOn(value).flatMap(entry => {
     const unresolved = asRecord(entry)?.unresolved;
     return typeof unresolved === 'string' && unresolved ? [unresolved] : [];
+  });
+}
+
+/** Explicit, durable external prerequisites; independent of GitHub link receipt success. */
+export function parseStoredExternalIssueRefs(value: unknown): StoredExternalIssueRef[] {
+  return storedDependsOn(value).flatMap(entry => {
+    const ref = asRecord(asRecord(entry)?.external);
+    if (!ref || typeof ref.repository !== 'string') return [];
+    const parsed = parseExternalIssueRef(`${ref.repository}#${ref.number}`, '', '');
+    return parsed ? [{ repository: `${parsed.owner}/${parsed.repo}`, number: parsed.number }] : [];
+  });
+}
+
+/** Resolve same-plan numbers only within the repository; external requirements never become plain numbers. */
+export function resolveStoredPlanIssueDependencies(items: readonly unknown[], issueNumbers: ReadonlyArray<number | null | undefined>, repository: string) {
+  const [owner, repo] = repository.split('/');
+  const planNumbers = new Set(issueNumbers);
+  return resolvePlanItemIssueDependencies(items, issueNumbers).map(entry => {
+    const external: StoredExternalIssueRef[] = [];
+    const numbers = [...entry.dependsOnIssues];
+    for (const ref of planItemExternalBlockers(items[entry.index], owner, repo)) {
+      const target = `${ref.owner}/${ref.repo}`;
+      if (target.toLowerCase() === repository.toLowerCase() && ref.number !== entry.issueNumber && planNumbers.has(ref.number)) {
+        if (!numbers.includes(ref.number)) numbers.push(ref.number);
+      }
+      // Preserve the explicit declaration even if its exact identity is another known plan issue.
+      // A reference matching the just-created issue itself remains visibly blocked.
+      external.push({ repository: target, number: ref.number });
+    }
+    return { ...entry, dependsOnIssues: numbers, external };
   });
 }
 
@@ -424,4 +467,72 @@ export function withPlanIssueDependencies<T extends object>(row: T):
     plan_item_id: typeof record.plan_item_id === 'string' && record.plan_item_id ? record.plan_item_id : null,
     depends_on_issues: parseDependsOnIssues(record.depends_on_issues),
   };
+}
+
+export const DEFAULT_PLAN_ITEM_ISSUE_TYPE = 'Task';
+
+/**
+ * Native GitHub Issue Type for a plan item (`issueType`), defaulting to `Task`.
+ * Trims surrounding whitespace; blank or non-string values fall back to `defaultType`.
+ */
+export function planItemIssueType(item: unknown, defaultType = DEFAULT_PLAN_ITEM_ISSUE_TYPE): string {
+  const raw = asRecord(item)?.issueType;
+  if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  return defaultType;
+}
+
+/** A pre-existing GitHub issue outside the current plan batch that blocks a plan item. */
+export interface ExternalIssueRef {
+  owner: string;
+  repo: string;
+  number: number;
+}
+
+const SAME_REPO_REF = /^#?([1-9]\d*)$/;
+const QUALIFIED_REPO_REF = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#([1-9]\d*)$/;
+const GITHUB_ISSUE_URL_REF = /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/issues\/([1-9]\d*)(?:[/?#].*)?$/i;
+
+/**
+ * Parses a GitHub issue reference (`#123`, `123`, `owner/repo#123`, or a GitHub issue URL)
+ * into `{ owner, repo, number }`, using `defaultOwner`/`defaultRepo` for unqualified references.
+ */
+export function parseExternalIssueRef(value: unknown, defaultOwner: string, defaultRepo: string): ExternalIssueRef | null {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value > 0 ? { owner: defaultOwner, repo: defaultRepo, number: value } : null;
+  }
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const same = SAME_REPO_REF.exec(trimmed);
+  const valid = (owner: string, repo: string, number: number): ExternalIssueRef | null =>
+    owner && repo && owner !== '.' && owner !== '..' && repo !== '.' && repo !== '..' && Number.isSafeInteger(number) && number > 0
+      ? { owner, repo, number } : null;
+  if (same) return valid(defaultOwner, defaultRepo, Number(same[1]));
+  const qualified = QUALIFIED_REPO_REF.exec(trimmed);
+  if (qualified) return valid(qualified[1], qualified[2], Number(qualified[3]));
+  const url = GITHUB_ISSUE_URL_REF.exec(trimmed);
+  if (url) return valid(url[1], url[2], Number(url[3]));
+  return null;
+}
+
+/**
+ * All cross-batch external blockers declared on a plan item: structured `blockedByIssues`
+ * entries, deduplicated in order.
+ */
+export function planItemExternalBlockers(item: unknown, defaultOwner: string, defaultRepo: string): ExternalIssueRef[] {
+  const record = asRecord(item);
+  if (!record) return [];
+  const rawList = Array.isArray(record.blockedByIssues) ? record.blockedByIssues : [];
+  const parsed: ExternalIssueRef[] = [];
+  for (const entry of rawList) {
+    const ref = parseExternalIssueRef(entry, defaultOwner, defaultRepo);
+    if (ref) parsed.push(ref);
+  }
+  const seen = new Set<string>();
+  return parsed.filter(ref => {
+    const key = `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}#${ref.number}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }

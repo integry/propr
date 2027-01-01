@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import knex, { type Knex } from 'knex';
 import { closeConnection, installSqliteRetry } from '@propr/core';
-import { storeTrackingIssue } from '../../core/src/services/taskPlanning/epicTrackingIssueStore.js';
+import { CLAIM_KEY, CREATION_PENDING_KEY, storeTrackingIssue } from '../../core/src/services/taskPlanning/epicTrackingIssueStore.js';
 import { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import { persistDraftExecutionSettings } from '../routes/plannerExecutionSettings.js';
 
@@ -101,9 +101,9 @@ test('settings PATCH preserves newly stored epic tracking, context fields, and s
   const { db, peer, patch, context } = await fixture(t);
   const result = await overlap(db, peer, async trx => {
     await trx('task_drafts').where({ draft_id: draftId }).update({
-      context_config: JSON.stringify({ ...original, baseBranch: 'release', maxPlanCostUsd: 25 }),
+      context_config: JSON.stringify({ ...original, baseBranch: 'release', maxPlanCostUsd: 25, [CLAIM_KEY]: { token: 'fixture-17', at: 1 }, [CREATION_PENDING_KEY]: { since: 1 } }),
     });
-    await storeTrackingIssue(trx, draftId, 17);
+    assert.equal(await storeTrackingIssue(trx, draftId, 17, { token: 'fixture-17' }), true);
   }, () => patch({ useEpic: true, epicOnComplete: 'review' }));
   assert.equal(result.status, 200);
   assert.deepEqual(await context(), { ...original, baseBranch: 'release', maxPlanCostUsd: 25,
@@ -113,7 +113,8 @@ test('settings PATCH preserves newly stored epic tracking, context fields, and s
 test('standalone start-setting persistence merges fresh state from the other connection', async t => {
   const { db, peer, context } = await fixture(t);
   await overlap(db, peer, async trx => {
-    await storeTrackingIssue(trx, draftId, 23);
+    await trx('task_drafts').where({ draft_id: draftId }).update({ context_config: JSON.stringify({ ...original, [CLAIM_KEY]: { token: 'fixture-23', at: 1 }, [CREATION_PENDING_KEY]: { since: 1 } }) });
+    assert.equal(await storeTrackingIssue(trx, draftId, 23, { token: 'fixture-23' }), true);
   }, () => persistDraftExecutionSettings(db, draftId, { autoMerge: true }));
   assert.deepEqual(await context(), { ...original, epicTrackingIssue: 23, autoMerge: true });
 });

@@ -1,6 +1,6 @@
 import type { Knex } from 'knex';
 import type { z } from 'zod';
-import { normalizePlanItems, resolvePlanItemIssueDependencies, serializeDependsOnIssues } from '@propr/shared';
+import { normalizePlanItems, resolveStoredPlanIssueDependencies, serializeDependsOnIssues } from '@propr/shared';
 import { logger, syncPlanDependencyLinks, type GitHubRequest, type PlanDependencyLinksResult } from '@propr/core';
 import { McpError } from './config.js';
 import type { McpPrincipal } from './policy.js';
@@ -52,6 +52,7 @@ export function publicationPlanItems<T>(tasks: T[]): T[] {
 /** The predicate that proves a publication attempt still owns its draft. */
 export interface PublicationClaim {
   planId: string;
+  repository: string;
   revision: number;
   contextConfig: string;
 }
@@ -66,15 +67,26 @@ export interface PublicationClaim {
 export async function recordPublishedDependencies(db: Knex, claim: PublicationClaim, tasks: unknown[],
   issueNumbers: Array<number | undefined>): Promise<boolean> {
   let complete = true;
-  for (const entry of resolvePlanItemIssueDependencies(tasks, issueNumbers)) {
+  for (const entry of resolveStoredPlanIssueDependencies(tasks, issueNumbers, claim.repository)) {
     if (entry.issueNumber === null) continue;
     const updated = await db('plan_issues').where({ draft_id: claim.planId, issue_number: entry.issueNumber })
       .whereExists(db('task_drafts').select(db.raw('1')).where({ draft_id: claim.planId, status: 'executing',
         mcp_revision: claim.revision, context_config: claim.contextConfig }))
-      .update({ plan_item_id: entry.itemId, depends_on_issues: serializeDependsOnIssues(entry.dependsOnIssues, entry.unresolvedDependsOn) });
+      .update({ plan_item_id: entry.itemId, depends_on_issues: serializeDependsOnIssues(entry.dependsOnIssues, entry.unresolvedDependsOn, entry.external) });
     if (!updated) complete = false;
   }
   return complete;
+}
+
+/** Caller-authorized graph refresh, also used for explicit resume/retry. */
+export function scopedPlanDependencyRead(principal: McpPrincipal, repository: string,
+  authorize: (repository: string, write: boolean) => Promise<void>): GitHubRequest {
+  return async (route, parameters) => {
+    const target = `${parameters.owner}/${parameters.repo}`;
+    if (!route.startsWith('GET ')) throw new Error('Dependency read cannot write GitHub state');
+    if (target.toLowerCase() !== repository.toLowerCase()) await authorize(target, false);
+    return principal.github.request(route, parameters);
+  };
 }
 
 /**
@@ -85,14 +97,20 @@ export async function recordPublishedDependencies(db: Knex, claim: PublicationCl
  * failures are returned per link and never thrown; only a claim error is.
  */
 export async function linkPublishedDependencies(options: {
+  authorizeRepository: (repository: string, write: boolean) => Promise<void>;
   principal: McpPrincipal; repository: string; tasks: unknown[];
   issues: ReadonlyMap<number, { number: number; id?: number }>;
   leaseDeadline: () => number; renewClaim: () => Promise<void>;
 }): Promise<PlanDependencyLinksResult | null> {
   const [owner, repo] = options.repository.split('/');
   const issues = [...options.issues.values()];
-  const request: GitHubRequest = (route, parameters) => withinPublicationLease(options.leaseDeadline(), signal =>
-    options.principal.github.request(route, { ...parameters, request: { signal } }));
+  const request: GitHubRequest = async (route, parameters) => {
+    const target = `${parameters.owner}/${parameters.repo}`;
+    const write = !route.startsWith('GET ');
+    if (write || target.toLowerCase() !== options.repository.toLowerCase()) await options.authorizeRepository(target, write);
+    return withinPublicationLease(options.leaseDeadline(), signal =>
+      options.principal.github.request(route, { ...parameters, request: { signal } }));
+  };
   return syncPlanDependencyLinks({ request, owner, repo, plan: options.tasks, logger,
     issueNumbers: options.tasks.map((_task, index) => options.issues.get(index)?.number),
     issueIds: new Map(issues.flatMap(issue => typeof issue.id === 'number' ? [[issue.number, issue.id] as [number, number]] : [])),

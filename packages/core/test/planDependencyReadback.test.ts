@@ -22,12 +22,16 @@ const starts: number[] = [];
 const startIssue = async ({ issueNumber }: { issueNumber: number }) => { starts.push(issueNumber); };
 let clock = 1_000_000;
 let readbackSetting = true;
+let configuredRepos: Array<{ name: string; enabled: boolean }> = [];
+let backgroundRequest: ((route: string, parameters: Record<string, unknown>) => Promise<{ data: unknown }>) | undefined;
 await mock.module('../src/db/connection.js', { namedExports: { db: database } });
 await mock.module('../src/utils/logger.js', { defaultExport: log });
 await mock.module('../src/services/taskPlanning/epicIssueLabelHandoff.js', { namedExports: { releaseEpicIssueLabels: async () => {} } });
 await mock.module('../src/auth/githubAuth.js', { namedExports: { getAuthenticatedOctokit: async () => {
+  if (backgroundRequest) return { request: backgroundRequest };
   throw new Error('Unexpected GitHub call');
 } } });
+await mock.module('../src/config/configManager.js', { namedExports: { loadMonitoredReposRaw: async () => configuredRepos } });
 await mock.module('../src/config/configManagerPlanDependencyLinks.js', { namedExports: {
   loadPlanDependencyLinksReadback: async () => readbackSetting,
 } });
@@ -83,8 +87,8 @@ const inPlan = (number: number): Blocker => ({ id: 1000 + number, number, reposi
 beforeEach(async () => {
   for (const table of ['epic_execution_queue_issues', 'epic_execution_queues', 'plan_issues', 'task_drafts']) await database(table).delete();
   await seedPlan({ dependencyLinks: SYNCED });
-  starts.length = 0; calls.length = 0; clock = 1_000_000; readbackSetting = true;
-  links = new Map(); failOn = null; githubStates = new Map();
+  starts.length = 0; calls.length = 0; clock = 1_000_000; readbackSetting = true; configuredRepos = [];
+  links = new Map(); failOn = null; githubStates = new Map(); backgroundRequest = undefined;
 });
 
 /** Plan issues 1-4; #4 is stored as depending on #1. */
@@ -396,4 +400,111 @@ test('an unready execution that never dispatched can be withdrawn, and one with 
   const started = await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1, 2], mode: 'graph', ready: false,
     headStartedAt: clock, dependsOn: new Map() }, deps);
   assert.equal(await withdrawUnstartedEpicExecutionQueue('draft', started.executionId), false);
+});
+
+
+test('held background native read cannot reintroduce a declared foreign blocker cleared by authorized refresh', async () => {
+  const ref = { repository: 'other/repo', number: 12 };
+  await database('plan_issues').where({ draft_id: 'draft', issue_number: 1 }).update({ depends_on_issues: JSON.stringify([{ external: ref }]) });
+  await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1], mode: 'graph',
+    externalBlockers: new Map([[1, [{ ...ref, id: null, declared: true }]]]) }, deps);
+  let entered!: () => void, release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const atRead = new Promise<void>(resolve => { entered = resolve; });
+  backgroundRequest = async (route, args) => {
+    assert.match(route, /blocked_by$/);
+    assert.equal(args.issue_number, 1);
+    entered();
+    await held;
+    return { data: [] };
+  };
+  const stale = refreshGraphDependencyLinks('draft');
+  await Promise.race([atRead, stale.then(() => { throw Error('did not enter background native read'); })]);
+  try {
+    const result = await refreshGraphDependencyLinks('draft', { enabled: false, request: async () => ({ data: { id: 1200, state: 'closed' } }) });
+    assert.deepEqual(result?.changed, [1]);
+    assert.deepEqual((await getEpicExecutionQueue('draft'))!.items[0].externalBlockers, []);
+  } finally { release(); }
+  await stale;
+  assert.deepEqual((await getEpicExecutionQueue('draft'))!.items[0].externalBlockers, [], 'stale background observation did not win');
+  assert.deepEqual(JSON.parse((await database('plan_issues').where({ draft_id: 'draft', issue_number: 1 }).first()).depends_on_issues), [{ external: ref }]);
+});
+
+
+test('external closure proof cannot release another durable identity sharing the reference', async () => {
+  const ref = { repository: 'other/repo', number: 12, declared: true as const };
+  const { recheckExternalBlockers } = await import('../src/services/taskPlanning/planDependencyReadback.js');
+  const queue = await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1, 2], mode: 'graph',
+    externalBlockers: new Map([[1, [{ ...ref, id: 1200 }]], [2, [{ ...ref, id: 1201 }]]]) }, deps);
+  assert.deepEqual(await recheckExternalBlockers(queue, { database, request: async () => ({ data: { id: 1200, state: 'closed' } }) }), [1]);
+  const items = (await getEpicExecutionQueue('draft'))!.items;
+  assert.deepEqual(items[0].externalBlockers, []);
+  assert.equal(items[1].externalBlockers[0].id, 1201);
+});
+
+
+test('background declared foreign sweep reads only caller-verified identities in enabled repositories', async () => {
+  const { recheckExternalBlockers } = await import('../src/services/taskPlanning/planDependencyReadback.js');
+  configuredRepos = [{ name: 'other/repo', enabled: true }, { name: 'disabled/repo', enabled: false }];
+  const queue = await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1, 2, 3], mode: 'graph',
+    externalBlockers: new Map([[1, [{ repository: 'other/repo', number: 12, id: 1200, declared: true }]],
+      [2, [{ repository: 'other/repo', number: 13, id: null, declared: true }]],
+      [3, [{ repository: 'disabled/repo', number: 12, id: 1200, declared: true }]]]) }, deps);
+  const looked: string[] = [];
+  backgroundRequest = async (route, args) => {
+    assert.equal(route, 'GET /repos/{owner}/{repo}/issues/{issue_number}');
+    looked.push(`${args.owner}/${args.repo}#${args.issue_number}`);
+    return { data: { id: 1200, state: 'closed' } };
+  };
+  assert.deepEqual(await recheckExternalBlockers(queue, { database }), [1]);
+  assert.deepEqual(looked, ['other/repo#12']);
+  const items = (await getEpicExecutionQueue('draft'))!.items;
+  assert.deepEqual(items[0].externalBlockers, []);
+  assert.equal(items[1].externalBlockers[0].id, null);
+  assert.equal(items[2].externalBlockers[0].repository, 'disabled/repo');
+});
+
+
+test('a held closure lookup cannot remove a newer external identity recorded by authorized refresh', async () => {
+  const { recheckExternalBlockers } = await import('../src/services/taskPlanning/planDependencyReadback.js');
+  const ref = { repository: 'other/repo', number: 12 };
+  await database('plan_issues').where({ draft_id: 'draft', issue_number: 1 }).update({ depends_on_issues: JSON.stringify([{ external: ref }]) });
+  const queue = await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1], mode: 'graph',
+    externalBlockers: new Map([[1, [{ ...ref, declared: true, id: 1200 }]]]) }, deps);
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const stale = recheckExternalBlockers(queue, { database, request: async () => {
+    entered.resolve(); await release.promise; return { data: { id: 1200, state: 'closed' } };
+  } });
+  await Promise.race([entered.promise, stale.then(() => { throw Error('did not enter closure read'); })]);
+  try {
+    const result = await refreshGraphDependencyLinks('draft', { enabled: false, request: async () => ({ data: { id: 1201, state: 'open' } }) });
+    assert.deepEqual(result?.changed, [1]);
+  } finally { release.resolve(); }
+  assert.deepEqual(await stale, []);
+  assert.equal((await getEpicExecutionQueue('draft'))!.items[0].externalBlockers[0].id, 1201);
+});
+
+
+test('native closure without a REST id does not release a declared blocker sharing its reference', async () => {
+  const { recheckExternalBlockers } = await import('../src/services/taskPlanning/planDependencyReadback.js');
+  const ref = { repository: 'other/repo', number: 12, id: 1200 };
+  const queue = await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1, 2], mode: 'graph',
+    externalBlockers: new Map([[1, [ref]], [2, [{ ...ref, declared: true }]]]) }, deps);
+  assert.deepEqual(await recheckExternalBlockers(queue, { database, request: async () => ({ data: { state: 'closed' } }) }), [1]);
+  const items = (await getEpicExecutionQueue('draft'))!.items;
+  assert.deepEqual(items[0].externalBlockers, []);
+  assert.equal(items[1].externalBlockers[0].declared, true);
+});
+
+test('native closure evidence cannot bypass the declared blocker background authorization gate', async () => {
+  const { recheckExternalBlockers } = await import('../src/services/taskPlanning/planDependencyReadback.js');
+  const ref = { repository: 'disabled/repo', number: 12, id: 1200 };
+  configuredRepos = [{ name: ref.repository, enabled: false }];
+  const queue = await createEpicExecutionQueue({ draftId: 'draft', repository: REPO, issues: [1, 2], mode: 'graph',
+    externalBlockers: new Map([[1, [ref]], [2, [{ ...ref, declared: true }]]]) }, deps);
+  const looked: string[] = [];
+  backgroundRequest = async (_route, args) => { looked.push(`${args.owner}/${args.repo}#${args.issue_number}`); return { data: { id: 1200, state: 'closed' } }; };
+  assert.deepEqual(await recheckExternalBlockers(queue, { database }), [1]);
+  assert.deepEqual(looked, ['disabled/repo#12'], 'native-only lookup is not reused as caller-authorized proof');
+  assert.equal((await getEpicExecutionQueue('draft'))!.items[1].externalBlockers[0].declared, true);
 });

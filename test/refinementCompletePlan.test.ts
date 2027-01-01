@@ -74,6 +74,8 @@ describe('plan refinement returns complete plans only', () => {
         assert.deepEqual(result.plan, refined);
         assert.equal(result.action, 'modified');
         assert.equal(runLightweightLLMAnalysis.mock.callCount(), 2);
+        assert.match(prompts[1], /"issueType".*Never encode the type in the issue title/);
+        assert.match(prompts[1], /"blockedByIssues".*Never rely on labels, body text, or comments alone/);
         assert.match(prompts[1], /EVERY issue of the refined plan in full/);
         assert.match(prompts[1], /Operation lifecycle body/, 'the repair sees the current plan');
     });

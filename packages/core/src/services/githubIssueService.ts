@@ -1,9 +1,11 @@
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import type { Logger } from 'pino';
 import type { EnhancedLogger } from '../utils/logger.js';
+import { planItemIssueType } from '@propr/shared';
 import { createPlanIssue } from '../config/planIssueManager.js';
 import { buildUserNotesCommentBody, type PlanTaskAttachment } from './taskExecutionHelpers.js';
 import { withRetry, retryConfigs } from '../utils/retryHandler.js';
+import { isUnsupportedIssueTypeError } from './githubIssueTypeError.js';
 
 export interface PlanTask {
   id?: string;
@@ -12,8 +14,12 @@ export interface PlanTask {
   implementation: string;
   notes?: string;
   attachments?: PlanTaskAttachment[];
+  /** Native GitHub Issue Type (e.g. "Task", "Bug", "Feature"); defaults to "Task". */
+  issueType?: string;
   /** Ids of other tasks in the same plan that must be implemented first. */
   dependsOn?: string[];
+  /** Existing GitHub issue references outside this plan (e.g. "#2377" or "owner/repo#2377") that block this task. */
+  blockedByIssues?: string[];
   issue_number?: number;
   issue_url?: string;
 }
@@ -34,6 +40,8 @@ export interface CreateIssueOptions {
   draftId: string;
   correlatedLogger: Logger | EnhancedLogger;
   correlationId?: string;
+  /** Recheck the exact publication admission immediately before an untyped retry. */
+  beforeFallback?: () => Promise<unknown>;
 }
 
 export interface PostIssueCommentsOptions {
@@ -60,6 +68,7 @@ export interface ProcessTaskOptions {
   ultrafixMaxCycles?: number | null;
   correlatedLogger: Logger | EnhancedLogger;
   correlationId?: string;
+  beforeFallback?: () => Promise<unknown>;
 }
 
 export interface ProcessTaskResult {
@@ -79,29 +88,57 @@ const commentRetryConfig = {
   baseDelay: 2000, // Start with 2s delay to allow GitHub propagation
 };
 
+export { isUnsupportedIssueTypeError } from './githubIssueTypeError.js';
+
 export async function createGitHubIssue(options: CreateIssueOptions): Promise<CreatedIssue> {
   const { octokit, owner, repoName, task, draftId, correlatedLogger, correlationId } = options;
 
   let issueBody = task.body || '';
   issueBody += '\n\n---\n*Created by ProPR AI Planner*';
 
-  // Issue creation is not idempotent. A lost response must not trigger another POST.
-  const response = await withRetry(
-    () => octokit.request('POST /repos/{owner}/{repo}/issues', {
+  const issueType = planItemIssueType(task);
+  const basePayload = {
+    owner,
+    repo: repoName,
+    title: task.title,
+    body: issueBody,
+    labels: ['propr-planned']
+  };
+
+  let response;
+  try {
+    response = await withRetry(
+      () => octokit.request('POST /repos/{owner}/{repo}/issues', {
+        ...basePayload,
+        type: issueType,
+      }),
+      { ...retryConfigs.githubApi, maxAttempts: 1, correlationId },
+      `create_issue_${owner}/${repoName}`
+    );
+  } catch (error) {
+    if (!isUnsupportedIssueTypeError(error)) throw error;
+    correlatedLogger.warn({
+      draftId,
       owner,
       repo: repoName,
-      title: task.title,
-      body: issueBody,
-      labels: ['propr-planned']
-    }),
-    { ...retryConfigs.githubApi, maxAttempts: 1, correlationId },
-    `create_issue_${owner}/${repoName}`
-  );
+      issueType,
+      status: (error as { status?: unknown })?.status,
+      error: error instanceof Error ? error.message : String(error),
+    }, 'GitHub rejected native issue type; retrying issue creation without type');
+    // The first remote await may have outlived this publisher's exact claim.
+    await options.beforeFallback?.();
+    response = await withRetry(
+      () => octokit.request('POST /repos/{owner}/{repo}/issues', basePayload),
+      { ...retryConfigs.githubApi, maxAttempts: 1, correlationId },
+      `create_issue_${owner}/${repoName}`
+    );
+  }
 
   correlatedLogger.info({
     draftId,
     issueNumber: response.data.number,
-    issueUrl: response.data.html_url
+    issueUrl: response.data.html_url,
+    issueType,
   }, 'Issue created');
 
   return {
@@ -172,6 +209,18 @@ export async function postIssueComments(options: PostIssueCommentsOptions): Prom
   }
 }
 
+/** An admission guard failure is not a GitHub refusal or an ordinary per-item failure. */
+class BeforeFallbackError extends Error {
+  constructor(cause: unknown) { super('Publication admission changed before issue fallback', { cause }); }
+}
+
+function guardFallback(beforeFallback?: () => Promise<unknown>): (() => Promise<void>) | undefined {
+  if (!beforeFallback) return undefined;
+  return async () => {
+    try { await beforeFallback(); } catch (error) { throw new BeforeFallbackError(error); }
+  };
+}
+
 export async function processTaskAndCreateIssue(options: ProcessTaskOptions): Promise<ProcessTaskResult> {
   const {
     octokit,
@@ -203,9 +252,12 @@ export async function processTaskAndCreateIssue(options: ProcessTaskOptions): Pr
       task,
       draftId,
       correlatedLogger,
-      correlationId
+      correlationId,
+      beforeFallback: guardFallback(options.beforeFallback)
     });
   } catch (issueError) {
+    // Propagate the original claim/DB failure, just as the first-POST admission check does.
+    if (issueError instanceof BeforeFallbackError) throw issueError.cause;
     correlatedLogger.error({
       draftId,
       taskIndex: taskIndex + 1,

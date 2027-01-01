@@ -74,6 +74,14 @@ await mock.module('@propr/core', {
   },
 });
 
+// These follow-up issues have no external prerequisites.
+await mock.module('../packages/api/routes/planExternalIssueAccess.js', {
+  namedExports: {
+    selectionHasExternalPrerequisites: async () => false,
+    planDependencyReadRequest: () => assert.fail('Unexpected dependency lookup'),
+  },
+});
+
 await mock.module('../packages/api/routes/planIssueHelpers.js', {
   namedExports: {
     getLlmLabel: mock.fn(async (modelName: string | null) => modelName ? `llm:${modelName}` : null),

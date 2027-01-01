@@ -400,9 +400,14 @@ Start with `get_connection`, `list_repositories`, `list_models` and
 `resolve_reference`. Resolve ambiguity before mutating. `create_plan` creates
 a draft (with plan items it opens in Studio at Review, so its issues can be
 read before publishing); `publish_plan` creates GitHub issues with the non-executing
-`propr-planned` label. A plan holds at most 50 issues through MCP
-(`create_plan`, `update_plan`, `publish_plan`), and `implement_plan` starts at
-most 50 issues per call; Studio has no such limit. `implement_plan` requires selected issue numbers and
+`propr-planned` label. `create_plan` and `update_plan` accept up to 50 items,
+including optional native GitHub `issueType` and up to 20 internal prerequisites
+(`dependsOn`) per item. If any item supplies `blockedByIssues` (up to 20
+existing GitHub issue references per item), the submitted plan is limited to 29
+items to keep MCP inputs bounded. Omit empty `blockedByIssues` lists in larger
+plans; use Studio to edit larger plans with external prerequisites. `publish_plan`
+still accepts stored plans of up to 50 issues, including external prerequisites;
+`implement_plan` starts at most 50 issues per call. Studio has no such item limit. `implement_plan` requires selected issue numbers and
 models and uses the existing implementation handler. Auto-merge defaults off
 and additionally requires merge scope. `create_goal` explicitly starts work.
 

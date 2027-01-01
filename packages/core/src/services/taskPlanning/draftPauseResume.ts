@@ -1,8 +1,8 @@
-async function resumeEpicQueue(draftId: string): Promise<void> {
+async function resumeEpicQueue(draftId: string, request?: GitHubRequest): Promise<void> {
   try {
     // A graph epic reads the GitHub "blocked by" links of its unstarted issues first (never throws).
     const { refreshGraphDependencyLinks } = await import('./planDependencyReadback.js');
-    await refreshGraphDependencyLinks(draftId);
+    await refreshGraphDependencyLinks(draftId, { request });
     const { startEpicQueueHead } = await import('./epicExecutionQueue.js');
     await startEpicQueueHead(draftId);
   } catch (error) {
@@ -23,6 +23,7 @@ async function resumeEpicQueue(draftId: string): Promise<void> {
  */
 
 import { db } from '../../db/connection.js';
+import type { GitHubRequest } from '../planDependencyLinks.js';
 import logger from '../../utils/logger.js';
 import {
   PLAN_PAUSE_REASON_SPEND_CEILING, PLAN_SPEND_CEILING_REACHED, parsePlanPauseDetails, planSpendCeilingMessage, readPlanSpendCeilingStatus,
@@ -125,7 +126,7 @@ export async function pauseDraft(draftId: string): Promise<PauseResumeResult> {
  * @param draftId - The ID of the draft to resume
  * @returns Result indicating success and current pause state
  */
-export async function resumeDraft(draftId: string, deps: PlanSpendCeilingDeps = {}): Promise<PauseResumeResult> {
+export async function resumeDraft(draftId: string, deps: PlanSpendCeilingDeps & { dependencyRequest?: GitHubRequest } = {}): Promise<PauseResumeResult> {
   if (!db) {
     logger.warn({ draftId }, 'Database not available, cannot resume draft');
     return { success: false, paused: true, pausedAt: null, error: 'Database not available' };
@@ -146,7 +147,7 @@ export async function resumeDraft(draftId: string, deps: PlanSpendCeilingDeps = 
       if (refusal) return refusal;
 
       if (!draft.paused) {
-        await resumeEpicQueue(draftId);
+        await resumeEpicQueue(draftId, deps.dependencyRequest);
         // Already not paused
         return { success: true, paused: false, pausedAt: null };
       }
@@ -166,7 +167,7 @@ export async function resumeDraft(draftId: string, deps: PlanSpendCeilingDeps = 
       });
       if (!changed) continue;
 
-      await resumeEpicQueue(draftId);
+      await resumeEpicQueue(draftId, deps.dependencyRequest);
       logger.info({ draftId, previousPausedAt: draft.paused_at }, 'Draft execution resumed');
       return { success: true, paused: false, pausedAt: null };
     }

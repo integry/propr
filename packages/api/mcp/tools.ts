@@ -5,7 +5,7 @@ import packageInfo from '../package.json' with { type: 'json' };
 import type { Knex } from 'knex';
 import type { Queue } from 'bullmq';
 import type { RedisClientType } from 'redis';
-import { agentSupportsSavedModel, EPIC_ON_COMPLETE_REQUIRES_EPIC, EPIC_ON_COMPLETE_VALUES, resolveEpicOnComplete, type EpicOnComplete, parseDependsOnIssues, parseTaskAssignmentFilter, parseUnresolvedDependsOn, type InstancePermission } from '@propr/shared';
+import { agentSupportsSavedModel, EPIC_ON_COMPLETE_REQUIRES_EPIC, EPIC_ON_COMPLETE_VALUES, resolveEpicOnComplete, type EpicOnComplete, parseDependsOnIssues, parseStoredExternalIssueRefs, parseTaskAssignmentFilter, parseUnresolvedDependsOn, type InstancePermission } from '@propr/shared';
 import {
   DEFAULT_GOAL_CHECKPOINT_INTERVAL_MINUTES, GOAL_BASE_BRANCH_MAX_LENGTH, GOAL_LAUNCH_STRATEGIES, MAX_GOAL_CHECKPOINT_INTERVAL_MINUTES,
   MAX_GOAL_PARALLEL_TASKS, MIN_GOAL_CHECKPOINT_INTERVAL_MINUTES, MIN_GOAL_PARALLEL_TASKS, validateGoalCheckpointInterval,
@@ -30,6 +30,7 @@ import { createAgentRuntimeRoutes } from '../routes/agentRuntimeRoutes.js';
 import { McpError, requireExactlyOne, type McpScope } from './config.js';
 import type { McpErrorEnvelope } from './errorEnvelope.js';
 import { McpPolicy, type McpPrincipal } from './policy.js';
+import { scopedPlanDependencyRead } from './planItems.js';
 import { McpOperations, type OperationResult, type Operation } from './operations.js';
 import { syncLifecycle } from './operationLifecycle.js';
 import { callWorkflow, type WorkflowHandler } from './adapter.js';
@@ -610,9 +611,9 @@ function updateReceiptState(row: Operation, receipt: Record<string, unknown>): M
   return undefined;
 }
 
-export function workflow(tools: McpTool[], definition: Omit<McpTool, 'run'>, handler: WorkflowHandler, input: (args: Args) => Parameters<typeof callWorkflow>[2]): void {
+export function workflow(tools: McpTool[], definition: Omit<McpTool, 'run'>, handler: WorkflowHandler, input: (args: Args, principal: McpPrincipal) => Parameters<typeof callWorkflow>[2]): void {
   tools.push({ ...definition, run: async ({ principal, args }) => {
-    const response = await callWorkflow(handler, principal, input(args));
+    const response = await callWorkflow(handler, principal, input(args, principal));
     if (definition.readOnly) return response;
     const data = response.data as Record<string, unknown>;
     if (definition.name === 'index_repository') return { status: 202, data: { ...data, state: 'queued', continuation: { jobId: data.jobId, repository: args.repository, branch: data.baseBranch } } };
@@ -671,9 +672,17 @@ async function validatePlanImplementation(principal: McpPrincipal, args: Args,
 }
 
 /** Each plan issue's recorded prerequisites and the merged issues that satisfy prerequisites outside a selection. */
-async function planGraphInput(db: ToolDeps['db'], args: Args) {
-  if (args.epicExecution !== 'graph') return {};
+export async function planGraphInput(db: ToolDeps['db'], args: Args) {
+  const draft = await db('task_drafts').where({ draft_id: args.planId }).first('context_config');
+  const config = parseExistingExecutionConfig(draft?.context_config) as Record<string, unknown>;
+  if (config.pendingPublicationEpic || config.pendingEpicSetup) throw new McpError('PRECONDITION_FAILED', 'Epic publication setup is unfinished. Resume publish_plan or finish the publication before implementing.', 409);
   const rows = await db('plan_issues').where({ draft_id: args.planId }).select('issue_number', 'status', 'depends_on_issues');
+  if (args.epicExecution !== 'graph') {
+    if (rows.some(row => args.issues.includes(row.issue_number) && parseStoredExternalIssueRefs(row.depends_on_issues).length)) {
+      throw new McpError('PRECONDITION_FAILED', 'Selected issues declare external prerequisites. Start with useEpic: true and epicExecution: "graph" so they cannot be bypassed.', 409);
+    }
+    return {};
+  }
   return { dependencies: new Map<number, number[]>(rows.map(row => [row.issue_number, parseDependsOnIssues(row.depends_on_issues)])),
     unpublishedPrerequisites: new Map<number, string[]>(rows.map(row => [row.issue_number, parseUnresolvedDependsOn(row.depends_on_issues)])),
     mergedIssues: new Set<number>(rows.filter(row => row.status === 'merged').map(row => row.issue_number)) };
@@ -689,10 +698,10 @@ function graphQueueOptions(dispatch: EpicDispatch) {
  * issues replace their stored prerequisites, open issues outside the plan become external blockers. Sequential
  * and parallel starts read nothing. A read that fails or finds a cycle changes nothing (a cycle is a preflight error).
  */
-async function readBackGraphStartLinks(principal: McpPrincipal, args: Args): Promise<{ externalBlockers?: Map<number, EpicExternalBlocker[]>; cycle?: number[] }> {
+async function readBackGraphStartLinks(principal: McpPrincipal, args: Args, policy: ToolDeps['policy']): Promise<{ externalBlockers?: Map<number, EpicExternalBlocker[]>; cycle?: number[] }> {
   if (!args.useEpic || args.epicExecution !== 'graph') return {};
   return readBackPlanDependencyLinks(args.planId, { issues: args.issues,
-    request: (route, parameters) => principal.github.request(route, parameters) as Promise<{ data: unknown }> });
+    request: scopedPlanDependencyRead(principal, args.repository, (target, write) => policy.repository(principal, target, write)) });
 }
 
 /**
@@ -807,7 +816,7 @@ export function addPlanImplementationTool(
       const startAdmitted = async () => {
         const mode = await planDispatchMode(db, operationId);
         const durable = mode === 'durable';
-        const readback = await readBackGraphStartLinks(principal, args);
+        const readback = await readBackGraphStartLinks(principal, args, policy);
         const graphInput = await planGraphInput(db, args);
         const dispatch = await reportCycleBeforeDispatchRefusal(args, readback.cycle, () => planEpicDispatch({ issues: args.issues,
           planOrder: available.map(issue => issue.issue_number), useEpic: args.useEpic, epicExecution: args.epicExecution,
