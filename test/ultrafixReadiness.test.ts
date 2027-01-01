@@ -730,14 +730,14 @@ describe('stranded loop re-arming gate', () => {
         assert.strictEqual(decision.action === 'complete' && decision.completionStatus, 'failed');
     });
 
-    test('completes as succeeded when the goal was already reached', () => {
+    test('re-arms an active legacy score without complete reviewed-head evidence', () => {
         const decision = evaluateStrandedLoopRearm(makeState({ finalScore: 8, goal: 7, reviewCount: 1 }));
-        assert.strictEqual(decision.action === 'complete' && decision.completionStatus, 'succeeded');
+        assert.strictEqual(decision.action, 'rearm');
     });
 
-    test('a reached goal takes precedence over an exhausted cycle budget', () => {
+    test('a bare legacy score cannot override the exhausted cycle budget', () => {
         const decision = evaluateStrandedLoopRearm(makeState({ finalScore: 7, goal: 7, reviewCount: 5, fixCount: 5 }));
-        assert.strictEqual(decision.action === 'complete' && decision.completionStatus, 'succeeded');
+        assert.strictEqual(decision.action === 'complete' && decision.completionStatus, 'failed');
     });
 
     test('a score below the goal does not stop the loop', () => {

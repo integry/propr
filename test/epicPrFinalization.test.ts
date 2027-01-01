@@ -11,12 +11,14 @@ import { beforeEach, mock, test } from 'node:test';
  */
 const requests: Array<{ route: string; params: Record<string, unknown> }> = [];
 let headRef = '100-epic-checkout-abc';
+let reviewedHead = 'head';
+let headMovesWhenResolvingPlan = false;
 let labelFails = false;
 let prMerged = false;
 const octokit = {
     request: async (route: string, params: Record<string, unknown>) => {
         requests.push({ route, params });
-        if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}') return { data: { head: { ref: headRef }, merged: prMerged } };
+        if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}') return { data: { head: { ref: headRef, sha: reviewedHead }, merged: prMerged } };
         return { data: {} };
     },
 };
@@ -57,7 +59,7 @@ await mock.module('@propr/core', {
         recordEpicPRFinalizationWithRecovery: recordEpicPRFinalization,
         recordPendingEpicMergeHandoff,
         reevaluatePRAutoMerge,
-        resolveEpicPullRequestPlan: async () => plan(),
+        resolveEpicPullRequestPlan: async () => { if (headMovesWhenResolvingPlan) reviewedHead = 'new-head'; return plan(); },
         retryConfigs: { githubApi: {} },
         safeAddLabel,
         safeRemoveLabel: async () => true,
@@ -78,6 +80,8 @@ const recorded = () => recordEpicPRFinalization.mock.calls.map(call => call.argu
 beforeEach(() => {
     requests.length = 0;
     headRef = '100-epic-checkout-abc';
+    reviewedHead = 'head';
+    headMovesWhenResolvingPlan = false;
     labelFails = false;
     prMerged = false;
     pending = null;
@@ -231,4 +235,14 @@ test('passing sub-PR coverage can complete a clean epic review for merge policy;
     assert.equal(await finalizeEpicPullRequest(loopEnd(decide(['a.ts']) ? 'goal_reached' : 'cycles_exhausted'), log), 'merged');
     assert.equal(recorded().at(-1)?.result, 'merged');
     assert.equal(gateAutoMergeArming.mock.callCount(), 1);
+});
+
+test('epic completion does not report ready or arm auto-merge after its reviewed head changes during plan read', async () => {
+    headMovesWhenResolvingPlan = true;
+    const target = { owner: 'acme', repo: 'web', pullRequestNumber: 42, expectedHeadSha: 'head', outcome: 'goal_reached' as const,
+        score: 9, goal: 8, workEpoch: 0 };
+    assert.equal(await finalizeEpicPullRequest(target, log), null);
+    assert.equal(safeAddLabel.mock.callCount(), 0);
+    assert.equal(recordEpicPRFinalization.mock.callCount(), 0);
+    assert.equal(enableAutoMerge.mock.callCount(), 0);
 });

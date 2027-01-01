@@ -343,6 +343,15 @@ describe('commentEventHandler — /ultrafix command', () => {
         }));
     });
 
+    test('strict reviewer and explicit multi-reviewer count conflict before reserving loop or queueing work', async () => {
+        await processCommentEvent(createPRCommentEvent('/ultrafix strict reviewers=2'), 'issue_comment', 'corr-strict-conflict', createTestConfig());
+        assert.equal(mockResolvePins.mock.callCount(), 0);
+        assert.equal(mockReserveAutomaticWork.mock.callCount(), 0);
+        assert.equal(mockStartLoop.mock.callCount(), 0);
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+        assert.equal(mockSafeUpdateLabels.mock.callCount(), 0);
+    });
+
     test('the slash command resolves both physical roles once and carries them into the first job and durable state', async () => {
         const event = createPRCommentEvent('/ultrafix model=review:r fixModel=implement:f strict');
         await processCommentEvent(event, 'issue_comment', 'corr-strict-start', createTestConfig());

@@ -4,7 +4,7 @@ import knex from 'knex';
 import { down, up } from '../src/db/migrations/20261217000000_create_clean_branch_update_dispatches.js';
 
 await mock.module('../src/db/connection.js', { namedExports: { db: {} } });
-const { discardCleanBranchDispatch, recordCleanBranchDispatch, wasCleanBranchUpdateDispatched } =
+const { discardCleanBranchDispatch, recordCleanBranchDispatch, wasCleanBranchUpdateDispatched, wasExactCleanBranchUpdateDispatched } =
     await import('../src/webhook/cleanBranchDispatchStore.js');
 
 test('durable witness is scoped to the exact repo, PR and parent, with per-attempt removal', async t => {
@@ -15,6 +15,10 @@ test('durable witness is scoped to the exact repo, PR and parent, with per-attem
     await recordCleanBranchDispatch(attempt, database);
     await recordCleanBranchDispatch({ ...attempt, attemptId: 'retry' }, database);
     await discardCleanBranchDispatch('retry', database);
+    assert.equal(await wasExactCleanBranchUpdateDispatched(attempt, database), true);
+    for (const change of [{ attemptId: 'retry' }, { repository: 'Example/Other' }, { prNumber: 8 }, { parent: attempt.base }, { base: attempt.parent }]) {
+        assert.equal(await wasExactCleanBranchUpdateDispatched({ ...attempt, ...change }, database), false);
+    }
     const witnessed = (repository = 'EXAMPLE/repo', pr = 7, parent = attempt.parent) => wasCleanBranchUpdateDispatched(repository, pr, parent, database);
     assert.equal(await witnessed(), true);
     assert.equal(await witnessed('example/other'), false);

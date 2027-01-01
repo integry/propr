@@ -97,17 +97,17 @@ export async function withUltrafixLabelTransition<T>(
     }
 }
 
-export type UltrafixLabelRemovalResult = 'cleared' | 'kept_failed' | 'label_present' | 'unverified';
+export type UltrafixLabelRemovalResult = 'cleared' | 'kept_failed' | 'kept_succeeded' | 'label_present' | 'unverified';
 
 /**
  * Clear loop state only when the live label is still absent under the transition lease.
- * `clearState` returns `kept_failed` when it preserved a finished loop's failed result.
+ * `clearState` reports when it preserved a finished failure or a head-bound successful result.
  */
 export async function clearUltrafixStateForLabelRemoval(
     redis: Pick<Redis, 'set' | 'eval'>,
     identity: { owner: string; repo: string; pr: number },
     isLabelPresent: () => Promise<boolean>,
-    clearState: () => Promise<void | 'cleared' | 'kept_failed'>,
+    clearState: () => Promise<void | 'cleared' | 'kept_failed' | 'kept_succeeded'>,
 ): Promise<UltrafixLabelRemovalResult> {
     return withUltrafixLabelTransition(redis, identity, async () => {
         try {
@@ -115,6 +115,6 @@ export async function clearUltrafixStateForLabelRemoval(
         } catch {
             return 'unverified';
         }
-        return await clearState() === 'kept_failed' ? 'kept_failed' : 'cleared';
+        return await clearState() ?? 'cleared';
     });
 }

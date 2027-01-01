@@ -1,45 +1,33 @@
+import { reviewedHeadStillCurrent, ReviewedHeadChangedError } from './ultrafixReviewedHead.js';
 import { createHash } from 'node:crypto';
-import { ultrafixInstructionText, type UltrafixOutcome } from '@propr/shared';
+import { ultrafixInstructionText } from '@propr/shared';
 import {
     generateCorrelationId,
     parentScopeFromIssueBody,
     getIssueQueue,
     getPendingPrCommentsKey,
-    withUltrafixLabelTransition,
 } from '@propr/core';
 import {
     checkReadiness,
     areChecksReadyForUltrafix,
-    clearDeferredContinuationIfCurrent,
-    clearUltrafixStateIfCurrent,
-    completeLoop,
-    hasReviewReachedGoal,
     getUltrafixAutomaticWorkEpoch,
     hasFollowUpJobsForPR,
     hasPendingBatchedComments,
     isUltrafixAutomaticWorkCurrent,
     loadState,
     type UltrafixCiObservation,
-    type UltrafixLoopState,
     type UltrafixReadinessResult,
 } from './ultrafixOrchestrationService.js';
 import type { UltrafixAction } from './ultrafixOrchestrationService.js';
 import { requiresPassingChecks } from './ultrafixReadinessPolicy.js';
-import type { ReviewOutputStatus } from './reviewCommentGatherer.js';
 import type {
-    ContinuationResult,
     UltrafixContinuationParams,
     ChecksPassingFn,
     GetPRHeadFn,
     GetCheckRunsStatusFn,
 } from './ultrafixLoopContinuation.js';
-import { maybeEnableAutoMerge, postPrComment, removeUltrafixLabel } from './ultrafixLoopGithub.js';
-import { finalizeEpicPullRequest } from './epicPrFinalization.js';
-import { publishUltrafixLoopEndStatus } from './proprReviewStatus.js';
-import { buildUltrafixStopNoticeHeader, stopNoticeExplanation } from './ultrafixStopNotice.js';
 import { LIVE_QUEUE_JOB_STATES, recordUltrafixStepEnqueue } from './ultrafixStepEnqueueMarker.js';
-import { ULTRAFIX_EPIC_INCOMPLETE_REASON } from './ultrafixJournal.js';
-import { loadSecretRedaction, mustImplementFindings, type UltrafixDisputedFinding } from './ultrafixFindingDisputes.js';
+import { mustImplementFindings } from './ultrafixFindingDisputes.js';
 
 export {
     getUltrafixLabelState,
@@ -51,126 +39,7 @@ export {
     type UltrafixLabelState,
 } from './ultrafixLoopGithub.js';
 
-/** The merged and total counts of the partial epic review the loop state retained; null for any other scope. */
-export function retainedPartialEpic(state: Pick<UltrafixLoopState, 'originalScopeIsEpic' | 'originalScopeEpicReview'>): { mergedCount: number; totalCount: number } | null {
-    const progress = state.originalScopeIsEpic === true ? state.originalScopeEpicReview?.epicProgress : undefined;
-    return progress?.partial ? { mergedCount: progress.mergedCount, totalCount: progress.totalCount } : null;
-}
-
-/** Finish a loop without allowing an older automatic job to clean up newer work. */
-export async function finishUltrafixLoop(input: {
-    params: UltrafixContinuationParams;
-    state: UltrafixLoopState;
-    latestScore: number | null;
-    reviewStatus: ReviewOutputStatus;
-    isPartial: boolean;
-    decisionReason: string;
-    /** The step stopped on a reported blocker. */
-    blocked?: boolean;
-    /** The review left only stylistic blockers, so no fix was scheduled. */
-    styleFindingsOnly?: boolean;
-    /** Findings raised a third time after a decline: the loop ends with `findings_disputed`. */
-    disputedFindings?: readonly UltrafixDisputedFinding[];
-    /** The review score stopped improving for the stall limit: the loop ends with `stalled`. */
-    stalled?: boolean;
-    /** Plain-words reason for the stop notice when none of the cases above applies. */
-    stopExplanation?: string;
-}): Promise<ContinuationResult> {
-    const { params, state, latestScore, reviewStatus, isPartial, decisionReason, blocked, styleFindingsOnly } = input;
-    const disputed = input.disputedFindings?.length ? input.disputedFindings : null;
-    const { owner, repo, pullRequestNumber, completedAction, redisClient, correlatedLogger } = params;
-    const workEpoch = params.ultrafixMeta?.workEpoch ?? 0;
-    const identity = { owner, repo, pr: pullRequestNumber };
-
-    const goalMet = completedAction === 'review'
-        && hasReviewReachedGoal(reviewStatus, latestScore, state.goal, isPartial);
-    // A partial epic review judged only the merged plan issues: meeting the goal
-    // ends the run, but it is not the epic's final review, so it is no success.
-    // The loop state keeps the progress of the last epic review, so a caller that
-    // finishes from a recorded score (recovery, re-arm) is held to it too.
-    const epicIncomplete = goalMet ? params.epicIncomplete ?? retainedPartialEpic(state) : null;
-    const goalReached = goalMet && !epicIncomplete;
-    let finalScore = latestScore;
-    let finalCycle = state.cycleCount;
-    const outcome: UltrafixOutcome = goalReached ? 'goal_reached' : epicIncomplete ? 'epic_incomplete' : blocked ? 'stopped'
-        : disputed ? 'findings_disputed' : input.stalled ? 'stalled'
-        : styleFindingsOnly ? 'style_findings_only' : state.escalation?.exhausted ? 'failed' : 'cycles_exhausted';
-    const completionReason = epicIncomplete
-        ? `${ULTRAFIX_EPIC_INCOMPLETE_REASON}: ${epicIncomplete.mergedCount} of ${epicIncomplete.totalCount} plan issues merged (${decisionReason})`
-        : decisionReason;
-    const epicFinalization = {
-        owner, repo, pullRequestNumber, correlationId: params.correlationId, currentJobId: params.currentJobId,
-        outcome, goal: state.goal, workEpoch,
-    };
-    const finishResult = await withUltrafixLabelTransition(redisClient, identity, async () => {
-        if (!await isUltrafixAutomaticWorkCurrent(redisClient, identity, workEpoch)) return false;
-        const completedState = await completeLoop(redisClient, {
-            ...identity,
-            completionStatus: goalReached ? 'succeeded' : 'failed',
-            completionReason,
-            finalScore: latestScore,
-            workEpoch,
-            outcome,
-            // A blocked fix never completed, so the loop stopped in that fix's cycle.
-            ...(blocked ? { endedOn: { action: 'fix' as const, completed: false } } : {}),
-        });
-        if (!completedState) return false;
-        finalScore = completedState.finalScore;
-        finalCycle = completedState.finalCycle ?? finalCycle;
-        if (!goalReached) {
-            const redact = disputed ? await loadSecretRedaction() : (text: string) => text;
-            const manualReason = stopNoticeExplanation({
-                ...input, completedAction, epicIncomplete, disputed, redact,
-                // The saved state holds the history including the review that stalled.
-                stalled: input.stalled ? completedState : null,
-            });
-            await postPrComment({
-                owner,
-                repo,
-                pullRequestNumber,
-                body: buildUltrafixStopNoticeHeader({
-                    goal: state.goal, lastScore: completedState.finalScore,
-                    cycle: completedState.finalCycle, maxCycles: completedState.maxCycles,
-                }) + manualReason,
-                correlatedLogger,
-            });
-            // The loop is over: the label must not keep advertising it as in progress.
-            await removeUltrafixLabel(owner, repo, pullRequestNumber, correlatedLogger);
-            // A completed epic's PR: nothing is merged; the plan's policy sends a "needs attention" notification.
-            await finalizeEpicPullRequest({ ...epicFinalization, score: completedState.finalScore }, correlatedLogger);
-            return true;
-        }
-
-        const stateCleared = await clearUltrafixStateIfCurrent(redisClient, identity, workEpoch);
-        if (!stateCleared) return false;
-        await clearDeferredContinuationIfCurrent(redisClient, identity, workEpoch);
-        await removeUltrafixLabel(owner, repo, pullRequestNumber, correlatedLogger);
-        await maybeEnableAutoMerge(
-            { owner, repo, pullRequestNumber, correlationId: params.correlationId, currentJobId: params.currentJobId },
-            correlatedLogger,
-        );
-        // A completed epic's PR: policy `merge` hands it to auto-merge, `review` notifies it is ready.
-        await finalizeEpicPullRequest({ ...epicFinalization, score: completedState.finalScore }, correlatedLogger);
-        return true;
-    });
-    if (!finishResult) return { continued: false, reason: 'ultrafix_superseded' };
-    // The loop is over: the last reviewed head's `ProPR review` status shows the final review.
-    await publishUltrafixLoopEndStatus({ owner, repo, pullRequestNumber, goalReached, redis: redisClient }, { logger: correlatedLogger });
-
-    correlatedLogger.info(
-        { pullRequestNumber, reason: completionReason, cycleCount: state.cycleCount, finalCycle, goalReached, outcome },
-        'Ultrafix loop: loop finished',
-    );
-    return {
-        continued: false,
-        reason: completionReason,
-        score: finalScore,
-        cycleCount: state.cycleCount,
-        outcome,
-        goal: state.goal,
-        maxCycles: state.maxCycles,
-    };
-}
+export { finishUltrafixLoop, retainedPartialEpic } from './ultrafixLoopFinish.js';
 
 /**
  * Deterministic queue identity for one Ultrafix step. The epoch scopes it to the
@@ -226,6 +95,39 @@ async function mustImplementJobData(
     return { ...(required.length > 0 && { ultrafixMustImplementFindings: required }), ...(instructionFix && { ultrafixInstructionFix: true }) };
 }
 
+async function clearFinishedStepOrAllowNew(issueQueue: Awaited<ReturnType<typeof getIssueQueue>>, jobId: string,
+    { pullRequestNumber, correlatedLogger }: UltrafixContinuationParams, nextAction: UltrafixAction): Promise<boolean> {
+    // BullMQ silently ignores an add whose ID is retained in any state. A
+    // finished attempt of this step never recorded its action, so it must not
+    // block the retry; a pending one is the duplicate we want to skip.
+    const existing = await issueQueue.getJob(jobId);
+    if (existing) {
+        const existingState = await existing.getState();
+        if (existingState === 'completed' || existingState === 'failed') {
+            await existing.remove();
+        } else if (existingState !== 'unknown') {
+            correlatedLogger.info(
+                { pullRequestNumber, nextAction, jobId, existingState },
+                'Ultrafix loop: next step already queued, skipping duplicate',
+            );
+            return false;
+        }
+        // 'unknown': the job vanished after getJob, so nothing holds the ID.
+    }
+
+    return true;
+}
+
+async function mayEnqueueStep(params: UltrafixContinuationParams & { confirmClaim?: () => Promise<boolean> }): Promise<boolean> {
+    const { owner, repo, pullRequestNumber, ultrafixMeta } = params;
+    if (params.reviewedHead) {
+        if (!await reviewedHeadStillCurrent(params)) throw new ReviewedHeadChangedError();
+        if (!await isUltrafixAutomaticWorkCurrent(params.redisClient, { owner, repo, pr: pullRequestNumber }, ultrafixMeta?.workEpoch ?? 0)) return false;
+    }
+    if (params.confirmClaim && !await params.confirmClaim()) return false;
+    return true;
+}
+
 /**
  * Enqueue the next Ultrafix step. `stepNumber` is the ordinal of the step
  * being enqueued for its action (completed count + 1).
@@ -233,7 +135,7 @@ async function mustImplementJobData(
  * Returns false when the same step is already queued or running.
  */
 export async function enqueueNextStep(
-    params: UltrafixContinuationParams,
+    params: UltrafixContinuationParams & { confirmClaim?: () => Promise<boolean> },
     nextAction: UltrafixAction,
     delayMs: number,
     stepNumber: number,
@@ -254,24 +156,9 @@ export async function enqueueNextStep(
     const mustImplement = await mustImplementJobData(params, nextAction);
 
     const issueQueue = await getIssueQueue();
-    // BullMQ silently ignores an add whose ID is retained in any state. A
-    // finished attempt of this step never recorded its action, so it must not
-    // block the retry; a pending one is the duplicate we want to skip.
-    const existing = await issueQueue.getJob(jobId);
-    if (existing) {
-        const existingState = await existing.getState();
-        if (existingState === 'completed' || existingState === 'failed') {
-            await existing.remove();
-        } else if (existingState !== 'unknown') {
-            correlatedLogger.info(
-                { pullRequestNumber, nextAction, jobId, existingState },
-                'Ultrafix loop: next step already queued, skipping duplicate',
-            );
-            return false;
-        }
-        // 'unknown': the job vanished after getJob, so nothing holds the ID.
-    }
+    if (!await clearFinishedStepOrAllowNew(issueQueue, jobId, params, nextAction)) return false;
 
+    if (!await mayEnqueueStep(params)) return false;
     try {
         await issueQueue.add('processPullRequestComment', {
             ...(params.userId ? { userId: params.userId } : {}),
@@ -283,6 +170,7 @@ export async function enqueueNextStep(
             commandMode,
             commandInstructions: ultrafixInstructionText(ultrafixMeta?.instructions),
             ultrafixMeta,
+            ...(nextAction !== 'review' && params.reviewedHead && { ultrafixReviewedHead: params.reviewedHead }),
             comments: [{
                 id: 0,
                 body: `/${nextAction}\nTriggered automatically by the ultrafix loop.`,

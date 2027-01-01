@@ -600,6 +600,9 @@ async function resolveUltrafixSettings(deps: UltrafixDeps, commandMeta: Ultrafix
 
 async function strictLoopMeta(opts: UltrafixCommandOptions, deps: UltrafixDeps, pr: PRBranchAndLabels, effectiveReviewer: string): Promise<UltrafixCommandMeta> {
     const { commandMeta, eventContext: { prNumber }, config, correlatedLogger } = opts;
+    if (commandMeta.reviewPanelSize !== undefined && commandMeta.reviewPanelSize !== 1) {
+        throw new Error('A pinned reviewer requires reviewers=1');
+    }
     const prModel = extractLlmFromLabels(pr.prLabels, config.MODEL_LABEL_PATTERN ?? '^llm-(.+)$', prNumber, correlatedLogger);
     if (!deps.resolvePins) throw new Error('Strict Ultrafix resolver is not available');
     const reviewer = commandMeta.reviewModel ?? await deps.loadStrictReviewModel?.() ?? effectiveReviewer;

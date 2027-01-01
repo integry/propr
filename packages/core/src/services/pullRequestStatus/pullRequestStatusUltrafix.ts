@@ -27,13 +27,14 @@ export async function loadUltrafix(redis: Pick<Redis, 'get'> | null | undefined,
     const number = (value: unknown, fallback: number): number => typeof value === 'number' && Number.isFinite(value) ? value : fallback;
     const text = (value: unknown): string | null => typeof value === 'string' ? value : null;
     const pinnedRoles = ultrafixPinLabels(state.pins);
+    const pending = Boolean(state.reviewCompletionClaim);
     return {
         ...(pinnedRoles && { pinnedRoles }),
-        active: state.active === true,
+        active: state.active === true || pending,
         cycleCount: number(state.cycleCount, 0),
         maxCycles: number(state.maxCycles, 0),
         goal: state.goal,
-        completionStatus: state.completionStatus === 'succeeded' || state.completionStatus === 'failed' ? state.completionStatus : null,
+        completionStatus: !pending && (state.completionStatus === 'succeeded' || state.completionStatus === 'failed') ? state.completionStatus : null,
         completionReason: text(state.completionReason),
         finalScore: typeof state.finalScore === 'number' ? state.finalScore : null,
         finalCycle: typeof state.finalCycle === 'number' && Number.isFinite(state.finalCycle) ? state.finalCycle : null,

@@ -8,6 +8,16 @@
  */
 import type { CheckRunEvent, CheckSuiteEvent, StatusEvent } from '@octokit/webhooks-types';
 
+export interface StatusEventPayload {
+    sha: string;
+    state: string;
+    repository: { full_name: string };
+    context?: string;
+    description?: string | null;
+    target_url?: string | null;
+    [key: string]: unknown;
+}
+
 /** check_run: the only action handleCheckRunEvent and extractCheckRunFailure read. */
 export const CHECK_RUN_ACTED_ACTIONS = ['completed'] as const satisfies readonly CheckRunEvent['action'][];
 

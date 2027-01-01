@@ -1,4 +1,5 @@
 import logger from '../utils/logger.js';
+import type { ConfigReadOptions } from './configStore.js';
 import { getConfig, saveConfig } from './configManager.js';
 import { validatePrReviewModelValue } from './prReviewModelValidator.js';
 import { MAX_RUN_COST_CAP_USD, parseCostCapUsd } from '../budget/runCostCap.js';
@@ -285,9 +286,10 @@ export async function loadUltrafixEscalationSettings(): Promise<UltrafixEscalati
 
 // --- Multi-agent review panel ---
 
-export async function loadUltrafixReviewPanelSize(): Promise<number> {
-    const stored = await getConfig<unknown>('ultrafix_review_panel_size', DEFAULT_ULTRAFIX_REVIEW_PANEL_SIZE);
+export async function loadUltrafixReviewPanelSize(options?: ConfigReadOptions): Promise<number> {
+    const stored = await getConfig<unknown>('ultrafix_review_panel_size', DEFAULT_ULTRAFIX_REVIEW_PANEL_SIZE, options);
     if (!isUltrafixReviewPanelSize(stored)) {
+        if (options?.fresh) throw new Error('Invalid ultrafix_review_panel_size setting');
         logger.warn({ stored_value: stored }, 'Invalid ultrafix_review_panel_size in DB, using default');
         return DEFAULT_ULTRAFIX_REVIEW_PANEL_SIZE;
     }
@@ -303,12 +305,14 @@ export async function saveUltrafixReviewPanelSize(size: number): Promise<boolean
     return true;
 }
 
-export async function loadUltrafixReviewModels(): Promise<string[]> {
-    const stored = await getConfig<unknown>('ultrafix_review_models', []);
+export async function loadUltrafixReviewModels(options?: ConfigReadOptions): Promise<string[]> {
+    const stored = await getConfig<unknown>('ultrafix_review_models', [], options);
     if (!Array.isArray(stored)) {
+        if (options?.fresh) throw new Error('Invalid ultrafix_review_models setting');
         logger.warn({ stored_value: stored }, 'Invalid ultrafix_review_models in DB, using default');
         return [];
     }
+    if (options?.fresh && stored.some(m => typeof m !== 'string' || m.trim().length === 0)) throw new Error('Invalid ultrafix_review_models setting');
     return [...new Set(stored.filter((m): m is string => typeof m === 'string' && m.trim().length > 0).map(m => m.trim()))];
 }
 
@@ -328,9 +332,10 @@ export async function saveUltrafixReviewModels(models: string[]): Promise<boolea
     return true;
 }
 
-export async function loadUltrafixReviewExcludeAuthor(): Promise<boolean> {
-    const stored = await getConfig<unknown>('ultrafix_review_exclude_author', DEFAULT_ULTRAFIX_REVIEW_EXCLUDE_AUTHOR);
+export async function loadUltrafixReviewExcludeAuthor(options?: ConfigReadOptions): Promise<boolean> {
+    const stored = await getConfig<unknown>('ultrafix_review_exclude_author', DEFAULT_ULTRAFIX_REVIEW_EXCLUDE_AUTHOR, options);
     if (typeof stored !== 'boolean') {
+        if (options?.fresh) throw new Error('Invalid ultrafix_review_exclude_author setting');
         logger.warn({ stored_value: stored }, 'Invalid ultrafix_review_exclude_author in DB, using default');
         return DEFAULT_ULTRAFIX_REVIEW_EXCLUDE_AUTHOR;
     }
@@ -347,19 +352,20 @@ export async function saveUltrafixReviewExcludeAuthor(enabled: boolean): Promise
 }
 
 /** Instance-wide multi-agent review panel settings used by Ultrafix review cycles. */
-export async function loadUltrafixReviewPanelSettings(): Promise<UltrafixReviewPanelSettings> {
+export async function loadUltrafixReviewPanelSettings(options?: ConfigReadOptions): Promise<UltrafixReviewPanelSettings> {
     const [panelSize, models, excludeAuthor] = await Promise.all([
-        loadUltrafixReviewPanelSize(),
-        loadUltrafixReviewModels(),
-        loadUltrafixReviewExcludeAuthor(),
+        loadUltrafixReviewPanelSize(options),
+        loadUltrafixReviewModels(options),
+        loadUltrafixReviewExcludeAuthor(options),
     ]);
     return { panelSize, models, excludeAuthor };
 }
 
 /** Whether plain `/review` commands also use the multi-agent review panel settings. */
-export async function loadPrReviewUsePanel(): Promise<boolean> {
-    const stored = await getConfig<unknown>('pr_review_use_panel', DEFAULT_PR_REVIEW_USE_PANEL);
+export async function loadPrReviewUsePanel(options?: ConfigReadOptions): Promise<boolean> {
+    const stored = await getConfig<unknown>('pr_review_use_panel', DEFAULT_PR_REVIEW_USE_PANEL, options);
     if (typeof stored !== 'boolean') {
+        if (options?.fresh) throw new Error('Invalid pr_review_use_panel setting');
         logger.warn({ stored_value: stored }, 'Invalid pr_review_use_panel in DB, using default');
         return DEFAULT_PR_REVIEW_USE_PANEL;
     }

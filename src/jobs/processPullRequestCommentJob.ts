@@ -1,3 +1,5 @@
+import { assertBoundStepHead, assertCurrentBoundStep, deferMovedBoundStep } from './ultrafixBoundStepExecution.js';
+import { ReviewedHeadChangedError } from './ultrafixReviewedHead.js';
 import { usageLimitRetry } from '@propr/core/usage-limits';
 import { taskPageUrl } from './taskPageUrl.js';
 /* eslint-disable max-lines -- admission, execution, failure settlement and handoff ownership share one PR lease lifecycle */
@@ -316,6 +318,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
     if (validation.skip) return handleSkippedPRValidation(params, validation.reason);
 
     const { prData, unprocessedComments: validUnprocessed, llm: resolvedLlm } = validation;
+    assertBoundStepHead(job, prData?.data.head.sha);
     state.unprocessedComments = validUnprocessed!;
     llm = job.data.ultrafixMeta?.fixModel ?? resolvedLlm;
     const octokit = state.octokit, baseBranch = state.repositoryWorkflowBaseBranch = prData!.data.base.ref;
@@ -386,6 +389,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
         const prepared = state.worktreeInfo ? { localRepoPath: state.localRepoPath, worktreeInfo: state.worktreeInfo } : await publication.prepare(`pr-${pullRequestNumber}-followup-${timestamp}`);
         state.localRepoPath = prepared.localRepoPath;
         state.worktreeInfo = prepared.worktreeInfo;
+        await assertCurrentBoundStep(job, correlatedLogger, state.worktreeInfo.worktreePath);
         const githubToken = await octokit.auth({ type: 'installation' }) as GitHubToken;
         correlatedLogger.info({ worktreePath: state.worktreeInfo.worktreePath, gitTarget: publication.target, destination: publication.status }, 'Prepared PR publication destination');
 
@@ -541,11 +545,26 @@ async function strictLoopInactive(job: Job<CommentJobData>, redis: typeof redisC
 
 async function runLockedCommentCommand(params: ExecuteProcessingParams & { context: Awaited<ReturnType<typeof initializePRJobContext>> }, executionSignal: AbortSignal): Promise<JobResult> {
     if (params.job.data.commandMode === 'review') return runReviewCommandMode(params, executionSignal);
-    if (params.job.data.commandMode === 'validate') {
-        const { executeValidationProcessing } = await import('./prCommentValidateJob.js');
-        return runWithExecutionAbortSignal(executionSignal, () => executeValidationProcessing({ ...params, redisClient, validatePRAndComments }), hashTaskAttemptToken(params.lockToken));
+    try {
+        await assertCurrentBoundStep(params.job, params.context.correlatedLogger);
+        if (params.job.data.commandMode === 'validate') {
+            const { executeValidationProcessing } = await import('./prCommentValidateJob.js');
+            return await runWithExecutionAbortSignal(executionSignal, () => executeValidationProcessing({ ...params, redisClient, validatePRAndComments }), hashTaskAttemptToken(params.lockToken));
+        }
+        return await runWithExecutionAbortSignal(executionSignal, () => executeProcessing(params), hashTaskAttemptToken(params.lockToken));
+    } catch (error) {
+        if (!(error instanceof ReviewedHeadChangedError)) throw error;
+        const { job, taskId, stateManager, context } = params;
+        if ((await stateManager.getTaskState(taskId))?.state === TaskStates.CANCELLED) return { status: 'cancelled' };
+        const moved = await deferMovedBoundStep(job, redisClient, context.correlatedLogger);
+        await restorePendingComments(context.pickedUpComments, { ...context, redisClient });
+        await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, {
+            reason: 'Reviewed head changed; the prior review cannot authorize this step',
+            historyMetadata: { commandMode: job.data.commandMode, ultrafixDeferred: moved.deferred,
+                ...(moved.deferred && { ultrafixNextAction: 'review' }), ...(moved.stopped && { ultrafixOutcome: 'failed' }), ultrafixDeferralReason: error.message },
+        });
+        return { status: moved.deferred ? 'deferred' : 'skipped', reason: error.message, pullRequestNumber: context.pullRequestNumber };
     }
-    return runWithExecutionAbortSignal(executionSignal, () => executeProcessing(params), hashTaskAttemptToken(params.lockToken));
 }
 
 async function runReviewCommandMode(

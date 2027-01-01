@@ -155,7 +155,7 @@ export async function updatePrComment(options: {
     }
 }
 
-export type UltrafixPullRequest = { owner: string; repo: string; pullRequestNumber: number; correlationId?: string; currentJobId?: string };
+export type UltrafixPullRequest = { owner: string; repo: string; pullRequestNumber: number; correlationId?: string; currentJobId?: string; expectedHeadSha?: string };
 
 /**
  * What arming auto-merge after an Ultrafix goal did. `refused`: the auto-merge gate decided not to
@@ -184,6 +184,7 @@ export async function armAutoMergeAfterUltrafix(pr: UltrafixPullRequest, issueNu
     });
     if (!gate.arm) return { kind: 'refused', reason: gate.reason };
     if (!gate.pullRequest) return { kind: 'not_armed', error: 'pull request snapshot unavailable' };
+    if (pr.expectedHeadSha && gate.pullRequest.headSha !== pr.expectedHeadSha) return { kind: 'refused', reason: 'reviewed_head_changed' };
     if (gate.directMergeOnly) {
         // `require_up_to_date`: GitHub's auto-merge would merge a behind head, so it
         // is not armed; ProPR's guarded merge path updates or merges the PR instead.
@@ -210,6 +211,7 @@ export async function armAutoMergeAfterUltrafix(pr: UltrafixPullRequest, issueNu
     await reevaluatePRAutoMerge(owner, repo, pullRequestNumber, {
         correlationId: pr.correlationId ?? `ultrafix-automerge-${owner}-${repo}-${pullRequestNumber}`,
         ignoreWorkIds: pr.currentJobId ? [pr.currentJobId] : [],
+        ...(pr.expectedHeadSha && { expectedHeadSha: pr.expectedHeadSha }),
     });
     return { kind: 'evaluated' };
 }

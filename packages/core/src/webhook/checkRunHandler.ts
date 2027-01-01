@@ -23,7 +23,7 @@ import {
     type CiFailureEvidence,
 } from './ciFailureFollowup.js';
 import type { CheckRunEvent, CheckSuiteEvent } from '@octokit/webhooks-types';
-import { isActedCheckRunAction, isActedCheckSuiteAction, isFailingCheckSuiteConclusion, isPassingCheckSuiteConclusion, STATUS_SUCCESS_STATE } from './webhookEventGates.js';
+import { isActedCheckRunAction, isActedCheckSuiteAction, isFailingCheckSuiteConclusion, isPassingCheckSuiteConclusion, STATUS_SUCCESS_STATE, type StatusEventPayload } from './webhookEventGates.js';
 import { getNonBlockingChecksForRepository } from '../daemon/configLoader.js';
 import { readCheckSuiteFailures } from './checkSuiteFailure.js';
 import { isNonBlockingCheck } from './nonBlockingChecks.js';
@@ -40,15 +40,7 @@ import {
     type AutoMergeEvaluationOutcome, type PolledAutoMergeLabel,
 } from './autoMergeEvaluation.js';
 
-export interface StatusEventPayload {
-    sha: string;
-    state: string;
-    repository: { full_name: string };
-    context?: string;
-    description?: string | null;
-    target_url?: string | null;
-    [key: string]: unknown;
-}
+export type { StatusEventPayload } from './webhookEventGates.js';
 
 // Export types and internal functions for testing
 export { mergePR, type MergePROptions, type MergePRResult, type PRMergeContext };
@@ -215,6 +207,7 @@ async function mergeEvaluatedHead(
         const isForeignBranchUpdate = async () => prInfo.originRepository !== undefined
             && (await readPrOriginRegistry())?.(prInfo.originRepository, prNumber) === 'foreign';
         await mergeWhenUpToDate({ owner, repo: repoName, prNumber, headSha, baseRef, log, isForeignBranchUpdate,
+            preserveBoundReview: Boolean(prInfo.ultrafixCompletedHeadSha),
             ...(ctx.polledLabel ? { retryViaPolling: true, confirmPollAdmission: action => confirmPolledCandidate(ctx, action) } : {}) }, decision.upToDate, merge);
     } else await merge();
     if (merged) await recordCheckMergeDecision(ctx, { arm: true, reason: decision.reason, ...(decision.method ? { method: decision.method } : {}) }, 'merged', baseRef);
@@ -325,6 +318,8 @@ export interface AutoMergeReevaluationOptions {
     ignoreWorkIds?: readonly string[];
     /** Polling discovers explicit, unarmed PR labels only. Unknown origin grants no exemption from any gate. */
     polledLabel?: PolledAutoMergeLabel;
+    /** When a reviewed head authorizes this handoff, never switch to a newer commit. */
+    expectedHeadSha?: string;
 }
 
 /** Re-evaluate the PR's current head; the outcome tells the sweep whether a retry is resolved. */
@@ -341,6 +336,10 @@ export async function reevaluatePRAutoMerge(
         return 'inconclusive';
     }
 
+    if (options.expectedHeadSha && headSha !== options.expectedHeadSha) {
+        log.debug({ owner, repoName, prNumber, headSha, expectedHeadSha: options.expectedHeadSha }, 'Reviewed head moved; skipping auto-merge handoff');
+        return 'inconclusive';
+    }
     const ctx: PRContext = { owner, repoName, prNumber, log };
     return processPRAutoMerge(ctx, headSha, options);
 }

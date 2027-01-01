@@ -246,6 +246,26 @@ describe('reviews and Ultrafix loops', () => {
         assert.match(String((writes(gh)[0].params.output as { title: string }).title), /goal 9/);
     });
 
+    test('a newer loop verdict inserted during terminal compare/delete is not deleted or published', async () => {
+        const gh = github(), store = redis();
+        await publishReviewOutcomeStatus({
+            owner: 'acme', repo: 'widgets', pullRequestNumber: 7, results: [result(9)],
+            context: { ...context, ultrafix: { ultrafixGoal: 8, ultrafixCycle: 1 } }, redis: store as never,
+        }, { github: gh, isEnabled: on });
+        const before = writes(gh).length;
+        const [key, raw] = [...store.values.entries()][0];
+        const successor = JSON.stringify({ ...JSON.parse(raw), headSha: 'new-head' });
+        const racing = { ...store, eval: async (_script: string, _count: number, foundKey: string, expected: string) => {
+            assert.equal(foundKey, key); assert.equal(expected, raw);
+            store.values.set(key, successor);
+            return 0;
+        } };
+        assert.equal(await publishUltrafixLoopEndStatus({ owner: 'acme', repo: 'widgets', pullRequestNumber: 7,
+            goalReached: true, expectedHeadSha: SHA, redis: racing as never }, { github: gh, isEnabled: on }), 'skipped');
+        assert.equal(store.values.get(key), successor);
+        assert.equal(writes(gh).length, before);
+    });
+
     test('a loop review shows in progress and the loop end publishes the final review on that head', async () => {
         const gh = github();
         const store = redis();

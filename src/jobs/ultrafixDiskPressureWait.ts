@@ -38,6 +38,8 @@ export interface UltrafixDiskPressureWait {
     workEpoch: number;
     /** The refused step, retried as is. */
     action: UltrafixAction;
+    /** Reviewed head authorizing a refused automatic fix. */
+    reviewedHead?: string;
     refusals: number;
     /** ISO time of the first refusal. */
     since: string;
@@ -110,7 +112,7 @@ export function recordDiskPressureRefusalInState(
     state: UltrafixLoopState,
     action: UltrafixAction,
     now = Date.now(),
-    details: string | null = null,
+    { details = null, reviewedHead }: { details?: string | null; reviewedHead?: string } = {},
 ): UltrafixLoopState {
     const previous = getDiskPressureWait(state);
     const latestDetails = details ?? previous?.details;
@@ -120,6 +122,7 @@ export function recordDiskPressureRefusalInState(
         completedSteps: completedStepsOf(state),
         workEpoch: state.workEpoch ?? 0,
         action,
+        ...(reviewedHead && { reviewedHead }),
         refusals,
         since: previous?.since ?? new Date(now).toISOString(),
         retryAt: new Date(now + (delayMs ?? 0)).toISOString(),

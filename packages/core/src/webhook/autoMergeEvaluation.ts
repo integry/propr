@@ -5,7 +5,7 @@
  * retry entry unless the evaluation resolved it.
  */
 import type { PrOriginLookup } from '../intake/prOriginRegistry.js';
-import { matchCleanBranchReview } from './cleanBranchReview.js';
+import { resolveReviewEvidenceHead } from './cleanBranchReview.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import type logger from '../utils/logger.js';
 import { isEpicBranch } from '../services/taskExecutionService.js';
@@ -14,7 +14,7 @@ import type { AutoMergeDecision } from '../workflow/autoMergePolicy.js';
 import { db } from '../db/connection.js';
 import { loadPullRequestScoreHistory } from '../services/reviewScoreStore.js';
 import { getPRAutoMergeInfo, getUltrafixStateRedis, readLinkedIssueAutoMergeLabel, type PRAutoMergeInfo } from './checkRunHelpers.js';
-import { headReviewVerdict, type HeadReview, type ReviewScoreFact } from './pullRequestReadinessGates.js';
+import { manualRecoveryHeads, reviewVerdictForEvidence, type HeadReview, type ReviewScoreFact } from './pullRequestReadinessGates.js';
 
 /**
  * `resolved`: the PR merged, is no longer open, is a draft, is no longer an
@@ -93,20 +93,18 @@ export interface AutoMergeEligibilityContext {
 }
 
 /** The newest stored review of the head, judged against its own goal or the instance `ultrafix_rating_goal`. */
-export async function readHeadReviewFromScores(repository: string, prNumber: number, headSha: string, baseSha?: string): Promise<HeadReview | null> {
+export async function readHeadReviewFromScores(repository: string, prNumber: number, headSha: string,
+    { baseSha, completedHeadSha, completedAt }: { baseSha?: string; completedHeadSha?: string | null; completedAt?: string | null } = {}): Promise<HeadReview | null> {
     const scores = await loadPullRequestScoreHistory(db, repository, prNumber) as unknown as ReviewScoreFact[];
-    const previous = scores.at(-1)?.head_sha;
-    if (baseSha && previous && !scores.some(row => row.head_sha === headSha)) {
-        const match = await matchCleanBranchReview(getAuthenticatedOctokit, getUltrafixStateRedis(), {
-            repository, prNumber, reviewed: previous, head: headSha, base: baseSha,
-        });
-        if (match === 'unavailable') throw new Error('Clean branch review provenance is unavailable');
-        if (match === 'inherited') headSha = previous;
-    }
-    if (!scores.some(row => row.head_sha === headSha)) return null;
+    const evidence = await resolveReviewEvidenceHead({ github: getAuthenticatedOctokit, redis: getUltrafixStateRedis }, {
+        repository, prNumber, head: headSha, base: baseSha, completedHeadSha,
+        manualRecoveryHeads: completedHeadSha ? manualRecoveryHeads(scores, completedAt) : undefined,
+    }, scores);
+    if (evidence.match === 'unavailable') throw new Error('Clean branch review provenance is unavailable');
+    if (!scores.some(row => row.head_sha === evidence.head)) return null;
     // Loaded on demand: the settings module pulls in the queue, which most callers never need here.
     const { loadUltrafixRatingGoal } = await import('../config/configManagerUltrafix.js');
-    return headReviewVerdict(scores, headSha, await loadUltrafixRatingGoal());
+    return reviewVerdictForEvidence(scores, evidence, await loadUltrafixRatingGoal());
 }
 
 async function readEpicCompletionFromPlan(repository: string, prNumber: number, headBranch: string): Promise<EpicPlanCompletion> {
@@ -161,11 +159,26 @@ export async function evaluateAutoMergeEligibility(ctx: AutoMergeEligibilityCont
  * A manual `/review` of the current head, recorded after the loop ended, that reached the goal.
  * Without both times the order is unknown, so the failure keeps blocking.
  */
-function reachedByManualReviewAfter(review: HeadReview | null | 'unavailable', completedAt: string | null | undefined): boolean {
+function reachedByManualReviewAfter(review: HeadReview | null | 'unavailable', completedAt: string | null | undefined, allowInheritedRecovery = false): boolean {
     if (review === null || review === 'unavailable' || !review.goalReached || review.ultrafix) return false;
+    if (review.inheritedFrom && (!allowInheritedRecovery || !review.inheritedManualRecovery || review.cleanChainAnchor !== review.inheritedFrom)) return false;
     const reviewed = review.reviewedAt ? Date.parse(review.reviewedAt) : NaN;
     const completed = completedAt ? Date.parse(completedAt) : NaN;
     return Number.isFinite(reviewed) && Number.isFinite(completed) && reviewed > completed;
+}
+
+async function boundCompletionRefusal(prInfo: PRAutoMergeInfo, readHeadReview: () => Promise<HeadReview | null | 'unavailable'>): Promise<AutoMergeEligibilityResult | null> {
+    const completed = prInfo.ultrafixCompletedHeadSha;
+    if (prInfo.ultrafixCompletionStatus !== 'succeeded' || !completed) return null;
+    const review = await readHeadReview();
+    if (review === 'unavailable') return { eligibility: 'transient', reason: 'review_unavailable' };
+    const moved = prInfo.headSha !== completed;
+    if (moved && (!review || ((!review.inheritedFrom || review.cleanChainAnchor !== completed) && !reachedByManualReviewAfter(review, prInfo.ultrafixCompletedAt, true)))) {
+        return { eligibility: 'ineligible', reason: 'ultrafix_not_succeeded' };
+    }
+    if (!review) return { eligibility: 'transient', reason: 'review_unavailable' };
+    if (!review.goalReached) return { eligibility: 'ineligible', reason: 'review_failed' };
+    return null;
 }
 
 /** {@link evaluateAutoMergeEligibility} together with the reason code of its decision. */
@@ -180,7 +193,8 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
         try {
             if (ctx.readHeadReview) return await ctx.readHeadReview(`${owner}/${repoName}`, prNumber, prInfo.headSha);
             return await readHeadReviewFromScores(`${owner}/${repoName}`, prNumber, prInfo.headSha,
-                prInfo.ultrafixCompletionStatus === 'failed' ? undefined : prInfo.baseSha);
+                { baseSha: prInfo.ultrafixCompletionStatus === 'failed' ? undefined : prInfo.baseSha, completedHeadSha: prInfo.ultrafixCompletedHeadSha,
+                    completedAt: prInfo.ultrafixCompletionStatus === 'succeeded' ? prInfo.ultrafixCompletedAt : undefined });
         } catch (error) {
             log.warn({ owner, repoName, prNumber, error: (error as Error).message }, 'Review scores of the PR head are unavailable');
             return 'unavailable' as const;
@@ -203,6 +217,9 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
         return result('transient', 'ultrafix_active');
     }
 
+    const boundRefusal = await boundCompletionRefusal(prInfo, readHeadReview);
+    if (boundRefusal) return boundRefusal;
+
     // A failed loop needs a human: only a later successful loop (which replaces the result) or a
     // complete manual review of the current head that reaches the goal lifts the block.
     if (prInfo.ultrafixCompletionStatus === 'failed' && !reachedByManualReviewAfter(await readHeadReview(), prInfo.ultrafixCompletedAt)) {
@@ -210,10 +227,10 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
         return result('ineligible', 'ultrafix_failed');
     }
 
-    if (prInfo.hasUltrafixLabel && prInfo.ultrafixStateUnavailable) {
+    if (prInfo.ultrafixStateUnavailable) {
         log.warn(
             { owner, repoName, prNumber },
-            'Ultrafix state is unavailable while ultrafix label is present, keeping auto-merge blocked'
+            'Ultrafix state is unavailable; a retained completion may fence this head, keeping auto-merge blocked'
         );
         return result('transient', 'ultrafix_state_unavailable');
     }

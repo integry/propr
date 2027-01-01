@@ -1,3 +1,4 @@
+import { reviewedHeadStillCurrent, REVIEWED_HEAD_CHANGED, ReviewedHeadChangedError } from './ultrafixReviewedHead.js';
 import { withTerminalReviewer } from './ultrafixFinalReview.js';
 /**
  * Ultrafix Loop Continuation
@@ -11,18 +12,15 @@ import type { UltrafixOutcome } from '@propr/shared';
 import { recordUltrafixEscalationReview } from './ultrafixEscalation.js';
 import type { Redis } from 'ioredis';
 import {
-    getAuthenticatedOctokit,
     loadUltrafixStallLimit,
-    withRetry,
-    retryConfigs,
     type UltrafixCommandMeta,
 } from '@propr/core';
 import {
     loadState,
+    loadDeferredContinuation,
     recordAction,
     clearUltrafixStateIfCurrent,
     determineNextAction,
-    recordReviewFindings,
     saveDeferredContinuation,
     clearDeferredContinuationIfCurrent,
     isUltrafixAutomaticWorkCurrent,
@@ -32,11 +30,8 @@ import type {
     UltrafixLoopState,
     UltrafixReadinessResult,
 } from './ultrafixOrchestrationService.js';
-import { countValidationCandidates, insertValidationStep, type UltrafixValidationCandidates, type UltrafixValidationResult } from './ultrafixValidationStep.js';
-import { fetchAllComments } from './prCommentJobUtils.js';
-import { getPendingReviewState } from './reviewCommentGatherer.js';
-import type { ReviewOutputStatus } from './reviewCommentGatherer.js';
-import type { ReviewFindingCategory } from './reviewFindingCategory.js';
+import { insertValidationStep, type UltrafixValidationResult } from './ultrafixValidationStep.js';
+import { collectReviewOutput, type CollectedReviewOutput } from './ultrafixReviewOutput.js';
 import {
     enqueueNextStep,
     evaluateReadiness,
@@ -46,11 +41,12 @@ import {
 import { applyUltrafixCiDeferral } from './ultrafixCiWait.js';
 import { getCheckRunDeps } from './ultrafixCheckRunDeps.js';
 import { NEXT_STEP_ALREADY_QUEUED_REASON } from './ultrafixDeferredResume.js';
-import { getNextStepNumber } from './ultrafixResumeClaim.js';
+import { getNextStepNumber, loadStateSnapshot } from './ultrafixResumeClaim.js';
+import { restoreDeferredContinuationIfUnchanged } from './ultrafixAutomaticWorkEpoch.js';
+import { indexUltrafixResumeCandidate } from './ultrafixResumeIndex.js';
 import { recordLatestReviewScore } from './ultrafixDiskPressureWait.js';
-import type { UltrafixStallFields } from './ultrafixStall.js';
 import {
-    disputedFindings as findDisputedFindings, priorDeclineReader, mustImplementFindings, type UltrafixDeclinedFinding, type UltrafixDisputedFinding, type UltrafixUnresolvedFinding,
+    type UltrafixDeclinedFinding, type UltrafixUnresolvedFinding,
 } from './ultrafixFindingDisputes.js';
 
 export interface UltrafixContinuationParams {
@@ -67,8 +63,10 @@ export interface UltrafixContinuationParams {
     currentJobId?: string;
     /** Review comment IDs posted by the current job. Empty means the current review produced no usable output. */
     currentReviewCommentIds?: number[];
-    /** Number of review results the current job attempted to post. */
+    reviewedHead?: string;
+    /** Number of required reviewers, including assignments without a usable result. */
     currentReviewResultCount?: number;
+    currentReviewPanelComplete?: boolean;
     /** The completed step stopped on a reported blocker: the loop ends instead of recording the step. */
     blockedStep?: boolean;
     /** Commit actually published by this fix (also supplied by publication recovery). */
@@ -147,8 +145,10 @@ async function deferNextAction(
         ...(params.userId ? { userId: params.userId } : {}),
         ultrafixMeta: params.ultrafixMeta,
         workEpoch: params.ultrafixMeta?.workEpoch,
+        ...(nextAction !== 'review' && params.reviewedHead && { reviewedHead: params.reviewedHead }),
     });
     if (!saved) return { continued: false, reason: 'ultrafix_superseded' };
+    if (!await reviewedHeadStillCurrent(params)) return retryMovedReview(params, state);
     correlatedLogger.info(
         { pullRequestNumber, nextAction, blockingReasons: reasons },
         'Ultrafix loop: deferred continuation — waiting for readiness',
@@ -178,7 +178,14 @@ async function enqueueCurrentNextAction(
         params.ultrafixMeta?.workEpoch ?? 0,
     );
     if (!cleared) return { continued: false, reason: 'ultrafix_superseded' };
-    const enqueued = await enqueueNextStep(params, nextAction, (pauseSeconds || 60) * 1000, getNextStepNumber(state, nextAction));
+    if (!await reviewedHeadStillCurrent(params)) return retryMovedReview(params, state);
+    let enqueued: boolean;
+    try {
+        enqueued = await enqueueNextStep(params, nextAction, (pauseSeconds || 60) * 1000, getNextStepNumber(state, nextAction));
+    } catch (error) {
+        if (!(error instanceof ReviewedHeadChangedError)) throw error;
+        return retryMovedReview(params, state);
+    }
     if (!enqueued) {
         return { continued: false, reason: NEXT_STEP_ALREADY_QUEUED_REASON, nextAction, score: latestScore, cycleCount };
     }
@@ -186,106 +193,6 @@ async function enqueueCurrentNextAction(
         continued: true, reason: decisionReason,
         nextAction, score: latestScore, cycleCount,
     };
-}
-
-interface CollectedReviewOutput {
-    latestScore: number | null;
-    reviewStatus: ReviewOutputStatus;
-    isPartial: boolean;
-    /** Category of every remaining blocker in the current result set. */
-    findingCategories: ReviewFindingCategory[];
-    /** Findings of this review raised a third time after a decline. */
-    disputedFindings?: UltrafixDisputedFinding[];
-    /** Score history and stall count after this review was recorded. */
-    stall?: UltrafixStallFields;
-    /** The review's selected findings a validation before the fix could check. */
-    validationCandidates?: UltrafixValidationCandidates;
-}
-
-async function collectReviewOutput(
-    params: UltrafixContinuationParams,
-    goal: number,
-): Promise<CollectedReviewOutput> {
-    if (params.completedAction !== 'review') {
-        return { latestScore: null, reviewStatus: 'invalid', isPartial: false, findingCategories: [] };
-    }
-    const { owner, repo, pullRequestNumber, redisClient, correlatedLogger, correlationId } = params;
-    try {
-        const octokit = await withRetry(
-            () => getAuthenticatedOctokit(),
-            { ...retryConfigs.githubApi, correlationId },
-            'get_authenticated_octokit_ultrafix_score',
-        );
-        const allComments = await fetchAllComments(octokit, owner, repo, pullRequestNumber);
-        const pendingState = await getPendingReviewState(allComments, {
-            repoOwner: owner, repoName: repo, pullRequestNumber, redisClient, correlatedLogger,
-            currentReviewCommentIds: params.currentReviewCommentIds ?? [],
-            currentReviewResultCount: params.currentReviewResultCount ?? 0,
-        });
-        let disputedFindings: UltrafixDisputedFinding[] = [];
-        let stall: UltrafixStallFields | undefined;
-        let validationCandidates: UltrafixValidationCandidates | undefined;
-        const findingCategories = pendingState.reviewStatus === 'valid_with_blockers'
-            ? pendingState.unprocessedComments.flatMap(comment => comment.actionableFindings.map(finding => finding.category))
-            : [];
-        if (pendingState.reviewStatus !== 'invalid') {
-            const priorDecline = await priorDeclineReader(params, allComments, pendingState.unprocessedComments);
-            const findings = pendingState.unprocessedComments.flatMap(comment =>
-                comment.actionableFindings.map(finding => ({
-                    id: finding.id,
-                    sourceCommentId: comment.id,
-                    title: finding.title,
-                    ...(finding.reraises && { reraises: finding.reraises }),
-                    // A current review comment's author is the authenticated ProPR identity whose declines count.
-                    ...(finding.reraises && { priorDecline: priorDecline(comment.author, finding.reraises) }),
-                    position: [finding.title, finding.violatedRequirement].filter(Boolean).join(': '),
-                })),
-            );
-            const recorded = await recordReviewFindings(redisClient, {
-                owner,
-                repo,
-                pr: pullRequestNumber,
-                workEpoch: params.ultrafixMeta?.workEpoch ?? 0,
-                score: pendingState.latestScore,
-                findings,
-                review: { blockers: findingCategories.length, isPartial: pendingState.isPartial },
-            });
-            if (recorded) {
-                stall = { scoreHistory: recorded.scoreHistory, stalledReviews: recorded.stalledReviews, stallBestScore: recorded.stallBestScore };
-            }
-            if (pendingState.reviewStatus === 'valid_with_blockers') {
-                disputedFindings = findDisputedFindings(recorded?.findingLifecycle, findings);
-                validationCandidates = countValidationCandidates(pendingState.unprocessedComments, mustImplementFindings(recorded?.findingLifecycle));
-            }
-        }
-        correlatedLogger.info(
-            {
-                pullRequestNumber,
-                latestScore: pendingState.latestScore,
-                reviewStatus: pendingState.reviewStatus,
-                isPartial: pendingState.isPartial,
-                findingCategories,
-                stalledReviews: stall?.stalledReviews,
-                goal,
-            },
-            'Ultrafix loop: parsed latest review output',
-        );
-        return {
-            latestScore: pendingState.latestScore,
-            reviewStatus: pendingState.reviewStatus,
-            isPartial: pendingState.isPartial,
-            findingCategories,
-            ...(disputedFindings.length > 0 && { disputedFindings }),
-            ...(stall && { stall }),
-            ...(validationCandidates && { validationCandidates }),
-        };
-    } catch (err) {
-        correlatedLogger.warn(
-            { error: (err as Error).message, pullRequestNumber },
-            'Ultrafix loop: failed to parse review output, scheduling a review retry',
-        );
-        return { latestScore: null, reviewStatus: 'invalid', isPartial: false, findingCategories: [] };
-    }
 }
 
 /**
@@ -329,6 +236,63 @@ async function applyReviewEscalation(
     return state;
 }
 
+async function recordCompletedAction(params: UltrafixContinuationParams, state: UltrafixLoopState, workEpoch: number): Promise<{ state: UltrafixLoopState } | { result: ContinuationResult }> {
+    const { owner, repo, pullRequestNumber, completedAction, redisClient, correlatedLogger } = params;
+    if (completedAction === 'validate' && !await reviewedHeadStillCurrent(params)) return { result: await retryMovedReview(params, state) };
+    // 2. Record the completed action
+    const updatedState = await recordAction(redisClient, {
+        owner, repo, pr: pullRequestNumber, action: completedAction, workEpoch, publishedFixCommit: params.publishedFixCommit,
+        // Only a fix settles selected findings and only a validation declines open ones; a review ignores them.
+        declinedFindings: params.declinedFindings,
+        unresolvedFindings: params.unresolvedFindings,
+        validation: params.validationResult,
+        ...(completedAction === 'validate' && params.reviewedHead && { canRecord: () => reviewedHeadStillCurrent(params) }),
+    });
+    if (!updatedState) {
+        if (completedAction === 'validate' && !await reviewedHeadStillCurrent(params)) return { result: await retryMovedReview(params, state) };
+        // One epoch read decides both fields, so they cannot disagree when the
+        // epoch moves between two separate Redis reads.
+        const stillCurrent = await isUltrafixAutomaticWorkCurrent(
+            redisClient,
+            { owner, repo, pr: pullRequestNumber },
+            workEpoch,
+        );
+        return { result: stillCurrent
+            ? { continued: false, reason: 'state_lost_after_record', outcome: 'failed' }
+            : { continued: false, reason: 'ultrafix_superseded', outcome: 'stopped' } };
+    }
+
+    correlatedLogger.info(
+        { pullRequestNumber, completedAction, cycleCount: updatedState.cycleCount, goal: updatedState.goal },
+        'Ultrafix loop: recorded completed action',
+    );
+
+    // 3. Check if ultrafix label is still present
+    const labelPresent = await hasUltrafixLabel(owner, repo, pullRequestNumber, correlatedLogger);
+    if (!labelPresent) {
+        correlatedLogger.info({ pullRequestNumber }, 'Ultrafix loop: label removed, stopping loop');
+        const stateCleared = await clearUltrafixStateIfCurrent(
+            redisClient,
+            { owner, repo, pr: pullRequestNumber },
+            workEpoch,
+        );
+        if (!stateCleared) return { result: { continued: false, reason: 'ultrafix_superseded' } };
+        await clearDeferredContinuationIfCurrent(
+            redisClient,
+            { owner, repo, pr: pullRequestNumber },
+            workEpoch,
+        );
+        return { result: { continued: false, reason: 'label_removed', cycleCount: updatedState.cycleCount,
+            outcome: 'stopped', goal: updatedState.goal, maxCycles: updatedState.maxCycles } };
+    }
+
+    return { state: updatedState };
+}
+
+function recordedWorkEpoch(state: UltrafixLoopState | null): number {
+    return typeof state?.workEpoch === 'number' ? state.workEpoch : 0;
+}
+
 /**
  * Main continuation entry point. Call after a review or fix step completes
  * to decide whether to continue the ultrafix loop.
@@ -354,7 +318,7 @@ export async function continueUltrafixLoop(
 
     // 1. Load current loop state
     const state = await loadState(redisClient, owner, repo, pullRequestNumber);
-    const stateWorkEpoch = typeof state?.workEpoch === 'number' ? state.workEpoch : 0;
+    const stateWorkEpoch = recordedWorkEpoch(state);
     if (!state || !state.active || stateWorkEpoch !== workEpoch) {
         correlatedLogger.info(
             { pullRequestNumber, hasState: !!state },
@@ -376,53 +340,14 @@ export async function continueUltrafixLoop(
         });
     }
 
-    // 2. Record the completed action
-    let updatedState = await recordAction(redisClient, {
-        owner, repo, pr: pullRequestNumber, action: completedAction, workEpoch, publishedFixCommit: params.publishedFixCommit,
-        // Only a fix settles selected findings and only a validation declines open ones; a review ignores them.
-        declinedFindings: params.declinedFindings,
-        unresolvedFindings: params.unresolvedFindings,
-        validation: params.validationResult,
-    });
-    if (!updatedState) {
-        // One epoch read decides both fields, so they cannot disagree when the
-        // epoch moves between two separate Redis reads.
-        const stillCurrent = await isUltrafixAutomaticWorkCurrent(
-            redisClient,
-            { owner, repo, pr: pullRequestNumber },
-            workEpoch,
-        );
-        return stillCurrent
-            ? { continued: false, reason: 'state_lost_after_record', outcome: 'failed' }
-            : { continued: false, reason: 'ultrafix_superseded', outcome: 'stopped' };
-    }
+    const recorded = await recordCompletedAction(params, state, workEpoch);
+    if ('result' in recorded) return recorded.result;
+    let updatedState: UltrafixLoopState | null = recorded.state;
 
-    correlatedLogger.info(
-        { pullRequestNumber, completedAction, cycleCount: updatedState.cycleCount, goal: updatedState.goal },
-        'Ultrafix loop: recorded completed action',
-    );
-
-    // 3. Check if ultrafix label is still present
-    const labelPresent = await hasUltrafixLabel(owner, repo, pullRequestNumber, correlatedLogger);
-    if (!labelPresent) {
-        correlatedLogger.info({ pullRequestNumber }, 'Ultrafix loop: label removed, stopping loop');
-        const stateCleared = await clearUltrafixStateIfCurrent(
-            redisClient,
-            { owner, repo, pr: pullRequestNumber },
-            workEpoch,
-        );
-        if (!stateCleared) return { continued: false, reason: 'ultrafix_superseded' };
-        await clearDeferredContinuationIfCurrent(
-            redisClient,
-            { owner, repo, pr: pullRequestNumber },
-            workEpoch,
-        );
-        return { continued: false, reason: 'label_removed', cycleCount: updatedState.cycleCount,
-            outcome: 'stopped', goal: updatedState.goal, maxCycles: updatedState.maxCycles };
-    }
-
-    // 4. Get the latest review score
+    // 4. Get the latest review score. Re-check after every async evidence
+    // read, and before using it for the continuation.
     const review = await collectReviewOutput(params, updatedState.goal);
+    if (!await reviewedHeadStillCurrent(params)) return retryMovedReview(params, updatedState);
     const { latestScore, reviewStatus, isPartial } = review;
     if (completedAction === 'review') {
         await recordLatestReviewScore(redisClient, { owner, repo, pr: pullRequestNumber }, workEpoch, latestScore);
@@ -431,8 +356,10 @@ export async function continueUltrafixLoop(
     // 5. Determine next action
     const decided = await decideNextAction(updatedState, review, completedAction);
     const { decision } = decided;
+    if (!await reviewedHeadStillCurrent(params)) return retryMovedReview(params, updatedState);
     updatedState = await applyReviewEscalation(params, decided.state, review, decision);
     if (!updatedState) return { continued: false, reason: 'ultrafix_superseded' };
+    if (!await reviewedHeadStillCurrent(params)) return retryMovedReview(params, updatedState);
     correlatedLogger.info(
         { pullRequestNumber, nextAction: decision.action, reason: decision.reason, latestScore, isPartial },
         'Ultrafix loop: next action decision',
@@ -440,23 +367,26 @@ export async function continueUltrafixLoop(
 
     // 6. If loop should stop, clean up
     if (decision.action === null) {
-        return finishUltrafixLoop({
+        const finished = await finishUltrafixLoop({
             params,
             state: updatedState,
             latestScore,
             reviewStatus,
             isPartial,
             decisionReason: decision.reason,
+            unresolvedReviewComments: review.unresolvedReviewComments,
             styleFindingsOnly: decision.styleFindingsOnly,
             disputedFindings: decision.disputedFindings,
             stalled: decision.stalled,
         });
+        return finished.reason === REVIEWED_HEAD_CHANGED ? retryMovedReview(params, updatedState) : finished;
     }
 
     params = withTerminalReviewer(params, updatedState);
 
     // 7. Readiness gating — verify all conditions before enqueueing
     const readiness = await evaluateReadiness(params, decision.action, getCheckRunDeps());
+    if (!await reviewedHeadStillCurrent(params)) return retryMovedReview(params, updatedState);
     correlatedLogger.info(
         { pullRequestNumber, ready: readiness.ready, reasons: readiness.reasons },
         'Ultrafix loop: readiness check',
@@ -476,4 +406,34 @@ export async function continueUltrafixLoop(
         latestScore,
         state: updatedState,
     });
+}
+
+async function retryMovedReview(params: UltrafixContinuationParams, state: UltrafixLoopState): Promise<ContinuationResult> {
+    const { owner, repo, pullRequestNumber: pr, redisClient } = params;
+    const workEpoch = params.ultrafixMeta?.workEpoch ?? 0;
+    const identity = { owner, repo, pr };
+    const snapshot = await loadStateSnapshot(redisClient, owner, repo, pr);
+    if (!snapshot?.state.active || (snapshot.state.workEpoch ?? 0) !== workEpoch
+        || snapshot.state.reviewCount !== state.reviewCount || snapshot.state.fixCount !== state.fixCount
+        || !await isUltrafixAutomaticWorkCurrent(redisClient, identity, workEpoch)) return { continued: false, reason: 'ultrafix_superseded' };
+    const retry = { continued: false, deferred: true, reason: REVIEWED_HEAD_CHANGED, nextAction: 'review' as const,
+        score: null, cycleCount: snapshot.state.cycleCount, workEpoch };
+    // Never clear a same-epoch successor. If our own already-deferred fix
+    // remains, its claim will turn the stale head binding into a review.
+    const existing = await loadDeferredContinuation(redisClient, owner, repo, pr);
+    if (existing) return existing.nextAction === 'review' || existing.reviewedHead === params.reviewedHead
+        ? retry : { continued: false, reason: 'ultrafix_superseded' };
+    const decision = determineNextAction({ ...snapshot.state, lastAction: 'review' }, null, 'invalid');
+    if (decision.action === null) {
+        return finishUltrafixLoop({ params: { ...params, reviewedHead: undefined, epicIncomplete: undefined }, state: snapshot.state,
+            latestScore: null, reviewStatus: 'invalid', isPartial: false,
+            staleTerminalExpectation: { rawState: snapshot.raw, workEpoch },
+            decisionReason: `${REVIEWED_HEAD_CHANGED}: ${decision.reason}` });
+    }
+    const saved = await restoreDeferredContinuationIfUnchanged(redisClient, identity, { workEpoch, rawState: snapshot.raw },
+        JSON.stringify({ ...identity, workEpoch, nextAction: 'review', savedAt: new Date().toISOString(),
+            reason: REVIEWED_HEAD_CHANGED, userId: params.userId, ultrafixMeta: params.ultrafixMeta }));
+    if (!saved) return { continued: false, reason: 'ultrafix_superseded' };
+    await indexUltrafixResumeCandidate(redisClient, identity);
+    return retry;
 }

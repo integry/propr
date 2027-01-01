@@ -1,4 +1,4 @@
-import { matchCleanBranchReview, type CleanBranchDispatchLookup } from './cleanBranchReview.js';
+import { resolveReviewEvidenceHead, type CleanBranchDispatchLookup, type ExactCleanBranchDispatchLookup } from './cleanBranchReview.js';
 /**
  * Read-only pull request readiness: one verdict, with a coded reason per gate,
  * from the same signals the auto-merge path evaluates (`processPRAutoMerge`).
@@ -23,7 +23,7 @@ import {
     evaluateAutoMergeEligibilityWithReason, type AutoMergeEligibility, type AutoMergeEligibilityReason,
 } from './autoMergeEvaluation.js';
 import {
-    activeWorkGate, aiReviewGate, checksGate, decideVerdict, draftGate, eligibilityPolicyGate, headReviewVerdict, humanReviewGate,
+    activeWorkGate, aiReviewGate, checksGate, decideVerdict, draftGate, eligibilityPolicyGate, manualRecoveryHeads, reviewVerdictForEvidence, humanReviewGate,
     mergeableGate, openGate, policyGate, summarizeReview, ultrafixGate,
     type HumanReviewFacts, type PullRequestState, type ReadinessGate, type ReadinessVerdict, type ReviewScoreFact, type ReviewSummary,
     type UltrafixFacts,
@@ -44,6 +44,7 @@ export interface PullRequestReadinessDeps {
     /** Read-only view of the head-observation store; defaults to the shared Ultrafix state Redis. */
     observations?: Pick<Redis, 'get'>;
     loadCleanBranchDispatch?: CleanBranchDispatchLookup;
+    loadExactCleanBranchDispatch?: ExactCleanBranchDispatchLookup;
     loadNonBlockingChecks?: (owner: string, repo: string) => Promise<string[]>;
     loadUltrafixState?: typeof getUltrafixLoopState;
     /** Must throw when the work cannot be read; an error is reported as `active_work_unavailable`. */
@@ -185,6 +186,7 @@ function autoMergeInfo(pr: PullRequestFacts, ultrafixState: UltrafixState): PRAu
         state: pr.state === 'open' ? 'open' : 'closed', hasLabel: pr.labels.includes('auto-merge'), hasUltrafixLabel: pr.labels.includes('ultrafix'),
         hasActiveUltrafixLoop: ultrafixState?.active ?? false, ultrafixCompletionStatus: ultrafixState?.completionStatus ?? null,
         ultrafixCompletedAt: ultrafixState?.completedAt ?? null,
+        ultrafixCompletedHeadSha: ultrafixState?.completedHeadSha ?? null,
         ultrafixStateUnavailable: ultrafixState?.unavailable === true, isDraft: pr.draft, baseBranch: pr.base, headBranch: pr.headRef, headSha: pr.head,
         mergeable: pr.mergeable, mergeableState: pr.mergeableState, autoMergeArmed: pr.autoMergeArmed,
     };
@@ -234,23 +236,46 @@ async function readPolicy(
 
 interface ReadReviewProvenance {
     pr: PullRequestFacts;
-    review: ReviewSummary | null;
     scores: readonly ReviewScoreFact[] | null;
+    ratingGoal: number | null;
     ultrafixState: Awaited<ReturnType<typeof getUltrafixLoopState>>;
-    prInfo: PRAutoMergeInfo;
     octokit: ReadinessOctokit;
     observations: PullRequestReadinessDeps['observations'];
     loadCleanBranchDispatch: PullRequestReadinessDeps['loadCleanBranchDispatch'];
+    loadExactCleanBranchDispatch: PullRequestReadinessDeps['loadExactCleanBranchDispatch'];
     repository: string;
     prNumber: number;
 }
 
-async function inheritedReviewMatch({ pr, review, scores, ultrafixState, prInfo, octokit, observations, loadCleanBranchDispatch, repository, prNumber }: ReadReviewProvenance) {
-    if (!review || review.matchesCurrentHead || !pr.baseSha || scores?.some(row => row.head_sha === pr.head)
-        || ultrafixState?.active || ultrafixState?.unavailable || prInfo.ultrafixCompletionStatus === 'failed') return 'unrelated';
-    return matchCleanBranchReview(octokit, observations ?? getUltrafixStateRedis(), {
-        repository, prNumber, reviewed: review.reviewedHead, head: pr.head, base: pr.baseSha,
-    }, loadCleanBranchDispatch);
+async function readReadinessReview({ pr, scores, ratingGoal, ultrafixState, octokit, observations, loadCleanBranchDispatch, loadExactCleanBranchDispatch, repository, prNumber }: ReadReviewProvenance) {
+    const facts = reviewFacts(scores, ratingGoal, pr.head);
+    if (scores === null || ratingGoal === null) return { ...facts, readHeadReview: async () => { throw new Error('review scores are unavailable'); } };
+    const allowInheritance = !ultrafixState?.active && !ultrafixState?.unavailable && ultrafixState?.completionStatus !== 'failed';
+    const completedHeadSha = ultrafixState?.completionStatus === 'succeeded' ? ultrafixState.completedHeadSha : null;
+    const evidence = await resolveReviewEvidenceHead({ github: octokit, redis: () => observations ?? getUltrafixStateRedis(), lookupDispatch: loadCleanBranchDispatch, lookupExactDispatch: loadExactCleanBranchDispatch }, {
+        repository, prNumber, head: pr.head, base: allowInheritance ? pr.baseSha : undefined, completedHeadSha,
+        manualRecoveryHeads: completedHeadSha ? manualRecoveryHeads(scores, ultrafixState?.completedAt) : undefined,
+    }, scores);
+    // Bound state consumes the exact selected score round, never another
+    // head's newest task; leave legacy non-bound presentation unchanged.
+    const selected = completedHeadSha && scores.some(row => row.head_sha === evidence.head)
+        ? summarizeReview(scores.filter(row => row.head_sha === evidence.head), evidence.head, ratingGoal) : facts.review;
+    if (selected && evidence.match === 'inherited') selected.matchesCurrentHead = true;
+    const readHeadReview = async () => {
+        if (evidence.match === 'unavailable') throw new Error('review scores are unavailable');
+        return reviewVerdictForEvidence(scores, evidence, ratingGoal);
+    };
+    return { review: selected, scoresUnavailable: facts.scoresUnavailable || evidence.match === 'unavailable', readHeadReview };
+}
+
+function readinessUltrafixGate(ultrafixLabel: boolean, ultrafixState: Awaited<ReturnType<typeof getUltrafixLoopState>>, reason: AutoMergeEligibilityReason): ReadinessGate {
+    const boundCompletion = reason === 'review_unavailable' ? 'unavailable' : reason === 'ultrafix_not_succeeded' ? 'stale'
+        : reason === 'review_failed' ? 'failed' : 'verified';
+    return ultrafixGate({
+        labelPresent: ultrafixLabel, state: ultrafixState, boundCompletion,
+        // A failed loop the eligibility no longer refuses for was lifted by a manual review that reached the goal.
+        failureLiftedByReview: reason !== 'ultrafix_failed' && reason !== 'ultrafix_active',
+    });
 }
 
 const isUnsettled = (item: ReadinessGate) => item.status === 'waiting' || item.status === 'unknown';
@@ -292,16 +317,9 @@ export async function evaluatePullRequestReadiness(
         hasLabel ? Promise.resolve(true) : readLinkedIssueLabel(),
     ]);
 
-    const { review, scoresUnavailable } = reviewFacts(scores, ratingGoal, pr.head);
     const prInfo = autoMergeInfo(pr, ultrafixState);
-    const match = await inheritedReviewMatch({ pr, review, scores, ultrafixState, prInfo, octokit,
-        observations: deps.observations, loadCleanBranchDispatch: deps.loadCleanBranchDispatch, repository, prNumber });
-    if (review && match === 'inherited') review.matchesCurrentHead = true;
-    // The review of the head comes from the scores already read, judged as the auto-merge path judges it.
-    const readHeadReview = async () => {
-        if (scores === null || ratingGoal === null || match === 'unavailable') throw new Error('review scores are unavailable');
-        return headReviewVerdict(scores, review?.matchesCurrentHead && review.reviewedHead ? review.reviewedHead : pr.head, ratingGoal);
-    };
+    const { review, scoresUnavailable, readHeadReview } = await readReadinessReview({ pr, scores, ratingGoal, ultrafixState, octokit,
+        observations: deps.observations, loadCleanBranchDispatch: deps.loadCleanBranchDispatch, loadExactCleanBranchDispatch: deps.loadExactCleanBranchDispatch, repository, prNumber });
     const eligibility = await evaluateAutoMergeEligibilityWithReason({
         owner, repoName: repo, prNumber, prInfo, log: quietLog, readLinkedIssueLabel, readHeadReview,
     });
@@ -315,12 +333,8 @@ export async function evaluatePullRequestReadiness(
         checks,
         mergeableGate({ mergeable: pr.mergeable, mergeableState: pr.mergeableState, othersWaiting: [checks, human].some(isUnsettled) }),
         human,
-        aiReviewGate({ review, scoresUnavailable: scoresUnavailable || match === 'unavailable', ultrafixLabel }),
-        ultrafixGate({
-            labelPresent: ultrafixLabel, state: ultrafixState,
-            // A failed loop the eligibility no longer refuses for was lifted by a manual review that reached the goal.
-            failureLiftedByReview: eligibility.reason !== 'ultrafix_failed' && eligibility.reason !== 'ultrafix_active',
-        }),
+        aiReviewGate({ review, scoresUnavailable, ultrafixLabel }),
+        readinessUltrafixGate(ultrafixLabel, ultrafixState, eligibility.reason),
         activeWorkGate(activeWork),
         // An auto-merge request that the Ultrafix result or the head's review refuses fails here, before any merge attempt.
         requested === true ? eligibilityPolicyGate(eligibility, policy.gate) : policy.gate,

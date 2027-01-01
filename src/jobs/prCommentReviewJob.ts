@@ -1,3 +1,4 @@
+import { captureReviewPanelEvidence } from './reviewPanelEvidence.js';
 import { beginDotReviewRun } from './dotReviewOwnership.js';
 import { publishOwnedReviewReceipt } from './reviewPublicationOutcome.js';
 import { formatGitHubActor, formatTaskTerminalReason, withGithubTaskBadge, reviewProcessorReceipt } from '@propr/shared';
@@ -102,7 +103,7 @@ export interface JobResult {
 
 async function handleUltrafixContinuation(
     action: UltrafixAction,
-    params: { job: Job<CommentJobData>; stateManager: WorkerStateManager; taskId: string; redisClient: Redis; repoOwner: string; repoName: string; pullRequestNumber: number; correlatedLogger: Logger; correlationId: string; currentReviewCommentIds: number[]; currentReviewResultCount: number; settlement: ReviewTaskSettlement; epicIncomplete?: { mergedCount: number; totalCount: number } }
+    params: { job: Job<CommentJobData>; stateManager: WorkerStateManager; taskId: string; redisClient: Redis; repoOwner: string; repoName: string; pullRequestNumber: number; correlatedLogger: Logger; correlationId: string; reviewedHead: string; currentReviewCommentIds: number[]; currentReviewResultCount: number; currentReviewPanelComplete: boolean; settlement: ReviewTaskSettlement; epicIncomplete?: { mergedCount: number; totalCount: number } }
 ): Promise<void> {
     if (!params.job.data.ultrafixMeta) return;
     if (!ownsReviewTaskSettlement(await params.stateManager.getTaskState(params.taskId), params.settlement)) return;
@@ -112,7 +113,7 @@ async function handleUltrafixContinuation(
             owner: repoOwner, repo: repoName, pullRequestNumber, completedAction: action, userId: job.data.userId,
             ultrafixMeta: job.data.ultrafixMeta!, redisClient, correlatedLogger, correlationId,
             currentJobId: job.id,
-            currentReviewCommentIds: params.currentReviewCommentIds, currentReviewResultCount: params.currentReviewResultCount,
+            reviewedHead: params.reviewedHead, currentReviewCommentIds: params.currentReviewCommentIds, currentReviewResultCount: params.currentReviewResultCount, currentReviewPanelComplete: params.currentReviewPanelComplete,
             ...(params.epicIncomplete && { epicIncomplete: params.epicIncomplete }),
         });
         correlatedLogger.info({ pullRequestNumber, ...continuationResult }, `Ultrafix loop continuation after ${action}`);
@@ -184,6 +185,16 @@ function collectLoggedFollowupRequests(
     return requests;
 }
 
+function requiredReviewPanelSize(meta: CommentJobData['ultrafixMeta']): number {
+    return meta?.reviewPanelSize ?? (meta ? 1 : 0);
+}
+
+function requireReviewedHead(prData: PRData): string {
+    const reviewedHead = prData.data.head.sha;
+    if (!reviewedHead) throw new Error('Cannot review an unknown PR head');
+    return reviewedHead;
+}
+
 export async function executeReviewProcessing(params: ExecuteReviewParams): Promise<JobResult> {
     const { job, context, taskId, stateManager, state, redisClient, validatePRAndComments } = params;
     let { llm } = params;
@@ -208,8 +219,10 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         reason: 'Starting review processing', historyMetadata: { commandMode: 'review' },
     });
 
+    let requiredPanelSize = requiredReviewPanelSize(job.data.ultrafixMeta);
     const assignments = await resolveReviewAssignments(job.data.requestedModels, llm, correlatedLogger, buildReviewPanelOptions({
         octokit: state.octokit, repoOwner, repoName, pullRequestNumber, headSha: prData!.data.head.sha,
+        onPanelSize: size => { requiredPanelSize = size; },
         ultrafixMeta: job.data.ultrafixMeta, correlationId, onInheritedModelError: error => rejectUnresolvedPRCommentModel(error, state.unprocessedComments),
     }));
     correlatedLogger.info({ pullRequestNumber, assignmentCount: assignments.length, models: assignments.map(a => a.model) }, 'Resolved review assignments');
@@ -329,6 +342,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const declinedFindings = collectLoggedDeclinedFindings(allComments, proprLogin, pullRequestNumber, correlatedLogger);
     // Likewise read from ProPR's own comments: the findings fix runs addressed since the previous review.
     const addressedFindings = collectLoggedAddressedFindings(allComments, proprLogin, pullRequestNumber, correlatedLogger);
+    const reviewedHead = requireReviewedHead(prData!);
     const reviewResults = await runWithNetworkPolicy({ workflow: state.repositoryWorkflow, taskId, correlatedLogger }, async () => {
         let relatedContext = '';
         if (reviewContextEnabled) {
@@ -366,7 +380,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
 
         const reviewCtx: RunReviewsContext = {
             registry, octokit, pullRequestNumber, repoOwner, repoName,
-            taskId, taskUrl, combinedCommentBody, reviewedHead: prData!.data.head.sha,
+            taskId, taskUrl, combinedCommentBody, reviewedHead,
             dotReviewRun,
             reviewedRepository: pullRequestHeadRepository(prData!.data.head.repo),
             // Prior review prose must never become an expanded Ultrafix objective.
@@ -416,12 +430,15 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     if (finalState?.state === TaskStates.CANCELLED) return reviewProcessorReceipt({ status: 'cancelled', reason: finalState.terminalReason });
 
     const scoreContext: ReviewScoreContext = { repository: `${repoOwner}/${repoName}`, pullRequestNumber, taskId,
-        headSha: prData!.data.head.sha, hasCurrentCheckFailure, changedFilePaths, epic: epicProgress };
-    const { result, settlement } = await publishOwnedReviewReceipt({ params, dotReviewRun, taskUrl, reviewResults, scoreContext });
+        headSha: reviewedHead, hasCurrentCheckFailure, changedFilePaths, epic: epicProgress };
+    const evidence = captureReviewPanelEvidence(assignments, requiredPanelSize, reviewResults);
+    const { result, settlement } = await publishOwnedReviewReceipt({ params, dotReviewRun, taskUrl,
+        reviewResults: evidence.results, actualAttempts: reviewResults, scoreContext });
     if (!settlement) return result;
     correlatedLogger.info({ pullRequestNumber, successCount: result.reviewsPosted, failCount: result.reviewsFailed, totalReviews: assignments.length }, 'Review processing finished');
-    const currentReviewCommentIds = reviewResults.flatMap(result => result.commentId === undefined ? [] : [result.commentId]);
-    await handleUltrafixContinuation('review', { job, stateManager, taskId, redisClient, repoOwner, repoName, pullRequestNumber, correlatedLogger, correlationId, currentReviewCommentIds, currentReviewResultCount: reviewResults.length,
+    await handleUltrafixContinuation('review', { job, stateManager, taskId, redisClient, repoOwner, repoName, pullRequestNumber, correlatedLogger, correlationId,
+        reviewedHead, currentReviewCommentIds: evidence.commentIds, currentReviewResultCount: evidence.requiredCount,
+        currentReviewPanelComplete: evidence.complete,
         settlement, epicIncomplete: partialEpicCounts(epicProgress) });
     return result;
 }

@@ -140,6 +140,7 @@ export async function handleUltrafixContinuation(
             userId: job.data.userId,
             ultrafixMeta: job.data.ultrafixMeta!, redisClient, correlatedLogger, correlationId,
             currentJobId: job.id,
+            ...(action === 'validate' && job.data.ultrafixReviewedHead && { reviewedHead: job.data.ultrafixReviewedHead }),
             blockedStep: params.blocked, publishedFixCommit: params.publishedFixCommit,
             ...(params.declinedFindings?.length && { declinedFindings: params.declinedFindings }),
             ...(params.unresolvedFindings?.length && { unresolvedFindings: params.unresolvedFindings }),

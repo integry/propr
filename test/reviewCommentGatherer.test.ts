@@ -396,36 +396,64 @@ describe('structured review finding extraction', () => {
         assert.strictEqual(state.latestScore, null);
     });
 
-    test('a blocker in any current multi-model review overrides a newer clean review', async () => {
-        const now = Date.now();
+    test('a roster mismatch cannot pass even if the fetched clean comment count matches', async () => {
         const clean = STRUCTURED_REVIEW.replace(
             /### F1: Preserve terminal state[\s\S]*?(?=\n## Suggestions and Follow-ups)/,
             'No actionable findings.',
-        );
-        const state = await getStructuredPendingReviewState([
-            {
-                id: 53,
-                body: `${STRUCTURED_REVIEW}\n<!-- propr:ai-review model="blocker" -->`,
-                user: { login: 'propr-bot', type: 'Bot' },
-                created_at: new Date(now - 1_000).toISOString(),
-            },
-            {
-                id: 54,
-                body: `${clean}\n<!-- propr:ai-review model="clean" -->`,
-                user: { login: 'propr-bot', type: 'Bot' },
-                created_at: new Date(now).toISOString(),
-            },
-        ], {
+        ).replace('Score: 7/10', 'Score: 9/10');
+        const comments = [71, 72].map(id => ({
+            id, body: `${clean}\n<!-- propr:ai-review model="same-seat" -->`,
+            user: { login: 'propr-bot', type: 'Bot' }, created_at: new Date().toISOString(),
+        }));
+        const options = {
             repoOwner: 'o', repoName: 'r', pullRequestNumber: 1,
             redisClient: { smembers: async () => [] } as any,
             correlatedLogger: { debug() {}, info() {}, warn() {} } as any,
-            currentReviewCommentIds: [53, 54],
-        });
-
-        assert.strictEqual(state.reviewStatus, 'valid_with_blockers');
-        assert.strictEqual(state.hasPendingReview, true);
-        assert.deepStrictEqual(state.unprocessedComments.map(comment => comment.id), [53, 54]);
+            currentReviewCommentIds: [71, 72], currentReviewResultCount: 2, currentReviewPanelComplete: false,
+        };
+        const incomplete = await getStructuredPendingReviewState(comments, options);
+        assert.equal(incomplete.reviewStatus, 'invalid');
+        assert.equal(incomplete.latestScore, null);
+        const withBlocker = await getStructuredPendingReviewState([{ ...comments[0], body:
+            `${STRUCTURED_REVIEW}\n<!-- propr:ai-review model="same-seat" -->` }, comments[1]], options);
+        assert.equal(withBlocker.reviewStatus, 'valid_with_blockers');
+        assert.equal(withBlocker.hasPendingReview, true);
     });
+
+    for (const blockerFirst of [true, false]) {
+        for (const blockerScore of [6, 10]) {
+            test(`blocker scored ${blockerScore} arriving ${blockerFirst ? 'first' : 'last'} prevents panel approval`, async () => {
+                const now = Date.now();
+                const clean = STRUCTURED_REVIEW.replace(
+                    /### F1: Preserve terminal state[\s\S]*?(?=\n## Suggestions and Follow-ups)/,
+                    'No actionable findings.',
+                );
+                const state = await getStructuredPendingReviewState([
+                    {
+                        id: 53,
+                        body: `${STRUCTURED_REVIEW.replace('Score: 7/10', `Score: ${blockerScore}/10`)}\n<!-- propr:ai-review model="blocker" -->`,
+                        user: { login: 'propr-bot', type: 'Bot' },
+                        created_at: new Date(now + (blockerFirst ? -1_000 : 1_000)).toISOString(),
+                    },
+                    {
+                        id: 54,
+                        body: `${clean.replace('Score: 7/10', 'Score: 9/10')}\n<!-- propr:ai-review model="clean" -->`,
+                        user: { login: 'propr-bot', type: 'Bot' },
+                        created_at: new Date(now).toISOString(),
+                    },
+                ], {
+                    repoOwner: 'o', repoName: 'r', pullRequestNumber: 1,
+                    redisClient: { smembers: async () => [] } as any,
+                    correlatedLogger: { debug() {}, info() {}, warn() {} } as any,
+                    currentReviewCommentIds: [53, 54],
+                });
+
+                assert.strictEqual(state.reviewStatus, 'valid_with_blockers');
+                assert.strictEqual(state.hasPendingReview, true);
+                assert.strictEqual(state.latestScore, 6); // The structured blocker caps the reported score.
+            });
+        }
+    }
 
     test('a valid review with blockers still triggers fixes when a sibling multi-model review is invalid or missing', async () => {
         const now = Date.now();
