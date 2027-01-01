@@ -65,6 +65,7 @@ export async function finishUltrafixLoop(input: {
     reviewStatus: ReviewOutputStatus;
     isPartial: boolean;
     decisionReason: string;
+    unresolvedReviewComments?: number[];
     /** The step stopped on a reported blocker. */
     blocked?: boolean;
     /** The review left only stylistic blockers, so no fix was scheduled. */
@@ -124,6 +125,8 @@ export async function finishUltrafixLoop(input: {
                 // The saved state holds the history including the review that stalled.
                 stalled: input.stalled ? completedState : null,
             });
+            const remaining = input.unresolvedReviewComments?.map(id =>
+                `[review #${id}](https://github.com/${owner}/${repo}/pull/${pullRequestNumber}#issuecomment-${id})`);
             await postPrComment({
                 owner,
                 repo,
@@ -131,7 +134,7 @@ export async function finishUltrafixLoop(input: {
                 body: buildUltrafixStopNoticeHeader({
                     goal: state.goal, lastScore: completedState.finalScore,
                     cycle: completedState.finalCycle, maxCycles: completedState.maxCycles,
-                }) + manualReason,
+                }) + manualReason + (remaining?.length ? `\n\nUnresolved findings in ${remaining.join(', ')}.` : ''),
                 correlatedLogger,
             });
             // The loop is over: the label must not keep advertising it as in progress.

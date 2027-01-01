@@ -28,6 +28,7 @@ import {
 export interface UltrafixReviewPanelContext {
     /** Optional `/ultrafix reviewers=<N>` override for this loop. */
     panelSizeOverride?: number;
+    onPanelSize?: (size: number) => void;
     /** Explicit author identity override (used by tests or callers with commit/task metadata). */
     author?: ReviewAuthorIdentity | null;
     /** Repository owner/name and PR number for looking up the latest authoring task when `author` is omitted. */
@@ -64,6 +65,7 @@ export function buildReviewPanelOptions(params: {
     repoName: string;
     pullRequestNumber: number;
     headSha: string | null | undefined;
+    onPanelSize?: (size: number) => void;
     ultrafixMeta?: { reviewPanelSize?: number; pins?: UltrafixPins };
     correlationId?: string;
     onInheritedModelError?: ResolveReviewAssignmentsOptions['onInheritedModelError'];
@@ -81,7 +83,7 @@ export function buildReviewPanelOptions(params: {
         },
     };
     return ultrafixMeta
-        ? { onInheritedModelError, ...(ultrafixMeta.pins && { pins: ultrafixMeta.pins }), ultrafixPanel: { ...panel, panelSizeOverride: ultrafixMeta.reviewPanelSize } }
+        ? { onInheritedModelError, ...(ultrafixMeta.pins && { pins: ultrafixMeta.pins }), ultrafixPanel: { ...panel, onPanelSize: params.onPanelSize, panelSizeOverride: ultrafixMeta.reviewPanelSize } }
         : { onInheritedModelError, reviewPanel: panel };
 }
 
@@ -243,6 +245,7 @@ async function tryResolveUltrafixReviewPanel(
     }
 
     const effectivePanelSize = ctx.panelSizeOverride ?? panelSettings.panelSize;
+    ctx.onPanelSize?.(effectivePanelSize);
     if (effectivePanelSize < 2) return null;
 
     let syntheticAgents: Awaited<ReturnType<typeof loadSyntheticAgents>> = [];

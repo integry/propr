@@ -126,7 +126,7 @@ after(core.closeConnection);
 test('an Ultrafix review cycle after /scope judges the PR with the acknowledged decision as an authorized follow-up', async () => {
     const logger = { info: () => undefined, warn: () => undefined, error: () => undefined, debug: () => undefined };
     const result = await executeReviewProcessing({
-        job: { id: 'job', data: { commandMode: 'review', ultrafixMeta: { goal: 8, maxCycles: 5, pauseSeconds: 0, cycleNumber: 2, workEpoch: 1 } } },
+        job: { id: 'job', data: { commandMode: 'review', ultrafixMeta: { reviewPanelSize: 2, goal: 8, maxCycles: 5, pauseSeconds: 0, cycleNumber: 2, workEpoch: 1 } } },
         context: { pullRequestNumber: 15, repoOwner: 'propr-ultrafix', repoName: 'propr-desktop-acceptance-20260909',
             correlationId: 'correlation', correlatedLogger: logger },
         llm: null, taskId: 'ultrafix-review-task',
@@ -152,5 +152,6 @@ test('an Ultrafix review cycle after /scope judges the PR with the acknowledged 
     assert.ok(!followups.includes('Rows 1 to 10'));
     assert.ok(!followups.includes(UNTRUSTED_REQUEST));
     assert.ok(!prompt.includes(HISTORICAL_SUGGESTION));
+    assert.equal((continuations[0] as { currentReviewResultCount: number }).currentReviewResultCount, 2, 'a missing panel seat still counts toward the required roster');
     assert.equal(continuations.length, 1, 'the Ultrafix loop continues after the review');
 });
