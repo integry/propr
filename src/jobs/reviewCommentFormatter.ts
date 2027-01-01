@@ -12,11 +12,12 @@ import type { OmittedCoverage } from './epicCoverageOmissions.js';
  *     implementation-completion comments.
  */
 
-import { getModelName, type AnalysisResult } from '@propr/core';
+import type { AnalysisResult } from '@propr/core';
 import { withGithubTaskBadge, readDotReviewExecution } from '@propr/shared';
 import { CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE, DOT_REVIEW_UNCLAIMED_MESSAGE, formatFixCommand, isClaudeLoginExpiredFailure } from '@propr/shared';
 import { stripUpstreamPageTitles } from './upstreamPageTitle.js';
 import type { ReviewAssignment } from './prReviewRunner.js';
+import { reviewModelDisplayName } from './reviewModelDisplay.js';
 import { countFindingsByCategory, type ReviewFindingCategoryCounts } from './reviewFindingCategory.js';
 import {
     analyzePublishableReview, FIX_COMMAND_COPY_LABEL, highestReviewRecordNumber, parsePublishableReview,
@@ -188,8 +189,7 @@ function describeRepositoryAccess(access: ReviewRepositoryAccessOutcome): string
         : `Not available for this reviewer (${access.reason}); reviewed from the supplied diff only`;
 }
 
-function formatReviewModelDetails(requested: string, result: AnalysisResult): string {
-    const modelDisplayName = getModelName(requested);
+function formatReviewModelDetails(requested: string, result: AnalysisResult, modelDisplayName: string): string {
     if (!result.success || !result.dotReviewExecution) return `* **Model:** ${modelDisplayName}\n`;
     const { actualModel, reasoningEffort } = readDotReviewExecution(result.dotReviewExecution) ?? {};
     // The dot- prefix is ProPR's catalog namespace; display the worker's exact ID.
@@ -224,7 +224,7 @@ export function buildReviewComment(
         changedFilePaths?: readonly string[];
     } = {},
 ): string {
-    const { model, label } = assignment;
+    const { model } = assignment;
     const { response, executionTimeMs, tokenUsage, modelUsed } = analysisResult;
     const omittedDiffFiles = options.omittedDiffFiles ?? [];
     const isPartialReview = options.prDiffTruncated === true || omittedDiffFiles.length > 0;
@@ -237,12 +237,13 @@ export function buildReviewComment(
         firstSuggestionNumber: options.firstSuggestionNumber,
         changedFilePaths: options.changedFilePaths,
     });
-    let comment = withGithubTaskBadge(`## 🔍 AI Code Review — ${label}\n\n`, taskUrl, 'review');
+    const modelDisplayName = reviewModelDisplayName(assignment, modelUsed);
+    let comment = withGithubTaskBadge(`## 🔍 AI Code Review — ${modelDisplayName}\n\n`, taskUrl, 'review');
     comment += publicResponse ?? `⚠️ **Review output was invalid.** ${describeInvalidReviewOutput(sanitizedResponse)}`;
 
     // --- Review Details ---
     comment += `\n\n---\n### 🤖 Review Details\n\n`;
-    comment += formatReviewModelDetails(effectiveModel, analysisResult);
+    comment += formatReviewModelDetails(effectiveModel, analysisResult, modelDisplayName);
     comment += `* **Time:** ${formatDuration(executionTimeMs)}\n`;
     if (tokenUsage) {
         const input = (tokenUsage.input_tokens || 0)
@@ -441,15 +442,13 @@ export function describeReviewFailure(errorMessage: string | undefined): string 
  * Build the GitHub comment body for a *failed* review.
  */
 export function buildReviewErrorComment(
-    label: string,
-    model: string,
+    assignment: ReviewAssignment,
     errorMessage: string,
+    taskUrl?: string,
 ): string {
-    return (
-        `## 🔍 AI Code Review — ${label}\n\n` +
-        `❌ **Review failed.** ${describeReviewFailure(errorMessage)}\n\n` +
-        `<!-- propr:ai-review model="${model}" error="true" -->`
-    );
+    const heading = withGithubTaskBadge(`## 🔍 AI Code Review — ${reviewModelDisplayName(assignment)}\n\n`, taskUrl, 'review');
+    return heading + `❌ **Review failed.** ${describeReviewFailure(errorMessage)}\n\n` +
+        `<!-- propr:ai-review model="${assignment.model}" error="true" -->`;
 }
 
 /** Whether a posted review comment is an error review (failed or invalid output). */
