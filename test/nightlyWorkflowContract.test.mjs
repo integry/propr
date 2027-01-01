@@ -15,7 +15,7 @@ const full = jobs['full-tests'];
 const live = jobs['e2e-tests'];
 const step = (job, id) => job.steps.find(s => s.id === id);
 const clocks = [
-  { job: full, id: 'full_tests', filename: 'test_output.txt', deadline: 'PROPR_FULL_DEADLINE_SECONDS', scale: 1000, minutes: 180 },
+  { job: full, id: 'full_tests', filename: 'test_output.txt', deadline: 'PROPR_FULL_DEADLINE_SECONDS', scale: 1000, minutes: 200 },
   { job: live, id: 'e2e_tests', filename: 'e2e_output.txt', deadline: 'PROPR_E2E_DEADLINE_EPOCH_MS', scale: 1, minutes: 110 },
 ];
 function assertClockDeadline(ms, before, after, minutes) {
