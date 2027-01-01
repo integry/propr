@@ -155,6 +155,8 @@ export interface MonitoredRepo {
   prTitleStatus?: boolean;
   /** GitHub login to assign; missing or null assigns the issue author. */
   autoAssignDefaultAssignee?: string | null;
+  autoAssignLabel?: string;
+  autoAssignAfterUltrafix?: boolean;
   /** Whether a review is also requested from the assignee. Missing values are off. */
   autoAssignRequestReview?: boolean;
   /** Generated media to embed in PRs when a change has a visible result. */

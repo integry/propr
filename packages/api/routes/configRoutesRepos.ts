@@ -10,7 +10,7 @@ type RepoConfigStore = Pick<typeof configManager, 'loadMonitoredReposRaw' | 'loa
 /** Fields the server applies to every branch entry of a repository. */
 const REPOSITORY_WIDE_FIELDS = [
   'notificationsEnabled', 'autoResolveMergeConflicts', 'githubPrTemplateFallback', 'autoAssignPullRequests',
-  'autoAssignDefaultAssignee', 'autoAssignRequestReview', 'prTitleStatus', 'visualPreview', 'contextRepositories',
+  'autoAssignDefaultAssignee', 'autoAssignLabel', 'autoAssignAfterUltrafix', 'autoAssignRequestReview', 'prTitleStatus', 'visualPreview', 'contextRepositories',
 ] as const;
 
 /**

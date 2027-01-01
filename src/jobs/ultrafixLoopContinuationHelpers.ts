@@ -145,6 +145,23 @@ export async function finishUltrafixLoop(input: {
         if (!stateCleared) return false;
         await clearDeferredContinuationIfCurrent(redisClient, identity, workEpoch);
         await removeUltrafixLabel(owner, repo, pullRequestNumber, correlatedLogger);
+        if (outcome === 'goal_reached' && params.reviewTaskId && params.reviewedHead && !blocked) {
+            try {
+                const { getAuthenticatedOctokit, readCiMergeReadiness, resolveRepositoryAutoAssignment } = await import('@propr/core');
+                const policy = await resolveRepositoryAutoAssignment(owner, repo);
+                if (policy.enabled && policy.afterUltrafix &&
+                    (await readCiMergeReadiness(owner, repo, params.reviewedHead, { prNumber: pullRequestNumber })).reason === 'checks_passing') {
+                    const { autoAssignImplementationPullRequest } = await import('../github/prAutoAssignment.js');
+                    await autoAssignImplementationPullRequest({
+                        owner, repo, prNumber: pullRequestNumber, taskId: params.reviewTaskId,
+                        opportunity: 'ultrafix_passed', headSha: params.reviewedHead,
+                        octokit: await getAuthenticatedOctokit(), redis: redisClient, logger: correlatedLogger,
+                    });
+                }
+            } catch (error) {
+                correlatedLogger.warn({ error, pullRequestNumber }, 'Auto-assignment after UltraFix failed');
+            }
+        }
         await maybeEnableAutoMerge(
             { owner, repo, pullRequestNumber, correlationId: params.correlationId, currentJobId: params.currentJobId },
             correlatedLogger,

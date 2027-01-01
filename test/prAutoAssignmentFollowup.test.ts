@@ -46,6 +46,7 @@ await mock.module('@propr/core', {
     namedExports: {
         refreshTaskAssignees,
         resolveRepositoryAutoAssignment,
+        updateUltrafixHandoffLabel: async () => assert.fail('ordinary follow-ups must not apply an UltraFix label'),
         setTaskAssignees,
         commitChanges: async () => (nextCommit ? { ...nextCommit } : null),
         cleanupPreparedVisualPreviewEvidence: noOp,

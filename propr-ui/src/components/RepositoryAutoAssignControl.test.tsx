@@ -9,7 +9,7 @@ const loginName = 'Default assignee for integry/propr';
 const reviewName = 'Request a review from the assignee for integry/propr';
 
 const renderControl = (overrides: Partial<MonitoredRepo> = {}, isReadOnly = false) => {
-  const handlers = { onToggle: vi.fn(), onUpdateTarget: vi.fn(), onToggleReview: vi.fn() };
+  const handlers = { onToggle: vi.fn(), onUpdateLabel: vi.fn(), onUpdateTarget: vi.fn(), onUpdateTiming: vi.fn(), onToggleReview: vi.fn() };
   render(<RepositoryAutoAssignControl repo={{ ...repo, ...overrides }} {...handlers} isReadOnly={isReadOnly} />);
   return handlers;
 };
@@ -24,6 +24,14 @@ describe('RepositoryAutoAssignControl', () => {
 
     fireEvent.click(toggle);
     expect(handlers.onToggle).toHaveBeenCalledWith('repo-1');
+  });
+
+  it('defaults to immediate assignment and saves a timing change', () => {
+    const handlers = renderControl({ autoAssignPullRequests: true });
+    const select = screen.getByRole('combobox', { name: /Assignment timing/ });
+    expect((select as HTMLSelectElement).value).toBe('immediate');
+    fireEvent.change(select, { target: { value: 'passed' } });
+    expect(handlers.onUpdateTiming).toHaveBeenCalledWith('repo-1', true);
   });
 
   it('commits the login on blur, not on every keystroke', () => {
@@ -81,4 +89,12 @@ describe('RepositoryAutoAssignControl', () => {
     expect(handlers.onToggleReview).not.toHaveBeenCalled();
     expect(handlers.onUpdateTarget).not.toHaveBeenCalled();
   });
+});
+
+it('saves an existing label name for the delayed handoff', () => {
+  const handlers = renderControl({ autoAssignPullRequests: true, autoAssignAfterUltrafix: true });
+  const input = screen.getByLabelText('Label to apply after UltraFix passes');
+  fireEvent.change(input, { target: { value: ' Ready for QA ' } });
+  fireEvent.blur(input);
+  expect(handlers.onUpdateLabel).toHaveBeenCalledWith('repo-1', 'Ready for QA');
 });

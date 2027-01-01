@@ -6,6 +6,7 @@ import {
   resolveRepositoryAutoAssign,
   toggleRepositoryAutoAssign,
   toggleRepositoryAutoAssignReview,
+  updateRepositoryAutoAssignTiming,
   updateRepositoryAutoAssignTarget,
   type ManagedRepo
 } from './repositoryVisualPreview';
@@ -34,10 +35,27 @@ describe('repository automatic pull request assignment', () => {
       repo('release', 'Integry/ProPR', { autoAssignPullRequests: true, autoAssignDefaultAssignee: 'octocat' }, 'release'),
       repo('sdk', 'integry/sdk'),
     ];
-    expect(resolveRepositoryAutoAssign(repos, 'integry/propr')).toEqual({ enabled: true, defaultAssignee: 'octocat', requestReview: false });
+    expect(resolveRepositoryAutoAssign(repos, 'integry/propr')).toEqual({ afterUltrafix: false, label: '', enabled: true, defaultAssignee: 'octocat', requestReview: false });
     expect(autoAssignOf(buildRepositoriesForDisplay(repos))).toEqual([
       ['main', true, 'octocat', false], ['release', true, 'octocat', false], ['sdk', false, null, false],
     ]);
+  });
+
+  it('displays repository timing and the first non-empty label and honors repeated timing selections', () => {
+    let repos: ManagedRepo[] = [
+      { ...repo('main', 'org/project'), autoAssignLabel: ' ' },
+      { ...repo('release', 'Org/Project'), autoAssignAfterUltrafix: true, autoAssignLabel: 'ready' },
+      { ...repo('next', 'org/project'), autoAssignLabel: 'later' },
+      repo('other', 'org/other'),
+    ];
+    expect(buildRepositoriesForDisplay(repos).map(r => [r.autoAssignAfterUltrafix, r.autoAssignLabel])).toEqual([
+      [true, 'ready'], [true, 'ready'], [true, 'ready'], [false, ''],
+    ]);
+    for (const timing of [true, false, false]) {
+      const updated = updateRepositoryAutoAssignTiming(repos, 'main', timing);
+      expect(updated.map(r => r.autoAssignAfterUltrafix)).toEqual([timing, timing, timing, undefined]);
+      repos = updated;
+    }
   });
 
   it('applies every change to all branch entries of the repository only', () => {

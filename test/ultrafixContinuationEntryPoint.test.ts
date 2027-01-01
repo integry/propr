@@ -32,6 +32,9 @@ const mockGetPendingReviewState = mock.fn(async () => ({
     unprocessedComments: [],
     isPartial: false,
 }));
+const assignmentCi = mock.fn(async () => ({ reason: 'checks_passing' }));
+const assignPassedPullRequest = mock.fn(async (_options: Record<string, unknown>) => ({}));
+await mock.module('../src/github/prAutoAssignment.js', { namedExports: { autoAssignImplementationPullRequest: assignPassedPullRequest } });
 let labelTransitionActive = false;
 const evaluatedPullRequest = { headSha: 'evaluated-head', baseRef: 'main' };
 const mockGateAutoMergeArming = mock.fn(async (_input: Record<string, unknown>) => ({
@@ -47,6 +50,8 @@ const lastEpicFinalization = () => mockFinalizeEpicPullRequest.mock.calls.at(-1)
 await mock.module('@propr/core', {
     namedExports: {
         ...admissionNesting,
+        resolveRepositoryAutoAssignment: async () => ({ enabled: true, afterUltrafix: true }),
+        readCiMergeReadiness: assignmentCi,
         reevaluatePRAutoMerge: async () => undefined,
         AgentRegistry: {},
         logger: { info: () => {} },
@@ -231,13 +236,23 @@ describe('Ultrafix continuation entry point', () => {
         assert.deepEqual((mockQueueAdd.mock.calls.at(-1)?.arguments as unknown as [string, { requestedModels: string[] }])[1].requestedModels, ['pinned-reviewer']);
         assert.equal((await loadState(redis as never, 'acme', 'web', 86))?.terminalReviewCommit, 'published-sha');
 
-        const afterReview = await continueUltrafixLoop({ ...params, completedAction: 'review', currentReviewCommentIds: [862], currentReviewResultCount: 1 });
+        mockOctokitRequest.mock.mockImplementation(async () => ({
+            data: { labels: [{ name: 'ultrafix' }], head: { sha: 'published-sha' } },
+        }));
+        assignPassedPullRequest.mock.resetCalls();
+        const afterReview = await continueUltrafixLoop({
+            ...params, completedAction: 'review', reviewedHead: 'published-sha', reviewTaskId: 'final-review',
+            currentReviewCommentIds: [862], currentReviewResultCount: 1,
+        });
+        assert.equal(assignPassedPullRequest.mock.callCount(), 0);
         assert.equal(afterReview.outcome, 'cycles_exhausted');
         assert.equal(afterReview.score, 5);
         assert.equal(mockQueueAdd.mock.callCount(), 1);
     });
 
-    test('a clean final review publishes success on the newly reviewed head', async context => {
+    for (const reason of ['checks_passing', 'checks_not_passing', 'waiting_for_ci', 'no_ci', 'unavailable']) test(`a clean final review publishes success and checks assignment timing with ${reason}`, async context => {
+        assignmentCi.mock.mockImplementationOnce(async () => ({ reason }));
+        assignPassedPullRequest.mock.resetCalls();
         const redis = createUltrafixRedis();
         const identity = { owner: 'acme', repo: 'web', pr: 88 };
         const head = 'a'.repeat(40);
@@ -281,10 +296,12 @@ describe('Ultrafix continuation entry point', () => {
                 isPartial: false,
             }));
             const afterReview = await continueUltrafixLoop({
-                ...params, completedAction: 'review', currentReviewCommentIds: [881], currentReviewResultCount: 1,
+                ...params, completedAction: 'review', reviewedHead: head, reviewTaskId: 'final-review', currentReviewCommentIds: [881], currentReviewResultCount: 1,
             });
 
             assert.equal(afterReview.outcome, 'goal_reached');
+            assert.deepEqual(assignPassedPullRequest.mock.calls.map(call => call.arguments[0].headSha),
+                reason === 'checks_passing' ? [head] : []);
             assert.equal(mockQueueAdd.mock.callCount(), 1);
             const writes = checkRequests.mock.calls.map(call => call.arguments).filter(([route]) => route.includes('/check-runs') && /^(POST|PATCH) /.test(route));
             assert.deepEqual(writes.map(([, body]) => [body?.head_sha, body?.check_run_id, body?.status, body?.conclusion]), [

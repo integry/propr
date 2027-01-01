@@ -67,7 +67,9 @@ export interface UltrafixContinuationParams {
     currentJobId?: string;
     /** Review comment IDs posted by the current job. Empty means the current review produced no usable output. */
     currentReviewCommentIds?: number[];
-    /** Number of review results the current job attempted to post. */
+    reviewedHead?: string;
+    reviewTaskId?: string;
+    /** Number of required reviewers, including assignments without a usable result. */
     currentReviewResultCount?: number;
     /** The completed step stopped on a reported blocker: the loop ends instead of recording the step. */
     blockedStep?: boolean;
