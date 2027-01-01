@@ -9,6 +9,7 @@ import { handleError } from '../utils/errorHandler.js';
 import { withRetry, retryConfigs } from '../utils/retryHandler.js';
 import { admitDurableDetectedIssue, authorizeTrigger, issueUpdateJobFields, queuedSeatConsumed } from './durableIssueDetection.js';
 import { db } from '../db/connection.js';
+import { recordOrdinaryQueueLabelObservations } from '../queue/ordinaryIssueQueueLabelObservations.js';
 import { readIssueDispatchMode } from '../queue/issueDispatchCutover.js';
 import { getIssueQueue } from '../queue/taskQueue.js';
 import { getPrimaryProcessingLabels, isMonitoredRepository, loadPrimaryProcessingLabelsFromConfig } from './configLoader.js';
@@ -16,7 +17,7 @@ import { getGithubUserWhitelist } from '../utils/userWhitelist.js';
 import type { DetectedIssue } from '../webhook/webhookHandler.js';
 import { restoreIssueTrigger, settleWithdrawalCleanups } from '../services/taskIntent.js';
 import type { CleanupVerdict } from '../services/withdrawalCleanup.js';
-import { excludeLabelsFor, hasStaleTriggerLabels, readTriggerApplicationEvidence } from './triggerApplicationEvidence.js';
+import { excludeLabelsFor, hasStaleTriggerLabels, issueLabelNames, readTriggerApplicationEvidence } from './triggerApplicationEvidence.js';
 import { resolveLabelApplierCached } from './labelApplierCache.js';
 import { pollingTriggerEvidence, waitingForRetry, hasLiveIssueJob, pollReceipt } from './pollingTriggerEvidence.js';
 import { retainPausedConnectIssueLabel, skipAgentIntake, type AgentIntakeBlocker, type DeferredIssueLabel } from '../intake/agentIntakeReadiness.js';
@@ -378,6 +379,7 @@ export async function fetchIssuesForRepo(
     try {
         const durable = await readIssueDispatchMode(db) === 'durable';
         const items = await fetchWithRetry(durable);
+        if (durable) await recordOrdinaryQueueLabelObservations(db, repoFullName, items);
 
         correlatedLogger.info({ repo: repoFullName, count: items.length }, `Found ${items.length} matching issues.`);
 
@@ -408,10 +410,6 @@ export async function fetchIssuesForRepo(
 
         return [];
     }
-}
-
-function issueLabelNames(issue: GitHubIssue): string[] {
-    return issue.labels.map(label => typeof label === 'string' ? label : label.name);
 }
 
 function hasEligibleIssueLabels(issue: GitHubIssue, triggers: string[], durable: boolean): boolean {

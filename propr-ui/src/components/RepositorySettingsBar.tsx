@@ -1,4 +1,4 @@
-import type { RepositoryBranchOverride } from '../hooks/repositoryVisualPreview';
+import { branchOverrideValue, type RepositoryBranchOverride } from '../hooks/repositoryVisualPreview';
 import { ActiveRuntimeNotes } from './AgentExecutionRuntime';
 import { RelativeTime } from './ui/RelativeTime';
 import { formatWorkflowInput, parseWorkflowInput, toggleWorkflowSelection, workflowMatchesEntry } from './workflowSelectionInput';
@@ -13,6 +13,7 @@ import { RepositoryAutoResolveConflictsControl } from './RepositoryAutoResolveCo
 import { NonBlockingChecksControl } from './NonBlockingChecksControl';
 import { RepositoryAutoAssignControl, type RepositoryAutoAssignHandlers } from './RepositoryAutoAssignControl';
 import { RepositoryPrTitleStatusControl } from './RepositoryPrTitleStatusControl';
+import { RepositoryOrdinaryIssueQueueControl, type OrdinaryIssueQueueUpdate } from './RepositoryOrdinaryIssueQueueControl';
 import { IndexingStatusIndicator } from './IndexingStatusIndicator';
 import { DeleteRepoDialog } from './DeleteRepoDialog';
 
@@ -227,16 +228,15 @@ interface RepositorySettingsBarProps {
   onUpdateBranchOverride?: (repoId: string, value: boolean | null, field?: RepositoryBranchOverride) => void;
   autoAssignHandlers?: RepositoryAutoAssignHandlers;
   onTogglePrTitleStatus?: (repoId: string) => void;
+  onUpdateOrdinaryIssueQueue?: OrdinaryIssueQueueUpdate;
   onUpdateVisualPreview: (repoId: string, settings: RepositoryVisualPreviewSettings) => void;
   isReadOnly: boolean;
 }
 
-const branchOverrideValue = (value: boolean | null | undefined) => String(value ?? 'inherit');
-
 export const RepositorySettingsBar: React.FC<RepositorySettingsBarProps> = ({
   repo, indexingStatus, onToggle, onRemove, onStopIndexing, onReindex,
   onToggleStar, onToggleHidden, onToggleAutoCiFollowup, onToggleCancelCiDuringFollowup, onUpdateCancelCiWorkflows, onUpdateNonBlockingChecks,
-  onToggleNotifications, onUpdateBranchOverride, autoAssignHandlers, onTogglePrTitleStatus, onUpdateVisualPreview, isReadOnly,
+  onToggleNotifications, onUpdateBranchOverride, autoAssignHandlers, onTogglePrTitleStatus, onUpdateOrdinaryIssueQueue, onUpdateVisualPreview, isReadOnly,
 }) => {
   const { isDemoMode } = useDemoMode();
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
@@ -326,6 +326,7 @@ export const RepositorySettingsBar: React.FC<RepositorySettingsBarProps> = ({
               )}
               {autoAssignHandlers && <RepositoryAutoAssignControl key={`auto-assign-${repo.id}`} repo={repo} {...autoAssignHandlers} isReadOnly={isReadOnly} />}
               {onTogglePrTitleStatus && <RepositoryPrTitleStatusControl repo={repo} onToggle={onTogglePrTitleStatus} isReadOnly={isReadOnly} />}
+              <RepositoryOrdinaryIssueQueueControl repo={repo} onUpdate={onUpdateOrdinaryIssueQueue} isReadOnly={isReadOnly} />
               <RepositoryVisualPreviewControl key={repo.id} repo={repo} onUpdate={onUpdateVisualPreview} isReadOnly={isReadOnly} />
             </div>
           </div>

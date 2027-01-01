@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto';
 import type { RepoToMonitor, VisualPreviewSettings, VisualPreviewType } from '@propr/core';
 import { normalizeOptionalBranchName } from './branchNameValidation.js';
 import { normalizeContextRepositories } from './configRepoContext.js';
+import { normalizedOrdinaryIssueQueueField, parseRepoObject, preserveOrdinaryIssueQueue } from './configRepoOrdinaryIssueQueue.js';
 import { normalizeRepoAutoAssign, preserveRepoAutoAssign, withDefaultRepoAutoAssign } from './configRepoAutoAssign.js';
 import { preserveRepoPrTitleStatus } from './configRepoPrTitleStatus.js';
 import { isValidBranchOverride, normalizeBranchOverride, preserveRepoBranchOverride, withBranchOverride } from './configRepoAutoResolve.js';
@@ -46,13 +47,6 @@ function normalizeOptionalString(value: unknown, fieldName: string, repoName: st
   if (value === undefined) return success(undefined);
   if (typeof value !== 'string') return failure(`Invalid ${fieldName} format for ${repoName}: must be a string`);
   return success(value.trim() || undefined);
-}
-
-function parseRepoObject(repo: unknown): ValidationResult<Partial<RepoToMonitor>> {
-  if (!repo || typeof repo !== 'object' || Array.isArray(repo)) {
-    return failure('Invalid repository format: name must be owner/repo and enabled must be a boolean');
-  }
-  return success(repo as Partial<RepoToMonitor>);
 }
 
 function validateRepoIdentity(candidate: Partial<RepoToMonitor>): ValidationResult<{ name: string; enabled: boolean }> {
@@ -417,6 +411,7 @@ export function normalizeRepoConfig(repo: unknown): ValidationResult<RepoToMonit
     name,
     enabled,
     contextRepositories: context.value,
+    ...normalizedOrdinaryIssueQueueField(candidate),
     autoFollowupOnFailedCi: candidate.autoFollowupOnFailedCi ?? false,
     cancelCiDuringFollowup: candidate.cancelCiDuringFollowup ?? false,
     cancelCiDuringFollowupWorkflows: cancelCiWorkflows.value,
@@ -480,5 +475,5 @@ export function preserveRepoSettings(
   repos = preserveRepoBranchOverride(previousRepos, preserveRepoNotifications(previousRepos, repos, incomingRepos), incomingRepos);
   repos = preserveRepoAutoAssign(previousRepos, preserveRepoGitHubPrTemplateFallback(previousRepos, repos, incomingRepos), incomingRepos);
   repos = preserveRepoPrTitleStatus(previousRepos, repos, incomingRepos);
-  return preserveRepoVisualPreview(previousRepos, repos, incomingRepos);
+  return preserveOrdinaryIssueQueue(previousRepos, preserveRepoVisualPreview(previousRepos, repos, incomingRepos), incomingRepos);
 }

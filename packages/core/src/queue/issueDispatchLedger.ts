@@ -5,6 +5,9 @@ import { enrollIssueWorktreeClaim } from './issueDispatchWorktreeAuthority.js';
 import type { Knex } from 'knex';
 import { readIssueDispatchMode } from './issueDispatchCutover.js';
 import type { DispatchProcessIdentity } from './issueDispatchProcessProof.js';
+import type { OrdinaryObservedIssue } from './ordinaryIssueQueueLabelObservations.js';
+import type { OrdinaryRankProgress, OrdinaryRankFence } from './ordinaryIssueQueueRankProgress.js';
+import type { OrdinaryIssueQueueSnapshot, OrdinaryQueueDelivery } from './ordinaryIssueQueueLedger.js';
 
 const SLOTS = 'issue_dispatch';
 const ATTEMPTS = 'issue_dispatch_attempts';
@@ -126,13 +129,59 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
 
     /** Workers execute the stored payload, never the copy carried by Redis.
      * Returning from the same UPDATE closes the claim-to-payload read window. */
-    async function claimDelivery(identity: DispatchIdentity, jobId: string, kind: Job['kind'], runKey: string) {
+    async function claimFrom(client: Knex, { identity, jobId, kind }: OrdinaryQueueDelivery, runKey: string) {
         const token = randomUUID();
-        const [claimed] = await ready(database, identity, jobId).where({ kind })
+        const [claimed] = await ready(client, identity, jobId).where({ kind })
             .where(q => q.whereNull('run_key').orWhere({ run_key: runKey }))
-            .update({ state: 'running', claim_token: token, run_key: runKey, published_at: database.raw('coalesce(published_at, ?)', [now()]) })
+            .update({ state: 'running', claim_token: token, run_key: runKey, published_at: client.raw('coalesce(published_at, ?)', [now()]) })
             .returning(['payload', 'runtime_payload']);
         return claimed ? { owner: { identity, jobId, token }, payload: JSON.parse(claimed.runtime_payload ?? claimed.payload) as unknown } : null;
+    }
+
+    const claimDelivery = (identity: DispatchIdentity, jobId: string, kind: Job['kind'], runKey: string) => claimFrom(database, { identity, jobId, kind }, runKey);
+    const ordinaryQueueSnapshot = async (identity: DispatchIdentity, jobId: string, kind: Job['kind']) =>
+        (await import('./ordinaryIssueQueueLedger.js')).readOrdinaryIssueQueueSnapshot(database, { identity, jobId, kind }, now());
+
+    async function recordOrdinaryQueueLabels(snapshot: OrdinaryIssueQueueSnapshot, issues: OrdinaryObservedIssue[]) {
+        if (!snapshot.settings.priorityLabels.length || !issues.length) return;
+        const { recordOrdinaryQueueLabelObservations } = await import('./ordinaryIssueQueueLabelObservations.js');
+        await recordOrdinaryQueueLabelObservations(database, snapshot.repository, issues, { workerRevision: snapshot.labelRevision });
+    }
+
+    const loadOrdinaryQueueRanks = async (snapshot: OrdinaryIssueQueueSnapshot) =>
+        (await import('./ordinaryIssueQueueRankProgress.js')).loadOrdinaryRankProgress(database, snapshot, now());
+    const beginOrdinaryQueueRanks = async (delivery: OrdinaryQueueDelivery, snapshot: OrdinaryIssueQueueSnapshot) =>
+        (await import('./ordinaryIssueQueueRankProgress.js')).beginOrdinaryRankProgress(database, delivery, snapshot, now);
+    const recordOrdinaryQueueRanks = async (delivery: OrdinaryQueueDelivery, snapshot: OrdinaryIssueQueueSnapshot, delta: OrdinaryRankProgress) =>
+        (await import('./ordinaryIssueQueueRankProgress.js')).saveOrdinaryRankProgress(database, delivery, snapshot, { delta, now });
+
+    async function claimOrdinaryDelivery(delivery: OrdinaryQueueDelivery, runKey: string, snapshot: OrdinaryIssueQueueSnapshot | null, proof?: number | { deadlineAt?: number; stillCurrent?: () => boolean; rankFence?: OrdinaryRankFence }) {
+        const { identity, jobId, kind } = delivery;
+        const { readOrdinaryIssueQueueSnapshot, sameOrdinaryIssueQueueSnapshot } = await import('./ordinaryIssueQueueLedger.js');
+        const { rankWaveCurrent, consumeRankWave } = await import('./ordinaryIssueQueueRankProgress.js');
+        return database.transaction(async trx => {
+            // First statement acquires the writer lock without altering the receipt.
+            if (!await ready(trx, identity, jobId).where({ kind }).where(q => q.whereNull('run_key').orWhere({ run_key: runKey }))
+                .update({ state: 'pending' })) return { outcome: 'stale' as const };
+            const current = await readOrdinaryIssueQueueSnapshot(trx, delivery, now());
+            const deadlineAt = typeof proof === 'number' ? proof : proof?.deadlineAt;
+            const rankFence = typeof proof === 'object' ? proof.rankFence : undefined;
+            const staleRankWave = rankFence && (!current || !await rankWaveCurrent(trx, current, rankFence, now()));
+            const staleObservation = typeof proof === 'object' && proof.stillCurrent && !proof.stillCurrent();
+            if (!sameOrdinaryIssueQueueSnapshot(snapshot, current) || staleObservation || staleRankWave || (deadlineAt !== undefined && performance.now() >= deadlineAt)) {
+                return { outcome: 'changed' as const };
+            }
+            const claimed = await claimFrom(trx, delivery, runKey);
+            if (claimed) await consumeRankWave(trx, current);
+            return claimed ? { outcome: 'claimed' as const, claimed } : { outcome: 'stale' as const };
+        });
+    }
+
+    /** Keep an unavailable/blocking dependency wait across Redis loss/restart.
+     * This is not a new occurrence or an effects-started retry. */
+    async function holdOrdinaryDelivery(identity: DispatchIdentity, jobId: string, kind: Job['kind'], until: number) {
+        return Boolean(await ready(database, identity, jobId).where({ kind })
+            .where(q => q.whereNull('run_key').orWhere({ run_key: jobId })).update({ hold_until: until }));
     }
 
     async function deferredUntil(identity: DispatchIdentity, jobId: string, kind: Job['kind']): Promise<number | null> {
@@ -140,6 +189,15 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
             .first('not_before', 'hold_until');
         const releaseAt = Math.max(job?.not_before ?? 0, job?.hold_until ?? 0);
         return releaseAt > now() ? releaseAt : null;
+    }
+
+    /** A delivery whose claim lost a concurrent hold must not acknowledge
+     * the still-pending transport as stale. Return only the exact claimable
+     * receipt; an incompatible/retired/owned delivery is genuinely stale. */
+    async function pendingDeliveryState(identity: DispatchIdentity, jobId: string, kind: Job['kind']): Promise<{ releaseAt: number } | null> {
+        const job = await exactJob(database, identity, jobId).where({ state: 'pending', kind })
+            .where(q => q.whereNull('run_key').orWhere({ run_key: jobId })).first('not_before', 'hold_until');
+        return job ? { releaseAt: Math.max(job.not_before ?? 0, job.hold_until ?? 0) } : null;
     }
 
     /** The processor must win this CAS before touching task state, GitHub or
@@ -402,5 +460,5 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
     const finishWithLocalStopObservation = (owner: DispatchOwnership, stop: StagedLocalWorktreeStop, detail: string) =>
         finishDurableIssueWithLocalStopObservation(database, owner, stop, { detail, now: now() });
 
-    return { finishWithLocalStopObservation, readGeneration, reserve, admit, claimDelivery, enrollWorktreeOwner, deferredUntil, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
+    return { finishWithLocalStopObservation, readGeneration, reserve, admit, claimDelivery, ordinaryQueueSnapshot, recordOrdinaryQueueLabels, loadOrdinaryQueueRanks, beginOrdinaryQueueRanks, recordOrdinaryQueueRanks, claimOrdinaryDelivery, holdOrdinaryDelivery, enrollWorktreeOwner, deferredUntil, pendingDeliveryState, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
 }

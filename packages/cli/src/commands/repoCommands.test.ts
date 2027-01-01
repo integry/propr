@@ -227,3 +227,12 @@ test("repo add, toggle and remove address a single branch without changing its s
   assert.deepEqual(changed.map(r => r.enabled), [true, false]);
   assert.deepEqual(await runRepoWrite(["remove", "acme/api", "-b", "prod-goforex"], changed), [first]);
 });
+
+test('repo add and toggle send the complete durable independent issue queue policy', async () => {
+  const policy = { priorityLabels: ['p1', 'p2'], respectBlockedBy: true };
+  const added = await runRepoWrite(['add', 'integry/queue', '--ordinary-issue-queue', JSON.stringify(policy)], []);
+  assert.deepEqual(added[0]?.ordinaryIssueQueue, policy);
+  const cleared = { priorityLabels: [], respectBlockedBy: false };
+  const updated = await runRepoWrite(['toggle', 'integry/queue', '--ordinary-issue-queue', JSON.stringify(cleared)], added);
+  assert.deepEqual(updated[0]?.ordinaryIssueQueue, cleared);
+});
