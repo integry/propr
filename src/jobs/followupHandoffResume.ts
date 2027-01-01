@@ -1,11 +1,13 @@
 import {
     advanceFollowupHandoff, finalizeFollowupHandoff, parseClaimedComments, parseSourceTaskIds, retryOwnsClaims,
-    HANDOFF_AWAITING_OPERATOR, SETTLEMENT_RETRY_SCHEDULING, SETTLEMENT_RETURNED_TO_QUEUE,
+    SETTLEMENT_RETRY_SCHEDULING, SETTLEMENT_RETURNED_TO_QUEUE,
     type FollowupHandoffRecord,
 } from './followupHandoffStore.js';
 
 import { previousHandoffDelivery, recoveredBaseIntegrationVerified, recoveryRefsMatch } from './followupHandoffDeliveryProof.js';
-import { isNonFastForwardPushError } from './followupHandoffGitOps.js';
+import { holdForOperator, ownershipLost, successorTaskId, reportHandoffOnTaskTimeline, retryPublicationEvidence, closureHold, prePublicationHold } from './followupHandoffEvidenceRetry.js';
+import { isNonFastForwardPushError, RemotePublicationEvidenceUnavailable } from './followupHandoffGitOps.js';
+import { isWorkflowPublicationDenied } from './workflowPublicationDenied.js';
 import { handoffCommentMarker } from './followupHandoffMarker.js';
 import { pendingRetryHold } from './followupHandoffTaskState.js';
 import {
@@ -34,56 +36,9 @@ export {
 
 
 export { handoffCommentMarker } from './followupHandoffMarker.js';
+export { reportHandoffOnTaskTimeline } from './followupHandoffEvidenceRetry.js';
 
 type ResumeStep = { record: FollowupHandoffRecord } | { done: ResumeOutcome };
-
-async function holdForOperator(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord, reason: string): Promise<ResumeOutcome> {
-    const advanced = await advanceFollowupHandoff(params.store, record, {
-        status: HANDOFF_AWAITING_OPERATOR, status_reason: reason,
-    });
-    if (!advanced) return { outcome: 'superseded' };
-    await reportHandoffOnTaskTimeline(params, advanced, `awaiting operator: ${reason}`);
-    params.log.warn({ taskId: record.task_id, repository: record.repository, pullRequest: record.pull_request, reason, worktreePath: record.worktree_path },
-        'Follow-up handoff needs an operator decision; retained work is preserved');
-    return { outcome: 'awaiting_operator', reason };
-}
-
-/** Best-effort recovery status on the originating task's timeline for the UI/API. */
-export async function reportHandoffOnTaskTimeline(
-    params: Pick<ResumeFollowupHandoffParams, 'stateManager' | 'log' | 'recoveredBy'>,
-    record: FollowupHandoffRecord,
-    nextAction: string,
-): Promise<void> {
-    try {
-        const current = await params.stateManager.getTaskState(record.task_id);
-        if (!current) return;
-        // Host filesystem paths stay off the member-visible timeline; the
-        // operator-only status API exposes the retained worktree path instead.
-        await params.stateManager.updateHistoryMetadata(record.task_id, current.state, {
-            followupPublicationHandoff: {
-                phase: record.phase, status: record.status, statusReason: record.status_reason,
-                branchName: record.branch_name,
-                predecessorTaskIds: parseSourceTaskIds(record),
-                ...(successorTaskId(params, record) ? { successorTaskId: successorTaskId(params, record) } : {}),
-                nextAction,
-            },
-        });
-    } catch (error) {
-        params.log.warn({ taskId: record.task_id, error: (error as Error).message }, 'Could not record follow-up handoff status on the task timeline');
-    }
-}
-
-function successorTaskId(params: Pick<ResumeFollowupHandoffParams, 'recoveredBy'>, record: FollowupHandoffRecord): string | null {
-    return params.recoveredBy ?? record.successor_task_id ?? null;
-}
-
-/** True (and logged) when the PR processing lease was lost: no further mutation may run. */
-function ownershipLost(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord): boolean {
-    if (!params.isOwnershipLost?.()) return false;
-    params.log.warn({ taskId: record.task_id, repository: record.repository, pullRequest: record.pull_request },
-        'Lost the PR processing lease during follow-up handoff recovery; stopping before further mutations');
-    return true;
-}
 
 /**
  * Best effort by necessity: the operator hold that follows is the durable
@@ -135,8 +90,18 @@ async function cancellationHold(params: ResumeFollowupHandoffParams, record: Fol
  * handoff for an operator.
  */
 async function validatePublicationBinding(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord): Promise<ResumeOutcome | null> {
-    if (!await recoveryRefsMatch(params, record)) return holdForOperator(params, record, 'pr_binding_mismatch');
-    const remoteHead = await params.git.remoteBranchHead(record.worktree_path, record.branch_name);
+    let refsMatch: boolean;
+    try { refsMatch = await recoveryRefsMatch(params, record); }
+    catch { return retryPublicationEvidence(params, record); }
+    if (ownershipLost(params, record)) return { outcome: 'ownership_lost' };
+    if (!refsMatch) return holdForOperator(params, record, 'pr_binding_mismatch');
+    let remoteHead: string | null;
+    try {
+        remoteHead = await params.git.remoteBranchHead(record.worktree_path, record.branch_name);
+    } catch (error) {
+        if (!(error instanceof RemotePublicationEvidenceUnavailable)) throw error;
+        return retryPublicationEvidence(params, record);
+    }
     if (remoteHead && remoteHead !== record.head_sha && !(await params.git.isAncestorOfHead(record.worktree_path, remoteHead))) {
         return holdForOperator(params, record, 'head_advanced_externally');
     }
@@ -163,7 +128,7 @@ async function publishOwedComment(
     params: ResumeFollowupHandoffParams,
     record: FollowupHandoffRecord,
     body: string,
-    { supersedeFailure = false, verifyIntegration = false }: { supersedeFailure?: boolean; verifyIntegration?: boolean } = {},
+    { supersedeFailure = false, verifyIntegration = false, requireOpenForRetry = false }: { supersedeFailure?: boolean; verifyIntegration?: boolean; requireOpenForRetry?: boolean } = {},
 ): Promise<OwedCommentDelivery | { done: ResumeOutcome }> {
     if (record.completion_comment_url) return { url: record.completion_comment_url, delivery: 'recovery' };
     const { owner, repo } = splitHandoffRepository(record.repository);
@@ -176,9 +141,10 @@ async function publishOwedComment(
     if (verifyIntegration && !await recoveredBaseIntegrationVerified(params, record)) {
         return { done: await holdForOperator(params, record, 'base_integration_unverified') };
     }
+    const mutationHold = requireOpenForRetry ? noChangeRequeueHold : cancellationHold;
     const patchTarget = existing?.id ?? record.starting_comment_id;
     if (patchTarget) {
-        const hold = await cancellationHold(params, record);
+        const hold = await mutationHold(params, record);
         if (hold) return { done: hold };
         try {
             const { data } = await params.octokit.request('PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}', {
@@ -189,7 +155,7 @@ async function publishOwedComment(
             if ((error as { status?: number }).status !== 404) throw error;
         }
     }
-    const hold = await cancellationHold(params, record);
+    const hold = await mutationHold(params, record);
     if (hold) return { done: hold };
     const { data } = await params.octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
         owner, repo, issue_number: record.pull_request, body,
@@ -385,12 +351,18 @@ async function restoreDeletedWorktree(params: ResumeFollowupHandoffParams, recor
     return { record: marked };
 }
 
+/** Check the current PR just before a no-change attempt can return claims to intake.
+ * Cancellation and lease authority must be rechecked after the remote read as well. */
+async function noChangeRequeueHold(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord): Promise<ResumeOutcome | null> {
+    return await cancellationHold(params, record) ?? await closureHold(params, record, true, true) ?? await cancellationHold(params, record);
+}
+
 async function finishWithoutChanges(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord): Promise<ResumeOutcome> {
     // Cancellation or lease loss may land while the Git evidence or the notice
     // request is awaited: publication re-checks both before its mutation, and
     // they are re-checked again before restoring the claimed comments, or a
     // cancelled request would be requeued (or a successor's raced).
-    const notice = await publishOwedComment(params, record, interruptedWithoutChangesBody(record));
+    const notice = await publishOwedComment(params, record, interruptedWithoutChangesBody(record), { requireOpenForRetry: true });
     if ('done' in notice) return notice.done;
     if (notice.delivery === 'normal_completion') {
         // The normal path already delivered its (no-change) completion and the
@@ -399,7 +371,7 @@ async function finishWithoutChanges(params: ResumeFollowupHandoffParams, record:
         return delivered ? finishPublishedComment(params, delivered) : { outcome: 'superseded' };
     }
     if (notice.delivery === 'normal_failure') return finishDeliveredFailure(params, record, notice.url);
-    const hold = await cancellationHold(params, record);
+    const hold = await noChangeRequeueHold(params, record);
     if (hold) return hold;
     await params.restoreComments(record, parseClaimedComments(record));
     // A successor that adopts this phase restores (deduplicated) and schedules
@@ -408,9 +380,11 @@ async function finishWithoutChanges(params: ResumeFollowupHandoffParams, record:
     // the pending list (so no follow-up job picks them up) before the handoff
     // is held for an explicit operator decision. A worker death before that
     // withdrawal is reconciled by the next pass's initial cancellation hold.
-    const lateHold = await cancellationHold(params, record);
+    const lateHold = await noChangeRequeueHold(params, record);
     if (lateHold) return lateHold;
     await params.scheduleRestoredComments?.(record);
+    const scheduledHold = await noChangeRequeueHold(params, record);
+    if (scheduledHold) return scheduledHold;
     // The user can cancel while the follow-up job is being queued, too. The
     // finalizer's state read is the last one before cleanup: a cancellation it
     // finds withdraws the restored claims and holds the handoff, so the job
@@ -523,6 +497,10 @@ async function pushCommittedWork(params: ResumeFollowupHandoffParams, record: Fo
     // cancellation or lease loss that landed during them must stop the push.
     const lateHold = await cancellationHold(params, record);
     if (lateHold) return { done: lateHold };
+    const closed = await closureHold(params, record);
+    if (closed) return { done: closed };
+    const finalHold = await cancellationHold(params, record);
+    if (finalHold) return { done: finalHold };
     const { owner, repo } = splitHandoffRepository(record.target_repository);
     let pushed: Awaited<ReturnType<typeof git.push>>;
     try {
@@ -530,6 +508,8 @@ async function pushCommittedWork(params: ResumeFollowupHandoffParams, record: Fo
     } catch (error) {
         // An externally advanced head rejects the stale push; fail closed for
         // an operator instead of rebasing over the other actor's work.
+        if (ownershipLost(params, record)) return { done: { outcome: 'ownership_lost' } };
+        if (isWorkflowPublicationDenied(error)) return { done: await holdForOperator(params, record, 'workflow_publication_denied') };
         if (isNonFastForwardPushError(error)) {
             return { done: await holdForOperator(params, record, 'head_advanced_externally') };
         }
@@ -588,6 +568,8 @@ export async function resumeFollowupHandoff(params: ResumeFollowupHandoffParams)
         const hold = await cancellationHold(params, record);
         if (hold) return hold;
         if (record.is_fork) return holdForOperator(params, record, 'fork_publication_unsupported');
+        const publicationHold = await prePublicationHold(params, record);
+        if (publicationHold) return publicationHold;
     }
 
     if (record.phase === 'agent_running' || record.phase === 'agent_exited') {

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { up } from '../packages/core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
 import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
+import { up as addHandoffRecoveryBudget } from '../packages/core/src/db/migrations/20261231000000_bound_followup_handoff_recovery.js';
 
 /**
  * Regressions for the durable follow-up handoff review findings: normal-path
@@ -20,6 +21,7 @@ import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations
 const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await up(database);
 await addHandoffAgentRuntime(database);
+await addHandoffRecoveryBudget(database);
 const root = await mkdtemp(path.join(tmpdir(), 'followup-handoff-findings-'));
 after(async () => { await database.destroy(); await rm(root, { recursive: true, force: true }); });
 
@@ -214,7 +216,7 @@ function createOctokit(pull: { head: { ref: string }; base: { ref: string } }) {
     return {
         comments, pull,
         async request(route: string, params?: Record<string, unknown>) {
-            if (route.startsWith('GET ') && route.includes('/pulls/')) return { data: this.pull };
+            if (route.startsWith('GET ') && route.includes('/pulls/')) return { data: { state: 'open', ...this.pull } };
             if (route.startsWith('PATCH ')) {
                 const found = comments.find(comment => comment.id === params?.comment_id);
                 if (!found) throw Object.assign(new Error('Not Found'), { status: 404 });

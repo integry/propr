@@ -605,3 +605,19 @@ test('corrupt salvage authority protects existing checkouts and does not break o
         await rm(directory, { recursive: true, force: true });
     }
 });
+
+
+test('a definitive retry refusal switches to local preservation before any further remote write', async () => {
+    const bundleDirectory = await mkdtemp(path.join(os.tmpdir(), 'propr-local-preserve-'));
+    try {
+        const refusal = new Error('definitive policy refusal');
+        const ladder = fakeLadder({ retryError: refusal, rescue: true, bundle: true });
+        const result = await salvageFailedPush({ taskId: 'refused', repoOwner: 'example', repoName: 'widgets', branchName: 'feature',
+            worktreePath: '/unused', bundleDirectory, error: new Error('Connection timed out'), operations: ladder.operations,
+            stopRemoteRecovery: error => error === refusal }).catch((error: unknown) => error);
+        assert.ok(result instanceof PushFailedError);
+        assert.equal(result.pushFailure.rung, 'bundle');
+        assert.deepEqual(ladder.calls, ['retry', 'bundle']);
+        assert.ok(existsSync(result.pushFailure.bundlePath!));
+    } finally { await rm(bundleDirectory, { recursive: true, force: true }); }
+});

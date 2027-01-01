@@ -8,6 +8,7 @@ import knex from 'knex';
 import * as hooklessGit from '../packages/core/src/git/hooklessGit.js';
 import { up as createHandoffTable } from '../packages/core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
 import { up as addHandoffRuntime } from '../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
+import { up as addHandoffRecoveryBudget } from '../packages/core/src/db/migrations/20261231000000_bound_followup_handoff_recovery.js';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'propr-push-conflict-'));
 process.env.GIT_CONFIG_GLOBAL = path.join(root, 'gitconfig');
@@ -15,6 +16,7 @@ process.env.PUSH_RESCUE_BUNDLE_DIR = path.join(root, 'bundles');
 const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await createHandoffTable(db);
 await addHandoffRuntime(db);
+await addHandoffRecoveryBudget(db);
 await mock.module('../packages/core/src/db/connection.js', {
     namedExports: {
         db, closeConnection: async () => undefined, runMigrations: async () => undefined,

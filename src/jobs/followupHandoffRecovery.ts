@@ -347,6 +347,7 @@ export interface HandoffFailureSettlement {
     pullRequestNumber: number;
     taskId: string;
     cancelled: boolean;
+    workflowPermissionDenied?: boolean;
 }
 
 /**
@@ -380,6 +381,10 @@ export async function settleFollowupHandoffAfterFailure(
     // Publication already completed; only task finalization or branch release
     // is owed, which recovery retries without republishing.
     if (record.phase === 'comment_published' || record.phase === 'cleanup_pending') return;
+    if (params.workflowPermissionDenied) {
+        await advanceFollowupHandoff(store, record, { status: HANDOFF_AWAITING_OPERATOR, status_reason: 'workflow_publication_denied' });
+        return;
+    }
     const git = deps.git ?? createFollowupHandoffGitOps(async () => {
         throw new Error('Publication evidence inspection needs no push token');
     });

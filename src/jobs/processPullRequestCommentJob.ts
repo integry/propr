@@ -1,10 +1,10 @@
-import { usageLimitRetry } from '@propr/core/usage-limits';
+import { settlePrCommentJobFailure } from './prCommentTerminalFailure.js';
 import { taskPageUrl } from './taskPageUrl.js';
 /* eslint-disable max-lines -- admission, execution, failure settlement and handoff ownership share one PR lease lifecycle */
 import { formatGitHubActor, formatTaskTerminalReason, taskRunExtensionRequest } from '@propr/shared';
 import { pluginCommandRequestText, pluginCommandRunExtensionBase } from './pluginCommandTask.js';
 import { prepareRepositoryWorkflow, resolveAttemptRepositoryWorkflow, persistRepositoryWorkflowDeferral, repositoryWorkflowHistoryMetadata,
-    withRepositoryWorkflowAdmission, reconcileRepositoryWorkflowAdmission, deferRepositoryWorkflowJob, RepositoryWorkflowCapacityError, nonRetryableRepositoryWorkflowError } from './repositoryWorkflow.js';
+    withRepositoryWorkflowAdmission, reconcileRepositoryWorkflowAdmission, deferRepositoryWorkflowJob, RepositoryWorkflowCapacityError } from './repositoryWorkflow.js';
 import { Job } from 'bullmq';
 import type { Logger } from 'pino';
 import {
@@ -789,10 +789,7 @@ async function processLockedPRCommentJob(
                 ref: { repoOwner, repoName, pullRequestNumber }, taskId, error: error as Error,
                 cancelledState, cancelledStateName: TaskStates.CANCELLED, correlatedLogger,
             });
-            if (cancelledState?.state === TaskStates.CANCELLED) return { status: 'cancelled', reason: cancelledState.terminalReason };
-            if ((error as Error).message?.includes('aborted by user')) return { status: 'cancelled', reason: 'cancelled_by_user' };
-            if (!usageLimitRetry(error, true)) throw nonRetryableRepositoryWorkflowError(error);
-            return { status: 'requeued', reason: 'usage_limit' };
+            return await settlePrCommentJobFailure(job, error as Error, cancelledState, { redisClient, correlatedLogger });
         } finally {
             await cleanupJob({ releaseLock, stateManager, lockKey, lockToken, taskId, octokit: state.octokit ?? undefined, localRepoPath: state.localRepoPath, worktreeInfo: writerOwnedWorktree(state), disposableWorktree: state.disposableWorktree, repoOwner, repoName, pullRequestNumber, jobBranchName: context.jobBranchName, jobLlm: context.llm, jobUserId: job.data.userId, jobReasoningLevel: job.data.reasoningLevel, correlatedLogger, redisClient, skipPendingCommentFollowup: capacityRefused, success: !executionFailed });
             // Only now is branch release provable; the handoff retires against that

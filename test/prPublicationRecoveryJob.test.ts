@@ -17,6 +17,7 @@ import { up as checkpointUp, down as checkpointDown } from '../packages/core/src
 import { up as completionUp, down as completionDown } from '../packages/core/src/db/migrations/20260914020000_add_pr_publication_completion.js';
 import { up as handoffUp } from '../packages/core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
 import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
+import { up as addHandoffRecoveryBudget } from '../packages/core/src/db/migrations/20261231000000_bound_followup_handoff_recovery.js';
 import * as pushSalvageExports from '../packages/core/src/git/pushSalvage.js';
 import { isCurrentPRProcessingLock, persistPRProcessingLockToken } from '../src/jobs/prProcessingLock.js';
 
@@ -26,6 +27,7 @@ await checkpointUp(database);
 await completionUp(database);
 await handoffUp(database);
 await addHandoffAgentRuntime(database);
+await addHandoffRecoveryBudget(database);
 const root = await mkdtemp(path.join(tmpdir(), 'pr-continuation-'));
 // A rejected final push runs the salvage ladder; keep its bundles inside the test root.
 process.env.PUSH_RESCUE_BUNDLE_DIR = path.join(root, 'rescue');
@@ -49,6 +51,8 @@ git(seed, 'push', 'origin', 'HEAD:refs/pull/42/head');
 
 let probeError: Error | undefined;
 let finalPushError: Error | undefined;
+let finalPushErrors: Error[] = [];
+let allowFixtureAuthRefresh = false;
 let continuationPushError: Error | undefined;
 let failPRCreate = false;
 let losePushResponse = false;
@@ -176,7 +180,8 @@ await mock.module('@propr/core', { namedExports: {
     pushBranch: async (worktree: string, branchName: string, options: { repoUrl: string; authToken: string }) => {
         assert.equal(options.authToken, token);
         calls.push({ operation: 'forkPush', args: { worktree, branchName, options } });
-        if (finalPushError) throw finalPushError;
+        const nextFailure = finalPushErrors.shift() ?? finalPushError;
+        if (nextFailure) throw nextFailure;
         git(worktree, 'push', options.repoUrl, `HEAD:refs/heads/${branchName}`);
         return { rebased: false, commitHash: git(worktree, 'rev-parse', 'HEAD') };
     },
@@ -195,7 +200,8 @@ let failComment = false;
 const octokit = {
     auth: async (options: unknown) => {
         calls.push({ operation: 'auth', args: options });
-        assert.deepEqual(options, { type: 'installation' });
+        if (allowFixtureAuthRefresh && (options as { refresh?: boolean }).refresh) assert.deepEqual(options, { type: 'installation', refresh: true });
+        else assert.deepEqual(options, { type: 'installation' });
         return { token };
     },
     paginate: async (endpoint: string) => endpoint.endsWith('/pulls') ? [...prs] : [...comments],
@@ -318,6 +324,7 @@ const modules: Record<string, Record<string, unknown>> = {
         saveDeferredContinuation: async (_redis: unknown, deferred: typeof deferredReviews[number]) => { deferredReviews.push(deferred); },
     },
     // Ultrafix startup selection is covered by test/ultrafixInstructionFix.test.ts.
+    ultrafixPinFailure: { finishUnavailablePin: async (_job: unknown, _redis: unknown, _log: unknown, reason: string) => { events.push(`stopped:${reason}`); } },
     ultrafixStartup: { waitingForUltrafixPredecessor: async () => false, reselectUltrafixStartup: async () => true },
     ultrafixJobHelpers: { resolveUltrafixHistoryMeta: async () => ({}), handleUltrafixContinuation: noOp, markSelectedUltrafixFindings: noOp, restorePendingCommentsIfUltrafixJobSuperseded: async () => false },
     prCommentNoAuthorizedFindings: { handleNoAuthorizedFindings: noOp },
@@ -383,6 +390,7 @@ beforeEach(async () => {
     heldLocks.clear(); losePushResponse = false; comparisonError = undefined; onPRCreated = undefined;
     completedCheckHeads = new Set([sourceSha]); deferredReviews = [];
     taskStates.clear(); pendingComments = []; restoredComments = []; skipValidation = false;
+    await database('pr_followup_handoffs').delete(); // isolate terminal operator holds between fixtures
     await database('pr_continuations').delete();
     await database('tasks').delete();
     await database('tasks').insert({ task_id: 'task-1' });
@@ -391,7 +399,7 @@ beforeEach(async () => {
     git(repoPath('contributor'), 'update-ref', 'refs/heads/contribution', sourceSha);
     forcePushBeforeClone = false;
     calls = []; prs = []; comments = []; prompts = []; events = []; produced = []; completionBodies = []; completions.length = 0;
-    probeError = undefined; finalPushError = denial(); continuationPushError = undefined;
+    probeError = undefined; finalPushError = denial(); finalPushErrors = []; allowFixtureAuthRefresh = false; continuationPushError = undefined;
     failPRCreate = false; failComment = false; loseCreateResponse = false; failCompletion = false; partialResult = false;
 });
 after(async () => {
@@ -917,4 +925,38 @@ test('cancelled completion-only checkpoint is retired without completing the ori
     assert.equal(completionBodies.length, 0);
     assert.equal(prompts.length, 1);
     assert.ok(!calls.some(c => c.operation.startsWith('PATCH') || ['git', 'worktree', 'ensureGitRepository', 'auth'].includes(c.operation)));
+});
+
+// Synthetic publication rejection only; no external request or real workflow file.
+test('explicit missing Workflows permission ends the job and its automatic loop without retry or remote salvage', async () => {
+    finalPushError = new Error('remote: refusing to allow a GitHub App to create or update workflow sample without workflows permission');
+    const request = job();
+    Object.assign(request.data, { ultrafixMeta: { mode: 'ultrafix', instructions: 'Selected findings', workEpoch: 12 } });
+    const result = await run(request);
+    assert.equal(result.status, 'failed');
+    assert.match(result.reason ?? '', /lacks Workflows permission/);
+    assert.equal(prompts.length, 1);
+    assert.equal(calls.filter(c => c.operation === 'forkPush').length, 1);
+    assert.equal(prs.length, 0, 'no continuation is attempted to bypass the denial');
+    assert.equal(events.filter(e => e.startsWith('stopped:')).length, 1);
+    assert.equal(taskStates.get('task-1'), 'failed');
+});
+
+
+test('a definitive Workflows refusal on credential-refresh retry stops remote salvage and the owned loop', async () => {
+    finalPushError = undefined;
+    allowFixtureAuthRefresh = true;
+    finalPushErrors = [new Error('Connection timed out'), new Error('remote: refusing to allow a GitHub App to create or update workflow sample without workflows permission')];
+    const request = job();
+    Object.assign(request.data, { ultrafixMeta: { mode: 'ultrafix', instructions: 'Selected findings', workEpoch: 12 } });
+    const rescueRefsBefore = git(repoPath('contributor'), 'for-each-ref', 'refs/propr/rescue');
+    const result = await run(request);
+    assert.equal(result.status, 'failed');
+    assert.match(result.reason ?? '', /lacks Workflows permission/);
+    assert.equal(prompts.length, 1);
+    assert.equal(calls.filter(c => c.operation === 'forkPush').length, 2);
+    assert.equal(git(repoPath('contributor'), 'for-each-ref', 'refs/propr/rescue'), rescueRefsBefore);
+    assert.equal(prs.length, 0);
+    assert.equal(events.filter(e => e.startsWith('stopped:')).length, 1);
+    assert.equal(taskStates.get('task-1'), 'failed');
 });

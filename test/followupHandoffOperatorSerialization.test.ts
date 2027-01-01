@@ -3,6 +3,7 @@ import { after, beforeEach, mock, test } from 'node:test';
 import knex from 'knex';
 import { up } from '../packages/core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
 import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
+import { up as addHandoffRecoveryBudget } from '../packages/core/src/db/migrations/20261231000000_bound_followup_handoff_recovery.js';
 
 /**
  * Operator authorization and resume serialize with release under the pull
@@ -14,6 +15,7 @@ import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations
 const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await up(database);
 await addHandoffAgentRuntime(database);
+await addHandoffRecoveryBudget(database);
 after(async () => { await database.destroy(); });
 
 const silentLog = { debug() {}, info() {}, warn() {}, error() {} };

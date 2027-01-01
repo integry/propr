@@ -8,6 +8,8 @@ import { pushPullRequestHeadBranch } from './prGitOperations.js';
  * Everything here is non-destructive to the worktree's files and commits.
  */
 
+export class RemotePublicationEvidenceUnavailable extends Error {}
+
 export type WorktreeAttachment = 'missing' | 'not_on_branch' | 'attached';
 
 /**
@@ -204,7 +206,7 @@ export function createFollowupHandoffGitOps(getToken: () => Promise<string>): Fo
             // an unreachable remote fails closed instead of answering with a
             // cached ref another contributor may have advanced past.
             if (!await fetchRemoteBranch(worktreePath, branchName)) {
-                throw new Error(`Could not fetch refs/heads/${branchName} from origin; current remote publication evidence is unavailable`);
+                throw new RemotePublicationEvidenceUnavailable(`Could not fetch refs/heads/${branchName} from origin; current remote publication evidence is unavailable`);
             }
             try {
                 return (await createHooklessGit(worktreePath).raw(['rev-parse', `refs/remotes/origin/${branchName}`])).trim();

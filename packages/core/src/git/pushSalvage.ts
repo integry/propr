@@ -72,6 +72,8 @@ export interface PushSalvageOptions<T> {
     bundleDirectory?: string;
     /** Preserve unpublished work on this host without any remote write. */
     localOnly?: boolean;
+    /** A definitive refusal during the credential-refresh retry also forbids remote rescue. */
+    stopRemoteRecovery?: (error: unknown) => boolean;
     /** Records the outcome on the task timeline; failures here never mask the push error. */
     onEvent?: (event: PushSalvageEvent) => Promise<void> | void;
 }
@@ -209,8 +211,7 @@ function toEvent(rung: PushSalvageRung, diagnosis: PushRejectionDiagnosis, recor
  */
 export async function salvageFailedPush<T>(options: PushSalvageOptions<T>): Promise<T> {
     const { taskId, repoOwner, repoName, branchName, worktreePath, operations } = options;
-    const repository = `${repoOwner}/${repoName}`;
-    const attempts: PushSalvageAttempt[] = [];
+    const repository = `${repoOwner}/${repoName}`, attempts: PushSalvageAttempt[] = [];
     const log = logger.withCorrelation(taskId, { taskId, repository, branchName, worktreePath });
     let pushError = options.error;
     const emit = async (event: PushSalvageEvent) => {
@@ -242,10 +243,10 @@ export async function salvageFailedPush<T>(options: PushSalvageOptions<T>): Prom
     // Classify the latest rejection: a refreshed credential can turn an auth error
     // into the rule violation that actually blocks the push. A retry error that does
     // not classify (it likely never reached the remote) keeps the original error.
+    const localOnly = options.localOnly || options.stopRemoteRecovery?.(pushError);
     let diagnosis = classifyPushError(pushError);
     if (diagnosis.classification === 'unknown' && pushError !== options.error) {
-        pushError = options.error;
-        diagnosis = classifyPushError(pushError);
+        pushError = options.error; diagnosis = classifyPushError(pushError);
     }
     const finish = async (rung: PushFailureRecord['rung'], extra: Partial<PushFailureRecord> = {}): Promise<never> => {
         if (rung !== 'none') attempts.push({ rung, succeeded: true });
@@ -256,7 +257,7 @@ export async function salvageFailedPush<T>(options: PushSalvageOptions<T>): Prom
         throw new PushFailedError(record, pushError);
     };
 
-    if (!options.localOnly) {
+    if (!localOnly) {
         const rescueRef = rescueRefName(taskId);
         try {
             await operations.pushRescueRef(rescueRef);

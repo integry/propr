@@ -12,6 +12,8 @@ import {
 } from './prContinuation.js';
 import { checkPullRequestHeadWritable, createPublicationBundle, restorePublicationBundle, isPublicationPermissionDenied, pushContinuationHead } from './prPublicationGit.js';
 
+import { isWorkflowPublicationDenied, WorkflowPublicationDeniedError } from './workflowPublicationDenied.js';
+
 /** Runs before a saved checkpoint is pushed; reject to keep it unpublished. */
 export type PublishGuard = () => Promise<void>;
 
@@ -272,30 +274,39 @@ export class PullRequestPublication {
                 if (integrated) return integrated;
             } catch (integrationError) {
                 if (integrationError instanceof DotMergePublicationStoppedError) throw integrationError.cause;
-                if (!(integrationError instanceof DotMergePublicationRefusedError)) throw integrationError;
+                if (!(integrationError instanceof DotMergePublicationRefusedError) && !(integrationError instanceof WorkflowPublicationDeniedError)) throw integrationError;
                 failure = integrationError;
             }
-            if (!options.salvage) throw failure;
+            let denied = failure instanceof WorkflowPublicationDeniedError || isWorkflowPublicationDenied(failure);
+            if (!options.salvage) throw denied ? new WorkflowPublicationDeniedError(failure) : failure;
             const target = this.target;
-            return salvageFailedPush({
-                taskId: options.salvage.taskId,
-                repoOwner: target.repoOwner,
-                repoName: target.repoName,
-                branchName: target.branchName,
-                worktreePath,
-                error: failure,
-                localOnly: failure instanceof DotMergePublicationRefusedError,
-                onEvent: options.salvage.onEvent,
-                operations: createWorktreePushSalvageOperations({
-                    worktreePath,
+            try {
+                return await salvageFailedPush({
                     taskId: options.salvage.taskId,
+                    repoOwner: target.repoOwner,
+                    repoName: target.repoName,
                     branchName: target.branchName,
-                    repoUrl: getRepoUrl({ repoOwner: target.repoOwner, repoName: target.repoName }),
-                    refreshToken: async () => (await this.octokit.auth({ type: 'installation', refresh: true }) as { token: string }).token,
-                    // pushOnce reads the installation token again and gets the refreshed one.
-                    retryPush: () => this.pushOnce(worktreePath, completion, options),
-                }),
-            });
+                    worktreePath,
+                    error: failure,
+                    localOnly: denied || failure instanceof DotMergePublicationRefusedError,
+                    stopRemoteRecovery: retryError => {
+                        denied = retryError instanceof WorkflowPublicationDeniedError || isWorkflowPublicationDenied(retryError);
+                        return denied;
+                    },
+                    onEvent: options.salvage.onEvent,
+                    operations: createWorktreePushSalvageOperations({
+                        worktreePath,
+                        taskId: options.salvage.taskId,
+                        branchName: target.branchName,
+                        repoUrl: getRepoUrl({ repoOwner: target.repoOwner, repoName: target.repoName }),
+                        refreshToken: async () => (await this.octokit.auth({ type: 'installation', refresh: true }) as { token: string }).token,
+                        // pushOnce reads the installation token again and gets the refreshed one.
+                        retryPush: () => this.pushOnce(worktreePath, completion, options),
+                    }),
+                });
+            } catch (salvageError) {
+                throw denied ? new WorkflowPublicationDeniedError(salvageError) : salvageError;
+            }
         }
     }
 
@@ -310,7 +321,8 @@ export class PullRequestPublication {
             const result = await integrate(worktreePath);
             return result ? { rebased: false, commitHash: result.commitHash } : null;
         } catch (integrationError) {
-            if (integrationError instanceof DotMergePublicationStoppedError || integrationError instanceof DotMergePublicationRefusedError) throw integrationError;
+            if (integrationError instanceof DotMergePublicationStoppedError || integrationError instanceof DotMergePublicationRefusedError
+                || integrationError instanceof WorkflowPublicationDeniedError) throw integrationError;
             logger.warn({ worktreePath, error: (integrationError as Error).message }, 'Integrating the moved PR branch failed; falling back to push salvage');
             return null;
         }
@@ -334,7 +346,7 @@ export class PullRequestPublication {
                     rebaseOnNonFastForward: options.rebaseOnNonFastForward,
                 });
             } catch (error) {
-                if (!this.target.isFork || !isPublicationPermissionDenied(error)) throw error;
+                if (!this.target.isFork || isWorkflowPublicationDenied(error) || !isPublicationPermissionDenied(error)) throw error;
                 this.continuation = await findPRContinuation(this.ref) || await reserveContinuation(this.ref, this.source);
             }
             await this.checkpoint(worktreePath, completion);

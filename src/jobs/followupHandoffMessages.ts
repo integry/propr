@@ -75,9 +75,9 @@ export function interruptedWithoutChangesBody(record: FollowupHandoffRecord): st
         handoffCommentMarker(record),
         `⚠️ **Follow-up interrupted before any changes were produced**${authors ? ` (requested by ${authors})` : ''}`,
         worktreeLost
-            ? 'The agent run was interrupted and its worktree was deleted before any changes were committed, so nothing could be published. The request has been returned to the queue and will be picked up by the next follow-up on this pull request.'
-            : 'A worker restart interrupted the agent run and its worktree holds no unpublished work. The request has been returned to the queue and will be picked up by the next follow-up on this pull request.',
-        ids.length ? `Returned comment ID${ids.length > 1 ? 's' : ''}: ${ids.join(', ')}` : '',
+            ? 'The agent run was interrupted and its worktree was deleted before any changes were committed, so nothing could be published. Recovery will return the request to the queue only if this pull request remains open and the request is still eligible.'
+            : 'A worker restart interrupted the agent run and its worktree holds no unpublished work. Recovery will return the request to the queue only if this pull request remains open and the request is still eligible.',
+        ids.length ? `Affected comment ID${ids.length > 1 ? 's' : ''}: ${ids.join(', ')}` : '',
         buildWorkEvidenceMarker('failed', ids),
     ].filter(Boolean).join('\n\n');
 }
