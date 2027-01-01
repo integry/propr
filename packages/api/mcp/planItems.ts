@@ -85,14 +85,20 @@ export async function recordPublishedDependencies(db: Knex, claim: PublicationCl
  * failures are returned per link and never thrown; only a claim error is.
  */
 export async function linkPublishedDependencies(options: {
+  authorizeRepository: (repository: string, write: boolean) => Promise<void>;
   principal: McpPrincipal; repository: string; tasks: unknown[];
   issues: ReadonlyMap<number, { number: number; id?: number }>;
   leaseDeadline: () => number; renewClaim: () => Promise<void>;
 }): Promise<PlanDependencyLinksResult | null> {
   const [owner, repo] = options.repository.split('/');
   const issues = [...options.issues.values()];
-  const request: GitHubRequest = (route, parameters) => withinPublicationLease(options.leaseDeadline(), signal =>
-    options.principal.github.request(route, { ...parameters, request: { signal } }));
+  const request: GitHubRequest = async (route, parameters) => {
+    const target = `${parameters.owner}/${parameters.repo}`;
+    const write = !route.startsWith('GET ');
+    if (write || target.toLowerCase() !== options.repository.toLowerCase()) await options.authorizeRepository(target, write);
+    return withinPublicationLease(options.leaseDeadline(), signal =>
+      options.principal.github.request(route, { ...parameters, request: { signal } }));
+  };
   return syncPlanDependencyLinks({ request, owner, repo, plan: options.tasks, logger,
     issueNumbers: options.tasks.map((_task, index) => options.issues.get(index)?.number),
     issueIds: new Map(issues.flatMap(issue => typeof issue.id === 'number' ? [[issue.number, issue.id] as [number, number]] : [])),

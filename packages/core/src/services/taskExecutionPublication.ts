@@ -23,6 +23,8 @@ export interface TaskDraft {
 
 export type TaskExecutionContextConfig = Partial<TaskDraftConfig> & {
   useEpic?: boolean;
+  pendingEpicSetup?: boolean;
+  epicTrackingIssueSubIssues?: number[];
   autoMerge?: boolean;
   runUltrafix?: boolean;
   ultrafixGoal?: number | null;
@@ -149,13 +151,13 @@ export async function inspectPublication(
     .select('repository', 'issue_number', 'plan_item_id') as LinkedRow[];
   const links = matchRows(rows, plan, draft.repository);
   // A complete linked plan is a no-op, including legacy plans lacking item-id receipts.
-  if (links.length === plan.length && !context.executionFailures?.length) return { complete: true, reused: new Map() };
+  if (links.length === plan.length && !context.pendingEpicSetup && !context.executionFailures?.length) return { complete: true, reused: new Map() };
   // Only a stopped deferred callback may reuse its definitive per-item receipts.
   // An active, legacy or lease-only marker may represent another ongoing POST.
   if (hasDeferredPublicationMarker(contextRecord(context)) && !verifiedStoppedDeferred(contextRecord(context))) uncertainPublication();
   if (!links.length && freshPublication(draft, context)) return { complete: false, reused: new Map() };
   const reused = exactResults(links, plan, context);
-  assertRejectedItems(plan, reused, context.executionFailures);
+  if (reused.size !== plan.length || context.executionFailures?.length) assertRejectedItems(plan, reused, context.executionFailures);
   return { complete: false, reused };
 }
 

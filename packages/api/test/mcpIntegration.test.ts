@@ -69,10 +69,15 @@ test('both official SDK protocol eras execute real draft/revision/publication/ta
   const policy = new McpPolicy(oauth, config);
   let authorized = true;
   policy.repository = async (_principal, repository) => { if (!authorized || repository !== 'acme/repo') throw new McpError('REPOSITORY_FORBIDDEN', 'Denied', 403); };
+  const requestedRepos: unknown[] = [];
   const githubIssues: Array<Record<string, unknown>> = [];
   const principal: McpPrincipal = { user: { id: '123', login: 'tester', username: 'tester', displayName: 'Test', email: null, avatarUrl: null, accessToken: 'fixture-github-credential' }, authorization: { role: 'member', permissions: [], source: 'local' },
     grant: { id: 'grant-1', ownerId: '123', clientId: 'client-1', clientName: 'Test', instanceId: config.instanceId, resource: config.resource, scopes: ['read', 'plan', 'publish', 'execute'], repositories: ['acme/repo'], createdAt: Date.now(), expiresAt: Date.now() + 60000, revoked: false, membershipSource: 'local' }, scopes: ['read', 'plan', 'publish', 'execute'],
     github: { request: async (route: string, payload: Record<string, unknown>) => {
+      requestedRepos.push(payload.repo);
+      if (route.startsWith('GET ') && route.endsWith('/blocked_by')) return { data: [] };
+      if (route.endsWith('/issues/{issue_number}')) return { data: { id: 2377 } };
+      if (route.endsWith('/blocked_by') && payload.issue_id === 2377) return { data: {} };
       assert.equal(route, 'POST /repos/{owner}/{repo}/issues');
       githubIssues.push(payload); return { data: { number: githubIssues.length, title: payload.title, html_url: `https://github.com/acme/repo/issues/${githubIssues.length}` } };
     } } as never };
@@ -109,7 +114,7 @@ test('both official SDK protocol eras execute real draft/revision/publication/ta
           assert.notEqual(result.isError, true, JSON.stringify(result));
           return result.structuredContent as { data: Record<string, any> }; // eslint-disable-line @typescript-eslint/no-explicit-any
         };
-        const args = { repository: 'acme/repo', name: `Reliability ${modern}`, prompt: 'Improve reliability', idempotencyKey: `create-plan-${modern}`, plan: [{ title: 'Handle failures', body: 'Persist results', implementation: 'Use the existing state machine' }] };
+        const args = { repository: 'acme/repo', name: `Reliability ${modern}`, prompt: 'Improve reliability', idempotencyKey: `create-plan-${modern}`, plan: [{ title: 'Handle failures', body: 'Persist results', implementation: 'Use the existing state machine', issueType: 'Feature', blockedByIssues: ['#2377', 'other/private#42'] }] };
         const create = await call('create_plan', args);
         assert.equal(create.data.state, 'completed');
         const id = create.data.result.planId;
@@ -139,8 +144,14 @@ test('both official SDK protocol eras execute real draft/revision/publication/ta
         assert.equal(updated.data.result.revision, 1);
         const stale = await call('update_plan', { repository: 'acme/repo', planId: id, expectedRevision: 0, name: 'Stale overwrite', idempotencyKey: `stale-plan-${modern}` });
         assert.equal(stale.data.state, 'failed'); assert.equal(stale.data.result.error.code, 'STALE_REVISION');
+        const [stored] = JSON.parse((await db('task_drafts').where({ draft_id: id }).first()).plan_json);
+        assert.equal(stored.issueType, 'Feature');
+        assert.deepEqual(stored.blockedByIssues, ['#2377', 'other/private#42']);
         const published = await call('publish_plan', { repository: 'acme/repo', planId: id, expectedRevision: 1, idempotencyKey: `publish-plan-${modern}` });
         assert.equal(published.data.state, 'completed');
+        assert.equal(githubIssues.at(-1)?.type, 'Feature');
+        assert.deepEqual(published.data.result.dependencyLinks.links.map((link: { status: string }) => link.status), ['created', 'failed']);
+        assert.ok(!requestedRepos.includes('private'));
         assert.equal((await db('task_drafts').where({ draft_id: id }).first()).status, 'executed');
         assert.equal((await db('plan_issues').where({ draft_id: id }).count('* as count').first())!.count, 1);
         const resource = await client.readResource({ uri: `propr://instances/test-instance/plans/${id}` }); assert.equal(resource.contents.length, 1);

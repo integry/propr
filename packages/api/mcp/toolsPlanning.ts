@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { DEPENDENCY_LINKS_READBACK_KEY, listPlanPrerequisites, readPlanWaitingState, getEpicExecutionQueue, readPlanDependencyReadbackSummary, readPlanPreflight, summarizeEpicQueue, storedEpicTrackingIssue, summarizePlanDependencyLinks } from '@propr/core';
-import { resolveEpicOnComplete, withPlanIssueDependencies } from '@propr/shared';
+import { ensureEpicTrackingIssue, syncEpicTrackingIssue, loadEpicTrackingIssueEnabled, getConfigWithClient, DEPENDENCY_LINKS_READBACK_KEY, listPlanPrerequisites, readPlanWaitingState, getEpicExecutionQueue, readPlanDependencyReadbackSummary, readPlanPreflight, summarizeEpicQueue, storedEpicTrackingIssue, summarizePlanDependencyLinks } from '@propr/core';
+import { planItemIssueType, resolveEpicOnComplete, withPlanIssueDependencies } from '@propr/shared';
 import type { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import { McpError } from './config.js';
 import { callWorkflow } from './adapter.js';
@@ -38,6 +38,7 @@ function failureStage(step: PublicationStep, stage: McpErrorStage | null): McpEr
 
 export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: ReturnType<typeof createPlannerRoutes>): void {
   const planTask = z.object({ id: idSchema.optional(), title: z.string().min(1).max(256), body: textSchema, implementation: textSchema, notes: textSchema.optional(),
+    issueType: idSchema.optional(), blockedByIssues: z.array(idSchema).max(20).optional(),
     dependsOn: z.array(idSchema).max(20).optional().describe('Ids of other items in this plan that must be implemented first.') }).strict();
   const plan = z.array(planTask).min(1).max(50);
   
@@ -78,7 +79,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       const spend = await readPlanSpendForResponse(args.planId, db);
       const context = parseContextConfig(draft.context_config);
       const revisions = await listPlanRevisions(db, args.planId);
-      return ok({ ...draft, context_config: undefined, plan_cause: undefined, landed_at: undefined, landedAt: draft.landed_at ?? null, epicTrackingIssue: storedEpicTrackingIssue(context), baseBranch: typeof context.baseBranch === 'string' && context.baseBranch.trim() ? context.baseBranch.trim() : null, epicOnComplete: resolveEpicOnComplete(context.epicOnComplete), publication: publicationSummary(context.publication), dependencyLinks: summarizePlanDependencyLinks(context.dependencyLinks),
+      return ok({ ...draft, context_config: undefined, plan_cause: undefined, landed_at: undefined, landedAt: draft.landed_at ?? null, epicTrackingIssue: storedEpicTrackingIssue(context), baseBranch: typeof context.baseBranch === 'string' && context.baseBranch.trim() ? context.baseBranch.trim() : null, epicOnComplete: resolveEpicOnComplete(context.epicOnComplete), publication: context.pendingPublicationEpic ? { state: 'pending_epic' } : publicationSummary(context.publication), dependencyLinks: summarizePlanDependencyLinks(context.dependencyLinks),
         // Whether graph epics schedule by the GitHub "blocked by" links (read back) or by the stored copy, and why.
         dependencyLinksReadback: await readPlanDependencyReadbackSummary(args.planId, draft.context_config, db),
         attachments: attachments.map(({ id, originalName, mimeType, size }: Record<string, unknown>) => ({ id, originalName, mimeType, size })),
@@ -202,6 +203,40 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       // issue records one, so an interrupted attempt's resume reads the same ids.
       const storedTasks = validatePublicationPlan(draft.plan_json, publicationPlan);
       const tasks = publicationPlanItems(storedTasks);
+      const [owner, repo] = args.repository.split('/');
+      // Epic helpers update the context themselves. Compare the current snapshot
+      // when releasing the obligation so a concurrent change cannot be erased.
+      const finishEpic = async (token: string, children: number[]) => {
+        const pending = () => db('task_drafts').where({ draft_id: args.planId, repository: args.repository, status: 'executed' })
+          .whereRaw("json_extract(context_config, '$.pendingPublicationEpic') = ?", [token]);
+        const snapshot = await pending().first('context_config');
+        if (!snapshot) throw new McpError('PRECONDITION_FAILED', 'Epic publication state changed.', 409);
+        const trackingDeps = { database: db, request: async (route: string, params: Record<string, unknown>) => {
+          const before = await pending().first('context_config');
+          await policy.repository(principal, args.repository, !route.startsWith('GET '));
+          if (!before || !await pending().where({ context_config: before.context_config }).first('draft_id')) throw new McpError('PRECONDITION_FAILED', 'Epic publication state changed.', 409);
+          return principal.github.request(route, params);
+        } };
+        let trackingIssue = storedEpicTrackingIssue(snapshot.context_config);
+        if (trackingIssue === null) {
+          trackingIssue = await ensureEpicTrackingIssue({ draftId: args.planId, owner, repo, publication: true }, { ...trackingDeps, enabled: true });
+        } else {
+          await syncEpicTrackingIssue(args.planId, trackingDeps);
+        }
+        const latest = await pending().first('context_config');
+        const context = parseContextConfig(latest?.context_config);
+        const attached = context.epicTrackingIssueSubIssues;
+        if (trackingIssue !== null && storedEpicTrackingIssue(context) === trackingIssue && Array.isArray(attached) && children.every(number => attached.includes(number))) {
+          delete context.pendingPublicationEpic;
+          return Boolean(await pending().where({ context_config: latest.context_config }).update({ context_config: JSON.stringify(context) }));
+        }
+        return false;
+      };
+      if (args.resume && draft.status === 'executed' && typeof initialContext.pendingPublicationEpic === 'string') {
+        const issues = storedTasks.map(task => ({ number: Number(task.issue_number), url: task.issue_url, title: task.title }));
+        const finished = await finishEpic(initialContext.pendingPublicationEpic, issues.map(issue => issue.number));
+        return ok({ planId: args.planId, issues, resumed: true, adopted: [], ...(!finished && { pendingEpicSetup: true }), dependencyLinks: initialContext.dependencyLinks });
+      }
       const assignedItemIds = tasks.some((task, index) => task.id !== storedTasks[index]?.id);
       const partial = args.resume ? partialPublication(initialContext.publication) : undefined;
       const active = args.resume ? parseActivePublication(initialContext.publication) : undefined;
@@ -251,7 +286,6 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       if (!claimed) throw new McpError('PRECONDITION_FAILED', args.resume
         ? 'Plan is no longer available to resume. Read it again and confirm its publication is still recoverable.'
         : 'Plan is already published or busy.', 409);
-      const [owner, repo] = args.repository.split('/');
       const created = new Map<number, PublishedIssue>((priorPublication?.created ?? []).map(issue => [issue.index, issue]));
       const adopted: number[] = [];
 
@@ -367,7 +401,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
 
       for (const [index, task] of tasks.entries()) {
         if (created.has(index)) continue;
-        // Deliberately no automatic POST retry: the durable operation and draft
+        // Never retry an uncertain POST: the durable operation and draft
         // claim and marker recovery prevent a replay after an uncertain response.
         try { await policy.repository(principal, args.repository, true); }
         catch (error) { await fail(error, { index, title: String(task.title), step: 'authorize' }); }
@@ -389,16 +423,21 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
           await requireClaim({ index, title: String(task.title) }, true);
         }
         if (!issue) {
-          try {
-            const response = await withinPublicationLease(leaseDeadline, signal => principal.github.request('POST /repos/{owner}/{repo}/issues', { owner, repo, title: String(task.title),
-              body: `${task.body}${task.implementation ? `\n\n## Implementation\n${task.implementation}` : ''}${task.notes ? `\n\n## Notes\n${task.notes}` : ''}\n\n<!-- propr-mcp:${originalOperationId}:${index} -->`, labels: ['propr-planned'],
-              request: { signal } }));
-            issue = { number: response.data.number, url: response.data.html_url, title: response.data.title, ...(typeof response.data.id === 'number' ? { id: response.data.id } : {}) };
-          } catch (error) {
-            // A lease that ran out before the request started sent nothing.
+          const createIssue = (type?: string) => withinPublicationLease(leaseDeadline, signal => principal.github.request('POST /repos/{owner}/{repo}/issues', { owner, repo, title: String(task.title),
+            body: `${task.body}${task.implementation ? `\n\n## Implementation\n${task.implementation}` : ''}${task.notes ? `\n\n## Notes\n${task.notes}` : ''}\n\n<!-- propr-mcp:${originalOperationId}:${index} -->`, labels: ['propr-planned'],
+            ...(type ? { type } : {}), request: { signal } }));
+          const createFailure = (error: unknown) => {
             const sent = !(error instanceof McpError && error.code === PUBLICATION_LEASE_EXPIRED);
-            await fail(error, { index, title: String(task.title), step: sent ? 'create_issue' : 'verify_claim', sideEffectsPossible: sent });
-          }
+            return fail(error, { index, title: String(task.title), step: sent ? 'create_issue' : 'verify_claim', sideEffectsPossible: sent });
+          };
+          const response = await createIssue(planItemIssueType(task)).catch(async error => {
+            if (error?.status !== 404 && error?.status !== 422) return createFailure(error);
+            try { await policy.repository(principal, args.repository, true); }
+            catch (authError) { return fail(authError, { index, title: String(task.title), step: 'authorize' }); }
+            await requireClaim({ index, title: String(task.title) });
+            return createIssue().catch(createFailure);
+          });
+          issue = { number: response.data.number, url: response.data.html_url, title: response.data.title, ...(typeof response.data.id === 'number' ? { id: response.data.id } : {}) };
         } else adopted.push(index);
         if (!issue) throw new McpError('INTERNAL_ERROR', 'Issue publication returned no result.', 500, { stage: 'internal' });
         const published = { index, number: issue.number, url: issue.url, ...(issue.id !== undefined ? { id: issue.id } : {}) };
@@ -418,7 +457,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       }
       // Second pass, once every issue exists: GitHub "blocked by" links. Best
       // effort; only losing the claim (or failing to renew it) stops publication.
-      const dependencyLinks = await linkPublishedDependencies({ principal, repository: args.repository, tasks, issues: created, leaseDeadline: () => leaseDeadline,
+      const dependencyLinks = await linkPublishedDependencies({ principal, authorizeRepository: (repository, write) => policy.repository(principal, repository, write), repository: args.repository, tasks, issues: created, leaseDeadline: () => leaseDeadline,
         renewClaim: () => requireClaim({ index: tasks.length - 1, title: String(tasks.at(-1)?.title || `Task ${tasks.length}`) }, true) });
       const issues = tasks.map((task, index) => ({ ...created.get(index)!, title: String(task.title) }))
         .map(({ number, url, title }) => ({ number, url, title }));
@@ -429,6 +468,9 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       if (dependencyLinks) finalContext.dependencyLinks = dependencyLinks; else delete finalContext.dependencyLinks;
       const linkedTasks = tasks.map((task, index) => ({ ...task,
         issue_number: created.get(index)!.number, issue_url: created.get(index)!.url }));
+      const needsEpic = storedEpicTrackingIssue(finalContext) !== null || (tasks.length > 1 && finalContext.useEpic === true
+        && await loadEpicTrackingIssueEnabled((key, fallback) => getConfigWithClient(key, fallback, db)));
+      if (needsEpic) finalContext.pendingPublicationEpic = activePublication.attemptId;
       const completed = await (async () => {
         try {
           return await db('task_drafts').where({ draft_id: args.planId, status: 'executing',
@@ -441,7 +483,8 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
         }
       })();
       if (!completed) await requireClaim({ index: tasks.length - 1, title: String(tasks.at(-1)?.title || `Task ${tasks.length}`) });
-      return ok({ planId: args.planId, issues, resumed: Boolean(args.resume), adopted, ...(dependencyLinks ? { dependencyLinks } : {}) });
+      const finished = !needsEpic || await finishEpic(activePublication.attemptId, issues.map(issue => issue.number));
+      return ok({ planId: args.planId, issues, resumed: Boolean(args.resume), adopted, ...(!finished && { pendingEpicSetup: true }), ...(dependencyLinks ? { dependencyLinks } : {}) });
     } });
 
   addPlanImplementationTool(tools, deps, planner, target);

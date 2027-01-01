@@ -1,7 +1,8 @@
-import { resolvePlanItemIssueDependencies } from '@propr/shared';
+import { planItemExternalBlockers, resolvePlanItemIssueDependencies, type ExternalIssueRef } from '@propr/shared';
 
 /**
- * GitHub "blocked by" links for a published plan.
+ * GitHub "blocked by" links for a published plan (both intra-plan `dependsOn`
+ * prerequisites and cross-batch `blockedByIssues` / explicit body blockers).
  *
  * Uses GitHub's issue dependencies REST API (repository permission
  * "Issues: write" for the POST, "Issues: read" for the GETs):
@@ -20,8 +21,8 @@ import { resolvePlanItemIssueDependencies } from '@propr/shared';
  * duplicates a link. Every failure is recorded on its link and logged; nothing
  * here throws, so linking never fails a publication.
  *
- * Sub-issue links need a parent tracking issue; plans have none, so only
- * "blocked by" links are created.
+ * Parent Epic tracking issues and native sub-issue links are managed by
+ * `taskPlanning/epicTrackingIssue.ts`.
  */
 
 /** Calls the GitHub REST API with an Octokit-style route; installation or user credential. */
@@ -31,6 +32,8 @@ export interface PlanDependencyLink {
   /** The dependant issue, blocked by `blockedBy`. */
   issue: number;
   blockedBy: number;
+  /** Set when the blocking issue lives in another repository (`owner/repo`). */
+  blockedByRepository?: string;
   status: 'created' | 'existing' | 'failed';
   error?: string;
 }
@@ -151,7 +154,7 @@ async function addBlockedBy({ request, owner, repo }: Repository, issue: number,
   }
 }
 
-/** The dependant → prerequisite issue edges of a published plan. */
+/** The dependant → prerequisite issue edges of a published plan (intra-plan `dependsOn` only). */
 export function planDependencyEdges(plan: readonly unknown[], issueNumbers: ReadonlyArray<number | null | undefined>):
   Array<{ issue: number; blockedBy: number[] }> {
   return resolvePlanItemIssueDependencies(plan, issueNumbers)
@@ -159,23 +162,66 @@ export function planDependencyEdges(plan: readonly unknown[], issueNumbers: Read
     .map(entry => ({ issue: entry.issueNumber!, blockedBy: entry.dependsOnIssues }));
 }
 
+function combinedDependencyEdges(
+  plan: readonly unknown[],
+  issueNumbers: ReadonlyArray<number | null | undefined>,
+  owner: string,
+  repo: string,
+): Array<{ issue: number; blockedBy: ExternalIssueRef[] }> {
+  const intra = resolvePlanItemIssueDependencies(plan, issueNumbers);
+  const edges: Array<{ issue: number; blockedBy: ExternalIssueRef[] }> = [];
+  const lowerOwner = owner.toLowerCase();
+  const lowerRepo = repo.toLowerCase();
+
+  for (const entry of intra) {
+    if (entry.issueNumber === null) continue;
+    const issue = entry.issueNumber;
+    const seen = new Set<string>();
+    const blockers: ExternalIssueRef[] = [];
+    const addBlocker = (ref: ExternalIssueRef) => {
+      const sameRepo = ref.owner.toLowerCase() === lowerOwner && ref.repo.toLowerCase() === lowerRepo;
+      if (sameRepo && ref.number === issue) return;
+      const key = `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}#${ref.number}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      blockers.push(ref);
+    };
+    for (const number of entry.dependsOnIssues) addBlocker({ owner, repo, number });
+    for (const ref of planItemExternalBlockers(plan[entry.index], owner, repo)) addBlocker(ref);
+    if (blockers.length) edges.push({ issue, blockedBy: blockers });
+  }
+  return edges;
+}
+
 /**
  * Adds a "blocked by" link on GitHub from each published issue to each of its
- * prerequisite issues. Run once every issue of the plan exists. A plan without
- * dependencies makes no GitHub calls and returns null.
+ * prerequisite issues (both intra-plan `dependsOn` and cross-batch external blockers).
+ * Run once every issue of the plan exists. A plan without dependencies makes no
+ * GitHub calls and returns null.
  */
 export async function syncPlanDependencyLinks(options: SyncPlanDependencyLinksOptions): Promise<PlanDependencyLinksResult | null> {
   const { request, owner, repo, logger } = options;
-  const edges = planDependencyEdges(options.plan, options.issueNumbers);
+  const edges = combinedDependencyEdges(options.plan, options.issueNumbers, owner, repo);
   if (!edges.length) return null;
-  const ids = new Map(options.issueIds ?? []);
-  const issueId = async (number: number): Promise<number> => {
-    const known = ids.get(number);
+  const lowerOwner = owner.toLowerCase();
+  const lowerRepo = repo.toLowerCase();
+  const refKey = (ref: ExternalIssueRef) => `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}#${ref.number}`;
+  const isCrossRepo = (ref: ExternalIssueRef) => ref.owner.toLowerCase() !== lowerOwner || ref.repo.toLowerCase() !== lowerRepo;
+
+  const ids = new Map<string, number>();
+  for (const [number, id] of options.issueIds ?? []) {
+    ids.set(refKey({ owner, repo, number }), id);
+  }
+  const issueId = async (ref: ExternalIssueRef): Promise<number> => {
+    const key = refKey(ref);
+    const known = ids.get(key);
     if (known !== undefined) return known;
-    const response = await request('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo, issue_number: number });
+    const response = await request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
+      owner: ref.owner, repo: ref.repo, issue_number: ref.number,
+    });
     const id = (response.data as { id?: unknown })?.id;
-    if (typeof id !== 'number') throw new Error(`GitHub returned no id for issue #${number}`);
-    ids.set(number, id);
+    if (typeof id !== 'number') throw new Error(`GitHub returned no id for issue ${ref.owner}/${ref.repo}#${ref.number}`);
+    ids.set(key, id);
     return id;
   };
 
@@ -188,19 +234,26 @@ export async function syncPlanDependencyLinks(options: SyncPlanDependencyLinksOp
       // The list fails for the same reasons an add would (permission, feature
       // unavailable); skip the adds so nothing is duplicated blindly.
       const message = errorMessage(error);
-      edge.blockedBy.forEach(blockedBy => links.push({ issue: edge.issue, blockedBy, status: 'failed', error: message }));
+      edge.blockedBy.forEach(ref => links.push({
+        issue: edge.issue,
+        blockedBy: ref.number,
+        ...(isCrossRepo(ref) ? { blockedByRepository: `${ref.owner}/${ref.repo}` } : {}),
+        status: 'failed',
+        error: message,
+      }));
       continue;
     }
-    for (const blockedBy of edge.blockedBy) {
+    for (const ref of edge.blockedBy) {
+      const repoField = isCrossRepo(ref) ? { blockedByRepository: `${ref.owner}/${ref.repo}` } : {};
       try {
         // The prerequisite's own id identifies the link; its number alone could
         // match a blocker from another repository.
-        const blockedById = await issueId(blockedBy);
+        const blockedById = await issueId(ref);
         const status = existing.has(blockedById) ? 'existing'
           : await addBlockedBy({ request, owner, repo }, edge.issue, blockedById);
-        links.push({ issue: edge.issue, blockedBy, status });
+        links.push({ issue: edge.issue, blockedBy: ref.number, ...repoField, status });
       } catch (error) {
-        links.push({ issue: edge.issue, blockedBy, status: 'failed', error: errorMessage(error) });
+        links.push({ issue: edge.issue, blockedBy: ref.number, ...repoField, status: 'failed', error: errorMessage(error) });
       }
     }
   }
@@ -224,6 +277,6 @@ export function summarizePlanDependencyLinks(value: unknown): Record<string, unk
     created: count('created'),
     existing: count('existing'),
     failed: result.links.filter(link => link?.status === 'failed')
-      .map(({ issue, blockedBy, error }) => ({ issue, blockedBy, error: error ?? null })),
+      .map(({ issue, blockedBy, blockedByRepository, error }) => ({ issue, blockedBy, ...(blockedByRepository ? { blockedByRepository } : {}), error: error ?? null })),
   };
 }
