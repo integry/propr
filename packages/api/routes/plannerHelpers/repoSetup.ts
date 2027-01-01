@@ -7,7 +7,7 @@ import { getGitHubInstallationToken, ensureRepoCloned } from '@propr/core';
 import type { RepoSetupResult } from './types.js';
 
 export async function setupRepoContext(
-  draft: { repository: string },
+  draft: { repository: string; baseBranch?: string },
   fallbackToken: string
 ): Promise<RepoSetupResult> {
   const [owner, repoName] = draft.repository.split('/');
@@ -23,7 +23,7 @@ export async function setupRepoContext(
   }
 
   const repoUrl = `https://github.com/${owner}/${repoName}.git`;
-  const worktreePath = await ensureRepoCloned({ repoUrl, owner, repoName, authToken });
+  const worktreePath = await ensureRepoCloned({ repoUrl, owner, repoName, authToken, baseBranch: draft.baseBranch });
 
   return { worktreePath, authToken, repository: draft.repository };
 }

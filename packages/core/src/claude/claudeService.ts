@@ -1,3 +1,4 @@
+import { buildLlmMetricsPayload, mapUsageMetrics, buildWorkRef } from './claudeAnalysisMetrics.js';
 import { prepareAgentGitAccess } from '../agents/agentGitAccess.js';
 import path from 'path';
 import os from 'os';
@@ -19,7 +20,7 @@ import {
 } from './claudeHelpers.js';
 import { recordLLMMetrics } from '../utils/llmMetrics.js';
 import { persistLlmLog, createLlmLogFromAnalysis } from '../utils/llmLogger.js';
-import type { ExecutionType, ConversationStep } from '../utils/llmMetrics.types.js';
+import type { ExecutionType } from '../utils/llmMetrics.types.js';
 import { executeWithUsageTracking, type UsageTrackingMetrics } from '../agents/impl/utils/index.js';
 import { readManagedAgentPin } from '../agents/managedAgentPin.js';
 import { DEFAULT_AGENT_DOCKER_IMAGES, DEFAULT_AGENT_EXECUTION_TIMEOUT_MS } from '../agents/constants.js';
@@ -133,6 +134,10 @@ export interface RunLightweightLLMAnalysisOptions {
     useConfiguredReasoningLevel?: boolean;
     /** Preselected call-scoped route used by context-sensitive callers. */
     routingSession?: SyntheticRoutingSession;
+    /** Reviewers must not silently fall back to some other agent. */
+    requireAgent?: boolean;
+    /** Report the successful physical model(s), not the requested virtual route. */
+    onPhysicalModels?: (models: readonly string[]) => void;
 }
 
 /** @deprecated Use AgentRegistry.getDefaultAgent().executeTask() instead. */
@@ -291,35 +296,6 @@ function parseAgentModelFormat(model: string, correlatedLogger: ReturnType<typeo
     return { effectiveModel: model };
 }
 
-function buildLlmMetricsPayload(claudeResult: ClaudeCodeResponse, fallbackModel: string) {
-    return {
-        model: claudeResult.model ?? fallbackModel,
-        success: claudeResult.success,
-        executionTime: claudeResult.executionTime,
-        sessionId: claudeResult.sessionId,
-        conversationId: claudeResult.conversationId,
-        conversationLog: claudeResult.conversationLog as unknown as ConversationStep[],
-        tokenUsage: claudeResult.tokenUsage, computeUsage: claudeResult.computeUsage,
-        finalResult: claudeResult.finalResult ? {
-            num_turns: claudeResult.conversationLog?.length ?? 0,
-            cost_usd: undefined
-        } : null,
-        error: claudeResult.error
-    };
-}
-
-function mapUsageMetrics(usageMetrics: UsageTrackingMetrics | null | undefined) {
-    if (!usageMetrics) return undefined;
-    return {
-        preCall: usageMetrics.preCall,
-        postCall: usageMetrics.postCall,
-        delta: usageMetrics.delta,
-        records: usageMetrics.records,
-        timestamp: usageMetrics.timestamp,
-        agent: usageMetrics.agent
-    };
-}
-
 interface AgentExecutionParams {
     agentAlias: string;
     modelOverride?: string;
@@ -355,25 +331,6 @@ async function tryExecuteWithAgent(params: AgentExecutionParams): Promise<Analys
     return routingSession
         ? await routingSession.analyze(prompt, analyzeOptions)
         : await agent.analyze(prompt, analyzeOptions);
-}
-
-function buildWorkRef(opts: {
-    executionType: string;
-    taskId?: string;
-    prNumber?: number;
-    issueRef?: IssueRef;
-    repository?: string;
-}): Record<string, unknown> {
-    const isPlan = opts.executionType === 'plan-generation' || opts.executionType === 'plan-refinement';
-    const taskNumber = isPlan ? undefined : opts.issueRef?.number;
-    return {
-        workType: isPlan ? 'plan' : (opts.taskId || taskNumber) ? 'task' : 'repository',
-        taskId: isPlan ? undefined : opts.taskId,
-        taskNumber,
-        prNumber: isPlan ? undefined : opts.prNumber,
-        planDraftId: isPlan ? opts.taskId : undefined,
-        workRepository: opts.repository,
-    };
 }
 
 async function executeClaudeAnalysis(
@@ -440,6 +397,11 @@ export async function runLightweightLLMAnalysis(options: RunLightweightLLMAnalys
                 if (!analysisResult.success) {
                     throw new Error(analysisResult.error || 'Agent analysis failed');
                 }
+                if (options.onPhysicalModels) {
+                    const actual = analysisResult.modelUsed?.trim();
+                    options.onPhysicalModels(routingSession ? routingSession.successfulModels : actual
+                        ? [actual.startsWith(agentAlias + ':') ? actual : `${agentAlias}:${actual}`] : []);
+                }
                 correlatedLogger.info({ agentAlias, model: analysisResult.modelUsed, responseLength: analysisResult.response.length }, 'Agent analysis completed');
                 return analysisResult.response;
             }
@@ -450,6 +412,7 @@ export async function runLightweightLLMAnalysis(options: RunLightweightLLMAnalys
         }
     }
 
+    if (options.requireAgent) throw new Error('Configured reviewer agent is unavailable');
     const resolvedModel = resolveModelAlias(effectiveModel);
     correlatedLogger.info({ model, resolvedModel }, 'Running lightweight LLM analysis via Docker...');
 

@@ -1,5 +1,5 @@
 import type { Knex } from 'knex';
-import { assertDraftPublicationEditable, DraftPublicationError, parseExistingContextConfig } from '@propr/core';
+import { assertDraftPublicationEditable, DraftPublicationError, parseExistingContextConfig, parseGenerationTrace } from '@propr/core';
 import type { ContextRepositoryInput, GenerateRequestBody } from './types.js';
 import { resolveEffectiveContextRepositories } from './repositoryAuthorization.js';
 import { claimDraftOperation } from './operationGuard.js';
@@ -21,6 +21,8 @@ interface PreparedGeneration {
  * configuration have been checked, and the generation claim has been acquired. */
 export async function claimPreparedGeneration(db: Knex, input: PreparedGeneration): Promise<boolean> {
   const { draftId, userId, repository, importing, verifiedRepositories, config, explicitBaseBranch, generationTrace } = input;
+  const runId = parseGenerationTrace(generationTrace).runId;
+  if (!runId) throw new Error('Planner generation requires a run identity');
   return db.transaction(async trx => {
     await assertDraftPublicationEditable(trx, draftId, userId, {});
     const current = await trx('task_drafts').where({ draft_id: draftId }).first('repository', 'context_config');
@@ -32,7 +34,7 @@ export async function claimPreparedGeneration(db: Knex, input: PreparedGeneratio
         JSON.stringify(effectiveRepositories) !== JSON.stringify(verifiedRepositories)) {
       throw new DraftPublicationError(409, 'The plan repository configuration changed while generation was preparing. Please retry.', 'PLAN_GENERATION_CONFIGURATION_CHANGED');
     }
-    if (!(await claimDraftOperation(trx, draftId, 'generating', { updates: { generation_trace: generationTrace } }))) return false;
+    if (!(await claimDraftOperation(trx, draftId, 'generating', { runId, updates: { generation_trace: generationTrace } }))) return false;
     // An inferred import default must not replace a branch saved during preparation.
     const merged = importing && !explicitBaseBranch && currentConfig?.baseBranch ? { ...config, baseBranch: undefined } : config;
     await updateDraftContextConfig(trx, draftId, current, merged);

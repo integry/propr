@@ -10,7 +10,7 @@ import {
   assertDraftPublicationEditable,
   failDraftPublication,
   reviseDraftPublication,
-  DraftPublicationError,
+  hasOutstandingPlannerOperation,
   generateCorrelationId,
   estimateLlmDuration,
   loadSettings,
@@ -43,6 +43,9 @@ import {
   GenerateRequestBody
 } from './plannerHelpers/index.js';
 import { claimPreparedGeneration } from './plannerHelpers/generationAdmission.js';
+import { isValidExpectedRevision, sendPublicationError } from './plannerHelpers/operationResponses.js';
+import { validPeerReviewOverride } from './plannerHelpers/validation.js';
+import { recordPlannerStop } from './plannerHelpers/executionStop.js';
 import { checkGenerationTextInputs, generationErrorStatus } from './plannerHelpers/generationTextInputs.js';
 import {
   handleGitHubRepositoryAccessError,
@@ -52,6 +55,7 @@ import {
 
 function validateGenerateRequest(body: GenerateRequestBody | null | undefined): string | undefined {
   const { draftId, contextRepositories, excludedFiles } = body ?? {};
+  if (!validPeerReviewOverride(body?.peerReview)) return 'Invalid peerReview configuration';
   if (!draftId) return 'draftId is required';
 
   const repoValidation = validateContextRepositories(contextRepositories);
@@ -88,11 +92,11 @@ async function getImportGenerationConfig(
   savedBaseBranch?: string,
 ): Promise<GenerateRequestBody> {
   const { baseBranch, generationModel } = body;
-  if (baseBranch || savedBaseBranch) return { baseBranch, generationModel };
+  if (baseBranch || savedBaseBranch) return { baseBranch, generationModel, peerReview: body.peerReview };
 
   const repositoryName = repository.toLowerCase();
   const configured = (await loadMonitoredReposRaw()).find(repo => repo.enabled && repo.name.toLowerCase() === repositoryName);
-  return { baseBranch: configured?.baseBranch || configured?.defaultBranch, generationModel };
+  return { baseBranch: configured?.baseBranch || configured?.defaultBranch, generationModel, peerReview: body.peerReview };
 }
 
 const generationErrorMessage = (error: unknown, fallback: string) => error instanceof Error ? error.message : fallback;
@@ -114,6 +118,10 @@ async function releaseFailedGenerationClaim(db: Knex, draftId: string, error: un
     console.error('Failed to release generation claim:', updateError);
   }
 }
+
+export { createPeerReviewHandler } from './plannerPeerReviewHandler.js';
+
+function claimedBeforeResponse(claimed: boolean, response: Response): boolean { return claimed && !response.headersSent; }
 
 export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorizationDeps = {}) {
   const resolveMetadataToken = deps.resolveMetadataToken ?? resolveGitHubMetadataToken;
@@ -162,6 +170,9 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
 
       await checkGenerationTextInputs(body, draft, savedConfig);
       await db.transaction(trx => assertDraftPublicationEditable(trx, draftId, req.user!.id, {}));
+      if (await hasOutstandingPlannerOperation(db, draftId)) {
+        res.status(409).json({ error: 'Previous planner execution has not confirmed stop' }); return;
+      }
       const { worktreePath, authToken } = importing
         ? { worktreePath: undefined, authToken: '' }
         : await setupRepository({ repository: draft.repository as string }, accessToken);
@@ -181,7 +192,10 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
     } catch (error) {
       if (await sendGenerationAdmissionError(req, res, error)) return;
       console.error('Generate plan error:', error);
-      if (generationClaimed && !res.headersSent) await releaseFailedGenerationClaim(db, draftId, error);
+      if (claimedBeforeResponse(generationClaimed, res)) {
+        try { await releaseFailedGenerationClaim(db, draftId, error); }
+        finally { await recordPlannerStop(db, draftId, correlationId); }
+      }
       res.status(generationErrorStatus(error)).json({ error: generationErrorMessage(error, 'Failed to generate plan') });
     } finally {
       if (preparationClaimed) releaseDraftPreparation(draftId, 'plan-generation');
@@ -196,10 +210,6 @@ function estimateRefinementInputTokens(currentPlan: Plan, instruction: string, o
     : '';
   const roughPrompt = `${REFINER_SYSTEM_PROMPT}${contextSection}\n\nCurrent Plan:\n${planJsonStr}\n\nUser Request:\n"${instruction}"`;
   return estimateTokens(roughPrompt);
-}
-
-function isValidExpectedRevision(value: unknown): boolean {
-  return value === undefined || (Number.isSafeInteger(value) && (value as number) >= 0);
 }
 
 function validateRefinementRequest(body: Record<string, unknown> | null | undefined): string | undefined {
@@ -228,7 +238,7 @@ export function createRefineHandler(db: Knex, deps: PlannerActionAuthorizationDe
 
     try {
       // Verify ownership
-      const ownership = await verifyDraftOwnership(db, draftId, req.user!.id, ['user_id', 'status', 'repository', 'context_config']);
+      const ownership = await verifyDraftOwnership(db, draftId, req.user!.id, ['user_id', 'draft_id', 'status', 'updated_at', 'refinement_result', 'repository', 'context_config']);
       if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
       preparationClaimed = claimDraftPreparation(draftId, 'plan-refinement');
       if (!preparationClaimed) {
@@ -236,7 +246,7 @@ export function createRefineHandler(db: Knex, deps: PlannerActionAuthorizationDe
         return;
       }
       const draft = await recoverStaleRefinement(db, ownership.draft!);
-      if (isDraftOperationActive(draft.status) || await hasRunningContainer(draftId, 'plan-refinement')) {
+      if (isDraftOperationActive(draft.status) || await hasOutstandingPlannerOperation(db, draftId) || await hasRunningContainer(draftId, 'plan-refinement')) {
         res.status(409).json({ error: 'Another operation is already running for this draft' });
         return;
       }
@@ -290,7 +300,7 @@ export function createRefineHandler(db: Knex, deps: PlannerActionAuthorizationDe
       };
 
       refinementClaimed = await claimDraftOperation(db, draftId, 'refining', {
-        updates: { refinement_result: JSON.stringify(initialRefinementMeta) }, expectedRevision
+        updates: { refinement_result: JSON.stringify(initialRefinementMeta) }, expectedRevision, runId: correlationId
       });
       if (!refinementClaimed) {
         res.status(409).json({ error: 'Another operation is already running for this draft' });
@@ -327,19 +337,13 @@ export function createRefineHandler(db: Knex, deps: PlannerActionAuthorizationDe
           });
         } catch (updateError) {
           console.error('Failed to release refinement claim:', updateError);
-        }
+        } finally { await recordPlannerStop(db, draftId, correlationId); }
       }
       res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to refine plan' });
     } finally {
       if (preparationClaimed) releaseDraftPreparation(draftId, 'plan-refinement');
     }
   };
-}
-
-function sendPublicationError(res: Response, error: unknown): boolean {
-  if (!(error instanceof DraftPublicationError)) return false;
-  res.status(error.status).json({ error: error.message, ...(error.code ? { code: error.code } : {}) });
-  return true;
 }
 
 export function createFinalizeHandler(db: Knex) {

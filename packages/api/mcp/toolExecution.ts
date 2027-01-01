@@ -159,7 +159,7 @@ async function runTool({ tool, raw, principal, deps, access, signal }: ToolInvoc
     const source = await new McpOperations(deps.db).get(principal, args.operationId);
     operationRepository = source.repository;
     if (operationRepository) { access.repository = operationRepository; await deps.policy.repository(principal, operationRepository, true); }
-    if (['generate_plan', 'refine_plan'].includes(source.tool)) deps.policy.requireScope(principal, 'plan');
+    if (['generate_plan', 'refine_plan', 'peer_review_plan'].includes(source.tool)) deps.policy.requireScope(principal, 'plan');
     cancellationReplay = await new McpOperations(deps.db).replay(principal, tool.name, args);
     if (!cancellationReplay) {
       const sourceResult = source.result ? JSON.parse(source.result) : {};

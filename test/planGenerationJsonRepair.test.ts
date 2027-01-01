@@ -83,6 +83,12 @@ await mock.module('../packages/core/src/services/planning/index.js', {
   },
 });
 
+// planAuthorship imports the trace service directly. Keep its database and
+// event publisher out of these response-parsing tests.
+await mock.module('../packages/core/src/services/planning/traceService.js', {
+  namedExports: { parseGenerationTrace: mock.fn(() => ({ steps: [] })) },
+});
+
 const { callLLMForPlan } = await import('../packages/core/src/services/taskPlanning/llmCalling.js');
 
 const task = (title: string) => ({ title, body: `${title} body`, implementation: `${title} implementation` });

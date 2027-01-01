@@ -9,6 +9,7 @@ import { useContextRefresh } from '../../hooks/useContextRefresh';
 import { useIsMobile } from '../../hooks/useIsMobile';
 import { useToast } from '../ui/useToast';
 import { useDemoMode } from '../../contexts/DemoModeContext';
+import { SetupWizardPeerReview } from './SetupWizardPeerReview';
 import { SetupWizardLeftPane } from './SetupWizardLeftPane';
 import { SetupWizardRightPane } from './SetupWizardRightPane';
 import { SetupComposerFooter, MobileGenerateDock } from './SetupComposerFooter';
@@ -16,8 +17,8 @@ import { ContextLevelSlider } from './ContextLevelSlider';
 import { ContextRepositoriesSection } from './ContextRepositoriesSection';
 import { CostPreview } from './CostPreview';
 import { SmartFileSelection } from './SmartFileSelection';
-import { GenerateButtonContent, ModelSelector } from './SetupWizardComponents';
-import { getEstimatedIssueText } from './setupWizardUtils';
+import { ModelSelector } from './SetupWizardComponents';
+import { SetupGenerateLabel } from './SetupWizardGenerateLabel';
 import { useSelectedModelMaxTokens } from './useSelectedModelMaxTokens';
 import type { RepoSelection } from '../RepositorySelector';
 import {
@@ -100,14 +101,6 @@ function getContentControls(props: SetupWizardContentProps, promptTrimmed: strin
   };
 }
 
-function getGenerateLabel({ isDemoMode, importing, isCreating, isGenerating, isNewMode, granularity }: {
-  isDemoMode: boolean; importing: boolean; isCreating: boolean; isGenerating: boolean; isNewMode: boolean; granularity: PlannerConfig['granularity'];
-}) {
-  if (isDemoMode) return 'Read-only demo';
-  if (importing) return isCreating || isGenerating ? 'Importing plan…' : 'Import plan';
-  return <GenerateButtonContent isNewMode={isNewMode} isCreating={isCreating} isGenerating={isGenerating} issueCountText={getEstimatedIssueText(granularity)} />;
-}
-
 const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
   const { isNewMode, draft, config, setConfig, repoLoader, fileHandling, generationPolling, contextExport, contextRefresh, generationHandlers, autoResize, textareaRef, error, branchError, isCreating, handleExportContext, handleGenerate, handleManualRefresh, agents, availableRepos, previewTrace } = props;
   const { isDemoMode } = useDemoMode();
@@ -124,6 +117,11 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
     setConfig(prev => ({ ...prev, manualFiles: prev.manualFiles.filter(value => value !== filePath) }));
   const handleExcludeFile = appendConfigArrayValue(setConfig, 'excludedFiles');
   const isMobile = useIsMobile(768);
+  const canvasRef = useRef<HTMLDivElement>(null);
+  // The phone settings scroll below the prompt. The desktop scope starts at the top of a separate pane.
+  React.useLayoutEffect(() => {
+    if (!isMobile && canvasRef.current) canvasRef.current.scrollTop = 0;
+  }, [isMobile]);
   const { importing, isGenerating, importStarting, generateDisabled, generationError, composerBusy, canChangeMode, showPreviewProgress, exportDisabled } =
     getContentControls(props, promptTrimmed, isDemoMode, modeValues, isMobile);
   const showMobileContext = isMobile && !importing;
@@ -150,7 +148,7 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
   const generateAction = {
     onGenerate: isDemoMode ? undefined : handleGenerate,
     generateDisabled,
-    generateLabel: getGenerateLabel({ isDemoMode, importing, isCreating, isGenerating, isNewMode, granularity: config.granularity }),
+    generateLabel: <SetupGenerateLabel isDemoMode={isDemoMode} importing={importing} isCreating={isCreating} isGenerating={isGenerating} isNewMode={isNewMode} granularity={config.granularity} />,
     generateTitle: isDemoMode ? 'Demo mode is read-only' : undefined,
   };
   const composerFooter = (
@@ -161,6 +159,7 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
       granularity={config.granularity}
       onGranularityChange={updateConfigField(setConfig, 'granularity')}
       modelSelector={<ModelSelector agents={agents} generationModel={config.generationModel} onModelChange={updateConfigField(setConfig, 'generationModel')} disabled={composerBusy} fullWidth={isMobile} hideLabel={isMobile} wrapLabel />}
+      peerReview={<SetupWizardPeerReview config={config} setConfig={setConfig} disabled={composerBusy} />}
       onExport={handleExportContext}
       isExporting={contextExport.isExporting}
       exportDisabled={exportDisabled}
@@ -169,7 +168,7 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
   );
   return (
     <div className="h-full flex flex-col bg-white">
-      <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-auto">
+      <div ref={canvasRef} className="flex-1 flex flex-col md:flex-row min-h-0 overflow-auto">
         <SetupWizardLeftPane
           isNewMode={isNewMode}
           {...modeValues}
@@ -301,6 +300,7 @@ function useSetupWizardConfig(draft: PlannerDraft | undefined, locationState: Lo
     compress: draftContextConfig?.compress ?? false,
     files: ensureArray(draft?.attachments),
     contextRepositories: ensureArray(draftContextConfig?.contextRepositories),
+    peerReview: draftContextConfig?.peerReview,
     generationModel: draftContextConfig?.generationModel ?? null,
     manualFiles: ensureArray(draftContextConfig?.manualFiles),
     excludedFiles: ensureArray(draftContextConfig?.excludedFiles)

@@ -258,3 +258,22 @@ test('find_setting returns nothing for queries without a matchable term', async 
   assert.equal((await findSetting('worker')).matches[0]?.id, 'automation.worker_concurrency');
   assert.equal((await findSetting('Wörker concurrency')).matches[0]?.id, 'automation.worker_concurrency');
 });
+
+test('planner peer review settings have catalog entries and accept matching CLI and MCP values', async () => {
+  const { parseSettingValue } = await import('../../cli/src/api/settings.js');
+  const settings = {
+    planner_peer_review_enabled: parseSettingValue('planner_peer_review_enabled', 'true'),
+    planner_peer_review_models: parseSettingValue('planner_peer_review_models', '["reviewer:model"]'),
+    planner_peer_review_panel_size: parseSettingValue('planner_peer_review_panel_size', '5'),
+    planner_peer_review_max_cycles: parseSettingValue('planner_peer_review_max_cycles', '3'),
+  };
+  assert.deepEqual(settings, { planner_peer_review_enabled: true, planner_peer_review_models: ['reviewer:model'],
+    planner_peer_review_panel_size: 5, planner_peer_review_max_cycles: 3 });
+  const tool = namedTool('update_execution_settings');
+  for (const key of Object.keys(settings)) assert.ok(SETTINGS_CATALOG.some(entry => entry.aliases.includes(key)));
+  assert.ok(tool.schema.safeParse({ idempotencyKey: 'peer-review', settings }).success);
+  assert.ok(!tool.schema.safeParse({ idempotencyKey: 'peer-review', settings: { planner_peer_review_max_cycles: 4 } }).success);
+  assert.throws(() => parseSettingValue('planner_peer_review_panel_size', '6'));
+  assert.throws(() => parseSettingValue('planner_peer_review_max_cycles', '2.5'));
+  assert.equal(namedTool('peer_review_plan').scope, 'plan');
+});

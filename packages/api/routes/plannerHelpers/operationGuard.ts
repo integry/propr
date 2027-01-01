@@ -3,7 +3,7 @@
  */
 
 import type { Knex } from 'knex';
-import { executeDockerCommand } from '@propr/core';
+import { claimPlannerOperation, hasOutstandingPlannerOperation, executeDockerCommand } from '@propr/core';
 
 export const ACTIVE_DRAFT_OPERATION_STATUSES = ['generating', 'refining', 'executing'] as const;
 export const REFINEMENT_STALE_AFTER_MS = 35 * 60 * 1000;
@@ -83,18 +83,22 @@ export async function recoverStaleRefinement(
   const draftId = draft.draft_id;
   if (typeof draftId !== 'string' || !draftId) return draft;
 
-  const recovered = await db('task_drafts')
-    .where({ draft_id: draftId, status: 'refining' })
-    .andWhere('updated_at', updatedAt as string | number | Date)
-    .update({
-      status: 'review',
-      refinement_result: JSON.stringify({
-        status: 'failed',
-        error: STALE_REFINEMENT_ERROR,
-        timestamp: now.toISOString()
-      }),
-      updated_at: db.fn.now()
-    });
+  const recovered = await db.transaction(async trx => {
+    if (await hasOutstandingPlannerOperation(trx, draftId)) return 0;
+    // SQLite timestamps can repeat across runs. Match the exact claim too.
+    return Number(await trx('task_drafts')
+      .where({ draft_id: draftId, status: 'refining', refinement_result: draft.refinement_result ?? null })
+      .andWhere('updated_at', updatedAt as string | number | Date)
+      .update({
+        status: 'review',
+        refinement_result: JSON.stringify({
+          status: 'failed',
+          error: STALE_REFINEMENT_ERROR,
+          timestamp: now.toISOString()
+        }),
+        updated_at: trx.fn.now()
+      }));
+  });
 
   if (recovered === 1) {
     console.warn(`[planner] Recovered stale refinement for draft ${draftId}`);
@@ -111,23 +115,21 @@ export async function claimDraftOperation(
   db: Knex,
   draftId: string,
   status: 'generating' | 'refining',
-  { updates = {}, expectedRevision }: { updates?: Record<string, unknown>; expectedRevision?: number } = {}
+  { updates = {}, expectedRevision, runId, operation = status === 'generating' ? 'generation' : 'refinement', requiredStatus }:
+    { updates?: Record<string, unknown>; expectedRevision?: number; runId: string; operation?: 'generation' | 'refinement' | 'peer_review'; requiredStatus?: string }
 ): Promise<boolean> {
-  const updated = await db('task_drafts')
-    .where({ draft_id: draftId })
-    .modify(query => { if (expectedRevision !== undefined) query.where('mcp_revision', expectedRevision); })
-    .where((builder) => {
-      builder
-        .whereNotIn('status', ACTIVE_DRAFT_OPERATION_STATUSES)
-        .orWhereNull('status');
-    })
-    .update({
-      ...updates,
-      status,
-      updated_at: db.fn.now()
-    });
+  return db.transaction(trx => claimPlannerOperation(trx, { draftId, runId, operation }, async () => {
+    const updated = await trx('task_drafts')
+      .where({ draft_id: draftId })
+      .modify(query => {
+        if (expectedRevision !== undefined) query.where('mcp_revision', expectedRevision);
+        if (requiredStatus !== undefined) query.where('status', requiredStatus);
+      })
+      .where(builder => builder.whereNotIn('status', ACTIVE_DRAFT_OPERATION_STATUSES).orWhereNull('status'))
+      .update({ ...updates, status, updated_at: trx.fn.now() });
+    return updated === 1;
+  }));
 
-  return updated === 1;
 }
 
 /**

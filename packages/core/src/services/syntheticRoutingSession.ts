@@ -31,6 +31,7 @@ export class SyntheticRoutingSession {
   private readonly attemptedMemberIds = new Set<string>();
   private readonly attemptFailures = new Map<string, MemberFailure>();
   private executionAttemptCount = 0;
+  private readonly successfulPhysicalModels = new Set<string>();
   private readonly physicalAgentEligibility?: (agent: Agent) => boolean;
   private pinnedMemberId?: string;
   private pinnedAccountScope?: string;
@@ -79,6 +80,17 @@ export class SyntheticRoutingSession {
   get requiredTokens(): number { return this._requiredTokens; }
 
   get attemptedMembers(): ReadonlySet<string> { return this.attemptedMemberIds; }
+
+  /** Only accepted physical invocations count; a preselection or failed member is not an author. */
+  get successfulModels(): readonly string[] { return [...this.successfulPhysicalModels]; }
+
+  private rememberSuccess(selection: SyntheticPhysicalSelection, result: { modelUsed?: string; providerModel?: string }): void {
+    this.successfulPhysicalModels.add(`${selection.physicalAgentAlias}:${selection.physicalModel}`);
+    for (const model of [result.modelUsed, result.providerModel]) {
+      if (model?.trim()) this.successfulPhysicalModels.add(model.startsWith(selection.physicalAgentAlias + ':')
+        ? model : `${selection.physicalAgentAlias}:${model}`);
+    }
+  }
 
   /** Metadata for the current, or most recently failed, physical member of a synthetic call. */
   get routingMetadata(): Record<string, unknown> | undefined { const selection = this.current?.synthetic ? this.current : this.lastFailedSelection; return selection ? this.service.metadataFor(selection) : undefined; }
@@ -182,6 +194,7 @@ export class SyntheticRoutingSession {
         const cost = analysisAttemptCost(result);
         spentAttempts += cost.spent ? 1 : 0;
         providerCostUsd = addKnownCost(providerCostUsd, cost.providerCostUsd);
+        if (result.success) this.rememberSuccess(selection, result);
         if (result.success || stopAfterFailure(selection, result)) return result.providerCostUsd === providerCostUsd ? result : { ...result, providerCostUsd };
         this.failCurrent(result);
       } catch (error) {
@@ -220,7 +233,7 @@ export class SyntheticRoutingSession {
             await options.onContainerId?.(containerId, containerName);
           },
         });
-        if (result.success) return result;
+        if (result.success) { this.rememberSuccess(selection, result); return result; }
         if (stopAfterFailure(selection, result)) return result;
         this.failCurrent(result);
       } catch (error) {

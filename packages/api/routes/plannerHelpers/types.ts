@@ -38,6 +38,7 @@ export interface ContextRepositoryInput {
 }
 
 export interface GenerateRequestBody {
+  peerReview?: { enabled?: boolean; panelSize?: number; maxCycles?: number };
   draftId?: string;
   baseBranch?: string;
   granularity?: string;

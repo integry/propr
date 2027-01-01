@@ -19,6 +19,7 @@ interface SetupComposerFooterProps extends GenerateActionProps {
   granularity: Granularity;
   onGranularityChange: (granularity: Granularity) => void;
   modelSelector: React.ReactNode;
+  peerReview: React.ReactNode;
   onExport: () => void;
   isExporting: boolean;
   exportDisabled: boolean;
@@ -63,7 +64,7 @@ export const MobileGenerateDock: React.FC<GenerateActionProps> = (props) => (
  * prompt, and Generate moves to MobileGenerateDock.
  */
 export const SetupComposerFooter: React.FC<SetupComposerFooterProps> = ({
-  stacked, importing, extraSettingsRows = [], granularity, onGranularityChange, modelSelector, onExport, isExporting, exportDisabled, ...generate
+  stacked, importing, extraSettingsRows = [], granularity, onGranularityChange, modelSelector, peerReview, onExport, isExporting, exportDisabled, ...generate
 }) => {
   if (stacked) {
     return (
@@ -71,9 +72,12 @@ export const SetupComposerFooter: React.FC<SetupComposerFooterProps> = ({
         {!importing && <SettingsRow label="Break into">
           <GranularityPills value={granularity} onChange={onGranularityChange} hideEstimate compact />
         </SettingsRow>}
-        <SettingsRow label="Model">
-          <div className="flex w-56 min-w-0 max-w-full">{modelSelector}</div>
-        </SettingsRow>
+        <div>
+          <SettingsRow label="Model">
+            <div className="flex w-56 min-w-0 max-w-full">{modelSelector}</div>
+          </SettingsRow>
+          <div className="flex flex-col gap-2 px-4 pb-3">{peerReview}</div>
+        </div>
         {extraSettingsRows.filter(Boolean).map((row, index) => (
           <SettingsRow key={index}>{row}</SettingsRow>
         ))}
@@ -102,6 +106,7 @@ export const SetupComposerFooter: React.FC<SetupComposerFooterProps> = ({
         </button>}
         <GenerateAction {...generate} />
       </div>
+      <div className="flex w-full min-w-0 flex-wrap gap-2 sm:gap-3">{peerReview}</div>
     </div>
   );
 };

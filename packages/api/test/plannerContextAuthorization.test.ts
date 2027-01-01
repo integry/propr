@@ -30,6 +30,10 @@ function inaccessibleRepositoryError(): Error & { status: number } {
 
 async function createPlannerDatabase(contextRepositories: string[]): Promise<Knex> {
   const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  await database.schema.createTable('mcp_records', table => {
+    table.text('kind').notNullable(); table.text('id').notNullable(); table.text('value').notNullable();
+    table.primary(['kind', 'id']);
+  });
   await database.schema.createTable('task_drafts', table => {
     table.text('attachments');
     table.text('initial_prompt');
@@ -39,6 +43,7 @@ async function createPlannerDatabase(contextRepositories: string[]): Promise<Kne
     table.text('context_config');
     table.text('status');
     table.text('generation_trace');
+    table.text('refinement_result');
     table.timestamp('updated_at');
   });
   await database.schema.createTable('plan_issues', table => { table.increments('id'); table.text('draft_id'); });

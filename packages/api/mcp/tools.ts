@@ -151,6 +151,21 @@ function scopeRepositories(query: Knex.QueryBuilder, column: string, repository:
   else query.whereIn(column, granted ?? []);
 }
 
+async function refreshPlanOperationTarget({ db, row, receipt, principal, result, continuation }: {
+  db: ToolDeps['db']; row: Operation; receipt: ReturnType<McpOperations['project']>; principal: McpPrincipal;
+  result: Record<string, unknown>; continuation: Record<string, unknown>;
+}): Promise<void> {
+  const columns = ['status', 'paused', 'mcp_revision'];
+  if (['refine_plan', 'peer_review_plan'].includes(row.tool)) columns.push('refinement_result');
+  receipt.targetState = await db('task_drafts')
+    .where({ draft_id: continuation.planId, user_id: principal.user.id }).first(...columns);
+  if (row.tool === 'peer_review_plan' && receipt.targetState && typeof result.runId === 'string') {
+    const stopped = await db('mcp_records').where({ kind: 'planner_stop', id: result.runId }).first('value');
+    const proof = stopped ? JSON.parse(stopped.value) : undefined;
+    receipt.targetState = { ...receipt.targetState as Record<string, unknown>, peerReviewStopped: proof?.draftId === continuation.planId && proof?.runId === result.runId };
+  }
+}
+
 export function createToolCatalog(deps: ToolDeps): McpTool[] {
   const { db, taskQueue, redisClient, policy } = deps;
   const tools: McpTool[] = [];
@@ -391,12 +406,7 @@ export function createToolCatalog(deps: ToolDeps): McpTool[] {
     const result = operationResult(row);
     const continuation = result.continuation && typeof result.continuation === 'object' && !Array.isArray(result.continuation)
       ? result.continuation as Record<string, unknown> : result;
-    if (continuation.planId) {
-      const columns = ['status', 'paused', 'mcp_revision'];
-      if (row.tool === 'refine_plan') columns.push('refinement_result');
-      receipt.targetState = await db('task_drafts')
-        .where({ draft_id: continuation.planId, user_id: principal.user.id }).first(...columns);
-    }
+    if (continuation.planId) await refreshPlanOperationTarget({ db, row, receipt, principal, result, continuation });
     if (continuation.goalId) {
       const goal = await db('goals').where({ goal_id: continuation.goalId, owner_id: principal.user.id })
         .first('desired_state', 'result_state', 'current_task_id', 'final_pr_number', 'failure_reason');
@@ -495,7 +505,7 @@ export function createToolCatalog(deps: ToolDeps): McpTool[] {
     try {
       if (target.goalId) await callWorkflow(goals.cancel, principal, { params: { goalId: target.goalId }, idempotencyKey: args.idempotencyKey });
       else if (target.taskId) await callWorkflow(docker.stopTask, principal, { params: { taskId: target.taskId } });
-      else if (target.planId && ['generate_plan', 'refine_plan'].includes(row.tool)) {
+      else if (target.planId && ['generate_plan', 'refine_plan', 'peer_review_plan'].includes(row.tool)) {
         policy.requireScope(principal, 'plan');
         if (!result.runId) throw new McpError('NOT_CANCELLABLE', 'This legacy receipt has no planner run identity. Inspect the plan directly.', 409);
         await callWorkflow(row.tool === 'generate_plan' ? planner.abortGeneration : planner.abortRefinement, principal,
@@ -559,7 +569,7 @@ function updateReceiptState(row: Operation, receipt: Record<string, unknown>): M
   if (row.state === 'accepted' && target) {
     if (row.tool === 'generate_plan' && target.status === 'review' && mayObserveOutcome(row, 'completed')) receipt.state = 'completed';
     if (row.tool === 'generate_plan' && target.status === 'failed' && mayObserveOutcome(row, 'failed')) receipt.state = 'failed';
-    if (row.tool === 'refine_plan') {
+    if (['refine_plan', 'peer_review_plan'].includes(row.tool)) {
       let refinement: Record<string, unknown> = {};
       try {
         refinement = typeof target.refinement_result === 'string'
@@ -571,6 +581,10 @@ function updateReceiptState(row: Operation, receipt: Record<string, unknown>): M
         ? receipt.result as Record<string, unknown> : {};
       const hasRunIdentity = typeof result.runId === 'string';
       const matchesRun = hasRunIdentity && refinement.runId === result.runId;
+      if (row.tool === 'peer_review_plan' && matchesRun && refinement.action === 'cancelled') {
+        if (target.peerReviewStopped === true && mayObserveOutcome(row, 'cancelled')) receipt.state = 'cancelled';
+        return undefined;
+      }
       if (matchesRun && target.status === 'review' && refinement.status === 'failed') {
         if (!mayObserveOutcome(row, 'failed')) return undefined;
         const invalidOutput = refinement.code === 'REFINEMENT_OUTPUT_INVALID';

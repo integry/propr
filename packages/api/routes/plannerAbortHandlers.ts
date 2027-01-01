@@ -1,7 +1,7 @@
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
 import { Redis } from 'ioredis';
-import { buildPlannerAbortSignalKey } from '@propr/core';
+import { buildPlannerAbortSignalKey, preservePlannerRunOnAbort, recoverPlannerStop } from '@propr/core';
 import { checkDbAndAuth, sendCheckError } from './plannerHelpers/index.js';
 
 export interface AbortRedisClient {
@@ -74,19 +74,28 @@ interface ConditionalAbortDraftOptions {
 }
 
 async function conditionallyAbortDraft({ db, draft, userId, activeStatus, updates }: ConditionalAbortDraftOptions): Promise<number> {
-  const metadataColumn = activeStatus === 'generating' ? 'generation_trace' : 'refinement_result';
-  let query = db('task_drafts').where({
-    draft_id: draft.draft_id,
-    user_id: userId,
-    status: activeStatus,
+  return db.transaction(async trx => {
+    const metadataColumn = activeStatus === 'generating' ? 'generation_trace' : 'refinement_result';
+    let query = trx('task_drafts').where({
+      draft_id: draft.draft_id,
+      user_id: userId,
+      status: activeStatus,
+    });
+    query = draft[metadataColumn] == null
+      ? query.whereNull(metadataColumn)
+      : query.where(metadataColumn, draft[metadataColumn]);
+    query = draft.updated_at == null
+      ? query.whereNull('updated_at')
+      : query.where('updated_at', draft.updated_at);
+    const updated = Number(await query.update(updates));
+    const runId = parseActiveRunId(draft, activeStatus);
+    if (updated === 1 && runId) {
+      await preservePlannerRunOnAbort(trx, {
+        draftId: String(draft.draft_id), runId, operation: activeStatus === 'generating' ? 'generation' : 'refinement',
+      });
+    }
+    return updated;
   });
-  query = draft[metadataColumn] == null
-    ? query.whereNull(metadataColumn)
-    : query.where(metadataColumn, draft[metadataColumn]);
-  query = draft.updated_at == null
-    ? query.whereNull('updated_at')
-    : query.where('updated_at', draft.updated_at);
-  return Number(await query.update(updates));
 }
 
 function parseActiveRunId(draft: Record<string, unknown>, activeStatus: 'generating' | 'refining'): string | undefined {
@@ -146,6 +155,24 @@ async function transitionDraftOrReconcileSignal(
   }
 }
 
+async function handleStopRecovery(db: Knex, req: Request, res: Response): Promise<void> {
+  const { action, draftId, expectedRunId } = req.body;
+  if (typeof draftId !== 'string' || (action !== 'inspect-stop' && action !== 'confirm-stopped')) {
+    res.status(400).json({ error: 'Invalid planner recovery request' });
+    return;
+  }
+  if (action === 'confirm-stopped' && (typeof expectedRunId !== 'string' || !expectedRunId.trim())) {
+    res.status(400).json({ error: 'An exact expectedRunId is required to confirm stop' });
+    return;
+  }
+  const result = await recoverPlannerStop(db, draftId, req.user!.id, action === 'confirm-stopped' ? expectedRunId : undefined);
+  if (!result) {
+    res.status(409).json({ error: 'No matching planner operation available for recovery. Abort active work first.' });
+    return;
+  }
+  res.json(result);
+}
+
 export function createAbortGenerationHandler(db: Knex, dependencies: Partial<PlannerAbortHandlerDependencies> = {}) {
   const signals = { clearAbortSignal, setAbortSignal, ...dependencies };
   return async function abortGeneration(req: Request, res: Response): Promise<void> {
@@ -156,6 +183,7 @@ export function createAbortGenerationHandler(db: Knex, dependencies: Partial<Pla
     if (!draftId) { res.status(400).json({ error: 'draftId is required' }); return; }
 
     try {
+      if (req.body.action !== undefined) return await handleStopRecovery(db, req, res);
       const draft = await db('task_drafts').where({ draft_id: draftId, user_id: req.user!.id }).first();
       if (!draft) { res.status(404).json({ error: 'Draft not found' }); return; }
       if (draft.status !== 'generating') {

@@ -532,11 +532,15 @@ describe('SyntheticRoutingService', () => {
     transportAbort.name = 'AbortError';
     large.analysisResults.push(transportAbort);
 
-    const result = await service(db, config({ priorityB: 100 }), [large, small])
-      .begin({ requestedAgentAlias: 'pool', requestedModel: 'smart' }).analyze('hello');
+    const session = service(db, config({ priorityB: 100 }), [large, small])
+      .begin({ requestedAgentAlias: 'pool', requestedModel: 'smart' });
+    await session.select();
+    assert.deepEqual(session.successfulModels, [], 'initial selection is not an author');
+    const result = await session.analyze('hello');
 
     assert.equal(result.success, true);
     assert.equal(result.response, 'small');
+    assert.deepEqual(session.successfulModels, ['small:gpt-5-mini']);
     assert.equal(large.analyzeCalls.length, 1);
     assert.equal(small.analyzeCalls.length, 1);
   });

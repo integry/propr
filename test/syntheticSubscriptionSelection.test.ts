@@ -1,5 +1,6 @@
 import { after, afterEach, beforeEach, mock, test } from 'node:test';
 import { EventEmitter, once } from 'node:events';
+import { randomBytes } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import knex from 'knex';
@@ -8,6 +9,15 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
 import { persistedUsageAgents, up } from './helpers/accountUsageSnapshots.js';
+
+// A valid synthetic fingerprint root is required for bundled account identity.
+// Do not depend on host secrets or the parent's environment for this fixture.
+const priorFingerprintRoot = process.env.PROPR_CREDENTIAL_ENCRYPTION_KEY;
+process.env.PROPR_CREDENTIAL_ENCRYPTION_KEY = randomBytes(32).toString('hex');
+after(() => {
+  if (priorFingerprintRoot === undefined) delete process.env.PROPR_CREDENTIAL_ENCRYPTION_KEY;
+  else process.env.PROPR_CREDENTIAL_ENCRYPTION_KEY = priorFingerprintRoot;
+});
 
 const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await up(db);
@@ -70,14 +80,13 @@ await mock.module('../packages/core/src/services/agentTankBundledRunner.js', { n
   }),
 } });
 await mock.module('../packages/core/src/utils/tokenCalculation.js', { namedExports: { estimateTokens: () => 1 } });
-const { SyntheticRoutingService, inspectSyntheticUsage, AliasSpecificAgentTankSnapshotProvider } =
+const { SyntheticRoutingService } =
   await import('../packages/core/src/services/syntheticRoutingService.js');
-await mock.module('@propr/core', { namedExports: { inspectSyntheticUsage, AliasSpecificAgentTankSnapshotProvider } });
-const { eligiblePanelCandidates } = await import('../src/jobs/reviewPanelSelection.js');
+const { eligiblePanelCandidates } = await import('../packages/core/src/services/syntheticReviewerPool.js');
 
 function selectPanel() {
   return eligiblePanelCandidates([{
-    agentAlias: 'fallback', model: 'gpt-5-mini', providerFamily: 'openai', usageLimits: { sessionMaxPercent: 80 },
+    agentAlias: 'fallback', model: 'gpt-5-mini', label: 'fallback:gpt-5-mini', providerFamily: 'openai', usageLimits: { sessionMaxPercent: 80 },
   }]);
 }
 

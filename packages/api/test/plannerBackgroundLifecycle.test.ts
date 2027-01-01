@@ -28,6 +28,12 @@ const database = knex({
 });
 
 before(async () => {
+  await database.schema.createTable('mcp_records', table => {
+    table.string('kind').notNullable();
+    table.string('id').notNullable();
+    table.text('value').notNullable();
+    table.primary(['kind', 'id']);
+  });
   await database.schema.createTable('task_drafts', table => {
     table.string('draft_id').primary();
     table.string('repository').defaultTo('unconfigured');
@@ -42,6 +48,7 @@ before(async () => {
 });
 
 beforeEach(async () => {
+  await database('mcp_records').delete();
   await database('task_drafts').delete();
 });
 
@@ -589,6 +596,40 @@ describe('planner background abort reconciliation', () => {
     assert.equal(completed, false);
     assert.equal(current.status, 'draft');
     assert.equal(current.plan_json, null);
+  });
+
+  test('terminal completion atomically records only the matched generation stop and rolls back on conflict', async () => {
+    const { claimPlannerOperation, hasOutstandingPlannerOperation } = await import('@propr/core');
+    const draftId = 'terminal-stop-evidence';
+    const runId = 'run-current';
+    const trace = JSON.stringify({ steps: [], runId });
+    await database('task_drafts').insert({ draft_id: draftId, status: 'draft' });
+    assert.equal(await database.transaction(trx => claimPlannerOperation(trx, {
+      draftId, runId, operation: 'generation',
+    }, async () => Number(await trx('task_drafts').where({ draft_id: draftId }).update({
+      status: 'generating', generation_trace: trace,
+    })) === 1)), true);
+    assert.equal(await hasOutstandingPlannerOperation(database, draftId), true);
+    const updates = { status: 'review', plan_json: '[]' };
+    // A changed status is not proof of stop, and a stale/aborted completion
+    // must not write a receipt for work that might still be running.
+    await database('task_drafts').where({ draft_id: draftId }).update({ status: 'draft' });
+    assert.equal(await persistGenerationCompletion({ database, draftId, runId, expectedTrace: trace, updates }), false);
+    assert.equal(await hasOutstandingPlannerOperation(database, draftId), true);
+    assert.equal(await database('mcp_records').where({ kind: 'planner_stop', id: runId }).first(), undefined);
+    await database('task_drafts').where({ draft_id: draftId }).update({ status: 'generating' });
+    const operation = { kind: 'planner_operation', id: draftId };
+    await database('mcp_records').where(operation).update({ value: JSON.stringify({ draftId, runId, operation: 'refinement' }) });
+    await assert.rejects(persistGenerationCompletion({ database, draftId, runId, expectedTrace: trace, updates }), /does not own/);
+    assert.equal((await database('task_drafts').where({ draft_id: draftId }).first()).status, 'generating');
+    assert.equal(await database('mcp_records').where({ kind: 'planner_stop', id: runId }).first(), undefined);
+    await database('mcp_records').where(operation).update({ value: JSON.stringify({ draftId, runId, operation: 'generation' }) });
+    await database('mcp_records').insert({ kind: 'planner_stop', id: runId, value: JSON.stringify({ draftId: 'different-draft', runId }) });
+    await assert.rejects(persistGenerationCompletion({ database, draftId, runId, expectedTrace: trace, updates }), /stop receipt/);
+    const row = await database('task_drafts').where({ draft_id: draftId }).first();
+    assert.equal(row.status, 'generating');
+    assert.equal(row.plan_json, null);
+    assert.equal(await hasOutstandingPlannerOperation(database, draftId), true);
   });
 
   test('closes abort-check Redis clients on command failures and falls back to disconnect', async () => {

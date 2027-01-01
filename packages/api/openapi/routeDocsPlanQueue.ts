@@ -1,7 +1,7 @@
 import { CreatedPlannerDraft, CreatePlannerDraftRequest } from './schemas.js';
 import { EpicQueueActionError, EpicQueueActionResult, EpicQueueBlockedEventPage, EpicQueueBlockedEventsQuery, EpicQueueRetryRequest,
   EpicQueueSkipRequest, ImplementPlanIssueRequest, PlanIssuesQuery, PlanStartRefusal, QueueRemainingRequest } from './schemasPlanQueue.js';
-import { CancelPlanWaitingStartResponse, ExecutionSettings, PlannerDraft, PlanPauseState, PlanImplementRefusal, PlanPrerequisiteRefusal, PlanResumeRefusal, PlanWaitingStartResponse, UpdateExecutionSettingsRequest, UpdatePlannerDraftRequest } from './schemasPlanSpend.js';
+import { CancelPlanWaitingStartResponse, ExecutionSettings, PlannerDraft, PlanPauseState, PlanImplementRefusal, PlanPrerequisiteRefusal, PlanResumeRefusal, PlanWaitingStartResponse, UpdateExecutionSettingsRequest, UpdatePlannerDraftRequest, PeerReviewPlanRequest, PeerReviewPlanAccepted } from './schemasPlanSpend.js';
 import type { RouteDoc } from './types.js';
 
 const PLAN_ID = 'The plan (draft) id.';
@@ -13,6 +13,18 @@ const refusals = {
 };
 
 export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
+  'POST /api/planner/drafts/:id/peer-review': {
+    operationId: 'peerReviewPlan',
+    summary: 'Start a reviewer panel on the exact plan revision',
+    tags: ['Planner'],
+    pathParams: { id: PLAN_ID },
+    requestBody: { schema: PeerReviewPlanRequest },
+    responses: {
+      202: { description: 'Peer review accepted; poll the plan for findings, run status, and revised plan.', schema: PeerReviewPlanAccepted },
+      400: { description: 'The expected plan revision is required.' },
+      409: { description: 'The plan changed, cannot prove its authorship, or a previous execution has not confirmed stop.' },
+    },
+  },
   'POST /api/planner/drafts': {
     operationId: 'createPlannerDraft',
     summary: 'Create a plan draft',

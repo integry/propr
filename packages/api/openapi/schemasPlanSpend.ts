@@ -165,6 +165,14 @@ export const PlanBaseBranchRefusal = component('PlanBaseBranchRefusal', z.object
 export const PlanImplementRefusal = component('PlanImplementRefusal', z.union([PlanStartRefusal, PlanSpendCeilingRefusal, PlanBaseBranchRefusal]),
   'A refused start of a plan issue: by the preflight, by the plan spend ceiling, by a base branch that could not be created, or by the plan or queue state.');
 
+export const PeerReviewPlanRequest = component('PeerReviewPlanRequest', z.strictObject({
+  expectedRevision: z.number().int().min(0).describe('The exact revision returned by the draft or get_plan.'),
+}));
+
+export const PeerReviewPlanAccepted = component('PeerReviewPlanAccepted', z.object({
+  success: z.literal(true), status: z.literal('refining'), runId: z.string(), message: z.string(),
+}));
+
 export const UpdatePlannerDraftRequest = component('UpdatePlannerDraftRequest', z.object({
   name: z.string().optional(),
   initial_prompt: z.string().optional(),

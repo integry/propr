@@ -213,6 +213,25 @@ function isPlainSettingsObject(value: unknown): value is Record<string, unknown>
   return prototype === Object.prototype || prototype === null;
 }
 
+function normalizePlannerPeerReviewSettings(settings: Record<string, unknown>): Record<string, unknown> {
+  for (const [name, maximum] of Object.entries({ planner_peer_review_panel_size: 5, planner_peer_review_max_cycles: 3 })) {
+    const value = settings[name];
+    if (value !== undefined && (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > maximum)) {
+      throw new ConfigRouteError(400, { error: `${name} must be an integer from 1 to ${maximum}` });
+    }
+  }
+  if ('planner_peer_review_enabled' in settings && typeof settings.planner_peer_review_enabled !== 'boolean') {
+    throw new ConfigRouteError(400, { error: 'planner_peer_review_enabled must be a boolean' });
+  }
+  const models = settings.planner_peer_review_models;
+  if (models !== undefined && (!Array.isArray(models) || models.length > 20 || models.some(model => typeof model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:/~-]*$/.test(model.trim()) || model.length > 256))) {
+    throw new ConfigRouteError(400, { error: 'planner_peer_review_models must contain up to 20 nonempty model names' });
+  }
+  return Array.isArray(models)
+    ? { ...settings, planner_peer_review_models: [...new Set(models.map(model => model.trim()))] }
+    : settings;
+}
+
 async function normalizePrReviewContextSettings(settings: Record<string, unknown>, readStored: ReadStoredModelSetting): Promise<Record<string, unknown>> {
   if ('max_provider_replacements' in settings) {
     const value = settings.max_provider_replacements;
@@ -414,7 +433,7 @@ export async function saveSettingsWithRollback(request: SaveSettingsRequest): Pr
         : await store.getConfig?.(key, undefined, { fresh: true }),
       explicitListEdit: Object.keys(request.settings).length === 1,
     });
-    const settings = await normalizePrReviewContextSettings(request.settings, readStored);
+    const settings = await normalizePrReviewContextSettings(normalizePlannerPeerReviewSettings(request.settings), readStored);
     return await saveNormalizedSettingsWithRollback({ ...request, settings }, readStored);
   } catch (error) {
     if (error instanceof ConfigRouteError) return { status: error.status, body: error.body };

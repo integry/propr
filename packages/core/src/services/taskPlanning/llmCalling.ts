@@ -12,6 +12,7 @@ import {
   updateTraceForRun, validatePromptTokens, CLAUDE_CODE_OVERHEAD, PlanningFailedError, getModelHardLimit, getRawInputCharLimit, type MinimalLogger
 } from '../planning/index.js';
 import { enforceGranularity } from './granularity.js';
+import { combinePlanAuthors } from './planAuthorship.js';
 import { buildPlanImportPrompt, PLAN_IMPORT_SOURCE_FILE } from './planImport.js';
 import { runPlanFileAgent } from './planFileAgent.js';
 import { extractWholeJsonArray, incompletePlanItems, PLAN_FILE, PLAN_ORIGINAL_FILE } from './planValidation.js';
@@ -110,7 +111,7 @@ export async function callLLMForPlan(opts: CallLLMOptions): Promise<CallLLMForPl
       metadata: { mode: 'import', contextLength: fullContext.length },
       routingSession: opts.routingSession,
     });
-    return { plan };
+    return { plan, authorModels: combinePlanAuthors(opts.routingSession?.successfulModels) };
   }
 
   return generatePlanFromRepositoryContext(opts, correlatedLogger);
@@ -137,7 +138,7 @@ async function generatePlanFromRepositoryContext(
   });
   if (filePlan) {
     const fileEnforceResult = enforceGranularity(filePlan, granularity, correlatedLogger);
-    return { plan: fileEnforceResult.plan, enforcementMetadata: fileEnforceResult.metadata };
+    return { plan: fileEnforceResult.plan, enforcementMetadata: fileEnforceResult.metadata, authorModels: combinePlanAuthors(opts.routingSession?.successfulModels) };
   }
 
   // Unavailable file execution may have exhausted every routing member. Response
@@ -160,6 +161,7 @@ async function generatePlanFromRepositoryContext(
   }
 
   let plan: Plan;
+  let authorModels = combinePlanAuthors(responseRoutingSession?.successfulModels);
   try {
     plan = parseLlmJson<PlanItem[]>(planArray);
   } catch (error) {
@@ -182,6 +184,7 @@ async function generatePlanFromRepositoryContext(
       metadata: { ...planGenerationMetadata, jsonRepair: true, sourceModel: model, sourceResponseLength: response.length },
       routingSession: opts.repairRoutingSession,
     });
+    authorModels = combinePlanAuthors(authorModels, opts.repairRoutingSession?.successfulModels);
     correlatedLogger.info({ generationModel: model, repairModel, taskCount: plan.length }, 'Repaired plan passed validation');
   }
 
@@ -200,7 +203,7 @@ async function generatePlanFromRepositoryContext(
 
   // Enforce granularity constraints - merge tasks if needed for 'single' mode
   const enforceResult = enforceGranularity(plan, granularity, correlatedLogger);
-  return { plan: enforceResult.plan, enforcementMetadata: enforceResult.metadata };
+  return { plan: enforceResult.plan, enforcementMetadata: enforceResult.metadata, authorModels };
 }
 
 /** Task for the agent that repairs a plan whose JSON does not parse. */

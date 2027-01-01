@@ -15,6 +15,7 @@ import { usageLimitRetry } from '../syntheticRoutingTypes.js';
 import { PlanningFailedError, getRawInputCharLimit, type MinimalLogger } from '../planning/index.js';
 import { incompletePlanItems, PLAN_FILE, PLAN_ORIGINAL_FILE, unreadableDocumentOriginal } from './planValidation.js';
 import { runPlanFileAgent } from './planFileAgent.js';
+import { combinePlanAuthors } from './planAuthorship.js';
 import {
   normalizeRefinedPlan,
   RefinementOutputError,
@@ -214,6 +215,8 @@ Run \`node validate-plan.mjs --document --salvage\` after each change and stop o
 const isUsageLimitError = (error: unknown) => !!usageLimitRetry(error);
 
 interface RefinementRepairContext {
+  captureAuthors?: (authors: readonly string[] | undefined) => void;
+  assertCurrent?: () => Promise<void>;
   draftId?: string;
   repository: string;
   githubToken: string;
@@ -271,6 +274,7 @@ async function parseRefinementWithRepair(response: string, context: RefinementRe
     correlatedLogger.warn({
       error: parseError.message, responseLength: response.length, generationModel: context.generationModel, repairModel,
     }, 'Failed to parse refinement response, repairing it in place with an agent');
+    await context.assertCurrent?.();
     const repaired = await runPlanFileAgent<RefinementResponse | PlanItem[]>({
       purpose: 'repair',
       document: true,
@@ -287,6 +291,7 @@ async function parseRefinementWithRepair(response: string, context: RefinementRe
       metadata: { jsonRepair: true, jsonSalvage: !!unreadable, sourceModel: context.generationModel, sourceResponseLength: response.length },
       routingSession: repairRoute,
     });
+    context.captureAuthors?.(repairRoute.successfulModels);
     correlatedLogger.info({ originalError: parseError.message, repairModel, salvaged: !!unreadable }, 'Repaired refinement response passed validation');
     return toRefinementResponse(repaired, correlatedLogger);
   } catch (repairError) {
@@ -352,6 +357,12 @@ async function requestCompletePlan(
     }
   }
   return undefined;
+}
+
+function normalizeResponsePlan(currentPlan: PlanItem[], response: RefinementResponse) {
+  return response.action === 'modified'
+    ? normalizeRefinedPlan(currentPlan, response.plan)
+    : { ok: true as const, plan: currentPlan, merged: false, operations: undefined };
 }
 
 export async function refinePlan(options: RefinePlanOptions): Promise<RefinePlanResult & { estimation?: RefinePlanEstimation }> {
@@ -420,12 +431,16 @@ export async function refinePlan(options: RefinePlanOptions): Promise<RefinePlan
     currentTaskCount: currentPlan.length,
     hasOriginalContext: !!originalContext,
   };
+  await options.assertCurrent?.();
   const response = await runLightweightLLMAnalysis({ prompt: userPrompt, model: generationModel, correlationId: correlationId || 'plan-refinement', worktreePath, githubToken, issueRef, taskId: draftId, executionType: 'plan-refinement', metadata: refinementMetadata, routingSession });
 
   // Debug: log raw response (first 1000 chars) to diagnose parsing issues
   correlatedLogger.info({ responsePreview: response.substring(0, 1000), responseLength: response.length }, 'Raw LLM refinement response');
 
-  const repairContext: RefinementRepairContext = { draftId, repository, githubToken, correlationId, generationModel, correlatedLogger };
+  let authorModels = combinePlanAuthors(routingSession.successfulModels);
+  const captureAuthors = (authors: readonly string[] | undefined) => { authorModels = combinePlanAuthors(authorModels, authors); };
+  const repairContext: RefinementRepairContext = { draftId, repository, githubToken, correlationId, generationModel, correlatedLogger,
+    captureAuthors, assertCurrent: options.assertCurrent };
   let refinementResponse = await parseRefinementWithRepair(response, repairContext);
 
   refinementResponse = validateRefinementResponse(refinementResponse, correlatedLogger);
@@ -435,14 +450,15 @@ export async function refinePlan(options: RefinePlanOptions): Promise<RefinePlan
     refinementResponse.plan = currentPlan;
   }
 
-  let normalized = refinementResponse.action === 'modified'
-    ? normalizeRefinedPlan(currentPlan, refinementResponse.plan)
-    : { ok: true as const, plan: currentPlan, merged: false, operations: undefined };
+  let normalized = normalizeResponsePlan(currentPlan, refinementResponse);
   if (!normalized.ok) {
     const repaired = await requestCompletePlan(normalized.details, {
       currentPlan, instruction, response, charLimit, correlatedLogger,
       parse: completeResponse => parseRefinementWithRepair(completeResponse, repairContext),
-      llm: prompt => runLightweightLLMAnalysis({
+      llm: async prompt => {
+        await options.assertCurrent?.();
+        const route = routingSession.fork();
+        const result = await runLightweightLLMAnalysis({
         prompt,
         model: generationModel,
         correlationId: correlationId ? `${correlationId}-complete-plan` : 'plan-refinement-complete-plan',
@@ -451,14 +467,15 @@ export async function refinePlan(options: RefinePlanOptions): Promise<RefinePlan
         issueRef,
         taskId: draftId,
         executionType: 'plan-refinement',
-        routingSession: routingSession.fork(),
-      }),
+        routingSession: route,
+        });
+        captureAuthors(route.successfulModels);
+        return result;
+      },
     });
     if (repaired) {
       refinementResponse = repaired;
-      normalized = refinementResponse.action === 'modified'
-        ? normalizeRefinedPlan(currentPlan, refinementResponse.plan)
-        : { ok: true as const, plan: currentPlan, merged: false, operations: undefined };
+      normalized = normalizeResponsePlan(currentPlan, refinementResponse);
     }
   }
   if (!normalized.ok) {
@@ -483,7 +500,8 @@ export async function refinePlan(options: RefinePlanOptions): Promise<RefinePlan
     plan: refinementResponse.plan,
     action: refinementResponse.action,
     summary: refinementResponse.summary,
-    model: generationModel,
+    model: routingSession.successfulModels?.[0] ?? generationModel,
+    authorModels,
     merged: normalized.merged,
     operations: normalized.operations,
     estimation: {

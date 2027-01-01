@@ -101,6 +101,7 @@ const generator: import('../src/services/taskPlanning/planDeferredGeneration.js'
 };
 
 beforeEach(async () => {
+    await database('mcp_records').whereIn('kind', ['planner_operation', 'planner_stop']).delete();
     for (const table of ['repository_events', 'task_draft_dependencies', 'plan_issues', 'task_drafts']) {
         await database(table).delete();
     }
@@ -501,12 +502,31 @@ test('a stop after generatePlan committed and before the generated step was reco
         await save({ onPrerequisitesLanded: setting, ...(setting === 'generate_and_start' ? { executionSettings: SETTINGS } : {}), requestedBy: MCP_REQUESTER });
         deferred.uninstallDeferredPlanGeneration();
         await recordPlanLanding({ draftId: A, baseBranch: null, epicPrNumber: null, mergeSha: null }, { database, log });
-        // The state generatePlan's completion commit leaves (Review, this run's trace and items) with the marker still at `generating`.
+        // Recreate the actual claim + terminal generation transaction, then
+        // simulate a crash before any post-commit event or outer finally.
+        const { claimPlannerOperation, hasOutstandingPlannerOperation } = await import('../src/services/taskPlanning/plannerOperationFence.js');
+        const { persistGenerationCompletion } = await import('../src/services/taskPlanningService.js');
+        const runId = `run-stopped-${setting}`;
         const config = JSON.parse((await plan()).context_config);
-        await database('task_drafts').where({ draft_id: B }).update({
-            status: 'review', plan_json: JSON.stringify(ITEMS), generation_trace: JSON.stringify({ runId: 'run-stopped', steps: [] }),
-            context_config: JSON.stringify({ ...config, deferredGeneration: { runId: 'run-stopped', step: 'generating', startedAt: new Date().toISOString() } }),
+        const trace = JSON.stringify({ runId, steps: [] });
+        const context = JSON.stringify({ ...config, deferredGeneration: { runId, step: 'generating', startedAt: new Date().toISOString() } });
+        assert.equal(await database.transaction(trx => claimPlannerOperation(trx, { draftId: B, runId, operation: 'generation' }, async () =>
+            Number(await trx('task_drafts').where({ draft_id: B, status: 'draft' }).update({
+                status: 'generating', generation_trace: trace, context_config: context,
+            })) === 1)), true);
+        assert.equal(await hasOutstandingPlannerOperation(database, B), true);
+        const { withPlannerRuntimeEvidence, witnessPlannerRuntime } = await import('../src/agents/runtime/plannerRuntimeEvidence.js');
+        await withPlannerRuntimeEvidence(B, runId, async () => {
+            await witnessPlannerRuntime(async (observe, starting) => {
+                starting(); const result = { exitCode: 0 }; await observe(result, async () => true); return result;
+            }, async () => {}, () => {});
+            assert.equal(await persistGenerationCompletion({ database, draftId: B, runId, expectedTrace: trace,
+                updates: { status: 'review', plan_json: JSON.stringify(ITEMS), context_config: context } }), true);
         });
+        assert.equal(await hasOutstandingPlannerOperation(database, B), false, 'terminal CAS committed the exact stop receipt');
+        const receipt = await database('mcp_records').where({ kind: 'planner_stop', id: runId }).first('value');
+        assert.equal(JSON.parse(receipt.value).draftId, B);
+
         const outcomes = await deferred.advanceReadyDeferredPlans({ database, log });
         assert.equal(outcomes[B], setting === 'generate' ? 'generated' : 'started', setting);
         assert.equal(generations.length, 0, 'not generated again');
@@ -522,6 +542,110 @@ test('a stop after generatePlan committed and before the generated step was reco
         assert.equal(generations.length, 0);
         assert.equal(started.length, setting === 'generate' ? 0 : 1);
         deferred.installDeferredPlanGeneration();
+    }
+});
+
+test('exact claimed generation commits its stop with Review; a process loss before the finally recovers through the sweep', async t => {
+    const { claimPlannerOperation, hasOutstandingPlannerOperation } = await import('../src/services/taskPlanning/plannerOperationFence.js');
+    const { withPlannerRuntimeEvidence, witnessPlannerRuntime } = await import('../src/agents/runtime/plannerRuntimeEvidence.js');
+    const { generatePlan } = await import('../src/services/taskPlanningService.js');
+    const { AgentRegistry } = await import('../src/agents/AgentRegistry.js');
+    const { launchResolvedRun } = await import('../src/agents/runtime/providerRunLaunch.js');
+    const { AgentRunSpecBuilder, agentRunNetwork } = await import('../src/agents/runtime/agentRunSpec.js');
+    const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const scratch = await mkdtemp(join(tmpdir(), 'deferred-f1-'));
+    const previousScratch = process.env.PROPR_PLAN_WORKSPACE_ROOT;
+    process.env.PROPR_PLAN_WORKSPACE_ROOT = scratch;
+    t.after(async () => {
+        if (previousScratch === undefined) delete process.env.PROPR_PLAN_WORKSPACE_ROOT;
+        else process.env.PROPR_PLAN_WORKSPACE_ROOT = previousScratch;
+        await rm(scratch, { recursive: true, force: true });
+    });
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+    deferred.uninstallDeferredPlanGeneration();
+    await recordPlanLanding({ draftId: A, baseBranch: null, epicPrNumber: null, mergeSha: null }, { database, log });
+    const runId = randomUUID();
+    const trace = JSON.stringify({ runId, steps: [] });
+    const config = JSON.stringify({ ...JSON.parse((await plan()).context_config), mode: 'import', generationModel: 'codex:gpt-5.3-codex', peerReview: { enabled: false }, deferredGeneration: { runId, step: 'generating', startedAt: new Date().toISOString() } });
+    assert.equal(await database.transaction(trx => claimPlannerOperation(trx, { draftId: B, runId, operation: 'generation' }, async () =>
+        Boolean(await trx('task_drafts').where({ draft_id: B, status: 'draft' }).update({ status: 'generating', generation_trace: trace, context_config: config })))), true);
+    let launches = 0;
+    let inspections = 0;
+    const executeTask = async ({ worktreePath, taskId }: { worktreePath: string; taskId: string }) => {
+        const spec = new AgentRunSpecBuilder({ agentType: 'codex', image: 'fixture-image', name: 'deferred-generation-f1', stdin: false,
+            workdir: '/', network: agentRunNetwork('bridge'), security: {}, workspace: { mode: 'none' } }).command('fixture').build();
+        await witnessPlannerRuntime((observe, starting) => launchResolvedRun({ runtime: {
+            kind: 'docker', capabilities: { supportsBindMounts: false, workspaceTransports: [] },
+            start: () => {
+                launches++;
+                return { wait: async () => {
+                    for (const [index, item] of ITEMS.entries()) await writeFile(join(worktreePath, 'tasks', `${index + 1}.json`), JSON.stringify(item));
+                    return { exitCode: 0, stdout: '', stderr: '', durationMs: 1 };
+                }, inspect: async () => { inspections++; return { liveness: 'not_found' }; } };
+            },
+        } as never, resolved: spec, mode: 'none', options: { taskId, timeout: 1000 } }, { witness: { observe, starting } }), async () => {}, () => {});
+        return { success: true, modelUsed: 'gpt-5.3-codex' };
+    };
+    t.mock.method(AgentRegistry, 'getInstance', () => ({ ensureInitialized: async () => {},
+        beginRoutingSession: () => ({ successfulModels: ['codex:gpt-5.3-codex'], select: async () => ({ physicalAgentAlias: 'codex', physicalModel: 'gpt-5.3-codex' }), executeTask }),
+    }) as unknown as AgentRegistry);
+    // Real generatePlan + file validation + provider wait/inspect + terminal
+    // CAS, but intentionally omit the outer completion callback/finally.
+    await withPlannerRuntimeEvidence(B, runId, () => generatePlan({ draftId: B, runId, githubToken: '' }));
+    assert.equal(launches, 1);
+    assert.equal(inspections, 1);
+    assert.equal(await hasOutstandingPlannerOperation(database, B), false);
+    assert.equal(JSON.parse((await database('mcp_records').where({ kind: 'planner_stop', id: runId }).first()).value).runId, runId);
+    assert.equal((await progress())?.step, 'generating', 'the outer generation finally never executed');
+    assert.equal((await deferred.advanceReadyDeferredPlans({ database, log }))[B], 'started');
+    assert.equal(generations.length, 0);
+    assert.equal(createdIssues.length, 2);
+    assert.equal(started.length, 1);
+    assert.equal((await events('generated')).length, 1);
+    await deferred.advanceReadyDeferredPlans({ database, log });
+    assert.equal(generations.length, 0);
+    assert.equal(started.length, 1);
+});
+
+test('Review with unknown or mismatched runtime evidence does not settle a claimed generation', async () => {
+    const { claimPlannerOperation, hasOutstandingPlannerOperation, withPlannerOperationCompletion } = await import('../src/services/taskPlanning/plannerOperationFence.js');
+    const { withPlannerRuntimeEvidence, witnessPlannerRuntime } = await import('../src/agents/runtime/plannerRuntimeEvidence.js');
+    const { persistGenerationCompletion } = await import('../src/services/taskPlanningService.js');
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+    deferred.uninstallDeferredPlanGeneration();
+    await recordPlanLanding({ draftId: A, baseBranch: null, epicPrNumber: null, mergeSha: null }, { database, log });
+    for (const kind of ['unknown', 'mismatched', 'uncertain', 'aborted'] as const) {
+        await database('mcp_records').where({ kind: 'planner_operation', id: B }).delete();
+        await database('task_drafts').where({ draft_id: B }).update({ status: 'draft', plan_json: null, generation_trace: null });
+        const runId = randomUUID();
+        const trace = JSON.stringify({ runId, steps: [] });
+        const config = JSON.stringify({ ...JSON.parse((await plan()).context_config), deferredGeneration: { runId, step: 'generating', startedAt: new Date().toISOString() } });
+        assert.equal(await database.transaction(trx => claimPlannerOperation(trx, { draftId: B, runId, operation: 'generation' }, async () =>
+            Boolean(await trx('task_drafts').where({ draft_id: B, status: 'draft' }).update({ status: 'generating', generation_trace: trace, context_config: config })))), true);
+        const complete = () => persistGenerationCompletion({ database, draftId: B, runId, expectedTrace: trace,
+            updates: { status: 'review', plan_json: JSON.stringify(ITEMS), context_config: config } });
+        if (kind === 'unknown') assert.equal(await complete(), true);
+        else {
+            const callback = async () => {
+                await witnessPlannerRuntime(async (observe, starting) => {
+                    starting(); const result = { exitCode: 0 };
+                    await observe(result, async () => kind !== 'uncertain'); return result;
+                }, async () => {}, () => {});
+                if (kind === 'aborted') await database('task_drafts').where({ draft_id: B }).update({ status: 'failed' });
+                assert.equal(await complete(), kind !== 'aborted');
+            };
+            // An uncertain return through the actual outer completion helper
+            // also leaves the fence; a successful fallback cannot erase it.
+            if (kind === 'uncertain') await withPlannerOperationCompletion(database, B, runId, callback);
+            else await withPlannerRuntimeEvidence(B, kind === 'mismatched' ? 'different-run' : runId, callback);
+        }
+        assert.equal(await hasOutstandingPlannerOperation(database, B), true, kind);
+        assert.equal(await database('mcp_records').where({ kind: 'planner_stop', id: runId }).first(), undefined, kind);
+        await deferred.advanceReadyDeferredPlans({ database, log });
+        assert.equal(createdIssues.length, 0, kind);
+        assert.equal(generations.length, 0, kind);
     }
 });
 
@@ -1205,4 +1329,72 @@ test('a setting saved between the generated read and its write keeps the generat
     assert.equal((await events('generated')).length, 1);
     assert.equal(createdIssues.length, 0, 'not published');
     assert.equal(started.length, 0, 'not started');
+});
+
+test('an unconfirmed advisory reviewer keeps the real generation fenced after Review commit and outer finally', async t => {
+    const { claimPlannerOperation, hasOutstandingPlannerOperation, withPlannerOperationCompletion } = await import('../src/services/taskPlanning/plannerOperationFence.js');
+    const { claimDraftPublication } = await import('../src/services/taskExecutionPublication.js');
+    const { generatePlan } = await import('../src/services/taskPlanningService.js');
+    const { AgentRegistry } = await import('../src/agents/AgentRegistry.js');
+    const { runAgent, registerAgentRuntime } = await import('../src/agents/runtime/registry.js');
+    const { DockerRuntime } = await import('../src/agents/runtime/dockerRuntime.js');
+    const { AgentRunSpecBuilder, agentRunNetwork } = await import('../src/agents/runtime/agentRunSpec.js');
+    const { saveConfig } = await import('../src/config/configStore.js');
+    const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const scratch = await mkdtemp(join(tmpdir(), 'owner-f1-'));
+    process.env.PROPR_PLAN_WORKSPACE_ROOT = scratch;
+    t.after(async () => { delete process.env.PROPR_PLAN_WORKSPACE_ROOT; await rm(scratch, { recursive: true, force: true }); });
+    const writer = 'codex:gpt-5.3-codex';
+    const reviewer = 'claude:claude-opus-5-6';
+    await saveConfig('settings', { planner_peer_review_enabled: true, planner_peer_review_models: [reviewer], planner_peer_review_panel_size: 1, planner_peer_review_max_cycles: 1 });
+    const runId = randomUUID();
+    const trace = JSON.stringify({ runId, steps: [] });
+    const config = JSON.stringify({ mode: 'import', generationModel: writer, peerReview: { enabled: true, panelSize: 1, maxCycles: 1 } });
+    assert.equal(await database.transaction(trx => claimPlannerOperation(trx, { draftId: B, runId, operation: 'generation' }, async () =>
+      Boolean(await trx('task_drafts').where({ draft_id: B, status: 'draft' }).update({ status: 'generating', generation_trace: trace, context_config: config })))), true);
+    let reviewerRuns = 0;
+    let providerAlive = false;
+    const spec = (name: string) => new AgentRunSpecBuilder({ agentType: 'codex', image: 'fixture-image', name, stdin: false,
+      workdir: '/', network: agentRunNetwork('bridge'), security: {}, workspace: { mode: 'none' } }).command('fixture').build();
+    let writerWorkspace = '';
+    registerAgentRuntime('docker', () => ({ kind: 'docker', capabilities: { supportsBindMounts: false, supportsRuntimePackages: true, workspaceTransports: [] },
+        start: (runSpec: { name: string }) => {
+            if (runSpec.name === 'fixture-writer') return {
+                wait: async () => {
+                    for (const [index, item] of ITEMS.entries()) await writeFile(join(writerWorkspace, 'tasks', `${index + 1}.json`), JSON.stringify(item));
+                    return { exitCode: 0, stdout: '', stderr: '', durationMs: 1 };
+                }, inspect: async () => ({ liveness: 'not_found' }),
+            };
+            providerAlive = true;
+            return { wait: async () => { throw new Error('provider connection lost'); },
+                inspect: async () => ({ liveness: 'running' }), release: async () => {} };
+        },
+    }) as never);
+    t.after(() => registerAgentRuntime('docker', () => new DockerRuntime()));
+    const executeTask = async ({ worktreePath, taskId }: { worktreePath: string; taskId: string }) => {
+        writerWorkspace = worktreePath;
+        await runAgent({ runtime: 'docker' }, spec('fixture-writer'), { taskId, timeout: 1000 });
+        return { success: true, modelUsed: 'gpt-5.3-codex' };
+    };
+    const analyze = async (_prompt: string, options: { taskId: string }) => {
+        reviewerRuns++;
+        try {
+            await runAgent({ runtime: 'docker' }, spec('fixture-reviewer'), { taskId: options.taskId, timeout: 1000 });
+        } catch { return { success: false, modelUsed: 'claude-opus-5-6', response: '', error: 'provider connection lost' }; }
+        assert.fail('review should have failed');
+    };
+    t.mock.method(AgentRegistry, 'getInstance', () => ({ ensureInitialized: async () => {},
+      getAgentByAlias: (alias: string) => ({ config: { enabled: true, alias, type: alias }, analyze }),
+      beginRoutingSession: () => ({ successfulModels: [writer], select: async () => ({ physicalAgentAlias: 'codex', physicalModel: 'gpt-5.3-codex' }), executeTask, analyze }),
+    }) as unknown as AgentRegistry);
+    await withPlannerOperationCompletion(database, B, runId, () => generatePlan({ draftId: B, runId, githubToken: '' }));
+    assert.equal(reviewerRuns, 1, 'actual advisory panel entered the unresolved provider');
+    assert.equal(providerAlive, true, 'the fake provider is still running');
+    assert.equal((await plan()).status, 'review');
+    assert.equal(await hasOutstandingPlannerOperation(database, B), true, 'the unresolved provider retains its fence despite the terminal plan');
+    assert.equal(await database('mcp_records').where({ kind: 'planner_stop', id: runId }).first(), undefined);
+    await assert.rejects(() => claimDraftPublication(database, B, OWNER, { token: 'must-not-publish' }), error => (error as { code?: string }).code === 'PLANNER_STOP_UNCONFIRMED');
+    assert.equal(await database.transaction(trx => claimPlannerOperation(trx, { draftId: B, runId: 'must-not-respend', operation: 'refinement' }, async () => true)), false);
 });

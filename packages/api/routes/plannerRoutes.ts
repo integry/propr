@@ -40,7 +40,8 @@ import { parseSearchWords, scoreDrafts, sortDraftsByScore, removeSearchScore } f
 import { buildIssueSummaryMap, parseDraftJsonFields, attachIssueSummaries, validateDraftUpdateMetadata } from './plannerDraftHelpers.js';
 import { readPlanSpendForResponse } from './planSpendRead.js';
 import { readPlanPauseAndCeiling } from './planSpendCeilingGate.js';
-import { createGenerateHandler, createRefineHandler, createFinalizeHandler, createReviseDraftHandler } from './plannerActionHandlers.js';
+import { validPeerReviewOverride } from './plannerHelpers/validation.js';
+import { createPeerReviewHandler, createGenerateHandler, createRefineHandler, createFinalizeHandler, createReviseDraftHandler } from './plannerActionHandlers.js';
 import { createAbortGenerationHandler, createAbortRefinementHandler } from './plannerAbortHandlers.js';
 import { createResetDraftToSetupHandler } from './plannerResetHandler.js';
 import {
@@ -75,6 +76,19 @@ function parsePrerequisiteIds(value: unknown): string[] | undefined | Error {
     return new Error('dependsOnPlans must be an array of plan ids');
   }
   return value as string[];
+}
+
+function validateUpdateMetadataAndPeerReview(input: { status?: unknown; name?: unknown; initial_prompt?: unknown; context_config?: { peerReview?: unknown } }) {
+  return validateDraftUpdateMetadata(input.status, input.name, input.initial_prompt)
+    || (!validPeerReviewOverride(input.context_config?.peerReview) ? 'Invalid peerReview configuration' : undefined);
+}
+function assignDraftMetadata(updateData: Record<string, unknown>, input: { context_config?: unknown; status?: unknown; name?: unknown; chat_history?: unknown; initial_prompt?: unknown }) {
+  const { context_config, status, name, chat_history, initial_prompt } = input;
+  if (context_config !== undefined) updateData.context_config = JSON.stringify(context_config);
+  if (status !== undefined) updateData.status = status;
+  if (name !== undefined) updateData.name = name;
+  if (chat_history !== undefined) updateData.chat_history = JSON.stringify(chat_history);
+  if (initial_prompt !== undefined) updateData.initial_prompt = initial_prompt;
 }
 
 interface PlannerRoutesDeps {
@@ -261,7 +275,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
 
       const { plan_json, context_config, status, name, chat_history, initial_prompt, dependsOnPlans } = req.body;
-      const metadataError = validateDraftUpdateMetadata(status, name, initial_prompt);
+      const metadataError = validateUpdateMetadataAndPeerReview({ status, name, initial_prompt, context_config });
       if (metadataError) { res.status(400).json({ error: metadataError }); return; }
       const prerequisiteIds = parsePrerequisiteIds(dependsOnPlans);
       if (prerequisiteIds instanceof Error) { res.status(400).json({ error: prerequisiteIds.message }); return; }
@@ -276,11 +290,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       } else if (plan_json !== undefined) {
         res.status(400).json({ error: 'plan_json must be an array of plan items' }); return;
       }
-      if (context_config !== undefined) updateData.context_config = JSON.stringify(context_config);
-      if (status !== undefined) updateData.status = status;
-      if (name !== undefined) updateData.name = name;
-      if (chat_history !== undefined) updateData.chat_history = JSON.stringify(chat_history);
-      if (initial_prompt !== undefined) updateData.initial_prompt = initial_prompt;
+      assignDraftMetadata(updateData, { context_config, status, name, chat_history, initial_prompt });
 
       await db!.transaction(async trx => {
         if (plan_json !== undefined || context_config !== undefined || status !== undefined) await assertDraftPublicationEditable(trx, req.params.id, req.user!.id, { planJson: plan_json, contextConfig: context_config });
@@ -412,7 +422,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
   return {
     listRepositories, listDrafts, createDraft, getDraft, updateDraft, deleteDraft,
     uploadAttachment, deleteAttachment, getAttachmentContent, getRepositoryInfo,
-    getContextStats, previewContext, downloadContext, generate, refine, finalize,
+    getContextStats, previewContext, downloadContext, generate, peerReview: createPeerReviewHandler(db), refine, finalize,
     resetDraftToSetup, getIssues, implementIssue, updateIssue, getExecutionQueue, queueRemaining, cancelPendingStart,
     listBlockedEvents, skipQueueIssue, retryQueueIssue,
     validateContextRepository, abortGeneration, abortRefinement, reviseDraft,

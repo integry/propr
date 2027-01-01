@@ -7,6 +7,13 @@ import {
   resolveApiBaseUrl,
 } from '../../config/runtimeConfig';
 
+const peerReviewSettings = {
+  planner_peer_review_enabled: true,
+  planner_peer_review_models: ['custom:stored-reviewer'],
+  planner_peer_review_panel_size: 4,
+  planner_peer_review_max_cycles: 3,
+};
+
 const memoryStorage = (initial: Record<string, string> = {}) => {
   const values = new Map(Object.entries(initial));
   return {
@@ -28,7 +35,7 @@ describe('AIModelSelectionSection', () => {
   it('lists every reasoning level by its plain name', () => {
     render(
       <AIModelSelectionSection
-        settings={{
+        settings={{ ...peerReviewSettings,
           analysis_model_fast: '',
           planner_context_model: '',
           planner_generation_model: '',
@@ -55,6 +62,10 @@ describe('AIModelSelectionSection', () => {
       />
     );
 
+    expect(screen.getByLabelText(/Enable plan peer review/)).toBeChecked();
+    expect(screen.getByLabelText('Plan reviewer models')).toHaveValue(['custom:stored-reviewer']);
+    expect(screen.getByLabelText('Reviewers per plan')).toHaveValue('4');
+    expect(screen.getByLabelText('Maximum plan review cycles')).toHaveValue('3');
     expect(screen.getByText('Fast analysis model')).toBeInTheDocument();
     expect(screen.getByText('Used by /review to gather repository context before the review.')).toBeInTheDocument();
     expect(screen.queryByText('Post-Implementation Analysis Model')).not.toBeInTheDocument();
@@ -78,7 +89,7 @@ describe('AIModelSelectionSection', () => {
 
   it('leaves the experimental dashboard summary toggle out of model selection', () => {
     render(<AIModelSelectionSection
-      settings={{ analysis_model_fast: '', planner_context_model: '', planner_generation_model: '',
+      settings={{ ...peerReviewSettings, analysis_model_fast: '', planner_context_model: '', planner_generation_model: '',
         default_agent_alias: '', model_reasoning_level: '', pr_review_model: '', pr_review_prompt: '',
         pr_review_context_enabled: true, pr_review_context_model: '', pr_review_max_context_tokens: 0,
         pr_review_context_budget_percent: 100, epic_review_sub_pr_coverage: 'on', pr_review_repository_access: 'off' }}
@@ -96,7 +107,7 @@ describe('AIModelSelectionSection', () => {
     const onEnabledChange = vi.fn();
     render(
       <AIModelSelectionSection
-        settings={{
+        settings={{ ...peerReviewSettings,
           analysis_model_fast: '', planner_context_model: '', planner_generation_model: '',
           default_agent_alias: '', model_reasoning_level: '', pr_review_model: '', pr_review_prompt: '',
           pr_review_context_enabled: true, pr_review_context_model: '', pr_review_max_context_tokens: 0, pr_review_context_budget_percent: 100, epic_review_sub_pr_coverage: 'on', pr_review_repository_access: 'off'
@@ -127,7 +138,7 @@ describe('AIModelSelectionSection', () => {
     const submittedSettings: Array<{ name: string; value: string }> = [];
     render(
       <AIModelSelectionSection
-        settings={{
+        settings={{ ...peerReviewSettings,
           analysis_model_fast: '', planner_context_model: '', planner_generation_model: '',
           default_agent_alias: '', model_reasoning_level: '', pr_review_model: '', pr_review_prompt: '',
           pr_review_context_enabled: true, pr_review_context_model: '', pr_review_max_context_tokens: 0, pr_review_context_budget_percent: 100, epic_review_sub_pr_coverage: 'on', pr_review_repository_access: 'off'
@@ -140,6 +151,10 @@ describe('AIModelSelectionSection', () => {
           alias: 'balanced',
           enabled: true,
           supportedModels: ['virtual-code']
+        }, {
+          alias: 'remote-worker', type: 'dot', kind: 'direct', enabled: true, supportedModels: ['dot-gpt-6.3-astra']
+        }, {
+          alias: 'native', type: 'codex', kind: 'direct', enabled: true, supportedModels: ['gpt-6.3-astra']
         }]}
         onSettingChange={event => {
           submittedSettings.push({ name: event.target.name, value: event.target.value });
@@ -161,6 +176,12 @@ describe('AIModelSelectionSection', () => {
         .toHaveValue('balanced:virtual-code');
     }
 
+    const review = screen.getByLabelText('Plan reviewer models');
+    expect(within(review).queryByRole('option', { name: /remote-worker/ })).not.toBeInTheDocument();
+    expect(within(review).getByRole('option', { name: /native/ })).toHaveValue('native:gpt-6.3-astra');
+    expect(within(screen.getByLabelText('Plan generation model')).getByRole('option', { name: /remote-worker/ }))
+      .toHaveValue('remote-worker:dot-gpt-6.3-astra');
+    expect(screen.getByText(/Dot and unverified routes are skipped/)).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Plan generation model'), {
       target: { value: 'balanced:virtual-code' },
     });
@@ -173,7 +194,7 @@ describe('AIModelSelectionSection', () => {
   ])('names a saved summarization fallback from %s by its display name, not its raw id', (_case, fallback, label) => {
     render(
       <AIModelSelectionSection
-        settings={{
+        settings={{ ...peerReviewSettings,
           analysis_model_fast: '', planner_context_model: '', planner_generation_model: '',
           default_agent_alias: '', model_reasoning_level: '', pr_review_model: '', pr_review_prompt: '',
           pr_review_context_enabled: true, pr_review_context_model: '', pr_review_max_context_tokens: 0, pr_review_context_budget_percent: 100, epic_review_sub_pr_coverage: 'on', pr_review_repository_access: 'off'
@@ -221,7 +242,7 @@ describe('AIModelSelectionSection', () => {
     const onSettingChange = vi.fn();
     render(
       <AIModelSelectionSection
-        settings={{
+        settings={{ ...peerReviewSettings,
           analysis_model_fast: '',
           planner_context_model: '',
           planner_generation_model: '',

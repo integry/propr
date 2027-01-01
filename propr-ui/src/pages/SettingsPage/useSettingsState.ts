@@ -46,6 +46,10 @@ export function useSettingsState() {
     max_provider_replacements: DEFAULT_MAX_PROVIDER_REPLACEMENTS,
     analysis_model_fast: '',
     planner_context_model: '',
+    planner_peer_review_enabled: false,
+    planner_peer_review_models: [],
+    planner_peer_review_panel_size: 2,
+    planner_peer_review_max_cycles: 1,
     planner_generation_model: '',
     default_agent_alias: '',
     auto_resolve_merge_conflicts: false, followup_requires_assignment: false, review_status_check_enabled: true, plan_dependency_links_readback: true, epic_tracking_issue_enabled: false,
@@ -298,7 +302,9 @@ export function useSettingsState() {
   const handleDashboardSummaryChange = useCallback((enabled: boolean) => editSetting('dashboard_summary_enabled', enabled), [editSetting]);
 
   const handleModelSelectionChange = useCallback((e: React.ChangeEvent<HTMLSelectElement | HTMLInputElement>) => {
-    const value = e.target instanceof HTMLInputElement && e.target.type === 'checkbox' ? e.target.checked : e.target.value;
+    const value = e.target instanceof HTMLSelectElement && e.target.multiple ? Array.from(e.target.selectedOptions, option => option.value)
+      : ['planner_peer_review_panel_size', 'planner_peer_review_max_cycles'].includes(e.target.name) ? Number(e.target.value)
+      : e.target instanceof HTMLInputElement && e.target.type === 'checkbox' ? e.target.checked : e.target.value;
     editSetting(e.target.name as keyof Settings, value);
   }, [editSetting]);
 

@@ -1,5 +1,3 @@
-import { reservedAccountAlias } from '@propr/shared';
-import { savedSelectionLabel } from '../../utils/accountGroupLabel';
 import UnavailableSelectionOption from '../../components/ui/UnavailableSelectionOption';
 import React, { useContext } from 'react';
 // CI trigger
@@ -10,12 +8,14 @@ import type { InstanceCatalogAgent } from '@propr/shared';
 import {
   buildAllModelOptions,
   buildSummarizationOptions,
+  buildFallbackSummarizationOptions,
   buildContextAnalysisOptions,
   buildPlanGenerationOptions,
   buildPrReviewOptions,
   buildImplementationAgentOptions
 } from './modelSelectionHelpers';
 import { buildReasoningLevelSelectOptions, formatReasoningLevelOption } from './reasoningLevelOptions';
+import { PlanReviewSettings } from './PlanReviewSettings';
 import ReviewContextSettings from './ReviewContextSettings';
 import { pathWithActiveHostedTunnelFlow } from '../../config/runtimeConfig';
 import { SettingsCheckboxField, SettingsField, SettingsSection } from './SettingsLayout';
@@ -25,6 +25,10 @@ import { SETTINGS_CONTROL } from './settingsStyles';
 interface AIModelSelectionSettings {
   analysis_model_fast: string;
   planner_context_model: string;
+  planner_peer_review_enabled: boolean;
+  planner_peer_review_models: string[];
+  planner_peer_review_panel_size: number;
+  planner_peer_review_max_cycles: number;
   planner_generation_model: string;
   default_agent_alias: string;
   model_reasoning_level: string;
@@ -220,6 +224,10 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
           )}
         </SettingsField>
 
+        <PlanReviewSettings settings={settings} planGenerationOptions={planGenerationOptions.filter(opt =>
+          !enabledModelAgents.some(agent => agent.type === 'dot' && opt.value.startsWith(agent.alias + ':'))
+          && !opt.value.split(':').slice(1).join(':').startsWith('dot-'))} onSettingChange={onSettingChange} />
+
         <SettingsField
           label="Summarization model"
           htmlFor="summarization_model"
@@ -374,22 +382,6 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
     </div>
   );
 };
-
-function buildFallbackSummarizationOptions(
-  options: ReturnType<typeof buildSummarizationOptions>,
-  allOptions: ReturnType<typeof buildSummarizationOptions>,
-  fallbackValue: string,
-  catalogOptions: ReturnType<typeof buildAllModelOptions>
-): ReturnType<typeof buildSummarizationOptions> {
-  if (!fallbackValue || options.some(opt => opt.value === fallbackValue)) return options;
-  const unavailableGroup = reservedAccountAlias(fallbackValue.split(':')[0]);
-  const selectedOption = allOptions.find(opt => opt.value === fallbackValue) || {
-    value: fallbackValue,
-    label: (catalogOptions.find(opt => opt.value === fallbackValue)?.label ?? savedSelectionLabel(fallbackValue)) + (unavailableGroup ? " (unavailable)" : ""),
-    enabled: !unavailableGroup
-  };
-  return [selectedOption, ...options];
-}
 
 function ReviewPanelToggle({ usePanel, panelSize, onSettingChange }: {
   usePanel: boolean;

@@ -1658,6 +1658,18 @@ export interface NotificationUnreadCount {
   unreadCount: number;
 }
 
+export interface PeerReviewPlanAccepted {
+  success: true;
+  status: "refining";
+  runId: string;
+  message: string;
+}
+
+export interface PeerReviewPlanRequest {
+  /** The exact revision returned by the draft or get_plan. */
+  expectedRevision: number;
+}
+
 /** A start refused because the plan's base branch does not exist and could not be created from the default branch; nothing was dispatched. */
 export interface PlanBaseBranchRefusal {
   /** Names the base branch, the repository and why it could not be created. */

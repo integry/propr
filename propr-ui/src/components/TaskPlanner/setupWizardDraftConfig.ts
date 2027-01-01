@@ -15,6 +15,7 @@ type DraftConfigSnapshot = Pick<
   | 'compress'
   | 'files'
   | 'contextRepositories'
+  | 'peerReview'
   | 'generationModel'
   | 'manualFiles'
   | 'excludedFiles'
@@ -28,6 +29,7 @@ export type PersistedDraftSettings = Partial<Pick<
   | 'contextLevel'
   | 'compress'
   | 'contextRepositories'
+  | 'peerReview'
   | 'generationModel'
   | 'manualFiles'
   | 'excludedFiles'
@@ -121,6 +123,10 @@ const DRAFT_CONTEXT_FIELD_VALIDATORS = {
   autoFiles: isStringArray,
   contextRepositories: (value: unknown) => Array.isArray(value) && value.every(isContextRepository),
   granularityEnforcement: isGranularityEnforcement,
+  peerReview: (value: unknown) => isRecord(value)
+    && (value.enabled === undefined || typeof value.enabled === 'boolean')
+    && (value.panelSize === undefined || (isFiniteNumber(value.panelSize) && Number.isInteger(value.panelSize) && value.panelSize >= 1 && value.panelSize <= 5))
+    && (value.maxCycles === undefined || (isFiniteNumber(value.maxCycles) && Number.isInteger(value.maxCycles) && value.maxCycles >= 1 && value.maxCycles <= 3)),
   generationModel: (value: unknown) => value === null || typeof value === 'string',
   excludedFiles: isStringArray,
   contextCache: isContextCache,
@@ -207,6 +213,7 @@ export function getDraftConfigSnapshot(
       draftConfig.contextRepositories
     );
   }
+  if (hasDraftConfigValue(draftConfig, 'peerReview')) snapshot.peerReview = draftConfig.peerReview;
   if (hasDraftConfigValue(draftConfig, 'generationModel')) {
     snapshot.generationModel = draftConfig.generationModel ?? null;
   }
@@ -238,6 +245,7 @@ export function getHydratedDraftConfigSnapshot(
     contextRepositories: ensureArray<{ repository: string; branch?: string }>(
       draftConfig?.contextRepositories
     ),
+    peerReview: draftConfig?.peerReview,
     generationModel: draftConfig?.generationModel ?? null,
     manualFiles: ensureArray<string>(draftConfig?.manualFiles),
     excludedFiles: ensureArray<string>(draftConfig?.excludedFiles),
@@ -265,9 +273,9 @@ export function matchesDraftConfig(
 export function getPersistedDraftSettings(
   config: PlannerConfig
 ): PersistedDraftSettings {
-  if (config.mode === 'import') return { mode: 'import', baseBranch: config.baseBranch, generationModel: config.generationModel };
+  if (config.mode === 'import') return { mode: 'import', ...(config.peerReview && { peerReview: config.peerReview }), baseBranch: config.baseBranch, generationModel: config.generationModel };
   return {
-    baseBranch: config.baseBranch,
+    ...(config.peerReview && { peerReview: config.peerReview }), baseBranch: config.baseBranch,
     granularity: config.granularity,
     contextLevel: config.contextLevel,
     compress: config.compress,
