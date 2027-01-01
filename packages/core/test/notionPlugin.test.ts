@@ -148,7 +148,7 @@ test('a Docker issue run advertises the public instance gateway to Codex and AgY
   const f = await fixture(t);
   await f.plugins.install('1', ID); await f.plugins.setRepositories('1', ID, ['team/specs']); await f.connect(); await f.plugins.setEnabled('1', ID, true);
   const url = 'https://propr.example.org/subpath/api/extensions/mcp/notion';
-  for (const [type, cliVersionResolved] of [['codex', '0.180.0'], ['antigravity', '1.6.6']] as const) {
+  for (const [type, cliVersionResolved] of [['codex', '0.180.0'], ['antigravity', '1.6.7']] as const) {
     const { policy } = await f.run(task('team/specs'), { ...claude, type, cliVersionResolved });
     assert.ok(policy); assert.equal(policy.dockerNetwork, undefined);
     if (type === 'codex') assert.ok(codexToolPolicyArgs(policy).cliArgs.some(arg => arg.includes(JSON.stringify(url))));

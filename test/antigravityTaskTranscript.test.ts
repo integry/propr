@@ -197,6 +197,7 @@ describe('Antigravity task result processing', () => {
             assert.equal(result.success, true, result.error);
             assert.equal(result.summary, 'Done. Added subtract and a test; node --test passes.');
             assert.equal(result.sessionId, 'agy-task');
+            assert.equal(result.executionTimeMs, 10, 'use the runner clock when stream events omit duration');
             assert.equal(result.tokenUsage?.input_tokens, 41000);
             assert.equal(result.tokenUsage?.cache_read_input_tokens, 30000);
             const log = result.conversationLog as Array<{ type: string; isError?: boolean; message: { content: Array<Record<string, unknown>> } }>;

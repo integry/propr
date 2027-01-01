@@ -45,9 +45,9 @@ export const AGENT_CLI_TAGS: Record<AgentType, string[]> = {
 export const AGENT_DEFAULT_VERSIONS: Record<AgentType, string> = {
     claude: '2.1.357',
     codex: '0.180.0',
-    antigravity: '1.6.6',
+    antigravity: '1.6.7',
     opencode: '2.7.0',
-    vibe: '3.2.9',
+    vibe: '3.2.10',
     grok: '2.0.31',
     dot: '',
     pi: '1.12.0'
