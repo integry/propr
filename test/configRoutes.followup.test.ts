@@ -18,6 +18,10 @@ import { parseRedisOutput } from '../packages/api/services/redisOutputParser.ts'
 
 /** No stored watchdog or network overrides: the environment defaults (unset here) apply. */
 const DEFAULT_WATCHDOG_SETTINGS_RESPONSE = {
+    planner_peer_review_enabled: false,
+    planner_peer_review_models: [],
+    planner_peer_review_panel_size: 2,
+    planner_peer_review_max_cycles: 1,
     // Token-outlier alert settings are returned with their defaults when unset.
     ...configManager.DEFAULT_TOKEN_OUTLIER_SETTINGS,
     agent_stall_timeout_ms: null,
@@ -151,6 +155,23 @@ describe('config route follow-up helpers', () => {
         const result = await save({ plugin_outbound_endpoint_limit: 16, plugin_chat_destination_limit: 64 });
         assert.equal(result.status, 200);
         assert.equal(notifications, 1);
+    });
+
+    test('plan peer review settings persist together and reject invalid updates', async () => {
+        const settings = { planner_peer_review_enabled: true, planner_peer_review_models: ['agent:model'],
+            planner_peer_review_panel_size: 5, planner_peer_review_max_cycles: 3 };
+        const save = (values: Record<string, unknown>) => saveSettingsWithRollback({
+            settings: values, configStore: { loadSettings: async () => currentSettings, handleSettingsSaveSideEffects: () => {} },
+            database: createTestDatabase(), publishConfigUpdate: async () => {},
+        });
+        assert.equal((await save(settings)).status, 200);
+        for (const [name, value] of Object.entries(settings)) assert.deepEqual(currentSettings[name], value);
+        for (const invalid of [{ planner_peer_review_enabled: 1 }, { planner_peer_review_panel_size: 0 },
+            { planner_peer_review_panel_size: 1.5 }, { planner_peer_review_panel_size: 6 }, { planner_peer_review_max_cycles: 4 },
+            { planner_peer_review_max_cycles: 0 }, { planner_peer_review_models: [''] }]) {
+            assert.equal((await save(invalid)).status, 400);
+        }
+        for (const [name, value] of Object.entries(settings)) assert.deepEqual(currentSettings[name], value);
     });
 
     test('dashboard summary setting persists atomically and rejects non-booleans', async () => {

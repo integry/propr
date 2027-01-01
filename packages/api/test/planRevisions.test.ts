@@ -458,3 +458,50 @@ test('HTTP handlers check ownership and input and refuse restoring a busy plan',
   assert.equal(restored.status, 200);
   assert.equal((restored.body as { plan_json: unknown[] }).plan_json.length, 4);
 });
+
+test('generation completion snapshots the generated plan and attributes peer refinement', async t => {
+  const { persistGenerationCompletion } = await import('../../core/src/services/taskPlanningService.js');
+  const database = await setup(t);
+  const runId = 'peer-review';
+  const trace = JSON.stringify({ runId, steps: [] });
+  await setDraft(database, { status: 'generating', generation_trace: trace, plan_json: null });
+  assert.equal(await persistGenerationCompletion({ database, draftId, runId, expectedTrace: trace,
+    initialPlan: JSON.parse(plan('Original')), updates: { status: 'review', plan_json: plan('Improved'), context_config: '{}' } }), true);
+  const [snapshot] = await listPlanRevisions(database, draftId);
+  assert.deepEqual(snapshot.titles, ['Original']);
+  assert.equal(snapshot.cause, 'generation');
+  assert.equal((await draft(database)).plan_cause, 'refinement');
+});
+
+test('on-demand panel checks ownership and review state, records findings and preserves the outgoing revision', async t => {
+  const { createPeerReviewHandler } = await import('../routes/plannerActionHandlers.js');
+  const database = await setup(t);
+  await setDraft(database, { plan_json: plan('Recent manual edit'), plan_cause: 'manual_edit' });
+  let runs = 0;
+  const handler = createPeerReviewHandler(database, {
+    resolveMetadataToken: async () => 'token', verifyRepositoryAccess: async () => {},
+    setupRepository: async () => ({ worktreePath: 'repo', authToken: 'token', repository: 'acme/repo' }),
+    readSettings: async () => ({ planner_generation_model: 'writer:model' }),
+    review: async input => {
+      assert.equal(input.generationModel, 'writer:model');
+      runs++;
+      return { plan: JSON.parse(plan('Peer revised')), cycles: [{ summary: 'Revised task' }] };
+    },
+  });
+  const call = async (userId = '123') => {
+    let status = 200;
+    const res = { status(code: number) { status = code; return res; }, json() { return res; } };
+    await handler({ params: { id: draftId }, user: { id: userId } } as never, res as never);
+    return status;
+  };
+  assert.equal(await call('456'), 403);
+  assert.equal(await call(), 200);
+  const row = await draft(database);
+  assert.equal(row.status, 'review');
+  assert.equal(row.plan_cause, 'refinement');
+  assert.match(row.generation_trace, /Revised task/);
+  assert.deepEqual((await listPlanRevisions(database, draftId))[0].titles, ['Recent manual edit']);
+  await setDraft(database, { status: 'approved' });
+  assert.equal(await call(), 409);
+  assert.equal(runs, 1);
+});

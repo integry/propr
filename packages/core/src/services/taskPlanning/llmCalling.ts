@@ -136,7 +136,7 @@ async function generatePlanFromRepositoryContext(
     draftId, fullContext, model, repository, githubToken, correlationId, metadata: planGenerationMetadata, routingSession: opts.routingSession,
   });
   if (filePlan) {
-    const fileEnforceResult = enforceGranularity(filePlan, granularity, correlatedLogger);
+    const fileEnforceResult = enforceGranularity(filePlan, granularity, correlatedLogger, opts.checkIntakeReadiness);
     return { plan: fileEnforceResult.plan, enforcementMetadata: fileEnforceResult.metadata };
   }
 
@@ -199,7 +199,7 @@ async function generatePlanFromRepositoryContext(
   }
 
   // Enforce granularity constraints - merge tasks if needed for 'single' mode
-  const enforceResult = enforceGranularity(plan, granularity, correlatedLogger);
+  const enforceResult = enforceGranularity(plan, granularity, correlatedLogger, opts.checkIntakeReadiness);
   return { plan: enforceResult.plan, enforcementMetadata: enforceResult.metadata };
 }
 

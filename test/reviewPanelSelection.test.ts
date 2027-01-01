@@ -77,6 +77,15 @@ test('parseAuthorFromCommitMessage extracts agent alias, model, and provider fam
     assert.equal(parseAuthorFromCommitMessage('chore: plain commit without trailer'), null);
 });
 
+test('pool matching ignores case, preserves model suffixes and distinguishes misses', () => {
+    const pool = structuredClone(MOCK_SYNTHETIC_AGENTS);
+    pool[0].models[0].id = 'reviewer:v2';
+    const expected = expandSyntheticPoolCandidates('herc:reviewer', MOCK_SYNTHETIC_AGENTS, MOCK_REGISTRY);
+    assert.deepEqual(expandSyntheticPoolCandidates('Herc:Reviewer:V2', pool, MOCK_REGISTRY), expected);
+    assert.deepEqual(expandSyntheticPoolCandidates('Herc~Reviewer', MOCK_SYNTHETIC_AGENTS, MOCK_REGISTRY), expected);
+    assert.equal(expandSyntheticPoolCandidates('herc:missing', pool, MOCK_REGISTRY), null);
+});
+
 test('expandSyntheticPoolCandidates expands enabled members sorted by priority and skips disabled members', () => {
     const expanded = expandSyntheticPoolCandidates('herc:reviewer', MOCK_SYNTHETIC_AGENTS, MOCK_REGISTRY);
     assert.ok(expanded);

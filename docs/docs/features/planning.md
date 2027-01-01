@@ -206,7 +206,15 @@ Nothing is retried automatically. Generate, publish or start the plan yourself o
 
 **Recovery.** If ProPR stops mid-chain, the recovery sweep resumes from the last completed step, recorded by the plan's status and `deferredGeneration`: a plan whose prerequisites have landed and whose generation never started is generated; a generated `generate` plan whose notification was not sent is notified; a generated `generate_and_start` plan that was not published is published and started, without generating it again. A generation or a publication that completed just before ProPR stopped, before its step was recorded, is recorded from the plan's state and the chain goes on; neither is run again. A publication interrupted before it created any issue is published and started by the sweep once its claim has lapsed (about 30 minutes). To tell, ProPR reads back the issues it may have created: the plan's recorded issues, and the `propr-planned` issues created on GitHub since the publication began whose title is one of the plan's items. If those issues cannot be read (GitHub unavailable), the sweep tries again later. A publication interrupted after it created some issues is not resumed: the chain stops at the publish step, the plan is marked **Failed**, and one `generation_failed` event and one Inbox notification name the publication step and the issues already created, so you can finish the plan yourself. Generation runs in the process that handled the landing, or in the worker's recovery sweep.
 
-Not covered: reviewing or scoring a generated plan automatically before it starts, regenerating a plan that already has issues, and passing a summary of what the prerequisite plans changed into the brief.
+Deferred generation does not regenerate plans that already have issues or add a summary of prerequisite changes to the brief.
+
+### Plan Peer Review
+
+Peer review is off by default. Enable it under Settings → AI models & reasoning to review newly generated plans before manual review or deferred execution. Planner Studio can override the instance defaults for a draft. Select one to five reviewers (default two) and one to three cycles (default one). When the reviewer list is empty, the planner uses the Ultrafix reviewer pool or the configured review model. Reviewers assess the brief, repository context and tasks in parallel. Major and blocking findings trigger refinement. The generation trace records the results and revision history preserves the replaced plan. Reviewer failures leave the last valid plan available.
+
+For a single generation, pass `"peerReview": {"enabled": true, "panelSize": 3, "maxCycles": 2}` to `POST /api/planner/generate` or MCP `generate_plan`. Omitted fields inherit the instance settings. Each reviewer reports a readiness score from 0 to 100, a verdict, and task-specific findings.
+
+For an existing draft in review, use MCP `peer_review_plan` or `POST /api/planner/drafts/:id/peer-review`. Planning spend includes these calls.
 
 ### When The Epic Completes
 

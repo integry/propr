@@ -70,14 +70,13 @@ await mock.module('../packages/core/src/services/agentTankBundledRunner.js', { n
   }),
 } });
 await mock.module('../packages/core/src/utils/tokenCalculation.js', { namedExports: { estimateTokens: () => 1 } });
-const { SyntheticRoutingService, inspectSyntheticUsage, AliasSpecificAgentTankSnapshotProvider } =
+const { SyntheticRoutingService } =
   await import('../packages/core/src/services/syntheticRoutingService.js');
-await mock.module('@propr/core', { namedExports: { inspectSyntheticUsage, AliasSpecificAgentTankSnapshotProvider } });
-const { eligiblePanelCandidates } = await import('../src/jobs/reviewPanelSelection.js');
+const { eligiblePanelCandidates } = await import('../packages/core/src/services/syntheticReviewerPool.js');
 
 function selectPanel() {
   return eligiblePanelCandidates([{
-    agentAlias: 'fallback', model: 'gpt-5-mini', providerFamily: 'openai', usageLimits: { sessionMaxPercent: 80 },
+    agentAlias: 'fallback', model: 'gpt-5-mini', label: 'fallback:gpt-5-mini', providerFamily: 'openai', usageLimits: { sessionMaxPercent: 80 },
   }]);
 }
 

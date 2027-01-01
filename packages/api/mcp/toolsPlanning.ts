@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { DEPENDENCY_LINKS_READBACK_KEY, listPlanPrerequisites, readPlanWaitingState, getEpicExecutionQueue, readPlanDependencyReadbackSummary, readPlanPreflight, summarizeEpicQueue, storedEpicTrackingIssue, summarizePlanDependencyLinks } from '@propr/core';
+import { parseGenerationTrace, DEPENDENCY_LINKS_READBACK_KEY, listPlanPrerequisites, readPlanWaitingState, getEpicExecutionQueue, readPlanDependencyReadbackSummary, readPlanPreflight, summarizeEpicQueue, storedEpicTrackingIssue, summarizePlanDependencyLinks } from '@propr/core';
 import { resolveEpicOnComplete, withPlanIssueDependencies } from '@propr/shared';
 import type { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import { McpError } from './config.js';
@@ -24,7 +24,7 @@ import { visiblePrerequisites, visibleWaitingState } from './planPrerequisiteVis
 export { planEpicDispatch } from './epicDispatchPolicy.js';
 
 const target = { table: 'task_drafts', column: 'draft_id', arg: 'planId', owner: 'user_id' };
-const columns = ['draft_id', 'repository', 'name', 'initial_prompt', 'plan_json', 'plan_cause', 'attachments', 'context_config', 'status', 'mcp_revision', 'paused', 'paused_at', 'pause_reason', 'pause_details', 'landed_at', 'created_at', 'updated_at'];
+const columns = ['draft_id', 'repository', 'name', 'initial_prompt', 'plan_json', 'plan_cause', 'generation_trace', 'attachments', 'context_config', 'status', 'mcp_revision', 'paused', 'paused_at', 'pause_reason', 'pause_details', 'landed_at', 'created_at', 'updated_at'];
 
 type PublicationStep = 'authorize' | 'create_issue' | 'load_issues' | 'record_issue' | 'verify_claim' | 'complete';
 
@@ -78,7 +78,9 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       const spend = await readPlanSpendForResponse(args.planId, db);
       const context = parseContextConfig(draft.context_config);
       const revisions = await listPlanRevisions(db, args.planId);
-      return ok({ ...draft, context_config: undefined, plan_cause: undefined, landed_at: undefined, landedAt: draft.landed_at ?? null, epicTrackingIssue: storedEpicTrackingIssue(context), baseBranch: typeof context.baseBranch === 'string' && context.baseBranch.trim() ? context.baseBranch.trim() : null, epicOnComplete: resolveEpicOnComplete(context.epicOnComplete), publication: publicationSummary(context.publication), dependencyLinks: summarizePlanDependencyLinks(context.dependencyLinks),
+      return ok({ ...draft, generation_trace: undefined, peerReview: context.peerReview,
+        peerReviewHistory: parseGenerationTrace(draft.generation_trace).steps.filter(step => step.name === 'peer_review').map(step => step.data),
+        context_config: undefined, plan_cause: undefined, landed_at: undefined, landedAt: draft.landed_at ?? null, epicTrackingIssue: storedEpicTrackingIssue(context), baseBranch: typeof context.baseBranch === 'string' && context.baseBranch.trim() ? context.baseBranch.trim() : null, epicOnComplete: resolveEpicOnComplete(context.epicOnComplete), publication: publicationSummary(context.publication), dependencyLinks: summarizePlanDependencyLinks(context.dependencyLinks),
         // Whether graph epics schedule by the GitHub "blocked by" links (read back) or by the stored copy, and why.
         dependencyLinksReadback: await readPlanDependencyReadbackSummary(args.planId, draft.context_config, db),
         attachments: attachments.map(({ id, originalName, mimeType, size }: Record<string, unknown>) => ({ id, originalName, mimeType, size })),
@@ -173,8 +175,10 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       return ok({ planId: args.planId, revision: result.revision, status: 'review', plan: result.plan });
     } });
   addDeletePlanTool(tools, deps, target);
+  workflow(tools, { name: 'peer_review_plan', description: 'Review a generated draft with the configured panel and refine major findings.', scope: 'plan', target,
+    schema: z.object({ ...mutationShape, ...planShape }).strict() }, planner.peerReview, args => ({ params: { id: args.planId } }));
   workflow(tools, { name: 'generate_plan', description: 'Start generating a plan with a configured model. Poll the plan for progress.', scope: 'plan', target,
-    schema: z.object({ ...mutationShape, ...planShape, generationModel: idSchema, baseBranch: idSchema.optional(), granularity: z.enum(['single', 'balanced', 'granular']).default('balanced') }).strict() }, planner.generate, args => ({ body: { draftId: args.planId, generationModel: args.generationModel, baseBranch: args.baseBranch, granularity: args.granularity } }));
+    schema: z.object({ ...mutationShape, ...planShape, generationModel: idSchema, peerReview: z.object({ enabled: z.boolean().optional(), panelSize: z.number().int().min(1).max(5).optional(), maxCycles: z.number().int().min(1).max(3).optional() }).strict().optional(), baseBranch: idSchema.optional(), granularity: z.enum(['single', 'balanced', 'granular']).default('balanced') }).strict() }, planner.generate, args => ({ body: { draftId: args.planId, generationModel: args.generationModel, baseBranch: args.baseBranch, peerReview: args.peerReview, granularity: args.granularity } }));
   tools.push({ name: 'refine_plan', description: 'Refine your current plan with an instruction and exact revision.', scope: 'plan', target,
     schema: z.object({ ...mutationShape, ...planShape, expectedRevision: z.number().int().min(0), instruction: textSchema, generationModel: idSchema.optional() }).strict(), run: async ({ principal, args }) => {
       const draft = await db('task_drafts').where({ draft_id: args.planId, mcp_revision: args.expectedRevision }).first();

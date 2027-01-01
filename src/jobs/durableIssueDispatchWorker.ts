@@ -16,7 +16,7 @@ import { publishOwnedLabels } from './durableIssueLabelProjection.js';
 import { prepareInterruptedIssueTask } from './durableIssueDispatchRecovery.js';
 import { createIssueDispatchTerminalReceipts } from './durableIssueDispatchTerminalReceipt.js';
 import { durableIssueChildKey } from './issueDispatchIdentity.js';
-import { handleDispatch } from './issueJobDispatcher.js';
+import { handleDispatch, prepareIntakeDispatch } from './issueJobDispatcher.js';
 import { processGitHubIssueJob } from './processGitHubIssueJob.js';
 import type { IssueExecutionLifecycle } from './issueJob/types.js';
 
@@ -291,6 +291,16 @@ export async function processDurableIssueDispatch(
                 // A crash in any of the preceding read-only checks can be
                 // redriven. After this CAS, external requests may have landed.
                 if (!await ledger.beginEffects(owner, await currentDispatchProcessIdentity())) throw lostClaim();
+                const current = async () => {
+                    const withdrawal = await readDurableIssueTriggerWithdrawal(scoped.data, owner.identity.issue);
+                    if (!await ledger.ownsJob(owner)) throw lostClaim();
+                    return withdrawal === null;
+                };
+                if (!await prepareIntakeDispatch(scoped, current)) {
+                    canRetryAdmission = false;
+                    if (!await finish('failed', 'intake_not_ready')) throw lostClaim();
+                    return { status: 'skipped', reason: 'intake_not_ready' };
+                }
                 await publishDurablePlanPreparation(scoped.data, owner);
                 if (!await publishOwnedFollowup(scoped, owner.identity.dispatch_id)) {
                     await scoped.moveToDelayed(Date.now() + 60_000, job.token);

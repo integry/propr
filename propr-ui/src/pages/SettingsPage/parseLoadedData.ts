@@ -22,6 +22,10 @@ interface SettingsApiData {
   max_provider_replacements?: number;
   analysis_model_fast?: string;
   planner_context_model?: string;
+  planner_peer_review_enabled?: boolean;
+  planner_peer_review_models?: string[];
+  planner_peer_review_panel_size?: number;
+  planner_peer_review_max_cycles?: number;
   planner_generation_model?: string;
   default_agent_alias?: string;
   github_user_whitelist?: string[];
@@ -186,6 +190,10 @@ function buildSettings(settingsData: SettingsApiData, enabledAgents: AgentConfig
     max_provider_replacements: providerReplacements(settingsData),
     analysis_model_fast: settingsData.analysis_model_fast || '',
     planner_context_model: settingsData.planner_context_model || '',
+    planner_peer_review_enabled: settingsData.planner_peer_review_enabled ?? false,
+    planner_peer_review_models: settingsData.planner_peer_review_models ?? [],
+    planner_peer_review_panel_size: settingsData.planner_peer_review_panel_size ?? 2,
+    planner_peer_review_max_cycles: settingsData.planner_peer_review_max_cycles ?? 1,
     planner_generation_model: settingsData.planner_generation_model || '',
     default_agent_alias: resolveDefaultAgentAlias(settingsData.default_agent_alias, enabledAgents),
     plugin_outbound_endpoint_limit: settingsData.plugin_outbound_endpoint_limit,

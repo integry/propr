@@ -137,6 +137,8 @@ export interface MonitoredRepo {
   enabled: boolean;
   /** Whether failed CI triggers an automatic follow-up. Missing legacy values are off. */
   autoFollowupOnFailedCi?: boolean;
+  autoPlanOnIntake?: boolean;
+  needsInputLabel?: string;
   /** Whether obsolete PR checks are cancelled while a follow-up implements. Missing legacy values are off. */
   cancelCiDuringFollowup?: boolean;
   /** Exactly which validation workflows that option may cancel: file names, paths, display names or IDs. Empty cancels nothing. */
@@ -240,6 +242,10 @@ export interface SystemSettings {
   github_user_whitelist?: string[];
   analysis_model_fast?: string;
   planner_context_model?: string;
+  planner_peer_review_enabled?: boolean;
+  planner_peer_review_models?: string[];
+  planner_peer_review_panel_size?: number;
+  planner_peer_review_max_cycles?: number;
   planner_generation_model?: string;
   /** @deprecated REST compatibility only; this setting has no effect. */
   auto_followup_score_threshold?: number;

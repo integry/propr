@@ -14,6 +14,7 @@ interface GenerationProgressProps {
 const STEP_LABELS: Record<string, string> = {
   relevance: 'Analyzing Relevance',
   context: 'Gathering Context',
+  peer_review: 'Peer Review',
   llm: 'Generating Plan',
   import: 'Importing Plan'
 };
@@ -21,6 +22,7 @@ const STEP_LABELS: Record<string, string> = {
 const STEP_DESCRIPTIONS: Record<string, string> = {
   relevance: 'Identifying relevant files and analyzing codebase structure...',
   context: 'Compiling source code context from selected files...',
+  peer_review: 'Reviewing the plan and addressing major findings…',
   llm: 'AI is analyzing the context and generating the implementation plan...',
   import: 'Converting the source into plan items…'
 };

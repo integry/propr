@@ -135,7 +135,18 @@ async function resolveDefaultAgentForDispatcher(correlatedLogger: Logger): Promi
     return { agentAlias, modelToUse };
 }
 
+export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: () => Promise<boolean>): Promise<boolean> {
+    const request = job.data.intakePlanning;
+    if (!request) return true;
+    const { planIssueIntake } = await import('@propr/core');
+    const approved = await planIssueIntake(request.issue, request.triggers, undefined, isCurrent);
+    if (!approved || (isCurrent && !await isCurrent())) return false;
+    await job.updateData({ ...job.data, intakePlanning: undefined, approvedIntakeSpecification: approved.approvedIntakeSpecification });
+    return true;
+}
+
 export async function handleDispatch(job: Job<IssueJobData>, persistMatrix?: PersistMatrix): Promise<JobResult> {
+    if (!persistMatrix && !await prepareIntakeDispatch(job)) return { status: 'skipped', reason: 'intake_not_ready' };
     // Read through the issue queue's own connection, and only when a request is deferred.
     const retryOutcomes = redisRetryOutcomeEvidence(() => issueQueue.getBackend().client);
     const retryRuns = queueRetryRunEvidence(() => issueQueue);

@@ -145,6 +145,9 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     issueUpdatesSince?: number;
     /** Original trigger-body snapshot; only separately authorized changes may extend it. */
     issueBodySnapshot?: { body: string | null };
+    /** Implementation specification approved by repository intake planning. */
+    intakePlanning?: { issue: import('../webhook/webhookHandler.js').DetectedIssue; triggers: string[] };
+    approvedIntakeSpecification?: string;
     /** At least one other distinct (agent, model, base) child in this matrix. */
     hasDispatchSibling?: boolean;
     issuePayload?: Record<string, unknown>;

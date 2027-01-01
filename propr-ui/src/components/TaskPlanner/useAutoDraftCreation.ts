@@ -14,7 +14,7 @@ import { getDraftContextConfig } from './setupWizardDraftConfig';
 
 export type DraftSetupSnapshot = Pick<
   DraftContextConfig,
-  'mode' | 'baseBranch' | 'granularity' | 'contextLevel' | 'compress' | 'contextRepositories' | 'generationModel' | 'manualFiles' | 'excludedFiles'
+  'mode' | 'baseBranch' | 'granularity' | 'contextLevel' | 'compress' | 'contextRepositories' | 'generationModel' | 'peerReview' | 'manualFiles' | 'excludedFiles'
 >;
 
 function mergeDraftSetupSnapshot(baseBranch?: string, setupSnapshot?: DraftSetupSnapshot): DraftSetupSnapshot | undefined {

@@ -31,6 +31,8 @@ export interface RepoToMonitor {
     enabled: boolean;
     /** Agent context reads: installation-wide (default), task only, or an explicit list. */
     contextRepositories?: 'all' | 'none' | string[];
+    autoPlanOnIntake?: boolean;
+    needsInputLabel?: string;
     autoFollowupOnFailedCi?: boolean; // Defaults to false for legacy configurations
     cancelCiDuringFollowup?: boolean; // Defaults to false; cancels obsolete PR validation while a follow-up implements
     // Exactly which validation workflows that option may cancel: workflow file
@@ -112,6 +114,10 @@ interface ConfigSettings {
     worker_concurrency?: number;
     analysis_model_fast?: string;
     planner_context_model?: string;
+    planner_peer_review_enabled?: boolean;
+    planner_peer_review_models?: string[];
+    planner_peer_review_panel_size?: number;
+    planner_peer_review_max_cycles?: number;
     planner_generation_model?: string;
     [key: string]: unknown;
 }

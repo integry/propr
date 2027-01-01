@@ -9,15 +9,16 @@ type DraftSetupConfig = Pick<
   | 'contextLevel'
   | 'compress'
   | 'contextRepositories'
+  | 'peerReview'
   | 'generationModel'
   | 'manualFiles'
   | 'excludedFiles'
 >;
 
 export function buildGenerationPayload(config: PlannerConfig) {
-  if (config.mode === 'import') return { baseBranch: config.baseBranch, generationModel: config.generationModel || undefined };
+  if (config.mode === 'import') return { ...(config.peerReview && { peerReview: config.peerReview }), baseBranch: config.baseBranch, generationModel: config.generationModel || undefined };
   return {
-    baseBranch: config.baseBranch,
+    ...(config.peerReview && { peerReview: config.peerReview }), baseBranch: config.baseBranch,
     granularity: config.granularity,
     contextLevel: config.contextLevel,
     compress: config.compress,
@@ -30,9 +31,9 @@ export function buildGenerationPayload(config: PlannerConfig) {
 export function getDraftSetupSnapshot(
   config: DraftSetupConfig
 ): DraftSetupSnapshot {
-  if (config.mode === 'import') return { mode: 'import', baseBranch: config.baseBranch, generationModel: config.generationModel ?? undefined };
+  if (config.mode === 'import') return { mode: 'import', ...(config.peerReview && { peerReview: config.peerReview }), baseBranch: config.baseBranch, generationModel: config.generationModel ?? undefined };
   return {
-    baseBranch: config.baseBranch,
+    ...(config.peerReview && { peerReview: config.peerReview }), baseBranch: config.baseBranch,
     granularity: config.granularity,
     contextLevel: config.contextLevel,
     compress: config.compress,

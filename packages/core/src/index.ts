@@ -302,7 +302,7 @@ export type {
   ReadRepositoryFileResult,
   RepositoryRetrievalErrorKind,
 } from './services/repositoryRetrievalService.js';
-export { generatePlan, refinePlan, normalizeRefinedPlan, RefinementOutputError, REFINEMENT_OUTPUT_INVALID, generateContextPreview, checkoutBranch, PlanningFailedError, PlanImportInputError, BranchNotFoundError, buildFullContext } from './services/taskPlanningService.js';
+export { reviewPlanPanel, generatePlan, refinePlan, normalizeRefinedPlan, RefinementOutputError, REFINEMENT_OUTPUT_INVALID, generateContextPreview, checkoutBranch, PlanningFailedError, PlanImportInputError, BranchNotFoundError, buildFullContext } from './services/taskPlanningService.js';
 export type { GeneratePlanOptions, RefinePlanOptions, RefinePlanResult, RefinePlanEstimation, GenerateContextPreviewOptions, PreviewResult, PreviewStats, SmartFileSelection, TaskDraftConfig, Granularity } from './services/taskPlanningService.js';
 export type { IncompleteRefinedTask, NormalizedRefinedPlan, RefinementOutputDetails, RefinementOutputFailureReason } from './services/taskPlanningService.js';
 export { parseExistingContextConfig } from './services/planning/previewUtils.js';
@@ -594,6 +594,7 @@ export {
     loadAllConfigs,
     reloadConfigs
 } from './daemon/configLoader.js';
+export { planIssueIntake } from './daemon/intakePlanning.js';
 export { processDetectedIssue, fetchIssuesForRepo, fetchDeferredDirectIssue } from './daemon/issueDetection.js';
 export { claimLegacyPoll } from './daemon/pollingTriggerEvidence.js';
 
@@ -1036,3 +1037,4 @@ export { getDotWakeSettings, saveDotWakeSettings, startDotWakeDispatcher, type D
 
 export { dotWorkerRepositoryPattern, monitoredDotWorkerRepositories } from './agents/dot/dotWorkerRepositories.js';
 export { assertCompatibleQueueLayout, checkApiQueueLayouts, checkRuntimeQueueLayout } from './queue/queueCompatibility.js';
+export * from './services/syntheticReviewerPool.js';

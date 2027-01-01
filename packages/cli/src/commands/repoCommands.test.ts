@@ -227,3 +227,12 @@ test("repo add, toggle and remove address a single branch without changing its s
   assert.deepEqual(changed.map(r => r.enabled), [true, false]);
   assert.deepEqual(await runRepoWrite(["remove", "acme/api", "-b", "prod-goforex"], changed), [first]);
 });
+
+test("repo add and toggle persist intake planning and the clarification label", async () => {
+  const added = await runRepoWrite(["add", "integry/propr", "--auto-plan-on-intake", "on", "--needs-input-label", "clarify"], []);
+  assert.equal(added[0]?.autoPlanOnIntake, true);
+  assert.equal(added[0]?.needsInputLabel, "clarify");
+  const updated = await runRepoWrite(["toggle", "integry/propr", "--auto-plan-on-intake", "off"], added);
+  assert.equal(updated[0]?.autoPlanOnIntake, false);
+  assert.equal(updated[0]?.needsInputLabel, "clarify");
+});

@@ -339,6 +339,7 @@ export function createOperationalRouteEntries(deps: OperationalRouteDeps): Route
     ['post', '/api/planner/preview/context', plannerRoutes.downloadContext],
     ['post', '/api/planner/generate', plannerRoutes.generate],
     ['post', '/api/planner/abort', plannerRoutes.abortGeneration],
+    ['post', '/api/planner/drafts/:id/peer-review', plannerRoutes.peerReview],
     ['post', '/api/planner/refine', plannerRoutes.refine],
     ['post', '/api/planner/abort-refinement', plannerRoutes.abortRefinement],
     ['post', '/api/planner/finalize', plannerRoutes.finalize],

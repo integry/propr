@@ -51,6 +51,8 @@ export interface DetectedIssue {
     updatedAt: string;
     /** Body observed with an event trigger or its recovery; later edits require authorized intake. */
     issueBodySnapshot?: { body: string | null };
+    /** Implementation specification approved by repository intake planning. */
+    approvedIntakeSpecification?: string;
     // GitHub login of the actor that triggered processing. For webhooks: the
     // sender (label applier). For polling with a whitelist: the label applier
     // resolved from the issue timeline. For polling without a whitelist: the
