@@ -6,6 +6,7 @@ process.env.PROPR_DEMO_MODE = 'true';
 const {
     getCancelCiDuringFollowupWorkflowsForRepository,
     isAutoCiFollowupEnabledForRepository,
+    isAutoUltrafixOnOpenEnabledForRepository,
     isMonitoredRepository,
 } = await import('../packages/core/src/daemon/configLoader.js');
 const { closeConnection } = await import('../packages/core/src/db/connection.js');
@@ -75,4 +76,16 @@ test('the selected follow-up CI cancellation workflows are read across the branc
         await getCancelCiDuringFollowupWorkflowsForRepository('owner', 'repo', async () => { throw new Error('database is down'); }),
         null,
     );
+});
+
+
+test('automatic Ultrafix opt-in must be read fresh and belong to an enabled monitored entry', async () => {
+    const base = { name: 'acme/repo', id: 'one', enabled: true };
+    assert.equal(await isAutoUltrafixOnOpenEnabledForRepository('Acme', 'Repo', async options => {
+        assert.deepEqual(options, { fresh: true });
+        return [{ ...base, autoUltrafixOnOpen: true }];
+    }), true);
+    assert.equal(await isAutoUltrafixOnOpenEnabledForRepository('acme', 'repo', async () => [{ ...base, enabled: false, autoUltrafixOnOpen: true }, { ...base, id: 'two' }]), false);
+    assert.equal(await isAutoUltrafixOnOpenEnabledForRepository('acme', 'repo', async () => [base]), false);
+    assert.equal(await isAutoUltrafixOnOpenEnabledForRepository('acme', 'repo', async () => { throw new Error('unreadable persisted configuration'); }), false);
 });

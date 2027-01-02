@@ -215,6 +215,8 @@ export { retryPendingEpicMergeProgress } from './webhook/epicPRHandler.js';
 export { processWebhookEvent, initializeWebhookHandler, getWebhookDeliveryInterest, SUPPORTED_WEBHOOK_EVENTS } from './webhook/webhookHandler.js';
 export type { WebhookEventType, RepositoryFilter, DetectedIssue, IssueProcessor, CommentProcessor, CommentDeletedHandler, CommentEditedHandler, CheckRunProcessor, WebhookHandlerOptions } from './webhook/webhookHandler.js';
 export { RoutingWebSocketIntakeService } from './intake/RoutingWebSocketIntakeService.js';
+export { autoUltrafixOpenIdentity, sameAutoUltrafixOpenIdentity, type AutoUltrafixOpenReceipt } from './webhook/autoUltrafixOpenIdentity.js';
+export { isAutoUltrafixActorAuthorized } from './webhook/autoUltrafixOpenEvent.js';
 export { readPrOriginRegistry, type PrOriginLookup } from './intake/prOriginRegistry.js';
 export * from './intake/routingIdleFrames.js';
 export { buildDeliveryInterest, DELIVERY_INTEREST_CAPABILITY, MAX_INTEREST_FRAME_BYTES, MAX_INTEREST_REPOSITORIES, type DeliveryInterest, type DeliveryInterestEventRule } from './intake/routingDeliveryInterest.js';
@@ -573,7 +575,7 @@ export type {
 
 export {
     getRepos,
-    isMonitoredRepository, monitoredRepositoryFilter, normalizeMonitoredRepositoryName, isAutoCiFollowupEnabledForRepository, isCancelCiDuringFollowupEnabledForRepository,
+    isMonitoredRepository, monitoredRepositoryFilter, normalizeMonitoredRepositoryName, isAutoUltrafixOnOpenEnabledForRepository, isAutoCiFollowupEnabledForRepository, isCancelCiDuringFollowupEnabledForRepository,
     getCancelCiDuringFollowupWorkflowsForRepository,
     getNonBlockingChecksForRepository,
     resolveRepositoryAutoAssignment,

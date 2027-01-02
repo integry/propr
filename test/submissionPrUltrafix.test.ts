@@ -51,6 +51,8 @@ await mock.module('@propr/core', {
         db: mock.fn(() => { throw new Error('No plan lookup expected'); }),
     },
 });
+const automaticStart = mock.fn();
+await mock.module('../src/jobs/autoUltrafixOnOpen.js', { namedExports: { autoUltrafixOnOpen: automaticStart } });
 await mock.module('../src/github/autoMergeOperations.js', {
     namedExports: {
         enableAutoMerge: mock.fn(async ({ prNumber, mergeMethod, expectedHead }: { prNumber: number; mergeMethod?: string; expectedHead?: unknown }) => {
@@ -71,7 +73,7 @@ const issueRef = { repoOwner: 'owner', repoName: 'repo', number: 42 } as never;
 async function runWithSubmission(
     payload: Record<string, unknown> | undefined,
     labels: string[],
-    options: { liveLabels?: string[] | undefined } = {},
+    options: { liveLabels?: string[] | undefined; receipt?: import('@propr/core').AutoUltrafixOpenReceipt } = {},
 ) {
     comments.length = 0;
     autoMerges.length = 0;
@@ -84,12 +86,19 @@ async function runWithSubmission(
         prNumber: 101,
         correlatedLogger: logger,
         taskId: 'task-7',
+        autoUltrafixReceipt: options.receipt,
     });
     return comments.filter(call => call.route.endsWith('/comments')).map(call => String(call.body.body));
 }
 
 test('a submitted task without an ultrafix opt-in starts no ultrafix loop', async () => {
+    automaticStart.mock.resetCalls();
     assert.deepEqual(await runWithSubmission({ instruction: 'Fix dates' }, ['AI']), []);
+    assert.equal(automaticStart.mock.callCount(), 0, 'unverified publication must not start autonomous work');
+    const receipt = { repository: 'owner/repo', repositoryId: 21, pr: 101, prId: 123, head: 'a'.repeat(40), headRef: 'feature', baseRef: 'main', base: 'b'.repeat(40), source: 'publication', publicationId: 'task-7' } as const;
+    assert.deepEqual(await runWithSubmission({ instruction: 'Fix dates' }, ['AI'], { receipt }), []);
+    assert.equal(automaticStart.mock.callCount(), 1);
+    assert.deepEqual(automaticStart.mock.calls[0].arguments[0].receipt, receipt);
     assert.deepEqual(await runWithSubmission(undefined, ['AI']), []);
     assert.equal(processCommentEvent.mock.callCount(), 0);
 });
@@ -115,7 +124,10 @@ test('a submitted task carries its own ultrafix bounds onto the new pull request
 });
 
 test('a submitted auto-merge task without ultrafix enables auto-merge on the new pull request', async () => {
-    assert.deepEqual(await runWithSubmission({ instruction: 'Fix dates', autoMerge: true }, ['AI', 'auto-merge']), []);
+    automaticStart.mock.resetCalls();
+    const receipt = { repository: 'owner/repo', repositoryId: 21, pr: 101, prId: 123, head: 'a'.repeat(40), headRef: 'feature', baseRef: 'main', base: 'b'.repeat(40), source: 'publication', publicationId: 'task-7' } as const;
+    assert.deepEqual(await runWithSubmission({ instruction: 'Fix dates', autoMerge: true }, ['AI'], { receipt, liveLabels: ['AI', 'auto-merge'] }), []);
+    assert.equal(automaticStart.mock.callCount(), 0);
     assert.deepEqual(autoMerges, [101]);
 });
 

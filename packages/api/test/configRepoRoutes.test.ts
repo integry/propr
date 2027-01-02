@@ -48,7 +48,7 @@ test('GET repository config returns false for legacy entries with a missing opti
       name: 'integry/propr',
       enabled: true,
       autoFollowupOnFailedCi: false, cancelCiDuringFollowup: false, cancelCiDuringFollowupWorkflows: [], nonBlockingChecks: [],
-      notificationsEnabled: true, githubPrTemplateFallback: true, autoAssignPullRequests: false, autoAssignDefaultAssignee: null, autoAssignRequestReview: false, prTitleStatus: true,
+      notificationsEnabled: true, githubPrTemplateFallback: true, autoAssignPullRequests: false, autoAssignDefaultAssignee: null, autoAssignRequestReview: false, autoUltrafixOnOpen: false, prTitleStatus: true,
       visualPreview: { enabled: false, types: ['image'], githubAttachmentPlan: 'auto', githubAttachmentCapacity: resolveGitHubAttachmentCapacity() }
     }]
   });
@@ -73,7 +73,7 @@ test('POST repository config persists an enabled option without enabling other r
   const defaults = {
     enabled: true, cancelCiDuringFollowup: false, cancelCiDuringFollowupWorkflows: [], nonBlockingChecks: [],
     notificationsEnabled: true, githubPrTemplateFallback: true, autoAssignPullRequests: false,
-    autoAssignDefaultAssignee: null, autoAssignRequestReview: false, prTitleStatus: true,
+    autoAssignDefaultAssignee: null, autoAssignRequestReview: false, autoUltrafixOnOpen: false, prTitleStatus: true,
     visualPreview: { enabled: false, types: ['image'] },
     alias: undefined, baseBranch: undefined, defaultBranch: undefined, contextRepositories: undefined
   };

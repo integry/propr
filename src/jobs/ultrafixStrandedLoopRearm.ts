@@ -1,3 +1,4 @@
+import { metaForDeferredStep } from './ultrafixStepIdentity.js';
 import { restoredUltrafixRoles } from '@propr/shared';
 /**
  * Ultrafix Stranded Loop Re-arming
@@ -267,6 +268,7 @@ function buildRearmParams({ prId, ctx, snapshot }: RearmAttempt, workEpoch: numb
             instructions: state.instructions ?? '',
             sourceCommentId: state.sourceCommentId,
             sourceCommentType: state.sourceCommentType,
+            ...(state.autoOpenStartup && { autoOpenReceiptId: state.autoOpenStartup.jobId }),
             workEpoch,
         },
         redisClient: ctx.redisClient,
@@ -392,6 +394,7 @@ async function deferRearmedReview(
     const params = buildRearmParams(attempt, workEpoch);
 
     const reasons = readiness.reasons.join(', ');
+    const deferredMeta = metaForDeferredStep(owned, 'review', params.ultrafixMeta);
     const saved = await saveDeferredContinuation(ctx.redisClient, {
         owner: prId.owner,
         repo: prId.repo,
@@ -400,7 +403,7 @@ async function deferRearmedReview(
         savedAt: new Date().toISOString(),
         reason: reasons,
         ...(params.userId ? { userId: params.userId } : {}),
-        ultrafixMeta: params.ultrafixMeta,
+        ultrafixMeta: deferredMeta,
         workEpoch,
     });
     if (!saved) return { continued: false, reason: 'ultrafix_superseded' };
@@ -409,7 +412,7 @@ async function deferRearmedReview(
     if (!await ctx.claim.confirm()) return claimLost();
     // A wait already recorded for this head by the loop's previous owner is
     // the same wait: keep its notice and its start time.
-    const ci = await applyUltrafixCiDeferral(params, readiness, owned, { carryOverFromEpoch: attempt.snapshot.state.workEpoch });
+    const ci = await applyUltrafixCiDeferral({ ...params, ultrafixMeta: deferredMeta }, readiness, owned, { carryOverFromEpoch: attempt.snapshot.state.workEpoch });
     return ci.terminal ?? {
         continued: false,
         deferred: true,

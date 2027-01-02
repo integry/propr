@@ -24,6 +24,7 @@ const repo: MonitoredRepo = {
 };
 
 function renderBar(overrides: Partial<MonitoredRepo> = {}, isReadOnly = false) {
+  const onToggleAutoUltrafixOnOpen = vi.fn();
   const onToggleCancelCiDuringFollowup = vi.fn();
   const onUpdateCancelCiWorkflows = vi.fn();
   const onUpdateNonBlockingChecks = vi.fn();
@@ -38,6 +39,7 @@ function renderBar(overrides: Partial<MonitoredRepo> = {}, isReadOnly = false) {
         onReindex={vi.fn()}
         onToggleStar={vi.fn()}
         onToggleHidden={vi.fn()}
+        onToggleAutoUltrafixOnOpen={onToggleAutoUltrafixOnOpen}
         onToggleAutoCiFollowup={vi.fn()}
         onToggleCancelCiDuringFollowup={onToggleCancelCiDuringFollowup}
         onUpdateCancelCiWorkflows={onUpdateCancelCiWorkflows}
@@ -48,7 +50,7 @@ function renderBar(overrides: Partial<MonitoredRepo> = {}, isReadOnly = false) {
       />
     </MemoryRouter>
   );
-  return { onToggleCancelCiDuringFollowup, onUpdateCancelCiWorkflows, onUpdateNonBlockingChecks, unmount };
+  return { onToggleAutoUltrafixOnOpen, onToggleCancelCiDuringFollowup, onUpdateCancelCiWorkflows, onUpdateNonBlockingChecks, unmount };
 }
 
 const controlName = 'Cancel CI during follow-up implementation for integry/propr';
@@ -352,5 +354,23 @@ describe('RepositorySettingsBar non-blocking checks', () => {
   it('is hidden for read-only viewers', () => {
     renderBar({ nonBlockingChecks: ['Packaged Connect*'] }, true);
     expect(screen.queryByRole('textbox', { name: checksName })).not.toBeInTheDocument();
+  });
+});
+
+
+describe('RepositorySettingsBar automatic Ultrafix', () => {
+  const name = 'Start Ultrafix on new pull requests';
+  it('is off by default, visible only to repository managers, and reports explicit toggle', () => {
+    const { onToggleAutoUltrafixOnOpen, unmount } = renderBar();
+    const toggle = screen.getByRole('checkbox', { name });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    expect(onToggleAutoUltrafixOnOpen).toHaveBeenCalledWith('repo-1');
+    unmount();
+    const enabled = renderBar({ autoUltrafixOnOpen: true });
+    expect(screen.getByRole('checkbox', { name })).toBeChecked();
+    enabled.unmount();
+    renderBar({ autoUltrafixOnOpen: true }, true);
+    expect(screen.queryByRole('checkbox', { name })).not.toBeInTheDocument();
   });
 });

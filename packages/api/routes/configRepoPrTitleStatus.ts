@@ -9,38 +9,35 @@ export function resolveStoredRepoPrTitleStatus(entries: readonly RepoToMonitor[]
   return !entries.some(entry => entry.prTitleStatus === false);
 }
 
-/**
- * The pull request title status is repository-wide, like automatic
- * assignment: an explicit change on any branch entry applies to every entry of
- * the repository, and entries submitted without the field (the CLI, scripts,
- * older UIs) keep the stored repository value. It controls the title only.
- */
-export function preserveRepoPrTitleStatus(
+/** Apply a change across branch entries, retaining the repository value for older clients. */
+export function preserveRepositoryBooleanSetting(
   previousRepos: RepoToMonitor[],
   normalizedRepos: RepoToMonitor[],
-  incomingRepos: unknown[]
+  incomingRepos: unknown[],
+  field: 'prTitleStatus' | 'autoUltrafixOnOpen' = 'prTitleStatus'
 ): RepoToMonitor[] {
   const storedByRepository = new Map<string, boolean>();
   for (const key of new Set(previousRepos.map(repo => repositoryKeyOf(repo.name)))) {
-    storedByRepository.set(key, resolveStoredRepoPrTitleStatus(previousRepos.filter(repo => repositoryKeyOf(repo.name) === key)));
+    const entries = previousRepos.filter(repo => repositoryKeyOf(repo.name) === key);
+    storedByRepository.set(key, field === 'prTitleStatus' ? resolveStoredRepoPrTitleStatus(entries) : entries.some(entry => entry[field] === true));
   }
 
   const changedByRepository = new Map<string, boolean>();
   normalizedRepos.forEach((repo, index) => {
     const incoming = incomingRepos[index] as Partial<RepoToMonitor> | undefined;
-    if (typeof incoming?.prTitleStatus !== 'boolean') return;
+    if (typeof incoming?.[field] !== 'boolean') return;
     const repositoryKey = repositoryKeyOf(repo.name);
     if (changedByRepository.has(repositoryKey)) return;
     const previousEntry = previousRepos.find(candidate => candidate.id === repo.id);
-    const previousValue = previousEntry ? previousEntry.prTitleStatus !== false : storedByRepository.get(repositoryKey);
-    if (previousValue !== incoming.prTitleStatus) changedByRepository.set(repositoryKey, incoming.prTitleStatus);
+    const previousValue = previousEntry ? (previousEntry[field] ?? (field === 'prTitleStatus')) : storedByRepository.get(repositoryKey);
+    if (previousValue !== incoming[field]) changedByRepository.set(repositoryKey, incoming[field]);
   });
 
   return normalizedRepos.map(repo => {
     const repositoryKey = repositoryKeyOf(repo.name);
     const value = changedByRepository.get(repositoryKey)
       ?? storedByRepository.get(repositoryKey)
-      ?? repo.prTitleStatus !== false;
-    return { ...repo, prTitleStatus: value };
+      ?? repo[field] ?? (field === 'prTitleStatus');
+    return { ...repo, [field]: value };
   });
 }

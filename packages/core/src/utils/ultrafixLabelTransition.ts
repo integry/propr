@@ -34,7 +34,7 @@ function getLabelTransitionLockKey(identity: { owner: string; repo: string; pr: 
 export async function withUltrafixLabelTransition<T>(
     redis: Pick<Redis, 'set' | 'eval'>,
     identity: { owner: string; repo: string; pr: number },
-    operation: () => Promise<T>,
+    operation: (assertHeld: () => Promise<void>) => Promise<T>,
     timing: LabelTransitionTiming = {
         ttlMs: LABEL_TRANSITION_LOCK_TTL_MS,
         renewIntervalMs: LABEL_TRANSITION_RENEW_INTERVAL_MS,
@@ -66,10 +66,17 @@ export async function withUltrafixLabelTransition<T>(
             renewal = null;
         });
     };
+    const assertHeld = async (): Promise<void> => {
+        await renewal;
+        if (leaseLost || Number(await redis.eval(RENEW_LABEL_TRANSITION_LOCK_SCRIPT, 1, key, token, String(timing.ttlMs))) !== 1) {
+            leaseLost = true;
+            throw new Error('Ultrafix label transition lease was lost');
+        }
+    };
     const renewalTimer = setInterval(renew, timing.renewIntervalMs);
     renewalTimer.unref();
     try {
-        const result = await operation();
+        const result = await operation(assertHeld);
         // Stop new heartbeats, wait for one already in flight, then verify that
         // this transition still owns the lease before publishing success.
         clearInterval(renewalTimer);

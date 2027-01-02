@@ -11,6 +11,7 @@ import {
 } from './ultrafixOrchestrationService.js';
 import type { UltrafixCiDeferralInput, UltrafixCiDeferralResult } from './ultrafixCiWait.js';
 import { deferredUltrafixReviewRecap } from './notificationRecap.js';
+import { hasAutoOpenLineage } from './ultrafixStepIdentity.js';
 
 interface UltrafixReviewExecutionGateDeps {
     getCurrentPRHead: (owner: string, repo: string, pr: number) => Promise<string | null>;
@@ -96,6 +97,7 @@ export async function evaluateUltrafixReviewExecution(
             repo,
             pr,
             workEpoch: job.data.ultrafixMeta.workEpoch ?? 0,
+            ...(hasAutoOpenLineage(job.data.ultrafixMeta) && { autoOpenMeta: job.data.ultrafixMeta }),
             ci,
             goal: job.data.ultrafixMeta.goal,
             correlatedLogger: params.correlatedLogger,

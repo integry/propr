@@ -11,7 +11,7 @@ import { clearUltrafixLoopStateForLabelRemoval, getUltrafixStateRedis } from './
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { retryConfigs, withRetry } from '../utils/retryHandler.js';
 import { clearUltrafixStateForLabelRemoval } from '../utils/ultrafixLabelTransition.js';
-import { handleEpicPullRequestEvent } from './epicPullRequestEvent.js';
+import { handleEpicAndAutoUltrafixOpenEvent } from './autoUltrafixOpenEvent.js';
 import { registerEpicTrackingIssueLandingSubscriber } from '../services/taskPlanning/epicTrackingIssueClosure.js';
 import { getClosedPullRequestCiRedis, recordClosedPullRequestForCiCancellation } from './closedPullRequestCi.js';
 import { handlePullRequestConflictDetection, handlePushConflictDetection } from './mergeConflictDetector.js';
@@ -501,8 +501,8 @@ export async function processWebhookEvent(
 
     // 6. Epic PR handling
     if (eventType === 'pull_request' && isPullRequestEvent(payload)) {
-        // Epic PR creation and progress, the plan landing, the merge handoff and label cleanup.
-        await handleEpicPullRequestEvent(payload, correlationId, correlatedLogger);
+        // Automatic admission, epic creation and progress, plan landing, merge handoff and label cleanup.
+        await handleEpicAndAutoUltrafixOpenEvent(payload, { deliveryId, correlationId, correlatedLogger, redis: () => webhookRedisClient ?? getUltrafixStateRedis() });
         // A new head (or base) may add protected changes after auto-merge was armed.
         await handleAutoMergePolicyPullRequestEvent(payload, correlatedLogger);
         // A closed pull request's validation is as obsolete as one a follow-up replaces.

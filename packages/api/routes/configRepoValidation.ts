@@ -4,8 +4,11 @@ import type { RepoToMonitor, VisualPreviewSettings, VisualPreviewType } from '@p
 import { normalizeOptionalBranchName } from './branchNameValidation.js';
 import { normalizeContextRepositories } from './configRepoContext.js';
 import { normalizeRepoAutoAssign, preserveRepoAutoAssign, withDefaultRepoAutoAssign } from './configRepoAutoAssign.js';
-import { preserveRepoPrTitleStatus } from './configRepoPrTitleStatus.js';
+import { preserveRepositoryBooleanSetting } from './configRepoPrTitleStatus.js';
+import { normalizeNonBlockingChecks, normalizeStoredWorkflowSelection, normalizeWorkflowSelection } from './configRepoWorkflowSelection.js';
 import { isValidBranchOverride, normalizeBranchOverride, preserveRepoBranchOverride, withBranchOverride } from './configRepoAutoResolve.js';
+
+export { normalizeStoredWorkflowSelection } from './configRepoWorkflowSelection.js';
 
 const MAX_VISUAL_PREVIEW_INSTRUCTIONS_LENGTH = 4000;
 
@@ -79,6 +82,7 @@ export function withDefaultRepoOptions(repo: RepoToMonitor): RepoToMonitor {
     nonBlockingChecks: normalizeStoredWorkflowSelection(repo.nonBlockingChecks),
     notificationsEnabled: repo.notificationsEnabled !== false,
     githubPrTemplateFallback: repo.githubPrTemplateFallback !== false,
+    autoUltrafixOnOpen: repo.autoUltrafixOnOpen === true,
     prTitleStatus: repo.prTitleStatus !== false,
     visualPreview: normalizeStoredVisualPreviewSettings(repo.visualPreview)
   };
@@ -133,17 +137,6 @@ export function preserveRepoNonBlockingChecks(
     const previousRepo = previousRepos.find(candidate => candidate.id === repo.id);
     return { ...repo, nonBlockingChecks: normalizeStoredWorkflowSelection(previousRepo?.nonBlockingChecks) };
   });
-}
-
-/** Keeps a stored selection usable regardless of how it was written: trimmed, de-duplicated, empty entries dropped. */
-export function normalizeStoredWorkflowSelection(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  const selection: string[] = [];
-  for (const entry of value) {
-    const workflow = typeof entry === 'string' ? entry.trim() : '';
-    if (workflow && !selection.some(existing => existing.toLowerCase() === workflow.toLowerCase())) selection.push(workflow);
-  }
-  return selection;
 }
 
 function preserveRepoBooleanOption(
@@ -316,59 +309,8 @@ function normalizeVisualPreview(value: unknown, repoName: string): ValidationRes
   });
 }
 
-/** Upper bounds on the stored selection: a workflow identity is a path, a file name, a display name or a numeric ID. */
-const MAX_CANCEL_CI_WORKFLOWS = 50;
-const MAX_CANCEL_CI_WORKFLOW_LENGTH = 255;
-
-/**
- * The exact workflows follow-up CI cancellation may cancel for a repository.
- * Only explicit, complete identities are accepted — never a pattern — because
- * everything on this list is permission to cancel that workflow's runs.
- */
-function normalizeWorkflowSelection(value: unknown, repoName: string): ValidationResult<string[]> {
-  if (value === undefined || value === null) return success([]);
-  if (!Array.isArray(value)) {
-    return failure(`Invalid cancelCiDuringFollowupWorkflows format for ${repoName}: must be an array of workflow names, paths or IDs`);
-  }
-  if (value.length > MAX_CANCEL_CI_WORKFLOWS) {
-    return failure(`Invalid cancelCiDuringFollowupWorkflows format for ${repoName}: at most ${MAX_CANCEL_CI_WORKFLOWS} workflows`);
-  }
-  const selection: string[] = [];
-  for (const entry of value) {
-    if (typeof entry !== 'string') {
-      return failure(`Invalid cancelCiDuringFollowupWorkflows format for ${repoName}: every workflow must be a string`);
-    }
-    const workflow = entry.trim();
-    if (!workflow) continue;
-    if (workflow.length > MAX_CANCEL_CI_WORKFLOW_LENGTH) {
-      return failure(`Invalid cancelCiDuringFollowupWorkflows format for ${repoName}: a workflow must be ${MAX_CANCEL_CI_WORKFLOW_LENGTH} characters or fewer`);
-    }
-    if (!selection.some(existing => existing.toLowerCase() === workflow.toLowerCase())) selection.push(workflow);
-  }
-  return success(selection);
-}
-
-/** Check run name patterns that never block automation (`*` matches any text). */
-function normalizeNonBlockingChecks(value: unknown, repoName: string): ValidationResult<string[]> {
-  if (value === undefined || value === null) return success([]);
-  if (!Array.isArray(value)) return failure(`Invalid nonBlockingChecks format for ${repoName}: must be an array of check run names`);
-  if (value.length > MAX_CANCEL_CI_WORKFLOWS) return failure(`Invalid nonBlockingChecks format for ${repoName}: at most ${MAX_CANCEL_CI_WORKFLOWS} checks`);
-  const checks: string[] = [];
-  for (const entry of value) {
-    if (typeof entry !== 'string') return failure(`Invalid nonBlockingChecks format for ${repoName}: every check must be a string`);
-    const check = entry.trim();
-    if (!check) continue;
-    if (check.length > MAX_CANCEL_CI_WORKFLOW_LENGTH) {
-      return failure(`Invalid nonBlockingChecks format for ${repoName}: a check must be ${MAX_CANCEL_CI_WORKFLOW_LENGTH} characters or fewer`);
-    }
-    if (/^\*+$/.test(check)) return failure(`Invalid nonBlockingChecks format for ${repoName}: a pattern must name a check, not match every check`);
-    if (!checks.some(existing => existing.toLowerCase() === check.toLowerCase())) checks.push(check);
-  }
-  return success(checks);
-}
-
 /** Optional booleans that are rejected when present with a non-boolean value. */
-const OPTIONAL_BOOLEAN_FIELDS = ['autoFollowupOnFailedCi', 'cancelCiDuringFollowup', 'notificationsEnabled', 'githubPrTemplateFallback', 'autoAssignPullRequests', 'autoAssignRequestReview', 'prTitleStatus'] as const;
+const OPTIONAL_BOOLEAN_FIELDS = ['autoUltrafixOnOpen', 'autoFollowupOnFailedCi', 'cancelCiDuringFollowup', 'notificationsEnabled', 'githubPrTemplateFallback', 'autoAssignPullRequests', 'autoAssignRequestReview', 'prTitleStatus'] as const;
 
 function validateOptionalBooleans(candidate: Partial<RepoToMonitor>, repoName: string): ValidationResult<undefined> {
   for (const field of OPTIONAL_BOOLEAN_FIELDS) {
@@ -379,6 +321,13 @@ function validateOptionalBooleans(candidate: Partial<RepoToMonitor>, repoName: s
   if (!isValidBranchOverride(candidate.autoUpdateCleanBranches)) return failure(`Invalid autoUpdateCleanBranches for ${repoName}: must be a boolean or null`);
   if (!isValidBranchOverride(candidate.autoResolveMergeConflicts)) return failure(`Invalid autoResolveMergeConflicts format for ${repoName}: must be a boolean or null`);
   return success(undefined);
+}
+
+function normalizedDefaultOffWorkflowFlags(candidate: Partial<RepoToMonitor>) {
+  return {
+    autoFollowupOnFailedCi: candidate.autoFollowupOnFailedCi ?? false,
+    cancelCiDuringFollowup: candidate.cancelCiDuringFollowup ?? false,
+  };
 }
 
 export function normalizeRepoConfig(repo: unknown): ValidationResult<RepoToMonitor> {
@@ -417,12 +366,12 @@ export function normalizeRepoConfig(repo: unknown): ValidationResult<RepoToMonit
     name,
     enabled,
     contextRepositories: context.value,
-    autoFollowupOnFailedCi: candidate.autoFollowupOnFailedCi ?? false,
-    cancelCiDuringFollowup: candidate.cancelCiDuringFollowup ?? false,
+    ...normalizedDefaultOffWorkflowFlags(candidate),
     cancelCiDuringFollowupWorkflows: cancelCiWorkflows.value,
     nonBlockingChecks: nonBlockingChecks.value,
     notificationsEnabled: candidate.notificationsEnabled !== false,
     githubPrTemplateFallback: candidate.githubPrTemplateFallback !== false,
+    autoUltrafixOnOpen: candidate.autoUltrafixOnOpen ?? false,
     prTitleStatus: candidate.prTitleStatus !== false,
     visualPreview: visualPreview.value,
     ...autoAssign.value,
@@ -478,7 +427,8 @@ export function preserveRepoSettings(
   repos = preserveRepoNonBlockingChecks(previousRepos, repos, incomingRepos);
   repos = preserveRepoBranchOverride(previousRepos, repos, incomingRepos, 'autoUpdateCleanBranches');
   repos = preserveRepoBranchOverride(previousRepos, preserveRepoNotifications(previousRepos, repos, incomingRepos), incomingRepos);
+  repos = preserveRepositoryBooleanSetting(previousRepos, repos, incomingRepos, 'autoUltrafixOnOpen');
   repos = preserveRepoAutoAssign(previousRepos, preserveRepoGitHubPrTemplateFallback(previousRepos, repos, incomingRepos), incomingRepos);
-  repos = preserveRepoPrTitleStatus(previousRepos, repos, incomingRepos);
+  repos = preserveRepositoryBooleanSetting(previousRepos, repos, incomingRepos);
   return preserveRepoVisualPreview(previousRepos, repos, incomingRepos);
 }

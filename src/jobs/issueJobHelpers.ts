@@ -1,3 +1,5 @@
+import { autoUltrafixPublicationReceipt } from './autoUltrafixPublicationReceipt.js';
+import type { AutoUltrafixOpenReceipt } from '@propr/core';
 import { jobDataForStorage } from './agentCapacitySnapshot.js';
 import { initialPullRequestStatusBlock, initialPullRequestTitle, pullRequestStatusBlockReserve, withPullRequestStatusBlock, writePullRequestBody } from '../github/pullRequestBodyWriter.js';
 import type { Logger } from 'pino';
@@ -49,6 +51,7 @@ export interface PostProcessingResult {
         title: string;
     } | null;
     updatedLabels: string[];
+    autoUltrafixReceipt?: AutoUltrafixOpenReceipt;
     error?: string;
     /** Set when the final push failed; names the salvage rung and the recovery. */
     pushFailure?: PushFailureRecord;
@@ -342,6 +345,10 @@ export async function createPullRequest(
     const previewBase = publication ? `${basePrBody}\n\n${publication.request.marker}` : basePrBody;
     await finishCreatedIssuePullRequest({ octokit, issueRef, options, pullRequest: prResponse.data, basePrBody: previewBase });
 
+    const autoUltrafixReceipt = await autoUltrafixPublicationReceipt(prResponse.data, {
+        repository: `${target.owner}/${target.repo}`, head: options.commitResult?.commitHash, headRef: worktreeInfo.branchName,
+        baseRef: baseBranch, publicationId: publication?.request.marker ?? options.taskId,
+    });
     return {
         success: true,
         pr: {
@@ -349,7 +356,8 @@ export async function createPullRequest(
             url: prResponse.data.html_url,
             title: stripStatusSlot(prResponse.data.title)
         },
-        updatedLabels: []
+        updatedLabels: [],
+        ...(autoUltrafixReceipt && { autoUltrafixReceipt })
     };
 }
 

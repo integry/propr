@@ -305,7 +305,7 @@ export async function performPostProcessing(options: PostProcessOptions): Promis
         await handoffIssueUpdates(options, openedPullRequest.pr);
         step = undefined;
         // Update plan issue status to 'under_review' now the PR exists
-        await handleCreatedPlanIssuePR({ issueRef, currentIssueData, prNumber: openedPullRequest.pr.number, correlatedLogger, taskId });
+        await handleCreatedPlanIssuePR({ issueRef, currentIssueData, prNumber: openedPullRequest.pr.number, correlatedLogger, taskId, autoUltrafixReceipt: openedPullRequest.autoUltrafixReceipt });
 
         // The pull request exists: a label failure is logged, never fatal to its follow-up steps.
         await completeIssueLabelsBestEffort({ octokit, issueRef, AI_PROCESSING_TAG, AI_DONE_TAG, correlatedLogger });

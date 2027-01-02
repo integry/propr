@@ -77,6 +77,14 @@ export async function isAutoCiFollowupEnabledForRepository(
     return isRepositoryOptionEnabled({ owner, repo, option: 'autoFollowupOnFailedCi', description: 'automatic CI follow-up' }, loadConfiguredRepos);
 }
 
+export async function isAutoUltrafixOnOpenEnabledForRepository(
+    owner: string,
+    repo: string,
+    loadConfiguredRepos: typeof loadMonitoredReposRaw = loadMonitoredReposRaw,
+): Promise<boolean> {
+    return isRepositoryOptionEnabled({ owner, repo, option: 'autoUltrafixOnOpen', description: 'automatic Ultrafix' }, loadConfiguredRepos);
+}
+
 /**
  * Returns whether obsolete pull request validation may be cancelled while a
  * follow-up implementation runs for a repository. Defaults to disabled so CI
@@ -206,7 +214,7 @@ async function isRepositoryOptionEnabled(
     params: {
         owner: string;
         repo: string;
-        option: 'autoFollowupOnFailedCi' | 'cancelCiDuringFollowup';
+        option: 'autoUltrafixOnOpen' | 'autoFollowupOnFailedCi' | 'cancelCiDuringFollowup';
         description: string;
     },
     loadConfiguredRepos: typeof loadMonitoredReposRaw,
@@ -216,13 +224,14 @@ async function isRepositoryOptionEnabled(
     if (repository === '/') return false;
 
     try {
-        const configuredRepos = await loadConfiguredRepos();
+        const configuredRepos = await loadConfiguredRepos(option === 'autoUltrafixOnOpen' ? { fresh: true } : undefined);
         // Branch-specific entries can share a repository name. Treat the option
         // as enabled when any matching entry explicitly opts in so the result is
         // independent of configuration order while the UI keeps those entries
         // synchronized on subsequent writes.
         return configuredRepos.some(candidate =>
             candidate.name.trim().toLowerCase() === repository
+            && (option !== 'autoUltrafixOnOpen' || candidate.enabled === true)
             && candidate[option] === true
         );
     } catch (error) {

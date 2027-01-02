@@ -229,6 +229,7 @@ export function toggleRepositoryCancelCiDuringFollowup(repos: ManagedRepo[], rep
 }
 
 export function buildRepositoriesForDisplay(repos: ManagedRepo[]): ManagedRepo[] {
+  const autoUltrafixByRepository = new Map<string, boolean>();
   const autoCiFollowupByRepository = new Map<string, boolean>();
   const cancelCiByRepository = new Map<string, boolean>();
   const cancelCiWorkflowsByRepository = new Map<string, string[]>();
@@ -236,6 +237,7 @@ export function buildRepositoriesForDisplay(repos: ManagedRepo[]): ManagedRepo[]
   const visualPreviewByRepository = new Map<string, VisualPreviewSettings>();
   for (const repo of repos) {
     const key = getRepositoryConfigKey(repo.name);
+    autoUltrafixByRepository.set(key, autoUltrafixByRepository.get(key) === true || repo.autoUltrafixOnOpen === true);
     autoCiFollowupByRepository.set(key, autoCiFollowupByRepository.get(key) === true || repo.autoFollowupOnFailedCi);
     cancelCiByRepository.set(key, cancelCiByRepository.get(key) === true || repo.cancelCiDuringFollowup);
     // The worker cancels the union of every branch entry's selection, so the
@@ -264,6 +266,7 @@ export function buildRepositoriesForDisplay(repos: ManagedRepo[]): ManagedRepo[]
       autoAssignDefaultAssignee: autoAssign.defaultAssignee,
       autoAssignRequestReview: autoAssign.requestReview,
       prTitleStatus: resolveRepositoryPrTitleStatus(repos, getRepositoryConfigKey(repo.name)),
+      autoUltrafixOnOpen: autoUltrafixByRepository.get(getRepositoryConfigKey(repo.name)) === true,
       autoFollowupOnFailedCi: autoCiFollowupByRepository.get(getRepositoryConfigKey(repo.name)) === true,
       cancelCiDuringFollowup: cancelCiByRepository.get(getRepositoryConfigKey(repo.name)) === true,
       cancelCiDuringFollowupWorkflows: cancelCiWorkflowsByRepository.get(getRepositoryConfigKey(repo.name)) ?? [],

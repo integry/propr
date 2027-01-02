@@ -94,7 +94,11 @@ await mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: { g
     }
     return { data: tracker };
 } }) } });
-await mock.module('../packages/core/src/config/configManager.js', { namedExports: { loadPrimaryProcessingLabels: async () => ['AI', 'build'], loadFollowupIgnoreKeywords: async () => [] } });
+await mock.module('../packages/core/src/config/configManager.js', { namedExports: {
+    loadPrimaryProcessingLabels: async () => ['AI', 'build'], loadFollowupIgnoreKeywords: async () => [],
+    hasValidTriggerLabel: async (labels: Array<string | { name: string }> | null | undefined) =>
+        !!labels?.some(label => ['AI', 'build', 'propr'].includes(typeof label === 'string' ? label : label.name)),
+} });
 const normalizeFixtureRepository = (repository: string) => repository.trim().toLowerCase();
 await mock.module('../packages/core/src/daemon/configLoader.js', { namedExports: {
     normalizeMonitoredRepositoryName: normalizeFixtureRepository,

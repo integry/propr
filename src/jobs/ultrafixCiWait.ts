@@ -31,6 +31,7 @@ import { finalizeEpicPullRequest } from './epicPrFinalization.js';
 import { stashUltrafixCiWaitNotice } from './ultrafixCiWaitNotice.js';
 import { publishUltrafixLoopEndStatus } from './proprReviewStatus.js';
 import { buildUltrafixStopNoticeHeader } from './ultrafixStopNotice.js';
+import { hasAutoOpenLineage, type AutoOpenStepMeta } from './ultrafixStepIdentity.js';
 
 const CI_WAIT_KEY_PREFIX = 'ultrafix:ci-wait';
 const CI_WAIT_TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -63,6 +64,7 @@ export interface UltrafixCiDeferralInput {
      * its notice and start time carry over instead of starting again.
      */
     carryOverFromEpoch?: number;
+    autoOpenMeta?: AutoOpenStepMeta;
     ci: UltrafixCiObservation;
     goal?: number;
     lastScore?: number | null;
@@ -92,6 +94,7 @@ export interface UltrafixCiTimeoutStopInput {
     repo: string;
     pr: number;
     workEpoch: number;
+    autoOpenMeta?: AutoOpenStepMeta;
     goal?: number;
     lastScore?: number | null;
     waitedMs: number;
@@ -181,6 +184,8 @@ export async function stopUltrafixLoopForCiTimeout(input: UltrafixCiTimeoutStopI
     const identity = { owner, repo, pr };
     const stopped = await withUltrafixLabelTransition(redis, identity, async () => {
         if (!await isUltrafixAutomaticWorkCurrent(redis, identity, workEpoch)) return false;
+        const persistCompletion = hasAutoOpenLineage(input.autoOpenMeta) ? await (await import('./ultrafixAutoOpenCiWait.js')).autoOpenCiTimeoutCommit(redis, { ...identity, workEpoch }, input.autoOpenMeta) : undefined;
+        if (persistCompletion === null) return false;
         const completed = await completeLoop(redis, {
             ...identity,
             completionStatus: 'failed',
@@ -190,9 +195,10 @@ export async function stopUltrafixLoopForCiTimeout(input: UltrafixCiTimeoutStopI
             outcome: 'failed',
             // The loop stopped waiting to start its next review.
             endedOn: { action: 'review', completed: false },
+            ...(persistCompletion && { persistCompletion }),
         });
         if (!completed) return false;
-        await clearDeferredContinuationIfCurrent(redis, identity, workEpoch);
+        if (!persistCompletion) await clearDeferredContinuationIfCurrent(redis, identity, workEpoch);
         const body = buildCiTimeoutComment({
             ...input, goal: input.goal ?? completed.goal, lastScore: completed.finalScore,
             cycle: completed.finalCycle, maxCycles: completed.maxCycles,
@@ -259,6 +265,21 @@ async function postOrUpdateCiWaitComment(
     return deps.postComment(comment);
 }
 
+function makeCiWaitRecord(input: UltrafixCiDeferralInput, existing: UltrafixCiWaitRecord | null, nowMs: number): UltrafixCiWaitRecord {
+    const { workEpoch, ci } = input;
+    const sameDeferral = existing?.headSha === ci.headSha && isSameLoopWait(existing.workEpoch, workEpoch, input.carryOverFromEpoch);
+    return {
+        workEpoch,
+        headSha: ci.headSha,
+        since: sameDeferral ? existing.since : new Date(nowMs).toISOString(),
+        ...(sameDeferral && existing.noticePostedAt ? { noticePostedAt: existing.noticePostedAt } : {}),
+        ...(sameDeferral && existing.noticeCommentId !== undefined ? { noticeCommentId: existing.noticeCommentId } : {}),
+        blockingFailed: ci.status.blockingFailed ?? [],
+        blockingPending: ci.status.blockingPending ?? [],
+        lastScore: input.lastScore !== undefined ? input.lastScore : (sameDeferral ? existing.lastScore : undefined),
+    };
+}
+
 /**
  * Record that blocking CI deferred the next Ultrafix review. The first
  * deferral posts one PR comment naming the blocking checks; a new head or
@@ -273,18 +294,11 @@ export async function handleUltrafixCiDeferral(
     const { redis, owner, repo, pr, workEpoch, ci, correlatedLogger } = input;
     const nowMs = deps.now();
     const existing = await loadUltrafixCiWait(redis, owner, repo, pr);
-    const sameDeferral = existing?.headSha === ci.headSha && isSameLoopWait(existing.workEpoch, workEpoch, input.carryOverFromEpoch);
-    const record: UltrafixCiWaitRecord = {
-        workEpoch,
-        headSha: ci.headSha,
-        since: sameDeferral ? existing.since : new Date(nowMs).toISOString(),
-        ...(sameDeferral && existing.noticePostedAt ? { noticePostedAt: existing.noticePostedAt } : {}),
-        ...(sameDeferral && existing.noticeCommentId !== undefined ? { noticeCommentId: existing.noticeCommentId } : {}),
-        blockingFailed: ci.status.blockingFailed ?? [],
-        blockingPending: ci.status.blockingPending ?? [],
-        lastScore: input.lastScore !== undefined ? input.lastScore : (sameDeferral ? existing.lastScore : undefined),
-    };
+    const record = makeCiWaitRecord(input, existing, nowMs);
     const blockingChecks = listBlockingChecks(record);
+    const currentWait = async () => !hasAutoOpenLineage(input.autoOpenMeta) || (await import('./ultrafixAutoOpenCiWait.js')).currentAutoOpenCiWait(redis, { owner, repo, pr, workEpoch }, input.autoOpenMeta);
+    const staleWait = { stopped: false, waitedMs: 0, blockingChecks };
+    if (!await currentWait()) return staleWait;
     if (record.blockingFailed.length > 0 && deps.recoverFailures) {
         try {
             await deps.recoverFailures(owner, repo, pr, ci.headSha);
@@ -294,10 +308,12 @@ export async function handleUltrafixCiDeferral(
     }
     const waitedMs = Math.max(0, nowMs - Date.parse(record.since));
     const timeoutMs = await deps.loadTimeoutMs();
+    if (!await currentWait()) return staleWait;
 
     if (waitedMs >= timeoutMs) {
         const stopped = await deps.stopLoop({
             redis, owner, repo, pr, workEpoch,
+            ...(hasAutoOpenLineage(input.autoOpenMeta) && { autoOpenMeta: input.autoOpenMeta }),
             goal: input.goal,
             lastScore: record.lastScore,
             waitedMs,
@@ -323,6 +339,7 @@ export async function handleUltrafixCiDeferral(
             'Ultrafix loop: posted CI deferral notice',
         );
     }
+    if (!await currentWait()) return staleWait;
     await redis.set(getUltrafixCiWaitKey(owner, repo, pr), JSON.stringify(record), 'EX', CI_WAIT_TTL_SECONDS);
     signalPullRequestStatus(`${owner}/${repo}`, pr);
     return { stopped: false, waitedMs, blockingChecks };
@@ -365,6 +382,7 @@ export async function applyUltrafixCiDeferral(
         pr: params.pullRequestNumber,
         workEpoch: params.ultrafixMeta?.workEpoch ?? 0,
         ...options,
+        ...(hasAutoOpenLineage(params.ultrafixMeta) && { autoOpenMeta: params.ultrafixMeta }),
         ci: readiness.ci,
         goal: loop.goal,
         lastScore,

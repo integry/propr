@@ -1,5 +1,6 @@
 import { usageLimitRetry } from '@propr/core/usage-limits';
 import { taskPageUrl } from './taskPageUrl.js';
+import { AutomaticOpenAdmissionRevoked } from './autoUltrafixInitialAdmission.js';
 /* eslint-disable max-lines -- admission, execution, failure settlement and handoff ownership share one PR lease lifecycle */
 import { formatGitHubActor, formatTaskTerminalReason, taskRunExtensionRequest } from '@propr/shared';
 import { pluginCommandRequestText, pluginCommandRunExtensionBase } from './pluginCommandTask.js';
@@ -539,8 +540,17 @@ async function strictLoopInactive(job: Job<CommentJobData>, redis: typeof redisC
     return false;
 }
 
+async function confirmAutoOpenCommand(params: ExecuteProcessingParams & { context: Awaited<ReturnType<typeof initializePRJobContext>> }, reviewedHead?: string): Promise<boolean> {
+    const { job, context, taskId, stateManager } = params;
+    if (!job.data.ultrafixMeta || await (await import('./autoUltrafixInitialAdmission.js')).authorizeInitialAutoUltrafixJob(job, { redisClient, correlatedLogger: context.correlatedLogger }, reviewedHead)) return true;
+    await restorePendingComments(context.pickedUpComments, { ...context, redisClient });
+    await stateManager.markTaskCancelled(taskId, 'system', { reason: 'Automatic Ultrafix step no longer authorized' });
+    return false;
+}
+
 async function runLockedCommentCommand(params: ExecuteProcessingParams & { context: Awaited<ReturnType<typeof initializePRJobContext>> }, executionSignal: AbortSignal): Promise<JobResult> {
     if (params.job.data.commandMode === 'review') return runReviewCommandMode(params, executionSignal);
+    if (!await confirmAutoOpenCommand(params)) return { status: 'cancelled', reason: 'ultrafix_superseded' };
     if (params.job.data.commandMode === 'validate') {
         const { executeValidationProcessing } = await import('./prCommentValidateJob.js');
         return runWithExecutionAbortSignal(executionSignal, () => executeValidationProcessing({ ...params, redisClient, validatePRAndComments }), hashTaskAttemptToken(params.lockToken));
@@ -553,6 +563,8 @@ async function runReviewCommandMode(
     executionSignal: AbortSignal,
 ): Promise<JobResult> {
     const { job, context, taskId, stateManager, llm, state, lockKey, lockToken } = params;
+    const confirmInitialAutoOpen = (reviewedHead?: string) => confirmAutoOpenCommand(params, reviewedHead);
+    if (!await confirmInitialAutoOpen()) return { status: 'cancelled', reason: 'ultrafix_superseded' };
     // Recovery can advance the continuation HEAD; gate its checks only after publication completes.
     const ultrafixDeferral = await shouldDeferUltrafixReview(job, redisClient, context.correlatedLogger);
     if (ultrafixDeferral) {
@@ -560,13 +572,21 @@ async function runReviewCommandMode(
         await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, ultrafixReviewDeferralUpdate(ultrafixDeferral));
         return { status: 'deferred', reason: 'ultrafix_waiting_for_exact_head_checks' };
     }
-    return runWithExecutionAbortSignal(executionSignal, () => executeReviewProcessing({
-        job, context, llm, taskId, stateManager, state, redisClient, validatePRAndComments,
-        isCurrentPRLease: () => isCurrentPRProcessingLock(redisClient, { lockKey, lockToken, signal: executionSignal }),
-    }), hashTaskAttemptToken(lockToken));
+    try {
+        return await runWithExecutionAbortSignal(executionSignal, () => executeReviewProcessing({
+            job, context, llm, taskId, stateManager, state, redisClient, validatePRAndComments,
+            confirmInitialAutoOpen, isCurrentPRLease: () => isCurrentPRProcessingLock(redisClient, { lockKey, lockToken, signal: executionSignal }),
+        }), hashTaskAttemptToken(lockToken));
+    } catch (error) {
+        if (error instanceof AutomaticOpenAdmissionRevoked) return { status: 'cancelled', reason: 'ultrafix_superseded' };
+        throw error;
+    }
 }
 
 async function processAdmittedPRCommentJob(job: Job<CommentJobData>): Promise<JobResult> {
+    if (job.data.ultrafixMeta && !await (await import('./autoUltrafixInitialAdmission.js')).authorizeInitialAutoUltrafixJob(job, { redisClient, correlatedLogger: logger.withCorrelation(job.data.correlationId) })) {
+        return { status: 'cancelled', reason: 'ultrafix_superseded' };
+    }
     const context = await initializePRJobContext(job);
     return processInitializedPRCommentJob(job, context);
 }
