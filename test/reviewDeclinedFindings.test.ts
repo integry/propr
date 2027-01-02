@@ -266,6 +266,17 @@ describe('the declined findings prompt section', () => {
         assert.ok(DECLINED_FINDINGS_REVIEW_GUIDANCE.includes('accepted or raised again'));
     });
 
+    test('review prompt distinguishes unsupported missing-evidence declines from supported declines', () => {
+        const prompt = buildReviewPrompt({ ...options, reviewPromptOverride: 'Operator guidance: be brief.', declinedFindings: '- **F3** — declined as `immaterial` because required data was unavailable.' });
+        assert.match(prompt, /First check whether the explanation supplies the evidence required by its stated reason/);
+        assert.match(prompt, /You may raise a supported decline again only with new evidence/);
+        assert.match(prompt, /Missing access, required data or evidence is not a valid decline/);
+        assert.match(prompt, /Reject an unsupported decline when the original finding still meets the actionable finding criteria on the current code/);
+        assert.match(prompt, /raise the finding again with the current evidence and unmet requirement/);
+        assert.match(prompt, /No new reproduction is required merely to establish that required verification is still missing/);
+        assert.match(prompt, /Do not claim that an unperformed verification passed/);
+    });
+
     test('the budget counts the section and trims it before the objective, keeping the guidance', () => {
         const estimator = new ReviewTokenEstimator('generic-calibrated');
         const declinedFindings = Array.from({ length: 30 }, (_, index) => `- **F${index + 1}** — declined as \`immaterial\`\n  - Fix agent's explanation: ${'reason '.repeat(80)}`).join('\n');

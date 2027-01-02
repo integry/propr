@@ -156,6 +156,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The agent image now bundles Antigravity CLI 1.6.7 and Mistral Vibe 3.2.10.
+  Vibe fixes headless JSON and text output for large conversation histories.
+  ProPR keeps `VIBE_HEADLESS_KEEP_PROCESSES=false` so background processes
+  stop when a headless run finishes successfully.
+
 - **Bundled agent versions (December 22 update).** Pi 1.11.0, with ProPR's own
   `@earendil-works/pi-ai` moved to 1.11.0 to match Pi. Pi 1.11.0 adds Claude
   Opus 5.6 and Sonnet 5.6 to its `anthropic` provider. The CLI flags ProPR

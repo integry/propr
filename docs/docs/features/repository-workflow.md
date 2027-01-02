@@ -204,6 +204,17 @@ With `continue` or without the key, prompts and outcomes are unchanged.
 
 `auto_merge` decides whether ProPR may arm GitHub's native auto-merge on a PR whose issue carries the `auto-merge` label (set by Planner Studio, `--auto-merge` or the MCP `autoMerge` flag). The label states intent; the policy keeps a human in the loop for sensitive changes.
 
+If completion requires access, data or validation that the agent may not have,
+consider [`on_blocker: report`](#reporting-blockers) alongside auto-merge. It
+instructs issue implementation and PR follow-up agents (including Ultrafix fix
+steps) to stop rather than deliver a reduced result when they cannot fulfil the
+task. A normally finished run that reports a blocker with the prescribed marker
+publishes no changes; a blocked Ultrafix fix step stops the loop. The default
+`on_blocker: continue` does not add that stop-on-report behavior. This is not a
+separate auto-merge gate or proof that acceptance criteria were verified: the
+agent must report the blocker, and required CI checks and human review remain
+important when validation cannot be automated.
+
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | `false` never arms auto-merge, even when the label is present. |

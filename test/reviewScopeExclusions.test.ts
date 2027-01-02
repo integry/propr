@@ -97,12 +97,13 @@ describe('review prompt (AC1, AC2, AC9)', () => {
         assert.match(prompt, /\*\*ORIGINAL PR OBJECTIVE \(scope anchor, not an exhaustive list of correctness invariants\):\*\*\n\*\*Issue #7:\*\* Uploads\n## Problem/);
     });
 
-    test('a review prompt without exclusions is byte-identical to the prompt before the change', async () => {
+    test('review prompts without exclusions match the frozen byte-level expectations', async () => {
         const expected = JSON.parse(readFileSync(new URL('./fixtures/reviewPromptNoExclusions.json', import.meta.url), 'utf8')) as Record<string, string>;
         const scopeExclusions = await resolveScopeExclusions({
             repository: 'integry/propr', linkedIssues: [{ number: 7, body: ISSUE_WITHOUT_EXCLUSIONS }], loadPlanBriefs: async () => [{ draftId: 'd1', name: 'Billing', brief: BRIEF_WITHOUT_SECTIONS }],
         });
         assert.equal(scopeExclusions, undefined);
+        assert.deepEqual(Object.keys(expected).sort(), Object.keys(NO_EXCLUSION_CASES).sort());
         for (const [name, options] of Object.entries(NO_EXCLUSION_CASES)) {
             assert.equal(buildReviewPrompt({ ...options, ...(scopeExclusions !== undefined && { scopeExclusions }) } as never), expected[name], name);
         }

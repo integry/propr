@@ -19,6 +19,18 @@ export { CONNECT_SETUP_STEPS, escapeHtml, SETUP_STEPS } from './setupLayout.js';
 export { runtimePage, type RuntimeFormValues, type RuntimePageContext } from './setupRuntimePage.js';
 
 export function claimPage(instance: InstanceInfo, error?: string): string {
+    if (instance.issuedSetupCode) {
+        return renderPage(instance, {
+            title: 'Enter the setup code',
+            step: 'claim',
+            error,
+            body: `<p>Enter the setup code shown in your ProPR account.</p>
+<form method="post" action="/setup/claim">
+${secretField('code', 'Setup code', { required: true, placeholder: 'XXXX-XXXX-XXXX', className: 'code' })}
+${why('The first browser to enter the code claims the instance, and no other browser can set it up. Only the account that ordered this instance is shown the code.')}
+<button type="submit" data-busy="Checking…">Claim this instance</button></form>`,
+        });
+    }
     return renderPage(instance, {
         title: 'Enter the setup code',
         step: 'claim',
@@ -52,6 +64,13 @@ export function hostedCallbackWaitingPage(instance: InstanceInfo): string {
 }
 
 export function claimedElsewherePage(instance: InstanceInfo): string {
+    if (instance.issuedSetupCode) {
+        return renderPage(instance, {
+            title: 'Setup is in progress',
+            body: `<p>This instance was claimed in another browser.</p>
+${why('<p>Continue in the browser where you entered the setup code. If you lost that session, contact ProPR support from your account.</p>', 'How do I recover access?')}`,
+        });
+    }
     return renderPage(instance, {
         title: 'Setup is in progress',
         body: `<p>This instance was claimed in another browser.</p>

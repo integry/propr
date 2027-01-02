@@ -65,3 +65,18 @@ real same-origin retry and 303 to the claimed instance’s pairing page on a loc
 HTTPS fixture. The check covers a long hostname at 320px, a stable code and
 consent link after refresh, and a separate consent tab with no referrer or
 opener. Connect is a local response stub; neither Connect nor Fly is contacted.
+
+## Setup code issued by ProPR hosting
+
+On Hosted Lite the Machine runs in ProPR's Fly org, so its owner cannot read
+the logs where the setup code is normally printed. ProPR hosting generates the
+code instead, shows it only to the account that ordered the instance, and starts
+the Machine with `PROPR_FLY_SETUP_CODE_SHA256`: the SHA-256 of the code as
+64 lowercase hex. The code is 12 characters of the setup code alphabet
+(`0-9` and `A-Z` without `I`, `L`, `O` and `U`), hashed exactly as issued.
+
+With the digest set, no code is generated or printed, the same code works across
+restarts until it is claimed, and the wizard pages point to the ProPR account
+instead of the logs. A value that is set but malformed stops the boot rather than
+falling back to a printed code. The claim itself is unchanged: one browser, a
+claim cookie, and the wizard never runs again once setup is complete.

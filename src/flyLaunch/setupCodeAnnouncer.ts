@@ -72,6 +72,32 @@ export function announceSetupCode(options: AnnounceSetupCodeOptions): SetupCodeA
     return { claimed, stop };
 }
 
+export const issuedSetupMessage = (publicUrl: string): string =>
+    `fly-launch: open ${publicUrl}/setup and enter the setup code shown in your ProPR account; no code is printed here`;
+
+/**
+ * Hosted Lite: the code was issued by ProPR hosting and only its digest is on
+ * this Machine (setupAccess.ts). Arm it and say where to enter it, once; the
+ * code itself is never logged.
+ */
+export function announceIssuedSetupCode(options: Omit<AnnounceSetupCodeOptions, 'access' | 'intervalMs'> & { access: Pick<SetupAccess, 'armIssuedCode'> }): SetupCodeAnnouncer {
+    const { access, publicUrl, log } = options;
+    if (!access.armIssuedCode()) {
+        log(claimedSetupMessage(publicUrl));
+        return { claimed() {}, stop() {} };
+    }
+    log(issuedSetupMessage(publicUrl));
+    let open = true;
+    return {
+        claimed() {
+            if (!open) return;
+            open = false;
+            log(claimedSetupMessage(publicUrl));
+        },
+        stop() { open = false; },
+    };
+}
+
 /**
  * The same access, whose successful claims stop the announcer immediately:
  * the code is dropped, the timer cleared and the claim reported once, even

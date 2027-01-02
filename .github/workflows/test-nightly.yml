@@ -18,17 +18,18 @@ jobs:
   full-tests:
     name: Run Full Test Suite
     runs-on: [self-hosted, linux, x64, propr]
-    timeout-minutes: 190
+    timeout-minutes: 210
     permissions:
       contents: read
     outputs:
       full_tests: ${{ steps.full_tests.outcome }}
 
     steps:
-      # The serial suite projects to ~144 minutes including preparation. Keep
-      # one Redis owner, allow 180 minutes of work and reserve 10 for cleanup.
+      # The serial suite (1685 files on 2026-12-31) needed just over 180
+      # minutes including preparation. Keep one Redis owner, allow 200 minutes
+      # of work and reserve 10 for cleanup.
       - name: Record full suite deadline
-        run: echo "PROPR_FULL_DEADLINE_SECONDS=$(( $(date +%s) + 180 * 60 ))" >> "$GITHUB_ENV"
+        run: echo "PROPR_FULL_DEADLINE_SECONDS=$(( $(date +%s) + 200 * 60 ))" >> "$GITHUB_ENV"
 
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

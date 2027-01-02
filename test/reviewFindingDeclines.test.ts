@@ -129,6 +129,19 @@ describe('declined review findings', () => {
         assert.ok(!body.includes('propr:declined-finding'));
     });
 
+    test('fix prompt directs missing access, data and evidence to unresolved findings instead of declines', async () => {
+        const { options } = harness();
+        const gathered = await gatherUnprocessedReviewComments(reviewComments(), options);
+        const resolution = resolveReviewFeedback(gathered, parseFixSelection(''));
+        const prompt = formatReviewCommentsSection(resolution.comments, resolution.selected);
+        assert.match(prompt, /Missing access, required data or evidence is not a reason to decline under any of the four reasons/);
+        assert.match(prompt, /An unrun or skipped check is not evidence that a failure was not reproduced/);
+        assert.match(prompt, /inability to verify a requirement does not make it immaterial/);
+        assert.match(prompt, /name its F# id, the missing prerequisite and the remaining work, and report it as unresolved rather than addressed or declined/);
+        assert.match(prompt, /Do not emit a decline marker for it/);
+        assert.match(prompt, /If the run is configured to report blockers, follow the blocker-reporting instructions/);
+    });
+
     test('a run without decline lines produces exactly the comment it produced before', async () => {
         const selected = { findingIds: ['F1', 'F2'], suggestionIds: [] };
         for (const commit of [true, false]) {
