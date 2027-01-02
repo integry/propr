@@ -215,3 +215,22 @@ test('leaving during the passive runner read cannot start a later health probe',
   await expect(page.getByTestId('happening-now-section')).toBeVisible();
   expect(mutations.filter(path => path.endsWith('/health'))).toEqual([]);
 });
+
+test('preselected Dot remains disabled until switching to a new local agent', async ({ page }) => {
+  const { mutations } = await instance(page);
+  await page.goto('/');
+  const setup = page.getByRole('region', { name: 'Workspace setup' });
+  await setup.getByRole('button', { name: 'Dot', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Add new agent' });
+  const enabled = dialog.getByRole('checkbox', { name: 'Enabled' });
+  await expect(enabled).not.toBeChecked();
+  await dialog.getByRole('button', { name: /^codex$/i }).click();
+  await expect(enabled).toBeChecked();
+  await enabled.uncheck();
+  await dialog.getByRole('button', { name: /^dot$/i }).click();
+  await expect(enabled).not.toBeChecked();
+  await dialog.getByRole('button', { name: /^codex$/i }).click();
+  await expect(enabled).not.toBeChecked();
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  expect(mutations).toEqual([]);
+});

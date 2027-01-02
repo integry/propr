@@ -106,7 +106,10 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const instanceRuntimeData = useAgentExecutionCapabilities();
 
   const [formData, setFormData] = useState<AgentFormData>(() => agent ?? createNewAgentFormData(initialType, onboarding ? existingAliases : []));
-  const enabledBeforeDot = useRef<boolean | undefined>(undefined);
+  // A newly selected Dot starts disabled, but its untouched local counterpart
+  // would start enabled. Preserve that default until the operator explicitly
+  // toggles Enabled or transitions through an actual local draft.
+  const enabledBeforeDot = useRef<boolean | undefined>(!agent && initialType === 'dot' ? true : undefined);
   const [credentialSetup, setCredentialSetup] = useState<CredentialSetup>('login');
   const [pendingCredential, setPendingCredential] = useState<PendingAgentCredential | null>(null);
 
@@ -144,12 +147,12 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   }, [cliRestriction, formData.type, loadVersionData]);
 
   useEffect(() => {
-    enabledBeforeDot.current = undefined;
+    enabledBeforeDot.current = !agent && initialType === 'dot' ? true : undefined;
     if (!agent) return;
     setCredentialSetup('existing');
     setExplicitDefaultModel(savedDefaultChoice(agent));
     setFormData(editAgentFormData(agent));
-  }, [agent]);
+  }, [agent, initialType]);
 
   const handleTypeChange = (newType: AgentType) => {
     if (newType === formData.type) return;
