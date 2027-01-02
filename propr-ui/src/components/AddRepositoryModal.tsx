@@ -31,6 +31,20 @@ interface AddRepositoryModalProps {
   onAdd: () => void;
   onClose: () => void;
   isReadOnly?: boolean;
+  requireVisibleRepository?: boolean;
+}
+
+function repositoryHelp(required: boolean, scope: AddRepositoryModalProps['suggestionScope'], repos: string[], input: string) {
+  if (required) return 'Choose a repository visible to you in this GitHub App installation.';
+  if (scope === 'unverified') return 'GitHub could not confirm installation access. Suggestions are from your account and may include repositories outside the installation.';
+  if (scope === 'unavailable') return 'Repository suggestions are unavailable. You can still enter owner/repo manually.';
+  if (scope !== 'installation') return 'Enter owner/repo or choose a suggestion. If ProPR uses a GitHub App, its installation must include the repository.';
+  const info = repos.length ? 'Suggestions show repositories you can access in this GitHub App installation.' : 'No repositories are visible to you in this GitHub App installation.';
+  return /^[^/\s]+\/[^/\s]+$/.test(input.trim()) && !listedRepository(input, repos)
+    ? info + ' This repository was not listed. Check its installation access before adding it manually.' : info;
+}
+function listedRepository(input: string, repos: string[]) {
+  return repos.some(repo => repo.toLowerCase() === input.trim().toLowerCase());
 }
 
 export const AddRepositoryModal: React.FC<AddRepositoryModalProps> = ({
@@ -50,6 +64,7 @@ export const AddRepositoryModal: React.FC<AddRepositoryModalProps> = ({
   onAdd,
   onClose,
   isReadOnly = false,
+  requireVisibleRepository = false,
 }) => {
   const titleId = React.useId();
   const repositoryId = React.useId();
@@ -107,9 +122,12 @@ export const AddRepositoryModal: React.FC<AddRepositoryModalProps> = ({
 
   if (!isOpen) return null;
 
+  const selectable = !requireVisibleRepository || (suggestionScope === 'installation' &&
+    listedRepository(newRepo, availableRepos));
+  const cannotSubmit = !newRepo || !selectable || isReadOnly;
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (isReadOnly) return;
+    if (isReadOnly || !selectable) return;
     onAdd();
   };
 
@@ -182,15 +200,7 @@ export const AddRepositoryModal: React.FC<AddRepositoryModalProps> = ({
                 {availableRepos.map(repo => <option key={repo} value={repo} />)}
               </datalist>
               <p id={`${repositoryId}-help`} className="text-xs text-gray-500 mt-1">
-                {suggestionScope === 'installation' ? (availableRepos.length
-                  ? 'Suggestions show repositories you can access in this GitHub App installation.'
-                  : 'No repositories are visible to you in this GitHub App installation.')
-                  : suggestionScope === 'unverified' ? 'GitHub could not confirm installation access. Suggestions are from your account and may include repositories outside the installation.'
-                  : suggestionScope === 'unavailable' ? 'Repository suggestions are unavailable. You can still enter owner/repo manually.'
-                  : 'Enter owner/repo or choose a suggestion. If ProPR uses a GitHub App, its installation must include the repository.'}
-                {suggestionScope === 'installation' && /^[^/\s]+\/[^/\s]+$/.test(newRepo.trim())
-                  && !availableRepos.some(repo => repo.toLowerCase() === newRepo.trim().toLowerCase())
-                  && ' This repository was not listed. Check its installation access before adding it manually.'}
+                {repositoryHelp(requireVisibleRepository, suggestionScope, availableRepos, newRepo)}
               </p>
             </div>
 
@@ -315,9 +325,9 @@ export const AddRepositoryModal: React.FC<AddRepositoryModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={!newRepo || isReadOnly}
+              disabled={cannotSubmit}
               className={`px-3 py-1.5 text-sm font-medium rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-primary-500 ${
-                !newRepo || isReadOnly
+                cannotSubmit
                   ? 'bg-gray-300 text-gray-600 cursor-not-allowed'
                   : 'bg-primary-600 text-white hover:bg-primary-700'
               }`}

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { AgentConfig } from '../../api/proprApi';
+import { getAuthenticatedApiReadScopeGeneration } from '../../api/apiClient';
 import { setAgentCredential } from '../../api/agentCredentialApi';
 import AgentConfigModal from './AgentConfigModal';
 import AgentLoginModal from './AgentLoginModal';
@@ -29,6 +30,7 @@ export function useAgentListEditor({
   const [editingAgent, setEditingAgent] = useState<AgentConfig | null>(null);
   const [editMode, setEditMode] = useState<'agent' | 'models' | 'discover'>('agent');
   const [loginAgent, setLoginAgent] = useState<AgentConfig | null>(null);
+  const [savingCredential, setSavingCredential] = useState(false);
   const [credentialMessage, setCredentialMessage] = useState<CredentialMessage | null>(null);
 
   const adding = showAddModal && !readOnly && !addDismissed;
@@ -70,17 +72,21 @@ export function useAgentListEditor({
       updatedAgents = [...agents, agent];
     }
 
+    const scope = getAuthenticatedApiReadScopeGeneration();
     const savedAgents = await onSaveAgents(updatedAgents);
-    if (!savedAgents) return;
+    if (!savedAgents || scope !== getAuthenticatedApiReadScopeGeneration()) return;
     closeEditor();
     setCredentialMessage(null);
     if (options?.credential) {
+      setSavingCredential(true);
       try {
         await setAgentCredential(agent.id, options.credential.kind, options.credential.value);
         setCredentialMessage({ type: 'success', text: `Credential saved for ${agent.alias}.` });
       } catch (credentialError) {
         setCredentialMessage({ type: 'error', text: `The agent was saved, but its credential was not: ${(credentialError as Error).message}` });
       }
+      setSavingCredential(false);
+      if (scope !== getAuthenticatedApiReadScopeGeneration()) return;
       recheck(agent.id);
     }
     if (options?.loginAfterSave) {
@@ -130,5 +136,5 @@ export function useAgentListEditor({
       )}
     </>
   );
-  return { dialogs, credentialMessage, handleEditAgent, setLoginAgent };
+  return { dialogs, savingCredential, credentialMessage, handleEditAgent, setLoginAgent };
 }
