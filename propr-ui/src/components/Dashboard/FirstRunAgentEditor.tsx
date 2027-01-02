@@ -1,3 +1,4 @@
+import { type AgentType } from '@propr/shared';
 import { useState } from 'react';
 import { useCurrentUser, userHasPermission } from '../../contexts/AuthContext';
 import { useDemoMode } from '../../contexts/DemoModeContext';
@@ -8,16 +9,16 @@ import { useModelCatalog } from '../../pages/SettingsPage/useModelCatalog';
 import { secondary } from './firstRunModel';
 
 /** Only mounted after the administrator chooses to edit. No fleet-wide health probes. */
-export default function FirstRunAgentEditor({ onDone }: { onDone: () => void }) {
+export default function FirstRunAgentEditor({ onDone, initialType }: { onDone: () => void; initialType?: AgentType }) {
   const user = useCurrentUser();
   const { isDemoMode } = useDemoMode();
   const readOnly = isDemoMode || !userHasPermission(user, 'instance.manage_agents');
   const config = useDirectAgentConfiguration(readOnly);
   const catalog = useModelCatalog(readOnly ? null : user?.id ?? null);
-  const [adding, setAdding] = useState(false);
+  const [adding, setAdding] = useState(!!initialType);
   const editor = useAgentListEditor({
     agents: config.agents, saving: config.agentsSaving, onSaveAgents: config.handleSaveAgents,
-    showAddModal: adding, onCloseAddModal: () => setAdding(false), readOnly,
+    showAddModal: adding && !config.agentsLoading && !config.agentsError, initialAddType: initialType, onboarding: true, onCloseAddModal: () => setAdding(false), readOnly,
     recheck: () => {}, // The user explicitly runs the single-agent check in setup.
   });
   return <CatalogInventoryContext.Provider value={{ agents: catalog.status?.installed.agents, stateFor: config.cliVersions.stateFor }}>

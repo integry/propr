@@ -44,6 +44,8 @@ import { useOpenCodeModelDiscovery } from './useOpenCodeModelDiscovery';
 
 interface AgentConfigModalProps {
   agent: AgentConfig | null;
+  initialType?: AgentType;
+  onboarding?: boolean;
   existingAliases: string[];
   onClose: () => void;
   getReturnFocusFallback?: () => HTMLElement | null;
@@ -95,18 +97,20 @@ function getAvailableModelIds(agent: AgentConfig | null, type: AgentType, discov
   ];
 }
 
+// Keep shared form/validation and both presentation modes under the same dialog owner.
 const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
-  agent, existingAliases, onClose, getReturnFocusFallback, onSave, saving, onStoredCredentialRemoved, modelsOnly, refreshPiModels, dotHealth, onDotRecheck,
-}) => {
+  agent, initialType, onboarding = false, existingAliases, onClose, getReturnFocusFallback, onSave, saving, onStoredCredentialRemoved, modelsOnly, refreshPiModels, dotHealth, onDotRecheck,
+}) => { // eslint-disable-line complexity
   const isEditing = agent !== null;
   const formId = useId();
   const instanceRuntimeData = useAgentExecutionCapabilities();
 
-  const [formData, setFormData] = useState<AgentFormData>(() => agent ?? createNewAgentFormData());
+  const [formData, setFormData] = useState<AgentFormData>(() => agent ?? createNewAgentFormData(initialType, onboarding ? existingAliases : []));
   const enabledBeforeDot = useRef<boolean | undefined>(undefined);
   const [credentialSetup, setCredentialSetup] = useState<CredentialSetup>('login');
   const [pendingCredential, setPendingCredential] = useState<PendingAgentCredential | null>(null);
 
+  const [advanced, setAdvanced] = useState(!onboarding || initialType === 'dot');
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [versionData, setVersionData] = useState<AvailableVersionsResponse | null>(null);
   const [versionLoading, setVersionLoading] = useState(false);
@@ -154,6 +158,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     const enabled = newType !== 'dot' && (enabledBeforeDot.current ?? formData.enabled);
     if (newType !== 'dot') enabledBeforeDot.current = undefined;
     setErrors(current => ({ ...current, dotSubagentModel: '' }));
+    if (newType === 'dot') setAdvanced(true);
     const defaults = AGENT_DEFAULTS[newType];
     const prevDefaults = AGENT_DEFAULTS[formData.type];
     setPendingCredential(null);
@@ -271,6 +276,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       newErrors.pastedCredential = 'Paste a key or token, or choose another credential setup';
     }
     setErrors(newErrors);
+    if (newErrors.alias || incompatible) setAdvanced(true);
     return Object.keys(newErrors).length === 0;
   };
 
@@ -362,7 +368,8 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
               onChange={value => setFormData(prev => ({ ...prev, envVars: { ...prev.envVars, MISTRAL_API_KEY: value } }))}
             />
           )}
-          <div data-agent-type={formData.type} className="grid gap-3 sm:grid-cols-2 data-[agent-type=dot]:sm:grid-cols-1">
+          {onboarding && <button type="button" aria-expanded={advanced} className="text-sm font-medium text-primary-700 underline" onClick={() => setAdvanced(value => !value)}>{advanced ? 'Hide advanced options' : 'Advanced options'}</button>}
+          <div hidden={!advanced} data-agent-type={formData.type} className={advanced ? "grid gap-3 sm:grid-cols-2 data-[agent-type=dot]:sm:grid-cols-1" : "hidden"}>
             <div>
               <label className="block text-gray-700 mb-1.5 font-medium text-sm" htmlFor="alias">
                 ID / Alias
@@ -425,7 +432,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
         )}
 
         {openCodeDiscoveryNotice}
-        {modelFields === 'standard' && <ModelSelector {...selector} />}
+        {modelFields === 'standard' && <ModelSelector {...selector} compact={onboarding && !advanced} />}
       </form>
     </AgentConfigDialog>
   );

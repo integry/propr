@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import type { AgentType } from '@propr/shared';
 import type { AgentConfig } from '../../api/proprApi';
 import { getAuthenticatedApiReadScopeGeneration } from '../../api/apiClient';
 import { setAgentCredential } from '../../api/agentCredentialApi';
@@ -14,6 +15,8 @@ interface AgentListEditorOptions {
   saving: boolean;
   onSaveAgents: (agents: AgentConfig[]) => Promise<AgentConfig[] | undefined>;
   showAddModal?: boolean;
+  initialAddType?: AgentType;
+  onboarding?: boolean;
   onCloseAddModal?: () => void;
   readOnly?: boolean;
   recheck: ReturnType<typeof useAgentHealth>['recheck'];
@@ -23,7 +26,7 @@ interface AgentListEditorOptions {
 
 /** One owner for direct-agent dialogs, independent of the visible list layout. */
 export function useAgentListEditor({
-  agents, saving, onSaveAgents, showAddModal = false, onCloseAddModal, readOnly = false, recheck, health, getReturnFocusFallback,
+  agents, saving, onSaveAgents, showAddModal = false, initialAddType, onboarding, onCloseAddModal, readOnly = false, recheck, health, getReturnFocusFallback,
 }: AgentListEditorOptions) {
   const [showModal, setShowModal] = useState(false);
   const [addDismissed, setAddDismissed] = useState(false);
@@ -106,6 +109,8 @@ export function useAgentListEditor({
       {(showModal || adding) && (
         <AgentConfigModal
           agent={editingAgent}
+          initialType={adding ? initialAddType : undefined}
+          onboarding={adding && onboarding}
           modelsOnly={editMode !== 'agent'}
           refreshPiModels={editMode === 'discover'}
           existingAliases={existingAliases}

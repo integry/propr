@@ -1,10 +1,15 @@
-import { lazy, Suspense, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { type InstanceCatalogResponse } from '@propr/shared';
+import { type AgentType, type InstanceCatalogResponse } from '@propr/shared';
 import { getInstanceCatalog } from '../../api/proprApi';
+import { getAuthenticatedApiReadScopeGeneration } from '../../api/apiClient';
 import { checkAgentHealth } from '../../api/agentHealthApi';
 import { useDocumentTitle } from '../../hooks/useDocumentTitle';
-import { checkableAgents, configKey, explainCheck, primary, secondary, type CheckMessage } from './firstRunModel';
+import { checkableAgents, configKey, explainCheck, hasKnownRunner, primary, secondary, type CheckMessage } from './firstRunModel';
+
+import { validReadinessCatalog } from '../../hooks/instanceCatalogReadiness';
+import { loadCapabilities } from '../../hooks/useAgentExecutionCapabilities';
+import { FirstRunProviders } from './FirstRunProviders';
 
 const AgentEditor = lazy(() => import('./FirstRunAgentEditor'));
 const RepositoryEditor = lazy(() => import('./FirstRunRepository'));
@@ -48,12 +53,14 @@ export default function FirstRun({ initial, onStart, onExit }: { initial: Instan
   const [catalog, setCatalog] = useState(initial);
   const [stage, setStage] = useState<Stage>(() => initialStage(initial));
   const [editing, setEditing] = useState(false);
+  const [newProvider, setNewProvider] = useState<AgentType>();
   const [selectedId, setSelectedId] = useState('');
   const [check, setCheck] = useState<Check>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [reloadFailed, setReloadFailed] = useState(false);
   const generation = useRef(0);
+  useEffect(() => () => { generation.current++; }, []);
   const title = useRef<HTMLHeadingElement>(null);
   const candidates = checkableAgents(catalog);
   const agent = chooseCandidate(candidates, selectedId, catalog.defaultAgentAlias);
@@ -73,7 +80,7 @@ export default function FirstRun({ initial, onStart, onExit }: { initial: Instan
     try {
       const current = await getInstanceCatalog();
       if (run !== generation.current) return;
-      if (!Array.isArray(current?.repositories) || !Array.isArray(current?.agents)) throw new Error();
+      if (!validReadinessCatalog(current)) throw new Error();
       setCatalog(current);
       setReloadFailed(false);
       if (after === 'edit') { setEditing(false); move(0); }
@@ -87,16 +94,23 @@ export default function FirstRun({ initial, onStart, onExit }: { initial: Instan
     if (!agent || !key || busy || reloadFailed) return;
     onStart();
     const run = ++generation.current;
+    const scope = getAuthenticatedApiReadScopeGeneration();
+    const isCurrent = () => run === generation.current && scope === getAuthenticatedApiReadScopeGeneration();
     setCheck(undefined);
     setBusy(true);
     setError('');
     try {
+      if (agent.type !== 'dot' && !hasKnownRunner(agent, await loadCapabilities())) {
+        if (isCurrent()) setCheck({ key, ok: false, message: 'A supported agent runtime could not be established. Check runner settings before starting a task.' });
+        return;
+      }
+      if (!isCurrent()) return;
       const result = await checkAgentHealth(agent.id, key, true);
-      if (run === generation.current) setCheck({ key, ...explainCheck(agent, result) });
-    } catch { if (run === generation.current) setError('The agent check did not complete. Check your access and runner, then try again.'); }
+      if (isCurrent()) setCheck({ key, ...explainCheck(agent, result) });
+    } catch { if (isCurrent()) setError('The agent check did not complete. Check your access and runner, then try again.'); }
     finally { if (run === generation.current) setBusy(false); }
   };
-  const chooseAgent = () => { onStart(); setEditing(true); setCheck(undefined); setError(''); };
+  const chooseAgent = (type?: AgentType) => { onStart(); setNewProvider(type); setEditing(true); setCheck(undefined); setError(''); };
   const nextAfterAgent = () => move(catalog.repositories.length ? 2 : 1);
 
   return <section className="mx-auto w-full max-w-3xl overflow-y-auto px-5 py-8 text-slate-800 sm:px-8 sm:py-12" aria-label="Workspace setup">
@@ -110,15 +124,16 @@ export default function FirstRun({ initial, onStart, onExit }: { initial: Instan
     <h1 ref={title} tabIndex={-1} className="mb-3 text-2xl font-semibold tracking-tight text-slate-950">{['Set up a coding agent', 'Connect a repository', 'Try your first task'][stage]}</h1>
     <div className="space-y-4 text-sm leading-6">
       <Suspense fallback={<p role="status">Opening settings…</p>}>
-        {stage === 0 && (editing ? <AgentEditor onDone={() => void reload('edit')} /> : <>
+        {stage === 0 && (editing ? <AgentEditor initialType={newProvider} onDone={() => void reload('edit')} /> : <>
           <p>Choose a provider, connect its account and set a default model.</p>
           <p className="text-slate-600">Tasks need a runner. If this instance only hosts the control plane, you can connect a repository now and finish agent setup later.</p>
-          <button type="button" className={agent ? secondary : primary} disabled={busy} onClick={chooseAgent}>Configure coding agent</button>
+          <FirstRunProviders disabled={busy} onChoose={chooseAgent} />
+          <button type="button" className={secondary} disabled={busy} onClick={() => chooseAgent()}>Manage saved agents</button>
           {agent && <>
             <label className="block font-medium">Account to check<select className="ml-2 max-w-full rounded border p-2" value={agent.id} disabled={busy} onChange={event => { setSelectedId(event.target.value); setCheck(undefined); setError(''); }}>
               {candidates.map(a => <option key={a.id} value={a.id}>{a.alias} · {a.defaultModel}</option>)}
             </select></label>
-            <p>Checking this account may prepare its runtime or use provider quota. No task is submitted.</p>
+            <p>Checking this account verifies runner configuration and may prepare its runtime or use provider quota. No task is submitted.</p>
             <button type="button" className={secondary} disabled={busy || reloadFailed} onClick={() => void verify()}>{busy ? 'Checking…' : 'Check agent'}</button>
             {check?.key === key && <p role="status">{check?.message}</p>}
           </>}

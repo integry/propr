@@ -1,6 +1,7 @@
 import { useState, useEffect, useSyncExternalStore } from 'react';
 import { getInstanceCatalog, getReadinessTaskExistence } from '../api/proprApi';
 import { getDesktopConnectionScope, getDesktopSocketConfigurationKey, subscribeDesktopConnectionScope } from '../api/apiClient';
+import { validReadinessCatalog } from './instanceCatalogReadiness';
 import { isDesktopRuntime } from '../config/runtimeMode';
 
 /**
@@ -65,7 +66,7 @@ export function useSystemReadiness(revision = 0): SystemReadinessState {
 
         if (!isCurrent()) return;
 
-        if (!Array.isArray(catalog?.agents) || !Array.isArray(catalog.repositories)
+        if (!validReadinessCatalog(catalog)
           || typeof tasksResponse?.total !== 'number' || !Number.isSafeInteger(tasksResponse.total) || tasksResponse.total < 0) {
           throw new Error('Instance setup status is unavailable.');
         }

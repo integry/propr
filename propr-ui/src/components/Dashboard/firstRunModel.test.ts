@@ -1,16 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import type { InstanceCatalogAgent } from '@propr/shared';
+import { validReadinessCatalog } from '../../hooks/instanceCatalogReadiness';
 import { checkableAgents, configKey, explainCheck, hasConfiguredModel } from './firstRunModel';
 
 const direct: InstanceCatalogAgent = { id: 'a', alias: 'my-agent', type: 'codex', enabled: true, defaultModel: 'm', supportedModels: ['m'] };
 describe('first-run eligibility and readiness', () => {
   it('only offers enabled direct accounts with a probe identity and a usable default', () => {
     const agents: InstanceCatalogAgent[] = [direct, { ...direct, kind: 'provider_group' }, { ...direct, kind: 'synthetic' },
-      { ...direct, id: undefined }, { ...direct, defaultModel: 'old' }, { ...direct, enabled: false }];
+      { ...direct, id: undefined }, { ...direct, type: undefined }, { ...direct, defaultModel: 'old' }, { ...direct, enabled: false }];
     expect(checkableAgents({ agents, repositories: [] })).toEqual([direct]);
     expect(hasConfiguredModel({ ...direct, defaultModel: '' })).toBe(false);
     expect(hasConfiguredModel({ ...direct, kind: 'synthetic' })).toBe(true);
     expect(configKey({ ...direct, defaultModel: 'different' })).not.toBe(configKey(direct));
+  });
+  it('distinguishes malformed catalog entries from documented legacy fields', () => {
+    expect(validReadinessCatalog({ agents: [{ id: 'a', alias: 'my-agent', enabled: true }], repositories: [] })).toBe(false);
+    expect(validReadinessCatalog({ agents: [null], repositories: [] })).toBe(false);
+    expect(validReadinessCatalog({ agents: [direct], repositories: [{ name: 'sample/app' }] })).toBe(false);
+    expect(validReadinessCatalog({ agents: [{ ...direct, id: undefined, type: undefined }], repositories: [] })).toBe(true);
   });
   it('never applies another agent’s response or mistakes external registration for worker liveness', () => {
     expect(explainCheck(direct, { agentId: 'b', status: 'ready' }).ok).toBe(false);

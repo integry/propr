@@ -1,5 +1,7 @@
-import type { InstanceCatalogAgent, InstanceCatalogResponse } from '@propr/shared';
+import type { AgentExecutionCapabilities, InstanceCatalogAgent, InstanceCatalogResponse } from '@propr/shared';
 import type { AgentHealthResult } from '../../api/agentHealthApi';
+
+import { knownAgentType } from '../../hooks/instanceCatalogReadiness';
 
 const control = 'inline-flex min-h-11 items-center justify-center rounded-md px-4 py-2 text-sm font-medium focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 disabled:opacity-50';
 export const primary = control + ' bg-teal-700 text-white hover:bg-teal-800';
@@ -10,10 +12,18 @@ export function hasConfiguredModel(agent: InstanceCatalogAgent): boolean {
 }
 export function checkableAgents(catalog: InstanceCatalogResponse) {
   return catalog.agents.filter((agent): agent is InstanceCatalogAgent & { id: string; defaultModel: string } =>
-    hasConfiguredModel(agent) && !!agent.id && (!agent.kind || agent.kind === 'direct') && !!agent.defaultModel);
+    hasConfiguredModel(agent) && knownAgentType(agent.type) && !!agent.id && (!agent.kind || agent.kind === 'direct') && !!agent.defaultModel);
 }
 export function configKey(agent: InstanceCatalogAgent | undefined) {
   return agent && JSON.stringify([agent.id, agent.alias, agent.type, agent.defaultModel, agent.supportedModels, agent.cliVersion]);
+}
+
+export function hasKnownRunner(agent: InstanceCatalogAgent, capabilities: AgentExecutionCapabilities) {
+  if (!knownAgentType(agent.type)) return false;
+  const assignment = capabilities.agents.find(config => config?.id === agent.id);
+  if (!assignment?.runtime || assignment.typeSupported !== true || assignment.cliVersionRefusal) return false;
+  const runtime = capabilities.runtimes.find(config => config?.runtime === assignment.runtime);
+  return !!runtime && Array.isArray(runtime.agentTypes) && runtime.agentTypes.includes(agent.type);
 }
 
 export type CheckMessage = { ok: boolean; message: string };
