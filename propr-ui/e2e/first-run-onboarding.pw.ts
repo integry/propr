@@ -226,7 +226,9 @@ test('preselected Dot remains disabled until switching to a new local agent', as
   await expect(enabled).not.toBeChecked();
   await dialog.getByRole('button', { name: /^codex$/i }).click();
   await expect(enabled).toBeChecked();
-  await enabled.uncheck();
+  // The actual checkbox is keyboard-accessible but intentionally covered by its visual switch.
+  await enabled.press('Space');
+  await expect(enabled).not.toBeChecked();
   await dialog.getByRole('button', { name: /^dot$/i }).click();
   await expect(enabled).not.toBeChecked();
   await dialog.getByRole('button', { name: /^codex$/i }).click();
