@@ -20,7 +20,7 @@ export interface UnstartedFailureOctokit {
 
 type UnstartedJob = Pick<Job<CommentJobData>, 'data'> & { id?: string; attemptsMade?: number };
 
-const COMMAND_NAMES: Record<string, string> = { fix: '`/fix`', validate: '`/validate`', review: '`/review`', ultrafix: '`/ultrafix`', switch: '`/switch`', use: '`/use`' };
+const COMMAND_NAMES: Record<string, string> = { fix: '`/fix`', validate: '`/validate`', review: '`/review`', ultrafix: '`/ultrafix`', switch: '`/switch`', use: '`/use`', preview: '`/preview`' };
 
 function requestedComments(data: CommentJobData): Array<{ id: number; author: string }> {
     if (Array.isArray(data.comments) && data.comments.length) return filterRealComments(data.comments);

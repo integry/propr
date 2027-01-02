@@ -70,6 +70,7 @@ import { scopeExclusionsSectionForFix, type IssueBodyGitHub } from './reviewScop
 import { resumeAutomaticPRCommentRetry } from './prCommentAutomaticRetry.js';
 import { readPullRequestClosure } from './closedPullRequestHandoffs.js';
 import type { HandoffOctokit } from './followupHandoffResumeTypes.js';
+import { isPreviewRun, previewRunSettings, runRequestText, unlessPreviewRun } from './prCommentPreview.js';
 
 const redisClient = new Redis({
     host: process.env.REDIS_HOST || '127.0.0.1',
@@ -374,7 +375,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
 
         state.startingWorkComment = await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
             owner: repoOwner, repo: repoName, issue_number: pullRequestNumber,
-            body: [buildStartingWorkCommentBody(state.authorsText, state.unprocessedComments, taskUrl), publication.status].filter(Boolean).join('\n\n'),
+            body: [buildStartingWorkCommentBody(state.authorsText, state.unprocessedComments, taskUrl, isPreviewRun(job.data)), publication.status].filter(Boolean).join('\n\n'),
         });
 
         await stateManager.updateTaskState(taskId, TaskStates.PROCESSING, {
@@ -397,18 +398,20 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
         // launch refuses any other), so liveness probes never depend on the
         // label resolving to the same runtime later.
         const agentRuntime = (await (await import('./prCommentAgentUtils.js')).resolvePRCommentRuntime(llm, correlatedLogger)).kind;
-        await recordExecutionHandoff({
+        // A preview owes no commit, so recovery must never adopt and publish its worktree.
+        await unlessPreviewRun(job.data, () => recordExecutionHandoff({
             state, job, ref: { repoOwner, repoName, pullRequestNumber }, taskId, correlationId, publication, llm, agentRuntime, lockKey, lockToken,
             binding: { headRef: prData!.data.head?.ref, baseRef: baseBranch }, correlatedLogger,
-        });
+        }));
 
         // Implementation is authorized and the publication destination is resolved, so
         // the validation of the head this task is about to replace is now obsolete.
         // Opt-in per repository; a failure there never stops the implementation.
-        await suspendObsoleteValidationForImplementation({ ref: context, continuation: publication.continuation, taskId, correlationId }, { octokit, log: correlatedLogger });
+        // A preview leaves the head as it is, so that head's validation stays relevant.
+        await unlessPreviewRun(job.data, () => suspendObsoleteValidationForImplementation({ ref: context, continuation: publication.continuation, taskId, correlationId }, { octokit, log: correlatedLogger }));
 
         // A plugin command's instruction comes from its manifest, with the comment's argument delimited inside it.
-        const requestBody = isFixMode ? (fixSelection.instructions || 'Apply only the selected review records below.') : pluginCommandRequestText(job.data.pluginCommand, combinedCommentBody);
+        const requestBody = isFixMode ? (fixSelection.instructions || 'Apply only the selected review records below.') : runRequestText(job.data, pluginCommandRequestText(job.data.pluginCommand, combinedCommentBody));
         const localizedCombinedCommentBody = await localizeContentImages(requestBody, state.worktreeInfo.worktreePath, correlatedLogger, { bodyHtml: combinedBodyHtml, issueOrPrId: pullRequestNumber });
         let originalTaskSpec = linkedIssueResult.context || prData!.data.body || '';
         if (job.data.ultrafixMeta) {
@@ -453,7 +456,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
         const scopeExclusionsSection = await scopeExclusionsSectionForFix({
             repoOwner, repoName, pullRequestNumber, head: prData!.data.head, linkedIssues: linkedIssueResult.issueBodies, github: octokit as unknown as IssueBodyGitHub, logger: correlatedLogger,
         });
-        const visualPreviewSettings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${repoOwner}/${repoName}`), repositoryWorkflow);
+        const visualPreviewSettings = previewRunSettings(job.data, refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${repoOwner}/${repoName}`), repositoryWorkflow));
         const prompt = [publication.status, buildPrompt({ pullRequestNumber, combinedCommentBody: localizedCombinedCommentBody, commentHistory, originalTaskSpec: localizedOriginalTaskSpec, worktreeInfo: state.worktreeInfo, repoOwner, repoName, commentCount: state.unprocessedComments.length, commandMode: job.data.commandMode || 'default', instructionFix, instructionReport: instructionReportPrompt(instructions), reviewCommentsSection, scopeDecisionsSection, scopeExclusionsSection, visualPreviewSettings }), repositoryWorkflowPrompt(repositoryWorkflow)].filter(Boolean).join('\n\n');
 
         const { worktreePath, branchName } = state.worktreeInfo;

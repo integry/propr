@@ -8,7 +8,7 @@ import { applyPendingCommentCommandContext, pickUpPendingCommentsWithClaim, rest
 /**
  * Which pending comments a PR comment job may claim.
  *
- * A command a comment requested (/review, /fix, /validate, /ultrafix) belongs to the job queued for it.
+ * A command a comment requested (/review, /fix, /validate, /ultrafix, /preview) belongs to the job queued for it.
  * Batching lets a job that has not started yet adopt newer commands ("latest command wins"), but two
  * cases must never merge another command into a batch:
  * - a comment whose command already has a live job (active, waiting, delayed, or interrupted and
@@ -19,7 +19,7 @@ import { applyPendingCommentCommandContext, pickUpPendingCommentsWithClaim, rest
  *   job behind them, and run after it on their own.
  */
 
-const EXCLUSIVE_COMMAND_MODES = new Set<CommentJobData['commandMode']>(['review', 'fix', 'validate', 'ultrafix']);
+const EXCLUSIVE_COMMAND_MODES = new Set<CommentJobData['commandMode']>(['review', 'fix', 'validate', 'ultrafix', 'preview']);
 
 /** The job runs a command a comment requested, not plain follow-up text. */
 export function ownsExclusiveCommand(data: Pick<CommentJobData, 'commandMode' | 'ultrafixMeta'>): boolean {
@@ -155,7 +155,8 @@ export async function claimPRCommentBatch<T extends ClaimedBatch = ClaimedBatch>
     const { repoOwner, repoName, pullRequestNumber } = job.data;
     const { redisClient, correlatedLogger } = options;
     // A plugin command runs alone: its instruction and library additions are its own, never other comments'.
-    const settled = job.data.pluginCommand
+    // So does a preview: it commits nothing, so follow-up text it absorbed would be lost.
+    const settled = job.data.pluginCommand || job.data.commandMode === 'preview'
         ? { commentsToProcess: initialComments, pickedUpComments: [] as UnprocessedComment[] }
         : await settlePendingCommandOwnership(job,
             await pickUpPendingCommentsWithClaim(initialComments, { repoOwner, repoName, pullRequestNumber, correlatedLogger, redisClient }), options);

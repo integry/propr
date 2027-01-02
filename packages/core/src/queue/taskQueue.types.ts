@@ -209,8 +209,6 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     subtitle?: string;
     systemAction?: SystemAction;
     autoResolveContext?: AutoResolveContext;
-    /** Exact verified open PR head for a capture-only processPullRequestPreview job. */
-    previewHeadSha?: string;
     /** Structured slash-command metadata (e.g. /review, /fix) */
     commandMeta?: CommandMeta;
     /** Flattened command mode for queue serialization; defaults to 'default' when absent */
@@ -230,8 +228,6 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     commandCommentId?: number;
     /** Creation time of the GitHub comment that established the queued command context. */
     commandCommentCreatedAt?: string;
-    /** Exact accepted GitHub revision timestamp, required for capture-only preview work. */
-    commandCommentUpdatedAt?: string;
     /** GitHub resource type of the comment that established the queued command context. */
     commandCommentType?: 'review' | 'issue';
     /** Ultrafix-specific settings when commandMode is 'ultrafix' */

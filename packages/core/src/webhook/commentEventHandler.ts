@@ -1,4 +1,4 @@
-import { isCodingAgentCapabilityBlocker, skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
+import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import { parentScopeFromCommentJob, parentScopeFromIssueBody } from '../agents/agentRunNesting.js';
 import { antigravitySupportedModel } from '../agents/impl/antigravityModelIds.js';
 /* eslint-disable max-lines */
@@ -121,7 +121,7 @@ interface PRJobData extends CommentJobData {
 
 interface CommentContext { eventType: CommentEventType; prNumber: number; owner: string; repo: string }
 interface StoreCommentConfig { redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; onSubmissionAttempt?: (jobId?: string) => void; correlationId?: string }
-interface EnqueueCommentOptions { requiresProcessingLabel?: true; beforeSubmission?: () => Promise<void>; previewHeadSha?: string; startup?: Pick<CommentJobData, 'ultrafixPredecessorIds' | 'ultrafixInstructionFix'>; onSubmissionAttempt?: (jobId?: string) => void; payload: IssueCommentEvent | PullRequestReviewCommentEvent; redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; MODEL_LABEL_PATTERN?: string; correlationId: string; commandMeta?: CommandMeta; prefetchedPRData?: PRBranchAndLabels; ultrafixMeta?: UltrafixCommandMeta; commentRevisionIdentity?: string; jobId?: string; pluginCommand?: PluginCommandRun }
+interface EnqueueCommentOptions { requiresProcessingLabel?: true; beforeSubmission?: () => Promise<void>; startup?: Pick<CommentJobData, 'ultrafixPredecessorIds' | 'ultrafixInstructionFix'>; onSubmissionAttempt?: (jobId?: string) => void; payload: IssueCommentEvent | PullRequestReviewCommentEvent; redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; MODEL_LABEL_PATTERN?: string; correlationId: string; commandMeta?: CommandMeta; prefetchedPRData?: PRBranchAndLabels; ultrafixMeta?: UltrafixCommandMeta; commentRevisionIdentity?: string; jobId?: string; pluginCommand?: PluginCommandRun }
 interface RepoContext { owner: string; repo: string; prNumber: number }
 interface PRBranchAndLabels { branchName: string; prLabels: Label[] }
 type BatchComment = Pick<UnprocessedComment, 'id' | 'body' | 'ciRequestOrigin' | 'commandMeta' | 'commandMode' | 'requestedModels' | 'commandInstructions' | 'llmOverride' | 'ultrafixMeta'> & { created_at: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number };
@@ -281,8 +281,7 @@ export async function handleCommentEdited(payload: CommentPayload, eventType: Co
         'comment_edited', config.redisClient, correlatedLogger);
     // The edit withdraws the old request even during a pause. Admitting the
     // replacement requires readiness, including after the queue cleanup above.
-    const blocker = await config.readIntakeBlocker?.();
-    if (blocker && !(parseSlashCommand(comment.body)?.command === 'preview' && isCodingAgentCapabilityBlocker(blocker))) return;
+    if (await config.readIntakeBlocker?.()) return;
     await withGitHubCaller('edited_comment', () => config.processCommentEvent?.(payload, eventType, correlationId, config));
 }
 
@@ -333,7 +332,7 @@ export type CommentDispatchOutcome =
 async function handlePreviewCommand(opts: SlashCommandHandlerOptions, commandMeta: Extract<CommandMeta, { mode: 'preview' }>): Promise<CommentDispatchOutcome> {
     const { comment, commentAuthor, eventContext, payload, config, correlationId } = opts;
     const { redisClient } = config;
-    // Only a human-authored GitHub comment can authorize capture, never the
+    // Only a human-authored GitHub comment can request a preview, never the
     // synthetic envelope for API-posted comments or an ordinary prose batch.
     const { authorizePreviewCommand } = await import('./previewCommandIntake.js');
     // Only GitHub knows who changed a comment; never attribute another editor's instructions to its author.
@@ -346,7 +345,7 @@ async function handlePreviewCommand(opts: SlashCommandHandlerOptions, commandMet
     const result = await authorizePreviewCommand(eventContext, payload.comment?.user, commandMeta);
     if ('message' in result) return { state: 'refused', message: result.message };
     return enqueueNewCommentJob(comment, commentAuthor, eventContext, {
-        payload, redisClient, correlationId, commandMeta, previewHeadSha: result.headSha,
+        payload, redisClient, correlationId, commandMeta,
         prefetchedPRData: { branchName: result.branchName, prLabels: result.labels },
         PR_FOLLOWUP_TRIGGER_KEYWORDS: [], onSubmissionAttempt: config.onSubmissionAttempt,
     });
@@ -1173,7 +1172,7 @@ async function explainUnsupportedCommand({ owner, repo, prNumber }: RepoContext,
 }
 
 async function processPrCommand(opts: Omit<SlashCommentOptions, 'parsedCommand'> & { parsedCommand: ReturnType<typeof parseSlashCommand>; isForeignOrigin: () => Promise<boolean> },
-    skipIfPaused: (captureOnly?: boolean) => Promise<DeliveryDisposition | null>): Promise<DeliveryDisposition | null> {
+    skipIfPaused: () => Promise<DeliveryDisposition | null>): Promise<DeliveryDisposition | null> {
     const { parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck } = opts;
     const { owner, repo, prNumber } = gateCheck.repoContext;
     const { redisClient } = config;
@@ -1189,7 +1188,7 @@ async function processPrCommand(opts: Omit<SlashCommentOptions, 'parsedCommand'>
     // /scope handles refusal receipts itself; decisions still reconcile against GitHub.
     const receiptKey = commandName !== 'scope' ? key : undefined;
     if (parsedCommand) {
-        const skipped = await skipIfPaused(parsedCommand.command === 'preview');
+        const skipped = await skipIfPaused();
         if (skipped) return skipped;
         return rememberCommandDisposition(redisClient, receiptKey, await processSlashCommandComment({ parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck }));
     }
@@ -1277,9 +1276,8 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
         return { status: 'ignored', reason: 'author_not_assigned' };
     }
 
-    const skipIfPaused = async (captureOnly = false): Promise<DeliveryDisposition | null> => {
+    const skipIfPaused = async (): Promise<DeliveryDisposition | null> => {
         const blocker = await config.readIntakeBlocker?.();
-        if (captureOnly && isCodingAgentCapabilityBlocker(blocker)) return null;
         return blocker ? skipAgentIntake(redisClient, { repository: repoFullName, number: prNumber, kind: 'pr' }, blocker) : null;
     };
 
@@ -1497,7 +1495,7 @@ function buildPendingCommandFields(commandMeta: CommandMeta): Pick<UnprocessedCo
 }
 
 /** Manual commands get a stable job ID derived from the comment so redeliveries dedupe. */
-const MANUAL_COMMAND_MODES = new Set(['fix', 'review', 'validate']);
+const MANUAL_COMMAND_MODES = new Set(['fix', 'review', 'validate', 'preview']);
 function isManualCommand(commandMeta: CommandMeta | undefined): boolean {
     return commandMeta !== undefined && MANUAL_COMMAND_MODES.has(commandMeta.mode);
 }
@@ -1515,9 +1513,7 @@ function commentQueueJobId(eventContext: CommentContext, comment: Pick<PRComment
     const { commandMeta, commentRevisionIdentity, pluginCommand } = options;
     const manualCommand = isManualCommand(commandMeta);
     const commentRevisionSlug = (commentRevisionIdentity ?? getCommentRevisionIdentity(comment, eventType)).replace(/[^a-zA-Z0-9_-]/g, '-');
-    return options.jobId ?? (commandMeta?.mode === 'preview'
-        ? `pr-preview-${owner.toLowerCase()}-${repo.toLowerCase()}-${prNumber}-${eventType}-${comment.id}-${commentRevisionSlug}`
-        : pluginCommand
+    return options.jobId ?? (pluginCommand
         ? pluginCommandCommentJobId({ owner, repo, prNumber }, comment, eventType, commentRevisionIdentity)
         : manualCommand
         ? `pr-comments-batch-${owner.toLowerCase()}-${repo.toLowerCase()}-${prNumber}-${comment.id}-${commentRevisionSlug}`
@@ -1540,8 +1536,6 @@ async function enqueueNewCommentJob(comment: { id: number; created_at: string; u
     const llm = resolveLlm(llmFromKeywords, prLabels, { modelLabelPattern: MODEL_LABEL_PATTERN, prNumber, correlatedLogger, commandMeta });
     // The /use or /switch model rides on the comment too, so a batch, handoff
     // restore or pending-comment drain that replays it keeps the chosen model.
-    const captureOnly = commandMeta?.mode === 'preview';
-    if (captureOnly) unprocessedComment.body = comment.body;
     const llmOverride = commandMeta ? buildPendingCommandFields(commandMeta).llmOverride : undefined;
     if (llmOverride) unprocessedComment.llmOverride = llmOverride;
 
@@ -1556,7 +1550,6 @@ async function enqueueNewCommentJob(comment: { id: number; created_at: string; u
         } : {}),
         ...(llmOverride ? { llmOverride } : {}),
         ...(ultrafixMeta ? { ultrafixMeta } : {}),
-        ...(options.previewHeadSha ? { previewHeadSha: options.previewHeadSha, commandCommentUpdatedAt: comment.updated_at } : {}),
         ...options.startup,
         ...(pluginCommand ? { pluginCommand } : {}),
     };
@@ -1567,7 +1560,7 @@ async function enqueueNewCommentJob(comment: { id: number; created_at: string; u
     try {
         const queue = await getIssueQueue();
         await beforeCommentSubmission(options, jobId);
-        await queue.add(captureOnly ? 'processPullRequestPreview' : 'processPullRequestComment', jobData, {
+        await queue.add('processPullRequestComment', jobData, {
             jobId,
             delay: COMMENT_BATCH_DELAY_MS,
             attempts: 3,

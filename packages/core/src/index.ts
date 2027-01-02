@@ -1005,7 +1005,7 @@ export { RepositoryRepairRequiredError } from './git/objectRecovery.js';
 
 export {
     agentIntakePausedMessage, agentIntakeSkipMessage, publishAgentIntakeReadiness, readAgentIntakeBlocker,
-    agentIntakeSkipBlocker, readAgentIntakeSkipBlocker, isCodingAgentCapabilityBlocker,
+    agentIntakeSkipBlocker, readAgentIntakeSkipBlocker,
     skipAgentIntake, readAgentIntakeSkips, clearAgentIntakeIssueSkips,
     readDueDeferredIssueLabels, settleDeferredIssueLabel,
     type AgentIntakeBlocker, type AgentIntakeReadiness, type AgentIntakeSkip, type DeferredIssueLabelSource,

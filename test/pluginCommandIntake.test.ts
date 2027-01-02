@@ -381,7 +381,7 @@ const queued = () => mockQueueAdd.mock.calls.map(call => ({ name: call.arguments
 
 // ========== Pull requests ==========
 
-describe('capture-only pull request preview intake', () => {
+describe('pull request preview intake', () => {
     const head = 'a'.repeat(40);
     function github(permission = 'write', repo = 'TestOwner/TestRepo', state = 'open', sha = head) {
         mockOctokit.request.mock.mockImplementation(async (...args: unknown[]) => {
@@ -395,7 +395,7 @@ describe('capture-only pull request preview intake', () => {
         ['/preview image Show Settings.\nThen expand Usage.', { mode: 'preview', mediaType: 'image', instructions: 'Show Settings.\nThen expand Usage.' }],
         ['/preview video', { mode: 'preview', mediaType: 'video', instructions: '' }],
     ] as const) {
-        test(`dedicated head-bound capture, not ordinary follow-up: ${command}`, async () => {
+        test(`queues an agent run in preview mode: ${command}`, async () => {
             github();
             const ctx = config();
             const event = prComment(command);
@@ -404,10 +404,9 @@ describe('capture-only pull request preview intake', () => {
             assert.equal((await processCommentEvent(event, 'issue_comment', 'preview-duplicate', ctx)).reason, 'duplicate_delivery');
             assert.equal(queued().length, 1);
             const [job] = queued();
-            assert.equal(job.name, 'processPullRequestPreview');
-            assert.match(job.options.jobId, /^pr-preview-testowner-testrepo-42-issue_comment-501-/);
-            const data = job.data as typeof job.data & { branchName: string; previewHeadSha: string; commandMeta: unknown; commandCommentId: number };
-            assert.equal(data.previewHeadSha, head);
+            assert.equal(job.name, 'processPullRequestComment');
+            assert.match(job.options.jobId, /^pr-comments-batch-testowner-testrepo-42-501-/);
+            const data = job.data as typeof job.data & { branchName: string; commandMeta: unknown; commandCommentId: number };
             assert.equal(data.branchName, 'review-head');
             assert.equal(data.commandMode, 'preview');
             assert.deepEqual(data.commandMeta, meta);
@@ -421,35 +420,22 @@ describe('capture-only pull request preview intake', () => {
         const ctx = config();
         await processCommentEvent(inline, 'pull_request_review_comment', 'preview-inline', ctx);
         assert.equal(queued().length, 1);
-        assert.match(queued()[0].options.jobId, /-pull_request_review_comment-/);
-        assert.equal((queued()[0].data as { previewHeadSha?: string }).previewHeadSha, head);
+        assert.equal((queued()[0].data as { branchName?: string }).branchName, 'review-head');
         const altered = { ...prComment('/preview image changed text'), action: 'edited', sender: { ...inline.sender, login: 'other-editor' } } as IssueCommentEvent;
         assert.equal((await processCommentEvent(altered, 'issue_comment', 'preview-edit', ctx)).reason, 'preview_refused');
         assert.equal(queued().length, 1);
     });
-    test('accepted authored edits retain their revision and credential-only warnings do not pause capture', async () => {
-        for (const blocker of ['agent_credentials_missing', 'default_model_missing', 'runtime_unavailable', 'worker_unavailable', 'worker_starting'] as const) {
-            github();
+    test('a preview needs a runnable agent, so every readiness blocker pauses it', async () => {
+        github();
+        for (const blocker of ['agent_credentials_missing', 'default_model_missing', 'runtime_unavailable'] as const) {
             const ctx = { ...config(), readIntakeBlocker: async () => blocker };
-            const comment = prComment('/preview', 714);
-            const updated = '2026-12-22T00:01:00Z';
-            const event = { ...comment, action: 'edited', sender: comment.comment.user, comment: { ...comment.comment, updated_at: updated } } as IssueCommentEvent;
-            const before = queued().length;
-            const disposition = await processCommentEvent(event, 'issue_comment', 'preview-readiness', ctx);
-            if (blocker === 'agent_credentials_missing' || blocker === 'default_model_missing') {
-                assert.equal(disposition.status, 'accepted');
-                assert.equal(queued().length, before + 1);
-                assert.equal((queued().at(-1)?.data as { commandCommentUpdatedAt?: string }).commandCommentUpdatedAt, updated);
-            } else {
-                assert.equal(disposition.reason, blocker);
-                assert.equal(queued().length, before);
-            }
-            assert.equal((await processCommentEvent(prComment('/review'), 'issue_comment', 'ordinary-readiness', ctx)).reason, blocker);
+            assert.equal((await processCommentEvent(prComment('/preview', 714), 'issue_comment', 'preview-readiness', ctx)).reason, blocker);
         }
+        assert.equal(queued().length, 0);
     });
     test('webhook edits withdraw the earlier job and a paused runtime cannot replace it', async () => {
         github();
-        let readiness: 'agent_credentials_missing' | 'runtime_unavailable' = 'agent_credentials_missing';
+        let readiness: 'runtime_unavailable' | null = null;
         const ctx = { ...config(), processCommentEvent, readIntakeBlocker: async () => readiness };
         const comment = prComment('/preview', 714);
         const first = '2026-12-22T00:01:00Z', latest = '2026-12-22T00:02:00Z';
@@ -462,20 +448,18 @@ describe('capture-only pull request preview intake', () => {
         const revised = queued()[1].options.jobId;
         assert.notEqual(initial, revised, 'identical restored text is still a new revision');
         assert.equal(ctx.redisClient._store.has(`worker:abort:${initial}`), true);
-        assert.equal((queued()[1].data as { commandCommentUpdatedAt?: string }).commandCommentUpdatedAt, first);
         readiness = 'runtime_unavailable';
         await handleCommentEdited(edit(latest), 'issue_comment', 'preview-webhook-pause', ctx);
         assert.equal(mockStoredJobs.has(revised), false);
         assert.equal(queued().length, 2);
     });
-    test('polling continues past model-blocked prose to an unedited preview with known revision, never an edited or unknown one', async () => {
+    test('polling dispatches an unedited preview with known revision, never an edited or unknown one', async () => {
         github();
         const { pollForPullRequestComments } = await import('../src/polling/prCommentPolling.js');
-        const ctx = { ...config(), readIntakeBlocker: async () => 'default_model_missing' as const, resolveReceiptAuthor: async () => 'propr[bot]' };
+        const ctx = { ...config(), resolveReceiptAuthor: async () => 'propr[bot]' };
         const first = '2026-12-21T23:00:00Z', latest = '2026-12-22T00:00:00Z';
         ctx.redisClient._store.set('pr-command-polling:since:testowner/testrepo', String(Date.parse(first)));
         const issueComments = [
-            { ...prComment('propr regular follow-up', 710).comment, created_at: first, updated_at: first },
             { ...prComment('/preview image edited', 711).comment, created_at: first, updated_at: latest },
             { ...prComment('/preview image unknown', 712).comment, created_at: first, updated_at: undefined },
             { ...prComment('/preview image valid', 713).comment, created_at: latest, updated_at: latest },
@@ -485,10 +469,9 @@ describe('capture-only pull request preview intake', () => {
                 route.includes('/issues/') ? issueComments : []) as T[],
         }, 'TestOwner/TestRepo', 'preview-poll', ctx as never);
         assert.equal(queued().length, 1);
-        assert.equal(queued()[0].name, 'processPullRequestPreview');
-        const data = queued()[0].data as { commandCommentId?: number; commandCommentUpdatedAt?: string };
+        assert.equal(queued()[0].name, 'processPullRequestComment');
+        const data = queued()[0].data as { commandCommentId?: number };
         assert.equal(data.commandCommentId, 713);
-        assert.equal(data.commandCommentUpdatedAt, latest);
     });
     test('invalid options, denied write, disabled policy, closed, fork and unverifiable head never dispatch', async () => {
         for (const [command, permission, enabled, repo, state, sha] of [

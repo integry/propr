@@ -46,9 +46,9 @@ Enabled [plugins](./plugins.md) can add their own commands, which work on pull r
 
 ## Preview
 
-Post `/preview` on an open pull request to use the repository's configured visual-preview formats and instructions. To request just one format, use `/preview image Show the empty inbox` or `/preview video Walk through checkout`. Additional instructions can continue on the following lines.
+Post `/preview` on an open pull request to have the PR's agent generate a visual preview of its current changes, using the repository's configured formats and capture instructions. To request just one format, use `/preview image Show the empty inbox` or `/preview video Walk through checkout`. Additional instructions can continue on the following lines.
 
-Visual previews must be enabled for the repository. The requester needs write access, and the head branch must be in the same repository. The request is tied to the head commit ProPR verifies when it accepts the comment. This command requests a capture, not a deployment or a code change; `/deploy` remains a separate plugin command.
+Visual previews must be enabled for the repository. The requester needs write access, and the head branch must be in the same repository. The run publishes its preview in a PR comment and never commits or pushes. This command requests a preview, not a deployment or a code change; `/deploy` remains a separate plugin command.
 
 ## Model IDs
 

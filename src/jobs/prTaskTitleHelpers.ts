@@ -3,7 +3,7 @@ import { diffBlockPaths, diffPatchPath } from './prTaskTitleDiffHelpers.js';
 
 export { filterDiffToFiles, getConflictDiffForTitle } from './prTaskTitleDiffHelpers.js';
 
-export type PrTaskWorkflow = 'followup' | 'fix' | 'validate' | 'review' | 'ultrafix' | 'merge';
+export type PrTaskWorkflow = 'followup' | 'fix' | 'validate' | 'review' | 'ultrafix' | 'merge' | 'preview';
 
 export interface TitleComment {
     id?: number;
@@ -53,6 +53,7 @@ const WORKFLOW_LABELS: Record<PrTaskWorkflow, string> = {
     review: 'Review',
     ultrafix: 'Ultrafix',
     merge: 'Merge',
+    preview: 'Preview',
 };
 
 const MAX_PR_TITLE_IN_TASK_TITLE = 140;
@@ -171,6 +172,8 @@ export function buildDeterministicPrTaskSubtitle(workflow: PrTaskWorkflow, branc
         case 'merge':
             if (branches?.baseBranch && branches?.headBranch) return `Merging ${branches.baseBranch} into ${branches.headBranch}`;
             return 'Merge conflict resolution requested without conflict details.';
+        case 'preview':
+            return 'Visual preview of the pull request requested.';
         case 'followup':
         default:
             return 'Follow-up requested without additional context.';
@@ -182,6 +185,7 @@ export function resolvePrTaskWorkflow(commandMode: string | undefined, hasUltraf
     if (commandMode === 'fix') return 'fix';
     if (commandMode === 'validate') return 'validate';
     if (commandMode === 'review') return 'review';
+    if (commandMode === 'preview') return 'preview';
     return 'followup';
 }
 
