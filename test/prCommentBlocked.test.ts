@@ -184,6 +184,18 @@ for (const [name, summary, reportsBlockers] of [
     });
 }
 
+test('a /preview run never commits what the agent left in the worktree', async () => {
+    worktreeFiles = ['src/payments.ts'];
+    const result = await runFollowUp('Captured the settings page.', { commandMode: 'preview' });
+    assert.deepEqual(result, { commitHash: undefined, partial: false });
+    assert.equal(commitChanges.mock.callCount(), 0);
+    assert.equal(push.mock.callCount(), 0);
+    assert.match(body, /Visual preview requested/);
+    assert.match(body, /Captured the settings page\./);
+    assert.match(body, /No visual preview was produced/);
+    assert.equal(updates[0].state, 'completed');
+});
+
 test('a blocked follow-up whose comment update GitHub rejects still ends blocked and records the outstanding comment', async () => {
     commentUpdateFailure = new Error('Validation Failed');
     const result = await runFollowUp(BLOCKED, { reportsBlockers: true });

@@ -13,7 +13,6 @@ import {
     renderVisualPreviewUploadFailureSection,
     resolveAgentTerminationReason,
     describeAgentTermination,
-    sanitizeAgentReport,
     TaskStates,
     VISUAL_PREVIEW_SLOT,
 } from '@propr/core';
@@ -50,6 +49,8 @@ import { savePublicationCheckpoint } from './prContinuation.js';
 import { followUpWorkHistoryMetadata } from './prCommentPostExecutionHistory.js';
 import { autoAssignFollowUpPullRequest } from './prCommentAutoAssignment.js';
 import { followUpReviewDigestSection } from './reviewDigestLazy.js';
+import { isPreviewRun } from './prCommentPreview.js';
+import { agentChangesSummary } from './prCommentRunSummary.js';
 import type { LinkedIssueReference } from '../github/prAutoAssignment.js';
 
 export interface PostExecutionState {
@@ -138,8 +139,9 @@ async function commitAndPush(
     completionInputs: Omit<PublicationCompletion, 'commitResult' | 'changesSummary' | 'commitMessage'>,
 ) {
     if (!state.worktreeInfo) throw new Error('Cannot commit PR comment changes without a worktree');
-    // No summary chosen: the commit subject falls back to the request title.
-    const changesSummary = state.claudeResult.summarySelection === 'none' ? '' : sanitizeAgentReport(state.claudeResult.summary || state.claudeResult.finalResult?.result || '');
+    const changesSummary = agentChangesSummary(state.claudeResult);
+    // A `/preview` run publishes its evidence and report; whatever else it left in the worktree is discarded.
+    if (isPreviewRun(completionInputs.jobData)) return { commitResult: null, changesSummary, commitMessage: '', reviewDigestSection: '' };
     const commitMessage = buildCommitMessage({
         changesSummary, unprocessedComments: state.unprocessedComments, pullRequestNumber: context.pullRequestNumber, claudeResult: state.claudeResult, llm, authorsText: state.authorsText,
         title: pullRequestTitleFromTaskTitle(completionInputs.jobData?.title), paths: await pendingChangePaths(state.worktreeInfo.worktreePath),
@@ -202,7 +204,7 @@ export function getPostExecutionDisposition(result: ClaudeCodeResponse): 'comple
 }
 
 interface CompletionCommentPublicationOptions {
-    instructions: string;
+    instructions: string; preview?: boolean;
     state: ReadyPostExecutionState;
     context: PostExecutionContext;
     commitResult: Awaited<ReturnType<typeof commitChanges>>;
@@ -254,7 +256,7 @@ async function publishCompletionComment(options: CompletionCommentPublicationOpt
     // re-reads the discussion still names exactly the work this run did.
     const addressedFeedback = selectedReviewFeedbackIds(unprocessedReviewComments);
     const completionBody = await buildCompletionComment(commitResult, state.unprocessedComments, {
-        instructions: options.instructions,
+        instructions: options.instructions, preview: options.preview,
         changesSummary,
         commitMessage,
         llm,
@@ -397,7 +399,7 @@ async function publishPostExecution(params: PostExecutionParams, taskUrl: string
         if (commitResult?.filesChanged?.length) state.claudeResult.modifiedFiles = commitResult.filesChanged;
 
         const completionComment = await publishCompletionComment({
-            instructions: fixInstructions(job.data),
+            instructions: fixInstructions(job.data), preview: isPreviewRun(job.data),
             state, context, commitResult, changesSummary, commitMessage,
             llm, taskUrl, unprocessedReviewComments,
             visualPreviewEvidence: preparedVisualPreview?.evidence,

@@ -192,15 +192,16 @@ ${visualPreviewInstructions}
 - Make sure your changes are compatible with the existing modifications on this branch.`;
 }
 
-export function buildStartingWorkCommentBody(authorsText: string, unprocessedComments: UnprocessedComment[], taskUrl: string): string {
+export function buildStartingWorkCommentBody(authorsText: string, unprocessedComments: UnprocessedComment[], taskUrl: string, preview = false): string {
     const realComments = filterRealComments(unprocessedComments);
     const plural = unprocessedComments.length > 1 ? 's' : '';
     const commentIdsSuffix = realComments.length > 0
         ? `\n\n---\n_Processing comment ID${realComments.length > 1 ? 's' : ''}: ${realComments.map(c => String(c.id) + '✓').join(', ')}_`
         : '';
     const evidenceMarker = buildWorkEvidenceMarker('started', realComments.map(comment => comment.id));
-    const heading = withGithubTaskBadge(`🔄 **Starting work on follow-up changes** requested by ${authorsText}`, taskUrl);
-    return `${heading}\n\nI'll analyze the ${unprocessedComments.length} request${plural} and implement the necessary changes.${commentIdsSuffix}${evidenceMarker ? `\n${evidenceMarker}` : ''}`;
+    const heading = withGithubTaskBadge(`🔄 **${preview ? 'Generating a visual preview' : 'Starting work on follow-up changes'}** requested by ${authorsText}`, taskUrl);
+    const plan = preview ? "I'll capture this pull request's current changes. Nothing will be committed." : `I'll analyze the ${unprocessedComments.length} request${plural} and implement the necessary changes.`;
+    return `${heading}\n\n${plan}${commentIdsSuffix}${evidenceMarker ? `\n${evidenceMarker}` : ''}`;
 }
 
 export interface JobErrorOptions {

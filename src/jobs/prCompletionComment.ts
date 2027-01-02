@@ -43,6 +43,8 @@ function buildCompletionFooter(comments: UnprocessedComment[], options: { partia
 }
 
 export interface CommentContext {
+    /** A `/preview` run: the comment presents its evidence, not a follow-up's outcome. */
+    preview?: boolean;
     instructions?: string;
     changesSummary: string;
     commitMessage: string;
@@ -248,7 +250,8 @@ function describeRunOutcome(claudeResult: ClaudeCodeResponse): RunOutcome {
 }
 
 /** An unfinished run committed nothing; it does not establish that nothing was needed. */
-function buildNoChangeStatement(unfinished: boolean, visualPreviewSection: string | undefined): string {
+function buildNoChangeStatement(unfinished: boolean, visualPreviewSection: string | undefined, preview?: boolean): string {
+    if (preview) return visualPreviewSection ? `${visualPreviewSection}\n\n` : 'No visual preview was produced. Nothing was committed.\n\n';
     const line = unfinished
         ? 'No code changes were committed.'
         : 'No code changes were necessary based on the current state of the branch.';
@@ -339,7 +342,7 @@ export async function buildCompletionComment(
 
         return prCommentBody;
     } else {
-        let noChangesBody = withGithubTaskBadge(`ℹ️ **Analyzed the follow-up request** by ${authorsText}\n\n`, taskUrl);
+        let noChangesBody = withGithubTaskBadge(`ℹ️ **${commentContext.preview ? 'Visual preview requested' : 'Analyzed the follow-up request'}** by ${authorsText}\n\n`, taskUrl);
 
         noChangesBody += noChangeWarning;
         noChangesBody += addressedLine;
@@ -349,7 +352,7 @@ export async function buildCompletionComment(
         }
         noChangesBody += coverage + declinedSection;
 
-        noChangesBody += buildNoChangeStatement(unfinished, visualPreviewSection);
+        noChangesBody += buildNoChangeStatement(unfinished, visualPreviewSection, commentContext.preview);
         noChangesBody += buildRepositoryValidationSection(claudeResult.repositoryValidation, claudeResult.extensionNotice);
         noChangesBody += await buildMetricsSection(claudeResult, llm, authorsText, true);
 

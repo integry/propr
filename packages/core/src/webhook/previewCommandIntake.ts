@@ -5,7 +5,7 @@ import type { PreviewCommandMeta } from './slashCommandParser.js';
 
 interface PreviewTarget { owner: string; repo: string; prNumber: number }
 
-/** The durable job must be bound to the current head; never trust a possibly stale webhook snapshot. */
+/** Checked against the live pull request; never trust a possibly stale webhook snapshot. */
 export async function authorizePreviewCommand(
     { owner, repo, prNumber }: PreviewTarget,
     author: { login: string; type?: string } | undefined,
@@ -30,5 +30,5 @@ export async function authorizePreviewCommand(
         !pr.head.ref || !/^[0-9a-f]{40}$/i.test(pr.head.sha ?? '')) {
         return refuse('An open pull request with a verifiable head in this repository is required.');
     }
-    return { branchName: pr.head.ref, headSha: pr.head.sha, labels: pr.labels ?? [] } as const;
+    return { branchName: pr.head.ref, labels: pr.labels ?? [] } as const;
 }

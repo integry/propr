@@ -33,7 +33,7 @@ await mock.module('../src/daemon/skippedIssueRecovery.js', { namedExports: { rea
 await mock.module('../src/daemon/taskIntentReconciliation.js', { namedExports: { reconcileTaskIntentsSafely: async () => {} } });
 await mock.module('../src/jobs/ultrafixResumeClaim.js', { namedExports: { hasUltrafixResumeCandidate: async () => false } });
 await mock.module('../src/polling/prCommandPolling.js', { namedExports: { pollingCommandsSince: async () => 0, hasReceipt: () => false, interceptPolledCommand: () => false } });
-await mock.module('../src/polling/prCommentGate.js', { namedExports: { createPollingGate() {}, createPollingCiFilter() {}, polledProseIsTriggered() {}, createProsePauseCheck() {}, recordPausedIntake() {} } });
+await mock.module('../src/polling/prCommentGate.js', { namedExports: { createPollingGate() {}, createPollingCiFilter() {}, polledProseIsTriggered() {}, recordPausedIntake() {} } });
 const { runGitHubPollingCycle } = await import('../src/daemon/githubPollingCycle.js');
 const poll = () => runGitHubPollingCycle({ redisClient: {} as never, enablePullRequestComments: comments, modelLabelPattern: '' });
 const candidates = () => evaluate.mock.calls.map(c => c.arguments[2]);

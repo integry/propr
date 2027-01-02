@@ -8,7 +8,7 @@ import {
 import type { Redis } from 'ioredis';
 import { hasUltrafixResumeCandidate } from '../jobs/ultrafixResumeClaim.js';
 import { interceptPolledCommand, hasReceipt, pollingCommandsSince } from './prCommandPolling.js';
-import { createPollingGate, createPollingCiFilter, polledProseIsTriggered, createProsePauseCheck, recordPausedIntake } from './prCommentGate.js';
+import { createPollingGate, createPollingCiFilter, polledProseIsTriggered, recordPausedIntake } from './prCommentGate.js';
 import { isOrdinaryAutoMergeCandidate, reconcilePolledAutoMerge } from './polledAutoMerge.js';
 import { verifyReceiptAuthor } from './receiptAuthor.js';
 import { fetchConditionalCommentPages } from './conditionalCommentPages.js';
@@ -281,7 +281,6 @@ async function collectUnprocessedComments(
     const hasProcessingLabel = await hasValidTriggerLabel(pr.labels || []);
     let selectedLlm: string | null = extractModelFromPRLabels(pr, MODEL_LABEL_PATTERN, correlationId);
     let retry = false;
-    const prosePause = createProsePauseCheck(config, `${owner}/${repo}`, pr.number);
     const onDeferred = () => { retry = true; };
     const mayFollowUp = createPollingGate(pr.number, commentContext, redisClient, onDeferred);
 
@@ -317,11 +316,9 @@ async function collectUnprocessedComments(
             continue;
         }
 
-        const pause = await prosePause();
-        if (pause) {
+        if (await recordPausedIntake(config, `${owner}/${repo}`, pr.number)) {
             retry = true;
-            if (pause === 'stop') break;
-            continue;
+            break;
         }
         if (!await mayFollowUp(comment)) continue;
 
