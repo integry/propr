@@ -39,12 +39,12 @@ A defect confined to a single issue's change is still a blocker when it is verif
  * `pr_review_prompt` override — only when the review prompt carries a
  * declined findings section, and is never itself overridable.
  */
-export const DECLINED_FINDINGS_REVIEW_GUIDANCE = `The declined findings section above lists findings of earlier reviews that a fix run declined, each with its reason and the fix agent's explanation. A declined finding is not a blocker by default: do not report it again, and do not lower the score for it. You may raise it again only with new evidence that answers its stated reason specifically:
+export const DECLINED_FINDINGS_REVIEW_GUIDANCE = `The declined findings section above lists findings of earlier reviews that a fix run declined, each with its reason and the fix agent's explanation. First check whether the explanation supplies the evidence required by its stated reason. A supported decline is not a blocker by default: do not report it again, and do not lower the score for it. You may raise a supported decline again only with new evidence that answers its stated reason specifically:
 - \`not_reproduced\`: a concrete reproduction of the failure on the current code;
 - \`already_fixed\`: why the code the explanation names does not resolve it;
 - \`contradicts_decision\`: why the cited decision does not cover it;
 - \`immaterial\`: a reachable trigger and a consequence that matters.
-Restating the original finding is not new evidence. A finding raised again is a new F# record that meets every requirement below and adds the field \`- **reraises:** <declined id>\` (for example \`- **reraises:** F3\`) as its last field. In the Overall Evaluation, list each declined finding on one line as accepted or raised again (naming the new F# id).`;
+Missing access, required data or evidence is not a valid decline. An unrun or skipped check does not demonstrate non-reproduction, and inability to verify a requirement does not establish immateriality. Reject an unsupported decline when the original finding still meets the actionable finding criteria on the current code; explain why the stated reason lacks evidence, and raise the finding again with the current evidence and unmet requirement. No new reproduction is required merely to establish that required verification is still missing. Do not claim that an unperformed verification passed. Restating the original finding without addressing a supported decline is not new evidence. A finding raised again is a new F# record that meets every requirement below and adds the field \`- **reraises:** <declined id>\` (for example \`- **reraises:** F3\`) as its last field. In the Overall Evaluation, list each declined finding on one line as accepted or raised again (naming the new F# id).`;
 
 /**
  * Fixed guidance for findings that completed `/fix` runs reported as addressed
