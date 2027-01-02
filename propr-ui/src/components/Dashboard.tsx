@@ -29,10 +29,10 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useSearchParams } from 'react-router-dom';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
-import { useSystemReadiness } from '../hooks/useSystemReadiness';
+import type { SystemReadinessState } from '../hooks/useSystemReadiness';
 import { useMcpSetup } from '../hooks/useMcpSetup';
 import { ConnectAgentPromo } from './Dashboard/ConnectAgentPromo';
-import { OnboardingWidget } from './Dashboard/OnboardingWidget';
+import { FirstRunEntry } from './Dashboard/FirstRunEntry';
 import { NoDefaultModelAlert } from './Dashboard/NoDefaultModelAlert';
 import AgentTankDetectionBanner from './AgentTankDetectionBanner';
 import { ConnectSoftPromoBanner } from './ConnectPlusBanner';
@@ -57,15 +57,13 @@ function useDashboardMcpSetup(currentUser: ReturnType<typeof useCurrentUser>) {
   return { mcpUserId, mcpSetup };
 }
 
-const Dashboard: React.FC = () => {
+const DashboardContent: React.FC<{ readiness: SystemReadinessState; resume?: () => void }> = ({ readiness, resume }) => {
   useDocumentTitle('Dashboard');
   const currentUser = useCurrentUser();
   const { mcpUserId, mcpSetup } = useDashboardMcpSetup(currentUser);
   const canManageAgents = userHasPermission(currentUser, 'instance.manage_agents');
-  const canManageSettings = userHasPermission(currentUser, 'instance.manage_settings');
 
-  const { hasAgents, hasDefaultModel, hasRepos, hasTasks, isLoading: readinessLoading } = useSystemReadiness();
-  const showOnboarding = canManageSettings && !readinessLoading && (!hasAgents || !hasRepos || !hasTasks);
+  const { hasAgents, hasDefaultModel, isLoading: readinessLoading } = readiness;
 
   // One repository filter for every section, kept in the URL so it survives
   // navigation and a reload.
@@ -204,15 +202,15 @@ const Dashboard: React.FC = () => {
         <ConnectSoftPromoBanner />
         {mcpUserId && <ConnectAgentPromo key={mcpUserId} userId={mcpUserId} setup={mcpSetup} />}
 
-        {canManageAgents && !readinessLoading && (!hasAgents || !hasDefaultModel) && (
+        {canManageAgents && !readiness.error && !readinessLoading && (!hasAgents || !hasDefaultModel) && (
           <div className="px-4 pt-4 sm:px-6">
             <NoDefaultModelAlert hasAgents={hasAgents} hasDefaultModel={hasDefaultModel} />
           </div>
         )}
 
-        {showOnboarding && (
+        {resume && (
           <div className="px-4 pt-4 sm:px-6">
-            <OnboardingWidget hasAgents={hasAgents} hasRepos={hasRepos} hasTasks={hasTasks} hasConnectedApp={!!mcpSetup?.apps.length} />
+            <button type="button" className="text-sm font-medium text-teal-700 underline" onClick={resume}>Resume workspace setup</button>
           </div>
         )}
 
@@ -275,4 +273,5 @@ const Dashboard: React.FC = () => {
   );
 };
 
+const Dashboard = () => <FirstRunEntry dashboard={(readiness, resume) => <DashboardContent readiness={readiness} resume={resume} />} />;
 export default Dashboard;

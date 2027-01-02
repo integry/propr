@@ -24,6 +24,7 @@ export interface ModelGroup {
 
 export interface ModelSelectorProps {
   agentType: AgentType;
+  compact?: boolean;
   agentAlias: string;
   supportedModels: string[];
   defaultModel?: string;
@@ -138,7 +139,7 @@ function ModelTriggerField({
 }
 
 const ModelSelector: React.FC<ModelSelectorProps> = ({
-  agentType, agentAlias, supportedModels, defaultModel, availableModelIds = [], catalogRows, effectiveVersion, groups, modelDetails, modelCustomLabels, modelReasoningLevels,
+  agentType, compact = false, agentAlias, supportedModels, defaultModel, availableModelIds = [], catalogRows, effectiveVersion, groups, modelDetails, modelCustomLabels, modelReasoningLevels,
   errors, onModelToggle, onDefaultModelChange, onSelectAll, onDeselectAll, onCustomLabelChange,
   onReasoningLevelChange
 }) => {
@@ -207,13 +208,13 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
           <ModelRetentionNote id={retentionNote} />
           <MinimumVersion minimum={model.minAgentVersion} upgrade={needsUpgrade} />
         </th>
-        <td role="cell" className={`${cell} order-4 col-span-2 sm:w-[27%]`}>
+        {!compact && <td role="cell" className={`${cell} order-4 col-span-2 sm:w-[27%]`}>
           <ModelTriggerField modelName={modelName} isSupported={isSupported} githubLabel={githubLabel || undefined}
             modelCustomLabel={modelCustomLabel} triggerIsRevealed={Boolean(triggerIsRevealed)}
             onToggleTrigger={() => setRevealedTrigger(triggerIsRevealed ? undefined : model.id)}
             onChange={label => onCustomLabelChange(model.id, label)} />
-        </td>
-        <td role="cell" className={`${cell} order-5 col-span-2 sm:w-[25%]`}>
+        </td>}
+        {!compact && <td role="cell" className={`${cell} order-5 col-span-2 sm:w-[25%]`}>
           {isSupported && supportedReasoningLevels.length > 0 && <>
             <span className={NARROW_LABEL}>Reasoning</span>
             <select
@@ -231,7 +232,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
               ))}
             </select>
           </>}
-        </td>
+        </td>}
       </tr>
     );
   };
@@ -243,8 +244,8 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
           <th role="columnheader" scope="col" className="w-12 py-2 text-center">Use</th>
           <th role="columnheader" scope="col" className="w-16 py-2 text-center">Default</th>
           <th role="columnheader" scope="col" className="px-2 py-2">Model</th>
-          <th role="columnheader" scope="col" className="w-[28%] px-2 py-2">GitHub trigger</th>
-          <th role="columnheader" scope="col" className="w-[25%] px-2 py-2">Reasoning</th>
+          {!compact && <th role="columnheader" scope="col" className="w-[28%] px-2 py-2">GitHub trigger</th>}
+          {!compact && <th role="columnheader" scope="col" className="w-[25%] px-2 py-2">Reasoning</th>}
         </tr>
       </thead>
       <tbody role="rowgroup" className="block sm:table-row-group">{rows}</tbody>

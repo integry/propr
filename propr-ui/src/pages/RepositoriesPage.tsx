@@ -4,8 +4,8 @@ import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
 import { GripVertical, ArrowLeft } from 'lucide-react';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { useRepositoryManagement } from '../hooks/useRepositoryManagement';
-import { buildRepositoriesForDisplay, defaultVisualPreview, type VisualPreviewSettings } from '../hooks/repositoryVisualPreview';
-import { AddRepositoryModal } from '../components/AddRepositoryModal';
+import { buildRepositoriesForDisplay } from '../hooks/repositoryVisualPreview';
+import { useAddRepositoryDialog } from '../hooks/useAddRepositoryDialog';
 import { RepoActionContainer } from '../components/Repositories';
 import { RepositorySaveStatusFooter } from '../components/RepositorySaveStatusFooter';
 import { RepositoriesPageHeader } from '../components/RepositoriesPageHeader';
@@ -39,12 +39,7 @@ const RepositoriesPage: React.FC = () => {
   } = useRepositoryManagement();
   const autoAssignHandlers = { onToggle: handleToggleAutoAssign, onUpdateTarget: handleUpdateAutoAssignTarget, onToggleReview: handleToggleAutoAssignReview };
 
-  const [newRepo, setNewRepo] = useState<string>('');
-  const [newAlias, setNewAlias] = useState<string>('');
-  const [newBaseBranch, setNewBaseBranch] = useState<string>('');
-  const [autoFollowupOnFailedCi, setAutoFollowupOnFailedCi] = useState<boolean>(false);
-  const [newVisualPreview, setNewVisualPreview] = useState<VisualPreviewSettings>(defaultVisualPreview);
-  const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
+  const { dialog, handleOpenModal } = useAddRepositoryDialog({ availableRepos, suggestionScope, handleAddRepo, isReadOnly });
   const [navActiveTab, setNavActiveTab] = useState<'chat' | 'improve' | 'browse' | 'todos' | undefined>(undefined);
 
   // The selected repository is the URL (`/repositories/<owner>/<repo>`), so it
@@ -65,37 +60,6 @@ const RepositoriesPage: React.FC = () => {
     if (match && state.activeTab === 'todos') setNavActiveTab('todos');
     navigate(match ? repositoryPath(match, repos) : `${location.pathname}${location.search}`, { replace: true });
   }, [location.pathname, location.search, location.state, navigate, repos]);
-
-  const handleOpenModal = () => {
-    if (isReadOnly) return;
-    setNewRepo('');
-    setNewAlias('');
-    setNewBaseBranch('');
-    setAutoFollowupOnFailedCi(false);
-    setNewVisualPreview(defaultVisualPreview());
-    setIsModalOpen(true);
-  };
-
-  const handleCloseModal = () => {
-    setIsModalOpen(false);
-    setNewRepo('');
-    setNewAlias('');
-    setNewBaseBranch('');
-    setAutoFollowupOnFailedCi(false);
-    setNewVisualPreview(defaultVisualPreview());
-  };
-
-  const handleAddRepoSubmit = () => {
-    if (isReadOnly) return;
-    if (handleAddRepo(newRepo, newAlias, newBaseBranch, autoFollowupOnFailedCi, newVisualPreview)) {
-      setNewRepo('');
-      setNewAlias('');
-      setNewBaseBranch('');
-      setAutoFollowupOnFailedCi(false);
-      setNewVisualPreview(defaultVisualPreview());
-      setIsModalOpen(false);
-    }
-  };
 
   // Selecting pushes a history entry, so Back returns to the list (or the repository before).
   const handleSelectRepo = (repoId: string) => {
@@ -193,24 +157,7 @@ const RepositoriesPage: React.FC = () => {
         </PanelGroup>
       </div>
 
-      <AddRepositoryModal
-        isOpen={isModalOpen}
-        newRepo={newRepo}
-        newAlias={newAlias}
-        newBaseBranch={newBaseBranch}
-        autoFollowupOnFailedCi={autoFollowupOnFailedCi}
-        visualPreview={newVisualPreview}
-        availableRepos={availableRepos}
-        suggestionScope={suggestionScope}
-        onRepoChange={setNewRepo}
-        onAliasChange={setNewAlias}
-        onBaseBranchChange={setNewBaseBranch}
-        onAutoFollowupOnFailedCiChange={setAutoFollowupOnFailedCi}
-        onVisualPreviewChange={setNewVisualPreview}
-        onAdd={handleAddRepoSubmit}
-        onClose={handleCloseModal}
-        isReadOnly={isReadOnly}
-      />
+      {dialog}
     </div>
   );
 };

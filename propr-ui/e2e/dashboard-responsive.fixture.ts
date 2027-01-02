@@ -1,3 +1,4 @@
+import type { InstanceCatalogResponse } from '@propr/shared';
 import type { Page } from '@playwright/test';
 
 /** Stubbed HTTP for the dashboard responsive layout suite. */
@@ -86,10 +87,12 @@ export async function fixture(page: Page, attentionItems: typeof attention = att
       '/api/config/agent-tank/usage': { enabled: false, agents: {} },
       '/api/tasks': { tasks: [], total: 0 },
       '/api/instance/catalog': {
-        agents: [{ id: 'fixture', name: 'Fixture agent', defaultModel: 'gpt-6-astra' }],
+        // The fixture represents an established, configured workspace.
+        agents: [{ id: 'fixture', alias: 'fixture', kind: 'direct', type: 'codex', enabled: true,
+          supportedModels: ['gpt-6-astra'], defaultModel: 'gpt-6-astra' }],
         repositories: ['example/workspace', 'example/design-system', 'example/docs']
           .map(name => ({ name, enabled: true, baseBranch: 'main' })),
-      },
+      } satisfies InstanceCatalogResponse,
       '/api/queue/stats': { active: 2, waiting: 1, completed: 34, failed: 3 },
       '/api/stats/generating-plans': { count: 0 },
       '/api/notifications/unread-count': { unreadCount: 0 },

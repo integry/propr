@@ -159,23 +159,27 @@ export function buildAgentConfig(formData: AgentFormData): AgentConfig {
   };
 }
 
-export function createNewAgentFormData(): AgentFormData {
+export function createNewAgentFormData(type: AgentType = 'claude', existingAliases: string[] = []): AgentFormData {
   const id = crypto.randomUUID();
+  const defaults = AGENT_DEFAULTS[type];
+  let alias = defaults.defaultAlias;
+  for (let suffix = 2; existingAliases.includes(alias); suffix++) alias = defaults.defaultAlias + '-' + suffix;
+  const models = type === 'pi' ? [] : defaults.defaultModels;
   return {
     id,
-    type: 'claude',
-    alias: AGENT_DEFAULTS.claude.defaultAlias,
-    enabled: true,
-    dockerImage: AGENT_DEFAULTS.claude.dockerImage,
-    configPath: getManagedAgentConfigPath(id, 'claude'),
-    supportedModels: AGENT_DEFAULTS.claude.defaultModels,
-    defaultModel: AGENT_DEFAULTS.claude.defaultModels[0],
+    type,
+    alias,
+    enabled: type !== 'dot',
+    dockerImage: defaults.dockerImage,
+    configPath: isAgentLoginSupported(type) ? getManagedAgentConfigPath(id, type) : defaults.configPath,
+    supportedModels: models,
+    defaultModel: models[0],
     modelCustomLabels: {},
     modelReasoningLevels: {},
     envVars: {},
     cliVersionType: 'default',
     cliVersion: undefined,
-    cliVersionResolved: AGENT_DEFAULTS.claude.defaultCliVersion,
+    cliVersionResolved: defaults.defaultCliVersion,
   };
 }
 

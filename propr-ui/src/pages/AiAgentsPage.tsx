@@ -3,11 +3,11 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { MessageSquare, Settings } from 'lucide-react';
 import type { SyntheticAgentConfig } from '@propr/shared';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
-import { getAgents, saveAgents, getSyntheticAgents, saveSyntheticAgents, type AgentConfig } from '../api/proprApi';
+import { getSyntheticAgents, saveSyntheticAgents } from '../api/proprApi';
 import { AgentsList } from './SettingsPage/AgentsListSection';
 import { useAgentListEditor } from './SettingsPage/useAgentListEditor';
 import { useAgentHealth } from './SettingsPage/useAgentHealth';
-import { useCliVersionStates } from './SettingsPage/useCliVersionStates';
+import { useDirectAgentConfiguration } from './SettingsPage/useDirectAgentConfiguration';
 import ChatPanel, { type AgentModelSelection } from '../components/AgentChat/ChatPanel';
 import { usePlaygroundSession } from '../components/AgentChat/usePlaygroundSession';
 import { useDemoMode } from '../contexts/DemoModeContext';
@@ -34,19 +34,11 @@ interface AddPoolRequest {
 const AiAgentsPage: React.FC = () => {
   useDocumentTitle('Coding agents');
   const { isDemoMode } = useDemoMode();
-  const [agents, setAgents] = useState<AgentConfig[]>([]);
-  const [agentsLoading, setAgentsLoading] = useState<boolean>(true);
-  const [agentsSaving, setAgentsSaving] = useState<boolean>(false);
-  const [agentsError, setAgentsError] = useState<string | null>(null);
-  const [agentsSuccess, setAgentsSuccess] = useState<string | null>(null);
-  const [agentsWarning, setAgentsWarning] = useState<string | null>(null);
   const user = useCurrentUser();
   const catalogOwner = !isDemoMode && userHasPermission(user, 'instance.manage_agents') ? user?.id ?? null : null;
   const catalog = useModelCatalog(catalogOwner);
+  const { agents, agentsLoading, agentsSaving, agentsError, agentsSuccess, agentsWarning, setAgentsError, handleSaveAgents, cliVersions } = useDirectAgentConfiguration(isDemoMode);
   const accountGroups = useProviderAccountGroups(catalogOwner, JSON.stringify([agents, catalog.status?.installed.revision]));
-  const cliVersions = useCliVersionStates();
-  const { update: updateCliVersions } = cliVersions;
-  const agentsReloadRequiredRef = useRef(false);
   const agentHealth = useAgentHealth(agents, agentsLoading || isDemoMode);
   const [syntheticAgents, setSyntheticAgents] = useState<SyntheticAgentConfig[]>([]);
   const [syntheticLoading, setSyntheticLoading] = useState(true);
@@ -68,24 +60,6 @@ const AiAgentsPage: React.FC = () => {
   // and the mobile tabs are views of it, so layout changes keep the draft,
   // transcript and any pending response.
   const playgroundSession = usePlaygroundSession();
-
-  useEffect(() => {
-    const loadAgents = async () => {
-      try {
-        setAgentsLoading(true);
-        setAgentsError(null);
-        const data = await getAgents();
-        setAgents(data.agents || []);
-        updateCliVersions(data.cliVersionStates);
-        agentsReloadRequiredRef.current = false;
-      } catch (err) {
-        setAgentsError((err as Error).message || 'Failed to load agents');
-      } finally {
-        setAgentsLoading(false);
-      }
-    };
-    loadAgents();
-  }, [updateCliVersions]);
 
   useEffect(() => {
     const loadPools = async () => {
@@ -160,50 +134,6 @@ const AiAgentsPage: React.FC = () => {
     }
   };
 
-  const handleSaveAgents = async (updatedAgents: AgentConfig[]): Promise<AgentConfig[] | undefined> => {
-    if (isDemoMode) {
-      setAgentsError('Demo mode is read-only. Agent settings cannot be saved.');
-      return undefined;
-    }
-    if (agentsReloadRequiredRef.current) {
-      setAgentsError('Reload the current agent configuration before saving again.');
-      return undefined;
-    }
-    try {
-      setAgentsSaving(true);
-      setAgentsError(null);
-      setAgentsSuccess(null);
-      setAgentsWarning(null);
-      const result = await saveAgents(updatedAgents);
-      setAgents(result.agents || updatedAgents);
-      setAgentsWarning(result.warnings?.join(' ') || null);
-      cliVersions.update(result.cliVersionStates);
-      const preparing = result.cliVersionStates?.some(state => state.status !== 'ready');
-      setAgentsSuccess(preparing
-        ? 'Agents saved. A changed CLI version takes effect once the worker has prepared its agent image.'
-        : 'Agents updated successfully! Changes are applied immediately.');
-      return result.agents || updatedAgents;
-    } catch (err) {
-      if (isCommittedConfigWriteError(err)) {
-        try {
-          const current = await getAgents();
-          setAgents(current.agents || []);
-          cliVersions.update(current.cliVersionStates);
-          agentsReloadRequiredRef.current = false;
-        } catch (refreshError) {
-          agentsReloadRequiredRef.current = true;
-          const refreshMessage = refreshError instanceof Error ? refreshError.message : String(refreshError);
-          setAgentsError(`${err.message} Automatic refresh failed (${refreshMessage}). Reload this page before editing agents again.`);
-          return undefined;
-        }
-      }
-      setAgentsError((err as Error).message || 'Failed to update agents');
-      return undefined;
-    } finally {
-      setAgentsSaving(false);
-    }
-  };
-
   // Callback for Add Agent button in the header
   const [showAddModal, setShowAddModal] = useState(false);
   const handleAddAgentClick = useCallback(() => {
@@ -212,7 +142,7 @@ const AiAgentsPage: React.FC = () => {
       return;
     }
     setShowAddModal(true);
-  }, [isDemoMode]);
+  }, [isDemoMode, setAgentsError]);
 
   const handleAddClick = useCallback(() => {
     if (configView === 'synthetic') {

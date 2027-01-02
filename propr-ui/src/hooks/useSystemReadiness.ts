@@ -1,6 +1,7 @@
 import { useState, useEffect, useSyncExternalStore } from 'react';
 import { getInstanceCatalog, getReadinessTaskExistence } from '../api/proprApi';
 import { getDesktopConnectionScope, getDesktopSocketConfigurationKey, subscribeDesktopConnectionScope } from '../api/apiClient';
+import { validReadinessCatalog } from './instanceCatalogReadiness';
 import { isDesktopRuntime } from '../config/runtimeMode';
 
 /**
@@ -8,6 +9,8 @@ import { isDesktopRuntime } from '../config/runtimeMode';
  * Tracks whether the user has completed initial setup (adding an AI agent, monitoring a repository, and creating tasks)
  */
 export interface SystemReadinessState {
+  /** Safe operational catalog, never administrator credential configuration. */
+  catalog: Awaited<ReturnType<typeof getInstanceCatalog>> | null;
   /** Whether at least one enabled agent is configured */
   hasAgents: boolean;
   /** Whether at least one enabled agent has a default model configured */
@@ -22,12 +25,13 @@ export interface SystemReadinessState {
   error: string | null;
 }
 
-export function useSystemReadiness(): SystemReadinessState {
+export function useSystemReadiness(revision = 0): SystemReadinessState {
   const configurationKey = useSyncExternalStore(
     subscribeDesktopConnectionScope, getDesktopSocketConfigurationKey, getDesktopSocketConfigurationKey,
   );
   const [stateConfigurationKey, setStateConfigurationKey] = useState(configurationKey);
   const canLoad = !isDesktopRuntime() || getDesktopConnectionScope() !== null;
+  const [catalog, setCatalog] = useState<SystemReadinessState['catalog']>(null);
   const [hasAgents, setHasAgents] = useState<boolean>(false);
   const [hasDefaultModel, setHasDefaultModel] = useState<boolean>(false);
   const [hasRepos, setHasRepos] = useState<boolean>(false);
@@ -42,6 +46,7 @@ export function useSystemReadiness(): SystemReadinessState {
     setStateConfigurationKey(configurationKey);
     const isCurrent = () => active && configurationKey === getDesktopSocketConfigurationKey()
       && (!isDesktopRuntime() || requestScope === getDesktopConnectionScope());
+    setCatalog(null);
     setHasAgents(false);
     setHasDefaultModel(false);
     setHasRepos(false);
@@ -61,6 +66,11 @@ export function useSystemReadiness(): SystemReadinessState {
 
         if (!isCurrent()) return;
 
+        if (!validReadinessCatalog(catalog)
+          || typeof tasksResponse?.total !== 'number' || !Number.isSafeInteger(tasksResponse.total) || tasksResponse.total < 0) {
+          throw new Error('Instance setup status is unavailable.');
+        }
+        setCatalog(catalog);
         // Check if at least one enabled agent exists
         const enabledAgents = catalog.agents;
         setHasAgents(enabledAgents.length > 0);
@@ -72,8 +82,7 @@ export function useSystemReadiness(): SystemReadinessState {
         setHasRepos(catalog.repositories.length > 0);
 
         // Check if at least one task exists
-        const tasks = (tasksResponse as { total?: number }).total || 0;
-        setHasTasks(tasks > 0);
+        setHasTasks(tasksResponse.total > 0);
       } catch (err) {
         if (!isCurrent()) return;
         console.error('Failed to fetch system readiness:', err);
@@ -86,10 +95,11 @@ export function useSystemReadiness(): SystemReadinessState {
     };
     void load();
     return () => { active = false; };
-  }, [configurationKey, canLoad]);
+  }, [configurationKey, canLoad, revision]);
 
   const visible = canLoad && stateConfigurationKey === configurationKey;
   return {
+    catalog: visible ? catalog : null,
     hasAgents: visible && hasAgents,
     hasDefaultModel: visible && hasDefaultModel,
     hasRepos: visible && hasRepos,

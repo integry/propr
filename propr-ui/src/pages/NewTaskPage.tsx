@@ -25,7 +25,7 @@ import { useTaskExtensionChoices } from '../components/Extensions/useTaskExtensi
 import { useDiscardConfirmation } from '../components/ui/useDiscardConfirmation';
 
 const button = 'inline-flex min-h-11 items-center justify-center gap-2 rounded-md border px-4 py-2 text-sm font-medium disabled:opacity-50';
-interface Prefill { initialRepository?: string; initialPrompt?: string; todoIds?: string[] }
+interface Prefill { initialRepository?: string; initialAgentAlias?: string; initialModel?: string; initialPrompt?: string; todoIds?: string[] }
 const errorMessage = (error: unknown) => (error instanceof Error && error.message) || String(error ?? 'Unknown error');
 // Last used repository and routing, preselected for the next task.
 function savedRouting(scope: string): { repository?: string; agentAlias?: string; model?: string } {
@@ -70,8 +70,8 @@ function useNewTaskLauncher(scope: string) {
   const [instruction, setInstruction] = useState(prefill.initialPrompt || '');
   const [files, setFiles] = useState<File[]>([]);
   const [todoIds, setTodoIds] = useState(prefill.todoIds);
-  const [agentAlias, setAgent] = useState(saved.agentAlias || '');
-  const [model, setModel] = useState(saved.model || '');
+  const [agentAlias, setAgent] = useState(prefill.initialAgentAlias || saved.agentAlias || '');
+  const [model, setModel] = useState(prefill.initialAgentAlias ? prefill.initialModel || '' : saved.model || '');
   const [catalog, setCatalog] = useState<InstanceCatalogResponse>();
   const [snapshot, setSnapshot] = useState<TaskSnapshot>();
   const [recoverable, setRecoverable] = useState<TaskSnapshot[]>([]);

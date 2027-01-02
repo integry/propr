@@ -4,7 +4,7 @@ import { API_BASE_URL, apiFetch, handleApiResponse } from '../api/apiClient';
 
 const capabilityPath = '/api/agent-runtime-capabilities';
 
-async function loadCapabilities(signal: AbortSignal): Promise<AgentExecutionCapabilities> {
+export async function loadCapabilities(signal?: AbortSignal): Promise<AgentExecutionCapabilities> {
   const response = await apiFetch(`${API_BASE_URL}${capabilityPath}`, { credentials: 'include', cache: 'no-store', signal });
   await handleApiResponse(response);
   const data: AgentExecutionCapabilities = await response.json();

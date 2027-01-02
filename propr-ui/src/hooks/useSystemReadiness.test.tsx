@@ -66,7 +66,7 @@ describe('useSystemReadiness shared startup state', () => {
   });
 });
 
-const populatedCatalog = { agents: [{ id: 'agent', defaultModel: 'model' }], repositories: [{ name: 'owner/repo' }] };
+const populatedCatalog = { agents: [{ id: 'agent', alias: 'claude', enabled: true, supportedModels: ['model'], defaultModel: 'model' }], repositories: [{ name: 'owner/repo', enabled: true }] };
 const json = (value: unknown) => new Response(JSON.stringify(value));
 const mountConsumers = () => renderHook(() => ({
   search: useGlobalSearch(), layout: useSystemReadiness(), dashboard: useSystemReadiness(),
